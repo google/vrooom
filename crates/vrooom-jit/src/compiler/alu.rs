@@ -654,6 +654,44 @@ impl<'a> WaveLowerer<'a> {
             CompileError::Unsupported(format!("unknown GLSL.std.450 op {}", inst.operands[3]))
         })?;
         let args = &inst.operands[4..];
+        let min_args = match glsl_op {
+            GlslStd450Op::FClamp
+            | GlslStd450Op::NClamp
+            | GlslStd450Op::SClamp
+            | GlslStd450Op::UClamp
+            | GlslStd450Op::SmoothStep
+            | GlslStd450Op::Fma
+            | GlslStd450Op::FMix
+            | GlslStd450Op::IMix
+            | GlslStd450Op::FaceForward
+            | GlslStd450Op::Refract => 3,
+            GlslStd450Op::FMin
+            | GlslStd450Op::NMin
+            | GlslStd450Op::FMax
+            | GlslStd450Op::NMax
+            | GlslStd450Op::SMin
+            | GlslStd450Op::SMax
+            | GlslStd450Op::UMin
+            | GlslStd450Op::UMax
+            | GlslStd450Op::Step
+            | GlslStd450Op::Pow
+            | GlslStd450Op::Atan2
+            | GlslStd450Op::Distance
+            | GlslStd450Op::Cross
+            | GlslStd450Op::Reflect
+            | GlslStd450Op::Modf
+            | GlslStd450Op::Frexp
+            | GlslStd450Op::Ldexp
+            | GlslStd450Op::InterpolateAtSample
+            | GlslStd450Op::InterpolateAtOffset => 2,
+            _ => 1,
+        };
+        if args.len() < min_args {
+            return Err(CompileError::Unsupported(format!(
+                "GLSL.std.450 op {glsl_op:?} requires {min_args} operands, got {}",
+                args.len()
+            )));
+        }
 
         let out = match glsl_op {
             GlslStd450Op::FAbs => {
@@ -1872,6 +1910,15 @@ impl<'a> WaveLowerer<'a> {
                 let n_logical = if is_b64 { base.len() / 4 } else { base.len() };
                 let o_logical = if is_o64 { offset.len() / 4 } else { offset.len() };
                 let c_logical = if is_c64 { count.len() / 4 } else { count.len() };
+                if n_logical == 0
+                    || insert.len() < base.len()
+                    || o_logical == 0
+                    || c_logical == 0
+                {
+                    return Err(CompileError::Unsupported(
+                        "OpBitFieldInsert operand component count mismatch".into(),
+                    ));
+                }
                 let mut out_i32 = Vec::with_capacity(if is_b64 { 0 } else { n_logical });
                 let mut out_i64 = Vec::with_capacity(if is_b64 { base.len() } else { 0 });
 
@@ -1994,6 +2041,11 @@ impl<'a> WaveLowerer<'a> {
                 let n_logical = if is_b64 { base.len() / 4 } else { base.len() };
                 let o_logical = if is_o64 { offset.len() / 4 } else { offset.len() };
                 let c_logical = if is_c64 { count.len() / 4 } else { count.len() };
+                if n_logical == 0 || o_logical == 0 || c_logical == 0 {
+                    return Err(CompileError::Unsupported(
+                        "OpBitFieldExtract operand component count mismatch".into(),
+                    ));
+                }
                 let mut out_i32 = Vec::with_capacity(if is_b64 { 0 } else { n_logical });
                 let mut out_i64 = Vec::with_capacity(if is_b64 { base.len() } else { 0 });
 
@@ -2490,6 +2542,11 @@ impl<'a> WaveLowerer<'a> {
                 let v = self.eval_val(ops[3])?.as_components();
                 let cols = v.len();
                 let rows = m.len() / cols.max(1);
+                if cols == 0 || rows == 0 || cols.saturating_mul(rows) > m.len() {
+                    return Err(CompileError::Unsupported(
+                        "OpMatrixTimesVector dimension mismatch".into(),
+                    ));
+                }
                 let mut out = Vec::with_capacity(rows);
                 for r in 0..rows {
                     let mut acc = self.fb.ins().fmul(m[r], v[0]);
@@ -2507,6 +2564,11 @@ impl<'a> WaveLowerer<'a> {
                 let m = self.eval_val(ops[3])?.as_components();
                 let rows = v.len();
                 let cols = m.len() / rows.max(1);
+                if rows == 0 || cols == 0 || cols.saturating_mul(rows) > m.len() {
+                    return Err(CompileError::Unsupported(
+                        "OpVectorTimesMatrix dimension mismatch".into(),
+                    ));
+                }
                 let mut out = Vec::with_capacity(cols);
                 for c in 0..cols {
                     let mut acc = self.fb.ins().fmul(v[0], m[c * rows]);
@@ -2529,6 +2591,16 @@ impl<'a> WaveLowerer<'a> {
                     _ => (4, 4),
                 };
                 let k_dim = a.len() / rows_a.max(1);
+                if rows_a == 0
+                    || cols_b == 0
+                    || k_dim == 0
+                    || k_dim.saturating_mul(rows_a) > a.len()
+                    || cols_b.saturating_mul(k_dim) > b.len()
+                {
+                    return Err(CompileError::Unsupported(
+                        "OpMatrixTimesMatrix dimension mismatch".into(),
+                    ));
+                }
                 let mut out = Vec::with_capacity(rows_a * cols_b);
                 for cb in 0..cols_b {
                     for ra in 0..rows_a {
@@ -2553,6 +2625,11 @@ impl<'a> WaveLowerer<'a> {
                 };
                 // Input has `in_rows = out_cols`, `in_cols = out_rows`.
                 let in_rows = out_cols;
+                if out_rows.saturating_mul(out_cols) > m.len() {
+                    return Err(CompileError::Unsupported(
+                        "OpTranspose dimension mismatch".into(),
+                    ));
+                }
                 let mut out = Vec::with_capacity(out_rows * out_cols);
                 for c in 0..out_cols {
                     for r in 0..out_rows {
@@ -3010,6 +3087,11 @@ impl<'a> WaveLowerer<'a> {
                 }
                 let t = self.eval_val(ops[3])?.as_components();
                 let f = self.eval_val(ops[4])?.as_components();
+                if cond.is_empty() || t.len() != f.len() {
+                    return Err(CompileError::Unsupported(
+                        "OpSelect operand component count mismatch".into(),
+                    ));
+                }
                 let mut vs = Vec::with_capacity(t.len());
                 let mut pos = 0usize;
                 let mut ci = 0usize;

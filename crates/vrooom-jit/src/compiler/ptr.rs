@@ -874,7 +874,13 @@ impl<'a> WaveLowerer<'a> {
                     let blk_nopersp = *no_perspective;
                     let blk_centroid = *centroid;
                     let mty = match self.spv.types.get(&sty) {
-                        Some(SpirvType::Struct { member_tys, .. }) => member_tys[m as usize],
+                        Some(SpirvType::Struct { member_tys, .. }) => {
+                            *member_tys.get(m as usize).ok_or_else(|| {
+                                CompileError::Unsupported(
+                                    "interface block member index out of bounds".into(),
+                                )
+                            })?
+                        }
                         _ => 0,
                     };
                     if let Some(&bi) = self.spv.member_builtins.get(&(sty, m)) {
@@ -977,7 +983,13 @@ impl<'a> WaveLowerer<'a> {
                     let sty = *struct_ty;
                     let bslot = *base_slot;
                     let mty = match self.spv.types.get(&sty) {
-                        Some(SpirvType::Struct { member_tys, .. }) => member_tys[m as usize],
+                        Some(SpirvType::Struct { member_tys, .. }) => {
+                            *member_tys.get(m as usize).ok_or_else(|| {
+                                CompileError::Unsupported(
+                                    "interface block member index out of bounds".into(),
+                                )
+                            })?
+                        }
                         _ => 0,
                     };
                     if let Some(&bi) = self.spv.member_builtins.get(&(sty, m)) {
@@ -1090,7 +1102,11 @@ impl<'a> WaveLowerer<'a> {
                                 )
                             })? as usize;
                             *scalar_slot = stage_io_member_slot(self.spv, cur_ty, m, *scalar_slot);
-                            *pointee_ty = member_tys[m];
+                            *pointee_ty = *member_tys.get(m).ok_or_else(|| {
+                                CompileError::Unsupported(
+                                    "stage IO struct member index out of bounds".into(),
+                                )
+                            })?;
                         }
                         Some(SpirvType::Vector { elem_ty, .. }) => {
                             if let Some(c) = self.const_u32(idx_id) {
@@ -1248,10 +1264,15 @@ impl<'a> WaveLowerer<'a> {
                                 *pointee_ty = elem_ty;
                             }
                             Some(SpirvType::Struct { member_tys, .. }) => {
+                                let &mty = member_tys.get(c).ok_or_else(|| {
+                                    CompileError::Unsupported(
+                                        "local struct member index out of bounds".into(),
+                                    )
+                                })?;
                                 for &m in &member_tys[..c] {
                                     *comp_offset += self.type_component_types(m).len();
                                 }
-                                *pointee_ty = member_tys[c];
+                                *pointee_ty = mty;
                             }
                             _ => {}
                         }
@@ -1388,7 +1409,11 @@ impl<'a> WaveLowerer<'a> {
                                 .get(&(cur_ty, m as u32))
                                 .copied()
                                 .unwrap_or(false);
-                            *pointee_ty = member_tys[m];
+                            *pointee_ty = *member_tys.get(m).ok_or_else(|| {
+                                CompileError::Unsupported(
+                                    "struct member index out of bounds".into(),
+                                )
+                            })?;
                         }
                         Some(SpirvType::Matrix { col_ty, col_count }) => {
                             let elem_sz = match self.spv.types.get(&col_ty) {
@@ -1515,7 +1540,11 @@ impl<'a> WaveLowerer<'a> {
                                 .get(&(cur_ty, m as u32))
                                 .copied()
                                 .unwrap_or(false);
-                            *pointee_ty = member_tys[m];
+                            *pointee_ty = *member_tys.get(m).ok_or_else(|| {
+                                CompileError::Unsupported(
+                                    "struct member index out of bounds".into(),
+                                )
+                            })?;
                         }
                         Some(SpirvType::Matrix { col_ty, col_count }) => {
                             let elem_sz = match self.spv.types.get(&col_ty) {
@@ -1623,7 +1652,11 @@ impl<'a> WaveLowerer<'a> {
                                 .get(&(cur_ty, m as u32))
                                 .copied()
                                 .unwrap_or(false);
-                            *pointee_ty = member_tys[m];
+                            *pointee_ty = *member_tys.get(m).ok_or_else(|| {
+                                CompileError::Unsupported(
+                                    "struct member index out of bounds".into(),
+                                )
+                            })?;
                         }
                         Some(SpirvType::Matrix { col_ty, col_count }) => {
                             let elem_sz = match self.spv.types.get(&col_ty) {

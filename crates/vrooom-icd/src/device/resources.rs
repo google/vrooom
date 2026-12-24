@@ -193,6 +193,26 @@ impl DeviceMemoryState {
         if file_size == 0 && fstat_ok && (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
             return None;
         }
+        // Protect imported memfds against peer `ftruncate` shrink (`SIGBUS` on access).
+        // Non-memfd descriptors (dma-buf / regular files) return -1/EINVAL from `F_GET_SEALS`.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+            if seals >= 0 && (seals & libc::F_SEAL_SHRINK) == 0 {
+                let _ = unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) };
+                #[cfg(feature = "hardened")]
+                {
+                    let seals2 = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+                    if seals2 >= 0 && (seals2 & libc::F_SEAL_SHRINK) == 0 {
+                        crate::stats::log_anomaly(
+                            "import_fd",
+                            &format!("rejecting unsealed memfd fd={fd} (missing F_SEAL_SHRINK)"),
+                        );
+                        return None;
+                    }
+                }
+            }
+        }
         // Never request an mmap length exceeding an imported dma-buf's actual size
         // (dma-buf mmap fails with EINVAL if len > dmabuf->size, e.g. under 16KB page rounding).
         let map_size = if file_size > 0 {

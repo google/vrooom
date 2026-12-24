@@ -476,9 +476,9 @@ pub(super) unsafe fn sample_quad_rgba8_cached_soa<const BGRA: bool, const SRGB: 
         fxs[l] = su - (x0_raw as f32);
         fys[l] = sv - (y0_raw as f32);
         let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, au);
-        let x1 = wrap_fast_2d(x0_raw + 1, mw, pow2_w, au);
+        let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, au);
         let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, av);
-        let y1 = wrap_fast_2d(y0_raw + 1, mh, pow2_h, av);
+        let y1 = wrap_fast_2d(y0_raw.saturating_add(1), mh, pow2_h, av);
         x0s[l] = x0;
         x1s[l] = x1;
         y0s[l] = y0;
@@ -1733,9 +1733,9 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const IS_ASTC: bool, const 
         let fx = su - (x0_raw as f32);
         let fy = sv - (y0_raw as f32);
         let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, addr_u);
-        let x1 = wrap_fast_2d(x0_raw + 1, mw, pow2_w, addr_u);
+        let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, addr_u);
         let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, addr_v);
-        let y1 = wrap_fast_2d(y0_raw + 1, mh, pow2_h, addr_v);
+        let y1 = wrap_fast_2d(y0_raw.saturating_add(1), mh, pow2_h, addr_v);
 
         let p00 = fetch_px(x0, y0);
         let p10 = fetch_px(x1, y0);
@@ -2005,9 +2005,9 @@ pub(super) unsafe fn sample_quad_astc_unorm_soa(
         let fx = su - (x0_raw as f32);
         let fy = sv - (y0_raw as f32);
         let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, addr_u);
-        let x1 = wrap_fast_2d(x0_raw + 1, mw, pow2_w, addr_u);
+        let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, addr_u);
         let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, addr_v);
-        let y1 = wrap_fast_2d(y0_raw + 1, mh, pow2_h, addr_v);
+        let y1 = wrap_fast_2d(y0_raw.saturating_add(1), mh, pow2_h, addr_v);
 
         let p00 = fetch_px(x0, y0);
         let p10 = fetch_px(x1, y0);

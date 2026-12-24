@@ -664,8 +664,11 @@ impl VrooomDriver {
         let mut cursor = 0usize;
         while cursor < bytes.len() {
             let chunk = (bytes.len() - cursor).min(4096);
+            let Some(dst_address) = range.address.checked_add(cursor as u64) else {
+                break;
+            };
             let hdr = CmdUpdateMemoryHeader {
-                dst_address: range.address.wrapping_add(cursor as u64),
+                dst_address,
                 dst_size: range.size.saturating_sub(cursor as u64),
                 data_size: chunk as u32,
                 _pad: 0,

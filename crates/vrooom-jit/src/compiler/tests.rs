@@ -2238,3 +2238,49 @@ void main() {
         let yielded = unsafe { (cs.entry_fn)(&mut ctx) };
         assert_eq!(yielded, 0);
     }
+
+    #[test]
+    fn malformed_ext_inst_and_oob_struct_access_chain_return_err_not_panic() {
+        // 1. Truncated GLSL.std.450 FClamp (needs 3 args, only 1 provided) -> Err, no panic.
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 30, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(
+            Op::ExtInstImport,
+            &[20, 0x4C53_4C47, 0x6474_732E, 0x3035_342E, 0],
+        )); // "GLSL.std.450"
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69_616D, 0]));
+        w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 1, 1, 1]));
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeFloat, &[3, 32]));
+        w.extend(spv_inst(Op::Constant, &[3, 4, 0x3F80_0000]));
+        w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[11]));
+        // GlslStd450Op::FClamp = 43, only 1 arg (%4) instead of 3.
+        w.extend(spv_inst(Op::ExtInst, &[3, 12, 20, 43, 4]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(compile_compute_shader(&w, "main").is_err());
+
+        // 2. OpAccessChain struct member index out of bounds -> Err, no panic.
+        let mut w2 = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 30, 0];
+        w2.extend(spv_inst(Op::Capability, &[1]));
+        w2.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w2.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69_616D, 0]));
+        w2.extend(spv_inst(Op::ExecutionMode, &[10, 17, 1, 1, 1]));
+        w2.extend(spv_inst(Op::TypeVoid, &[1]));
+        w2.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w2.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+        w2.extend(spv_inst(Op::TypeStruct, &[4, 3])); // 1 member only
+        w2.extend(spv_inst(Op::TypePointer, &[5, 7, 4])); // Function ptr to struct
+        w2.extend(spv_inst(Op::TypePointer, &[6, 7, 3])); // Function ptr to u32
+        w2.extend(spv_inst(Op::Constant, &[3, 7, 99])); // member index 99 (OOB)
+        w2.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w2.extend(spv_inst(Op::Label, &[11]));
+        w2.extend(spv_inst(Op::Variable, &[5, 12, 7]));
+        w2.extend(spv_inst(Op::AccessChain, &[6, 13, 12, 7]));
+        w2.extend(spv_inst(Op::Return, &[]));
+        w2.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(compile_compute_shader(&w2, "main").is_err());
+    }

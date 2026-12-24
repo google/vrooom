@@ -1027,6 +1027,8 @@ fn build_cranelift_sampler_kernel(
 
         let base_layer64 = fb.ins().uextend(types::I64, base_layer);
         let layer_off = fb.ins().imul(base_layer64, layer_stride);
+        let layer_hi = fb.ins().umulhi(base_layer64, layer_stride);
+        let no_wrap_layer = fb.ins().icmp_imm_u(IntCC::Equal, layer_hi, 0);
         let tot_off = fb.ins().iadd(layer_off, mip_offset);
         let img_size = fb.ins().load(
             types::I64,
@@ -1050,13 +1052,16 @@ fn build_cranelift_sampler_kernel(
             fb.ins().imul_imm_u(mw_64, bpp)
         };
         let level_bytes = fb.ins().iadd(last_row_off, row_bytes);
+        let no_wrap_level = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, level_bytes, last_row_off);
         let end_off = fb.ins().iadd(tot_off, level_bytes);
         let no_wrap1 = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, tot_off, layer_off);
         let no_wrap2 = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, end_off, tot_off);
         let in_size = fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_off, img_size);
+        let b_ok0 = fb.ins().band(no_wrap_layer, no_wrap_level);
         let b_ok1 = fb.ins().band(no_wrap1, no_wrap2);
         let b_ok2 = fb.ins().band(in_size, dims_ok);
-        let bounds_ok = fb.ins().band(b_ok1, b_ok2);
+        let b_ok3 = fb.ins().band(b_ok0, b_ok1);
+        let bounds_ok = fb.ins().band(b_ok3, b_ok2);
         let sample_blk = fb.create_block();
         fb.ins().brif(bounds_ok, sample_blk, &[], null_blk, &[]);
 

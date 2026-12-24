@@ -455,10 +455,12 @@ unsafe fn sample_chroma_implicit(
     let y0 = sv.floor() as i32;
     let fx = su - x0 as f32;
     let fy = sv - y0 as f32;
+    let x1 = x0.saturating_add(1);
+    let y1 = y0.saturating_add(1);
     let c00 = fetch_raw_chroma(img, layer, x0, y0, cw, ch, addr_u, addr_v);
-    let c10 = fetch_raw_chroma(img, layer, x0 + 1, y0, cw, ch, addr_u, addr_v);
-    let c01 = fetch_raw_chroma(img, layer, x0, y0 + 1, cw, ch, addr_u, addr_v);
-    let c11 = fetch_raw_chroma(img, layer, x0 + 1, y0 + 1, cw, ch, addr_u, addr_v);
+    let c10 = fetch_raw_chroma(img, layer, x1, y0, cw, ch, addr_u, addr_v);
+    let c01 = fetch_raw_chroma(img, layer, x0, y1, cw, ch, addr_u, addr_v);
+    let c11 = fetch_raw_chroma(img, layer, x1, y1, cw, ch, addr_u, addr_v);
     let top_r = c00.0 * (1.0 - fx) + c10.0 * fx;
     let bot_r = c01.0 * (1.0 - fx) + c11.0 * fx;
     let top_b = c00.1 * (1.0 - fx) + c10.1 * fx;
@@ -514,10 +516,12 @@ pub unsafe fn sample_ycbcr_2d(
         let y0 = sv.floor() as i32;
         let fx = su - x0 as f32;
         let fy = sv - y0 as f32;
+        let x1 = x0.saturating_add(1);
+        let y1 = y0.saturating_add(1);
         let c00 = sample_texel(x0, y0);
-        let c10 = sample_texel(x0 + 1, y0);
-        let c01 = sample_texel(x0, y0 + 1);
-        let c11 = sample_texel(x0 + 1, y0 + 1);
+        let c10 = sample_texel(x1, y0);
+        let c01 = sample_texel(x0, y1);
+        let c11 = sample_texel(x1, y1);
         let mut out = [0.0f32; 4];
         for k in 0..4 {
             let top = c00[k] * (1.0 - fx) + c10[k] * fx;
@@ -551,10 +555,12 @@ pub unsafe fn sample_ycbcr_2d(
         let y0 = sv.floor() as i32;
         let fx = su - x0 as f32;
         let fy = sv - y0 as f32;
+        let x1 = x0.saturating_add(1);
+        let y1 = y0.saturating_add(1);
         let c00 = fetch_explicit(x0, y0);
-        let c10 = fetch_explicit(x0 + 1, y0);
-        let c01 = fetch_explicit(x0, y0 + 1);
-        let c11 = fetch_explicit(x0 + 1, y0 + 1);
+        let c10 = fetch_explicit(x1, y0);
+        let c01 = fetch_explicit(x0, y1);
+        let c11 = fetch_explicit(x1, y1);
         let mut out = [0.0f32; 4];
         for k in 0..4 {
             let top = c00[k] * (1.0 - fx) + c10[k] * fx;
@@ -582,10 +588,12 @@ pub unsafe fn sample_ycbcr_2d(
             let y0 = sv.floor() as i32;
             let fx = su - x0 as f32;
             let fy = sv - y0 as f32;
+            let x1 = x0.saturating_add(1);
+            let y1 = y0.saturating_add(1);
             let y00 = fetch_raw_luma(img, layer, x0, y0, mw, mh, samp.address_u, samp.address_v);
-            let y10 = fetch_raw_luma(img, layer, x0 + 1, y0, mw, mh, samp.address_u, samp.address_v);
-            let y01 = fetch_raw_luma(img, layer, x0, y0 + 1, mw, mh, samp.address_u, samp.address_v);
-            let y11 = fetch_raw_luma(img, layer, x0 + 1, y0 + 1, mw, mh, samp.address_u, samp.address_v);
+            let y10 = fetch_raw_luma(img, layer, x1, y0, mw, mh, samp.address_u, samp.address_v);
+            let y01 = fetch_raw_luma(img, layer, x0, y1, mw, mh, samp.address_u, samp.address_v);
+            let y11 = fetch_raw_luma(img, layer, x1, y1, mw, mh, samp.address_u, samp.address_v);
             let top = y00 * (1.0 - fx) + y10 * fx;
             let bot = y01 * (1.0 - fx) + y11 * fx;
             top * (1.0 - fy) + bot * fy

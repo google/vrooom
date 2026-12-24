@@ -795,8 +795,11 @@ impl VrooomDriver {
                 | sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
                 | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC => {
                     for d in 0..entry.descriptorCount as usize {
+                        let Some(step) = d.checked_mul(entry.stride) else {
+                            break;
+                        };
                         let bi =
-                            &*(base.add(d * entry.stride) as *const sys::VkDescriptorBufferInfo);
+                            &*(base.add(step) as *const sys::VkDescriptorBufferInfo);
                         push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
@@ -815,8 +818,11 @@ impl VrooomDriver {
                 | sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
                 | sys::VK_DESCRIPTOR_TYPE_SAMPLER => {
                     for d in 0..entry.descriptorCount as usize {
+                        let Some(step) = d.checked_mul(entry.stride) else {
+                            break;
+                        };
                         let ii =
-                            &*(base.add(d * entry.stride) as *const sys::VkDescriptorImageInfo);
+                            &*(base.add(step) as *const sys::VkDescriptorImageInfo);
                         push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
@@ -832,7 +838,10 @@ impl VrooomDriver {
                 sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
                 | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
                     for d in 0..entry.descriptorCount as usize {
-                        let bv = *(base.add(d * entry.stride) as *const sys::VkBufferView);
+                        let Some(step) = d.checked_mul(entry.stride) else {
+                            break;
+                        };
+                        let bv = *(base.add(step) as *const sys::VkBufferView);
                         push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
@@ -863,8 +872,11 @@ impl VrooomDriver {
                 }
                 sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
                     for d in 0..entry.descriptorCount as usize {
+                        let Some(step) = d.checked_mul(entry.stride) else {
+                            break;
+                        };
                         let raw_as =
-                            *(base.add(d * entry.stride) as *const sys::VkAccelerationStructureKHR);
+                            *(base.add(step) as *const sys::VkAccelerationStructureKHR);
                         push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),

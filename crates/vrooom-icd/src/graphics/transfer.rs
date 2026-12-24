@@ -1250,10 +1250,20 @@ pub fn clear_color_image(img: &ImageState, p: &CmdClearColorImagePayload) {
             let mh = ImageState::mip_dim(img.height, m);
             let md = ImageState::mip_dim(img.depth, m);
             let row_stride = img.mip_stride(m);
-            let slice_stride = (mh as usize) * (row_stride as usize);
+            let Some(slice_stride) = (mh as usize).checked_mul(row_stride as usize) else {
+                continue;
+            };
             for z in 0..md as usize {
-                let z_off = off + z * slice_stride;
-                if z_off >= img.bound_size as usize {
+                let Some(z_off) = z
+                    .checked_mul(slice_stride)
+                    .and_then(|dz| off.checked_add(dz))
+                else {
+                    break;
+                };
+                if !z_off
+                    .checked_add(slice_stride)
+                    .is_some_and(|end| end <= img.bound_size as usize)
+                {
                     break;
                 }
                 let att = ActiveAttachment {
@@ -1312,10 +1322,20 @@ pub fn clear_depth_stencil_image(img: &ImageState, p: &CmdClearDepthStencilImage
             let mh = ImageState::mip_dim(img.height, m);
             let md = ImageState::mip_dim(img.depth, m);
             let row_stride = img.mip_stride(m);
-            let slice_stride = (mh as usize) * (row_stride as usize);
+            let Some(slice_stride) = (mh as usize).checked_mul(row_stride as usize) else {
+                continue;
+            };
             for z in 0..md as usize {
-                let z_off = off + z * slice_stride;
-                if z_off >= img.bound_size as usize {
+                let Some(z_off) = z
+                    .checked_mul(slice_stride)
+                    .and_then(|dz| off.checked_add(dz))
+                else {
+                    break;
+                };
+                if !z_off
+                    .checked_add(slice_stride)
+                    .is_some_and(|end| end <= img.bound_size as usize)
+                {
                     break;
                 }
                 let att = ActiveAttachment {

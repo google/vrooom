@@ -936,3 +936,54 @@ fn dump_inner(pools: &crate::device::DevicePools, now: u64) {
         u(&s.draws_skipped_ib), u(&s.binding_oob), u(&s.barriers), u(&s.render_passes)
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_counters_record_claims_and_idle() {
+        let before_claims = PROF.worker_gfx_claims.load(Ordering::Relaxed);
+        let before_ns = PROF.worker_gfx_ns.load(Ordering::Relaxed);
+        prof_record_gfx_claim(1234);
+        assert_eq!(
+            PROF.worker_gfx_claims.load(Ordering::Relaxed),
+            before_claims + 1
+        );
+        assert!(PROF.worker_gfx_ns.load(Ordering::Relaxed) >= before_ns + 1234);
+        assert!(PROF.worker_gfx_max_claim_ns.load(Ordering::Relaxed) >= 1234);
+
+        let before_sleeps = PROF.sched_sleeps.load(Ordering::Relaxed);
+        prof_add_sched_idle(100, 200, 3);
+        assert_eq!(PROF.sched_sleeps.load(Ordering::Relaxed), before_sleeps + 3);
+    }
+
+    #[test]
+    fn fs_prof_key_hash_and_eq() {
+        use std::collections::HashSet;
+        let k1 = FsProfKey {
+            fs_addr: 0x1000,
+            msaa4: false,
+            rt0_fmt: 37,
+            blend_en: true,
+            src_c: 6,
+            dst_c: 7,
+            src_a: 1,
+            dst_a: 0,
+            wm: 0xF,
+            dual_src: false,
+            discard: false,
+            sr: false,
+            sites: 1,
+            fast_aff: true,
+            varyings: 4,
+        };
+        let mut k2 = k1;
+        k2.msaa4 = true;
+        let mut set = HashSet::new();
+        assert!(set.insert(k1));
+        assert!(!set.insert(k1));
+        assert!(set.insert(k2));
+        assert_eq!(set.len(), 2);
+    }
+}

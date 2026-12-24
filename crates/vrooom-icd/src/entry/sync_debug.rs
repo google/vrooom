@@ -130,14 +130,19 @@ impl VrooomDriver {
         let mut stack_targets: [Option<(Arc<SemaphoreState>, u64)>; 8] = Default::default();
         let mut stack_len: usize = 0;
         let mut heap_targets: Vec<(Arc<SemaphoreState>, u64)> = if count > 8 {
-            Vec::with_capacity(count)
+            let Some(v) = try_vec_with_capacity(count) else {
+                return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+            };
+            v
         } else {
             Vec::new()
         };
         {
             let sems = dev.pools.semaphores.lock().unwrap();
             for i in 0..count {
-                let h = GenHandle::from_raw_handle(*info.pSemaphores.add(i));
+                let Some(h) = typed_handle(*info.pSemaphores.add(i), HandleKind::Semaphore) else {
+                    continue;
+                };
                 let val = *info.pValues.add(i);
                 if let Some(sem) = sems.get(h.slot(), h.generation()) {
                     if count <= 8 {
@@ -749,7 +754,10 @@ impl VrooomDriver {
             }
             let inline_cmds = total_cmds.min(SUBMIT_INLINE_CMDS);
             let mut extra_cmds = if total_cmds > SUBMIT_INLINE_CMDS {
-                Vec::with_capacity(total_cmds - SUBMIT_INLINE_CMDS)
+                let Some(v) = try_vec_with_capacity(total_cmds - SUBMIT_INLINE_CMDS) else {
+                    return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                };
+                v
             } else {
                 Vec::new()
             };
@@ -963,7 +971,10 @@ impl VrooomDriver {
             }
             let inline_cmds = total_cmds.min(SUBMIT_INLINE_CMDS);
             let mut extra_cmds = if total_cmds > SUBMIT_INLINE_CMDS {
-                Vec::with_capacity(total_cmds - SUBMIT_INLINE_CMDS)
+                let Some(v) = try_vec_with_capacity(total_cmds - SUBMIT_INLINE_CMDS) else {
+                    return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                };
+                v
             } else {
                 Vec::new()
             };

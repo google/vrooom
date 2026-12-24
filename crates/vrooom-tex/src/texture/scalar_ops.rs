@@ -113,7 +113,7 @@ pub(super) unsafe fn sample_level_2d(
         let su = fu - 0.5;
         let x0 = su.floor() as i32;
         let fx = su - (x0 as f32);
-        return lerp4(fetch_one(x0, 0), fetch_one(x0 + 1, 0), fx);
+        return lerp4(fetch_one(x0, 0), fetch_one(x0.saturating_add(1), 0), fx);
     }
 
     let su = fu - 0.5;
@@ -123,8 +123,10 @@ pub(super) unsafe fn sample_level_2d(
     let fx = su - (x0 as f32);
     let fy = sv - (y0 as f32);
 
-    let top = lerp4(fetch_one(x0, y0), fetch_one(x0 + 1, y0), fx);
-    let bot = lerp4(fetch_one(x0, y0 + 1), fetch_one(x0 + 1, y0 + 1), fx);
+    let x1 = x0.saturating_add(1);
+    let y1 = y0.saturating_add(1);
+    let top = lerp4(fetch_one(x0, y0), fetch_one(x1, y0), fx);
+    let bot = lerp4(fetch_one(x0, y1), fetch_one(x1, y1), fx);
     lerp4(top, bot, fy)
 }
 
@@ -182,16 +184,18 @@ pub(super) unsafe fn sample_level_cube_seamless(
     let fx = su - (x0 as f32);
     let fy = sv - (y0 as f32);
 
+    let x1 = x0.saturating_add(1);
+    let y1 = y0.saturating_add(1);
     // Fast interior path: all 4 bilinear taps lie on `face`.
-    if x0 >= 0 && x0 + 1 < size && y0 >= 0 && y0 + 1 < size {
+    if x0 >= 0 && x1 < size && y0 >= 0 && y1 < size {
         let c00 = fetch_face_xy(face, x0, y0);
-        let c10 = fetch_face_xy(face, x0 + 1, y0);
-        let c01 = fetch_face_xy(face, x0, y0 + 1);
-        let c11 = fetch_face_xy(face, x0 + 1, y0 + 1);
+        let c10 = fetch_face_xy(face, x1, y0);
+        let c01 = fetch_face_xy(face, x0, y1);
+        let c11 = fetch_face_xy(face, x1, y1);
         return lerp4(lerp4(c00, c10, fx), lerp4(c01, c11, fx), fy);
     }
 
-    let coords = [(x0, y0), (x0 + 1, y0), (x0, y0 + 1), (x0 + 1, y0 + 1)];
+    let coords = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)];
     let mut taps = [[0.0f32; 4]; 4];
     let mut corner_idx = usize::MAX;
     for (i, &(ix, iy)) in coords.iter().enumerate() {
@@ -274,16 +278,19 @@ pub(super) unsafe fn sample_level_3d(
     let fy = sv - (y0 as f32);
     let fz = sw - (z0 as f32);
 
+    let x1 = x0.saturating_add(1);
+    let y1 = y0.saturating_add(1);
+    let z1 = z0.saturating_add(1);
     let slice0 = lerp4(
-        lerp4(fetch_one(x0, y0, z0), fetch_one(x0 + 1, y0, z0), fx),
-        lerp4(fetch_one(x0, y0 + 1, z0), fetch_one(x0 + 1, y0 + 1, z0), fx),
+        lerp4(fetch_one(x0, y0, z0), fetch_one(x1, y0, z0), fx),
+        lerp4(fetch_one(x0, y1, z0), fetch_one(x1, y1, z0), fx),
         fy,
     );
     let slice1 = lerp4(
-        lerp4(fetch_one(x0, y0, z0 + 1), fetch_one(x0 + 1, y0, z0 + 1), fx),
+        lerp4(fetch_one(x0, y0, z1), fetch_one(x1, y0, z1), fx),
         lerp4(
-            fetch_one(x0, y0 + 1, z0 + 1),
-            fetch_one(x0 + 1, y0 + 1, z0 + 1),
+            fetch_one(x0, y1, z1),
+            fetch_one(x1, y1, z1),
             fx,
         ),
         fy,
@@ -1464,12 +1471,12 @@ pub extern "C" fn vrooom_image_gather_quad(
                         const INV255: f32 = 1.0 / 255.0;
                         if const_comp == 0 {
                             for lane in 0..4 {
-                                let x0 = fast_floor_i32(u_in[lane] * mw_f - 0.5) + ox;
-                                let y0 = fast_floor_i32(v_in[lane] * mh_f - 0.5) + oy;
+                                let x0 = fast_floor_i32(u_in[lane] * mw_f - 0.5).saturating_add(ox);
+                                let y0 = fast_floor_i32(v_in[lane] * mh_f - 0.5).saturating_add(oy);
                                 let cx0 = x0.clamp(0, max_x) as usize;
-                                let cx1 = (x0 + 1).clamp(0, max_x) as usize;
+                                let cx1 = x0.saturating_add(1).clamp(0, max_x) as usize;
                                 let cy0 = y0.clamp(0, max_y) as usize;
-                                let cy1 = (y0 + 1).clamp(0, max_y) as usize;
+                                let cy1 = y0.saturating_add(1).clamp(0, max_y) as usize;
                                 let r0 = base_ptr.add(cy0 * stride);
                                 let r1 = base_ptr.add(cy1 * stride);
                                 *out_rgba4.add(0 * 4 + lane) = (*r1.add(cx0)) as f32 * INV255;
@@ -1489,12 +1496,12 @@ pub extern "C" fn vrooom_image_gather_quad(
                         if const_comp <= 1 {
                             let byte_off = const_comp * 2;
                             for lane in 0..4 {
-                                let x0 = fast_floor_i32(u_in[lane] * mw_f - 0.5) + ox;
-                                let y0 = fast_floor_i32(v_in[lane] * mh_f - 0.5) + oy;
+                                let x0 = fast_floor_i32(u_in[lane] * mw_f - 0.5).saturating_add(ox);
+                                let y0 = fast_floor_i32(v_in[lane] * mh_f - 0.5).saturating_add(oy);
                                 let cx0 = x0.clamp(0, max_x) as usize;
-                                let cx1 = (x0 + 1).clamp(0, max_x) as usize;
+                                let cx1 = x0.saturating_add(1).clamp(0, max_x) as usize;
                                 let cy0 = y0.clamp(0, max_y) as usize;
-                                let cy1 = (y0 + 1).clamp(0, max_y) as usize;
+                                let cy1 = y0.saturating_add(1).clamp(0, max_y) as usize;
                                 let r0 = base_ptr.add(cy0 * stride + byte_off);
                                 let r1 = base_ptr.add(cy1 * stride + byte_off);
                                 let h00 = core::ptr::read_unaligned(r1.add(cx0 * 4) as *const u16);
@@ -1531,12 +1538,12 @@ pub extern "C" fn vrooom_image_gather_quad(
                             const_comp
                         };
                         for lane in 0..4 {
-                            let x0 = fast_floor_i32(u_in[lane] * mw_f - 0.5) + ox;
-                            let y0 = fast_floor_i32(v_in[lane] * mh_f - 0.5) + oy;
+                            let x0 = fast_floor_i32(u_in[lane] * mw_f - 0.5).saturating_add(ox);
+                            let y0 = fast_floor_i32(v_in[lane] * mh_f - 0.5).saturating_add(oy);
                             let cx0 = x0.clamp(0, max_x) as usize;
-                            let cx1 = (x0 + 1).clamp(0, max_x) as usize;
+                            let cx1 = x0.saturating_add(1).clamp(0, max_x) as usize;
                             let cy0 = y0.clamp(0, max_y) as usize;
-                            let cy1 = (y0 + 1).clamp(0, max_y) as usize;
+                            let cy1 = y0.saturating_add(1).clamp(0, max_y) as usize;
                             let r0 = base_ptr.add(cy0 * stride + byte_off);
                             let r1 = base_ptr.add(cy1 * stride + byte_off);
                             *out_rgba4.add(0 * 4 + lane) = (*r1.add(cx0 * 4)) as f32 * INV255;
@@ -1647,18 +1654,17 @@ pub extern "C" fn vrooom_image_gather_quad(
                 let size = mw.min(mh);
                 let coords = if has_const_offsets {
                     [
-                        (x0 + const_offsets[0].0, y0 + const_offsets[0].1),
-                        (x0 + const_offsets[1].0, y0 + const_offsets[1].1),
-                        (x0 + const_offsets[2].0, y0 + const_offsets[2].1),
-                        (x0 + const_offsets[3].0, y0 + const_offsets[3].1),
+                        (x0.saturating_add(const_offsets[0].0), y0.saturating_add(const_offsets[0].1)),
+                        (x0.saturating_add(const_offsets[1].0), y0.saturating_add(const_offsets[1].1)),
+                        (x0.saturating_add(const_offsets[2].0), y0.saturating_add(const_offsets[2].1)),
+                        (x0.saturating_add(const_offsets[3].0), y0.saturating_add(const_offsets[3].1)),
                     ]
                 } else {
-                    [
-                        (x0 + ox, y0 + oy + 1),
-                        (x0 + ox + 1, y0 + oy + 1),
-                        (x0 + ox + 1, y0 + oy),
-                        (x0 + ox, y0 + oy),
-                    ]
+                    let gx0 = x0.saturating_add(ox);
+                    let gy0 = y0.saturating_add(oy);
+                    let gx1 = gx0.saturating_add(1);
+                    let gy1 = gy0.saturating_add(1);
+                    [(gx0, gy1), (gx1, gy1), (gx1, gy0), (gx0, gy0)]
                 };
                 let mut vals = [0.0f32; 4];
                 let mut corner_idx = usize::MAX;
@@ -1684,15 +1690,31 @@ pub extern "C" fn vrooom_image_gather_quad(
                     *out_rgba4.add(k * 4 + lane) = vals[k];
                 }
             } else if has_const_offsets {
-                *out_rgba4.add(0 * 4 + lane) = tap(x0 + const_offsets[0].0, y0 + const_offsets[0].1);
-                *out_rgba4.add(1 * 4 + lane) = tap(x0 + const_offsets[1].0, y0 + const_offsets[1].1);
-                *out_rgba4.add(2 * 4 + lane) = tap(x0 + const_offsets[2].0, y0 + const_offsets[2].1);
-                *out_rgba4.add(3 * 4 + lane) = tap(x0 + const_offsets[3].0, y0 + const_offsets[3].1);
+                *out_rgba4.add(0 * 4 + lane) = tap(
+                    x0.saturating_add(const_offsets[0].0),
+                    y0.saturating_add(const_offsets[0].1),
+                );
+                *out_rgba4.add(1 * 4 + lane) = tap(
+                    x0.saturating_add(const_offsets[1].0),
+                    y0.saturating_add(const_offsets[1].1),
+                );
+                *out_rgba4.add(2 * 4 + lane) = tap(
+                    x0.saturating_add(const_offsets[2].0),
+                    y0.saturating_add(const_offsets[2].1),
+                );
+                *out_rgba4.add(3 * 4 + lane) = tap(
+                    x0.saturating_add(const_offsets[3].0),
+                    y0.saturating_add(const_offsets[3].1),
+                );
             } else {
-                *out_rgba4.add(0 * 4 + lane) = tap(x0 + ox, y0 + oy + 1);
-                *out_rgba4.add(1 * 4 + lane) = tap(x0 + ox + 1, y0 + oy + 1);
-                *out_rgba4.add(2 * 4 + lane) = tap(x0 + ox + 1, y0 + oy);
-                *out_rgba4.add(3 * 4 + lane) = tap(x0 + ox, y0 + oy);
+                let gx0 = x0.saturating_add(ox);
+                let gy0 = y0.saturating_add(oy);
+                let gx1 = gx0.saturating_add(1);
+                let gy1 = gy0.saturating_add(1);
+                *out_rgba4.add(0 * 4 + lane) = tap(gx0, gy1);
+                *out_rgba4.add(1 * 4 + lane) = tap(gx1, gy1);
+                *out_rgba4.add(2 * 4 + lane) = tap(gx1, gy0);
+                *out_rgba4.add(3 * 4 + lane) = tap(gx0, gy0);
             }
         }
     }

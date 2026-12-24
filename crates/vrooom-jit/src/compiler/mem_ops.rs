@@ -2093,6 +2093,9 @@ impl<'a> WaveLowerer<'a> {
                 };
                 for c in 0..cols {
                     for r in 0..rows {
+                        if cursor.saturating_add(step) > comps.len() {
+                            return;
+                        }
                         let elem_delta = if row_major {
                             r * stride + c * (esz as usize)
                         } else {
@@ -2142,6 +2145,9 @@ impl<'a> WaveLowerer<'a> {
                     esz
                 };
                 for i in 0..count {
+                    if cursor.saturating_add(step) > comps.len() {
+                        return;
+                    }
                     self.emit_raw_store_elem(
                         addrs,
                         bounds,
@@ -2155,6 +2161,9 @@ impl<'a> WaveLowerer<'a> {
             _ => {
                 let (kind, _) = self.mem_elem_kind(ty_id);
                 let step = if kind == MemElemKind::I64 { 4 } else { 1 };
+                if cursor.saturating_add(step) > comps.len() {
+                    return;
+                }
                 self.emit_raw_store_elem(
                     addrs,
                     bounds,

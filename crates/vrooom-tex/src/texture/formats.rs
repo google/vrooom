@@ -1713,9 +1713,9 @@ pub(super) unsafe fn sample_rgba8_prepared<const BGRA: bool>(
     let fx = su - (x0_raw as f32);
     let fy = sv - (y0_raw as f32);
     let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, addr_u);
-    let x1 = wrap_fast_2d(x0_raw + 1, mw, pow2_w, addr_u);
+    let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, addr_u);
     let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, addr_v);
-    let y1 = wrap_fast_2d(y0_raw + 1, mh, pow2_h, addr_v);
+    let y1 = wrap_fast_2d(y0_raw.saturating_add(1), mh, pow2_h, addr_v);
 
     let row0 = base_ptr.add((y0 as usize) * stride);
     let row1 = base_ptr.add((y1 as usize) * stride);
@@ -1802,9 +1802,9 @@ pub(super) unsafe fn sample_rgba8_srgb_prepared<const BGRA: bool>(
     let fx = su - (x0_raw as f32);
     let fy = sv - (y0_raw as f32);
     let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, addr_u);
-    let x1 = wrap_fast_2d(x0_raw + 1, mw, pow2_w, addr_u);
+    let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, addr_u);
     let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, addr_v);
-    let y1 = wrap_fast_2d(y0_raw + 1, mh, pow2_h, addr_v);
+    let y1 = wrap_fast_2d(y0_raw.saturating_add(1), mh, pow2_h, addr_v);
     let row0 = base_ptr.add((y0 as usize) * stride);
     let row1 = base_ptr.add((y1 as usize) * stride);
     let c00 = decode(core::ptr::read_unaligned(row0.add((x0 as usize) * 4) as *const u32));

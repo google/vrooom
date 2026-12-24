@@ -481,13 +481,15 @@ impl SwapchainState {
             return None;
         }
         let ahb_fmt = crate::android::vk_format_to_ahb_format(format) as i32;
-        let _ = crate::android::ANativeWindow_setBuffersGeometry(
+        if crate::android::ANativeWindow_setBuffersGeometry(
             window,
             width as i32,
             height as i32,
             ahb_fmt,
-        );
-        crate::android::ANativeWindow_acquire(window);
+        ) != 0
+        {
+            return None;
+        }
         let count = (requested_count.clamp(2, MAX_SWAPCHAIN_IMAGES as u32)) as usize;
         let bpp = vrooom_vk::formats::format_info(format)
             .map(|fi| fi.block_size.max(1) as u32)
@@ -495,6 +497,9 @@ impl SwapchainState {
         let stride = (width.checked_mul(bpp)?.checked_add(63)? & !63).max(64);
         let raw_bytes = (stride as usize).checked_mul(height as usize)?;
         let alloc_size = crate::device::try_align_up_page(raw_bytes)?;
+        // Acquire window reference only after fallible geometry/size checks succeed, so
+        // `AndroidWindowSwapchain`'s `Drop` impl always balances `ANativeWindow_acquire`.
+        crate::android::ANativeWindow_acquire(window);
         let mut aw = AndroidWindowSwapchain {
             window,
             ptrs: [core::ptr::null_mut(); MAX_SWAPCHAIN_IMAGES],

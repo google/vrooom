@@ -35,3 +35,22 @@ mod wsi_rt;
 
 pub(crate) use self::phys_dev::*;
 pub(crate) use self::resources::*;
+
+/// Fallible `Vec::with_capacity` for user-supplied counts so malicious or huge
+/// Vulkan array lengths return `VK_ERROR_OUT_OF_HOST_MEMORY` instead of aborting.
+#[inline]
+pub(crate) fn try_vec_with_capacity<T>(cap: usize) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(cap).ok()?;
+    Some(v)
+}
+
+/// Decodes a non-dispatchable Vulkan handle and verifies its `HandleKind` tag.
+#[inline]
+pub(crate) fn typed_handle<T>(
+    raw: *mut T,
+    kind: vrooom_vk::handles::HandleKind,
+) -> Option<vrooom_vk::GenHandle> {
+    let h = vrooom_vk::GenHandle::from_raw_handle(raw);
+    h.matches_kind(kind).then_some(h)
+}

@@ -193,3 +193,53 @@ pub const SAMPLE_FLAG_TEXEL_64BIT: u32 = 1 << 16;
 // ============================================================================
 // IEEE-754 Half-Float (f16) & Packed Format Conversions
 // ============================================================================
+
+#[cfg(test)]
+mod non_finite_coord_tests {
+    use super::formats::{sample_rgba8_prepared, sample_rgba8_srgb_prepared};
+    use super::scalar_ops::sample_level_2d;
+    use super::*;
+    use crate::{DescriptorImageBinding, DescriptorSamplerBinding};
+
+    #[test]
+    fn sampling_non_finite_coords_does_not_overflow_in_debug() {
+        let mut pixels = [0xFF80_4020u32; 16];
+        let base_ptr = pixels.as_mut_ptr() as *const u8;
+        let mut img = DescriptorImageBinding::default();
+        img.ptr = base_ptr as *mut u8;
+        img.size = (pixels.len() * 4) as u64;
+        img.width = 4;
+        img.height = 4;
+        img.depth = 1;
+        img.mip_count = 1;
+        img.layer_count = 1;
+        img.bpp = 4;
+        img.format = VK_FORMAT_R8G8B8A8_UNORM;
+        img.mip_strides[0] = 16;
+
+        let mut samp = DescriptorSamplerBinding::default();
+        samp.mag_filter = VK_FILTER_LINEAR;
+        samp.min_filter = VK_FILTER_LINEAR;
+        samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+
+        let bad_coords = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1.0e38, -1.0e38];
+        for &u in &bad_coords {
+            for &v in &bad_coords {
+                for &linear in &[false, true] {
+                    unsafe {
+                        let _ = sample_rgba8_prepared::<false>(
+                            base_ptr, 4, 4, 16, true, true, 2, 2, u, v, linear,
+                        );
+                        let _ = sample_rgba8_srgb_prepared::<false>(
+                            base_ptr, 4, 4, 16, true, true, 2, 2, u, v, linear,
+                        );
+                        let _ = sample_level_2d(
+                            &img, &samp, 0, 0, u, v, i32::MAX, i32::MIN, linear, None, false,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

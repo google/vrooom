@@ -1774,7 +1774,11 @@ impl VrooomDriver {
         {
             return;
         }
-        let mut accel_structs = Vec::with_capacity(acceleration_structure_count as usize);
+        let Some(mut accel_structs) =
+            try_vec_with_capacity(acceleration_structure_count as usize)
+        else {
+            return;
+        };
         for i in 0..acceleration_structure_count as usize {
             accel_structs.push(GenHandle::from_raw_handle(*p_acceleration_structures.add(i)));
         }
@@ -1954,7 +1958,9 @@ pub(crate) unsafe fn collect_as_build_entries(
             u.deviceAddress
         }
     };
-    let mut entries = Vec::with_capacity(info_count as usize);
+    let Some(mut entries) = try_vec_with_capacity(info_count as usize) else {
+        return Vec::new();
+    };
     for i in 0..info_count as usize {
         let info = &*p_infos.add(i);
         let dst_as = GenHandle::from_raw_handle(info.dstAccelerationStructure);

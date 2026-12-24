@@ -214,10 +214,12 @@ impl VrooomDriver {
 
         let mut dyn_list: Vec<u32> = Vec::new();
         if !info.pBindings.is_null() && info.bindingCount > 0 {
-            let mut sorted_bindings: Vec<(
+            let Some(mut sorted_bindings) = try_vec_with_capacity::<(
                 sys::VkDescriptorSetLayoutBinding,
                 sys::VkDescriptorBindingFlags,
-            )> = Vec::with_capacity(info.bindingCount as usize);
+            )>(info.bindingCount as usize) else {
+                return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+            };
             for i in 0..info.bindingCount as usize {
                 let b = *info.pBindings.add(i);
                 let fl = if i < binding_flags_cnt {
@@ -1468,7 +1470,11 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let ci = &*p_create_info;
-        let mut entries_vec = Vec::with_capacity(ci.descriptorUpdateEntryCount as usize);
+        let Some(mut entries_vec) =
+            try_vec_with_capacity(ci.descriptorUpdateEntryCount as usize)
+        else {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
         if !ci.pDescriptorUpdateEntries.is_null() {
             for i in 0..ci.descriptorUpdateEntryCount as usize {
                 entries_vec.push(*ci.pDescriptorUpdateEntries.add(i));
@@ -1550,7 +1556,12 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let pools = &dev.pools;
-        let tpl_h = GenHandle::from_raw_handle(descriptor_update_template);
+        let Some(tpl_h) = typed_handle(
+            descriptor_update_template,
+            HandleKind::DescriptorUpdateTemplate,
+        ) else {
+            return;
+        };
         let Some(tpl) = pools
             .desc_update_templates
             .get_ref_lockfree(tpl_h.slot(), tpl_h.generation())
@@ -1561,7 +1572,9 @@ impl VrooomDriver {
         if entries.is_empty() {
             return;
         }
-        let set_h = GenHandle::from_raw_handle(descriptor_set);
+        let Some(set_h) = typed_handle(descriptor_set, HandleKind::DescriptorSet) else {
+            return;
+        };
         let Some(ds_slot) = pools
             .desc_sets
             .get_ref_lockfree(set_h.slot(), set_h.generation())
@@ -1586,7 +1599,10 @@ impl VrooomDriver {
                         let end = base_idx.saturating_add(cnt).min(MAX_BINDINGS_PER_SET);
                         for idx in base_idx..end {
                             let d = idx - base_idx;
-                            let bi = &*(base.add(d * entry.stride)
+                            let Some(step) = d.checked_mul(entry.stride) else {
+                                break;
+                            };
+                            let bi = &*(base.add(step)
                                 as *const sys::VkDescriptorBufferInfo);
                             if bi.buffer.is_null() {
                                 ds.buffers[idx] = DescriptorBufferBinding::default();
@@ -1595,7 +1611,9 @@ impl VrooomDriver {
                                 ds.buffers_mask &= !(1u16 << idx);
                                 continue;
                             }
-                            let buf_h = GenHandle::from_raw_handle(bi.buffer);
+                            let Some(buf_h) = typed_handle(bi.buffer, HandleKind::Buffer) else {
+                                continue;
+                            };
                             if let Some(buf) =
                                 pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
                             {
@@ -1622,7 +1640,10 @@ impl VrooomDriver {
                             if binding_idx >= cap {
                                 break;
                             }
-                            let bi = &*(base.add(d * entry.stride)
+                            let Some(step) = d.checked_mul(entry.stride) else {
+                                break;
+                            };
+                            let bi = &*(base.add(step)
                                 as *const sys::VkDescriptorBufferInfo);
                             if bi.buffer.is_null() {
                                 ds.write_buffer(
@@ -1633,7 +1654,9 @@ impl VrooomDriver {
                                 );
                                 continue;
                             }
-                            let buf_h = GenHandle::from_raw_handle(bi.buffer);
+                            let Some(buf_h) = typed_handle(bi.buffer, HandleKind::Buffer) else {
+                                continue;
+                            };
                             if let Some(buf) =
                                 pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
                             {
@@ -1669,14 +1692,18 @@ impl VrooomDriver {
                         let end = base_idx.saturating_add(cnt).min(MAX_BINDINGS_PER_SET);
                         for idx in base_idx..end {
                             let d = idx - base_idx;
-                            let ii = &*(base.add(d * entry.stride)
+                            let Some(step) = d.checked_mul(entry.stride) else {
+                                break;
+                            };
+                            let ii = &*(base.add(step)
                                 as *const sys::VkDescriptorImageInfo);
                             if wants_img {
                                 if ii.imageView.is_null() {
                                     ds.images[idx] = DescriptorImageBinding::default();
                                     ds.images_mask &= !(1u16 << idx);
-                                } else {
-                                    let vh = GenHandle::from_raw_handle(ii.imageView);
+                                } else if let Some(vh) =
+                                    typed_handle(ii.imageView, HandleKind::ImageView)
+                                {
                                     if let Some(view) = pools
                                         .image_views
                                         .get_ref_lockfree(vh.slot(), vh.generation())
@@ -1707,13 +1734,14 @@ impl VrooomDriver {
                             }
                             if wants_samp && !ii.sampler.is_null() && !ds.has_immutable_sampler[idx]
                             {
-                                let sh = GenHandle::from_raw_handle(ii.sampler);
-                                if let Some(samp) = pools
-                                    .samplers
-                                    .get_ref_lockfree(sh.slot(), sh.generation())
-                                {
-                                    ds.samplers[idx] = samp.0;
-                                    ds.samplers_mask |= 1u16 << idx;
+                                if let Some(sh) = typed_handle(ii.sampler, HandleKind::Sampler) {
+                                    if let Some(samp) = pools
+                                        .samplers
+                                        .get_ref_lockfree(sh.slot(), sh.generation())
+                                    {
+                                        ds.samplers[idx] = samp.0;
+                                        ds.samplers_mask |= 1u16 << idx;
+                                    }
                                 }
                             }
                         }
@@ -1726,7 +1754,10 @@ impl VrooomDriver {
                             if binding_idx >= cap {
                                 break;
                             }
-                            let ii = &*(base.add(d * entry.stride)
+                            let Some(step) = d.checked_mul(entry.stride) else {
+                                break;
+                            };
+                            let ii = &*(base.add(step)
                                 as *const sys::VkDescriptorImageInfo);
                             if wants_img {
                                 if ii.imageView.is_null() {
@@ -1734,8 +1765,9 @@ impl VrooomDriver {
                                         binding_idx,
                                         &DescriptorImageBinding::default(),
                                     );
-                                } else {
-                                    let vh = GenHandle::from_raw_handle(ii.imageView);
+                                } else if let Some(vh) =
+                                    typed_handle(ii.imageView, HandleKind::ImageView)
+                                {
                                     if let Some(view) = pools
                                         .image_views
                                         .get_ref_lockfree(vh.slot(), vh.generation())
@@ -1755,12 +1787,13 @@ impl VrooomDriver {
                                 }
                             }
                             if wants_samp && !ii.sampler.is_null() {
-                                let sh = GenHandle::from_raw_handle(ii.sampler);
-                                if let Some(samp) = pools
-                                    .samplers
-                                    .get_ref_lockfree(sh.slot(), sh.generation())
-                                {
-                                    ds.write_sampler_ref(binding_idx, &samp.0);
+                                if let Some(sh) = typed_handle(ii.sampler, HandleKind::Sampler) {
+                                    if let Some(samp) = pools
+                                        .samplers
+                                        .get_ref_lockfree(sh.slot(), sh.generation())
+                                    {
+                                        ds.write_sampler_ref(binding_idx, &samp.0);
+                                    }
                                 }
                             }
                         }
@@ -1782,12 +1815,17 @@ impl VrooomDriver {
                         if binding_idx >= cap {
                             break;
                         }
-                        let bv_raw = *(base.add(d * entry.stride) as *const sys::VkBufferView);
+                        let Some(step) = d.checked_mul(entry.stride) else {
+                            break;
+                        };
+                        let bv_raw = *(base.add(step) as *const sys::VkBufferView);
                         if bv_raw.is_null() {
                             ds.write_image_ref(binding_idx, &DescriptorImageBinding::default());
                             continue;
                         }
-                        let bvh = GenHandle::from_raw_handle(bv_raw);
+                        let Some(bvh) = typed_handle(bv_raw, HandleKind::BufferView) else {
+                            continue;
+                        };
                         if let Some(bv) = pools
                             .buffer_views
                             .get_ref_lockfree(bvh.slot(), bvh.generation())
@@ -1821,8 +1859,11 @@ impl VrooomDriver {
                         if binding_idx >= cap {
                             break;
                         }
+                        let Some(step) = d.checked_mul(entry.stride) else {
+                            break;
+                        };
                         let raw_as =
-                            *(base.add(d * entry.stride) as *const sys::VkAccelerationStructureKHR);
+                            *(base.add(step) as *const sys::VkAccelerationStructureKHR);
                         if raw_as.is_null() {
                             ds.write_buffer(
                                 binding_idx,
@@ -1830,8 +1871,9 @@ impl VrooomDriver {
                                 0,
                                 false,
                             );
-                        } else {
-                            let ash = GenHandle::from_raw_handle(raw_as);
+                        } else if let Some(ash) =
+                            typed_handle(raw_as, HandleKind::AccelerationStructureKHR)
+                        {
                             if let Some(a) = accel_structs.get(ash.slot(), ash.generation()) {
                                 let (a_ptr, a_size) = resolve_as_ptr_size_lockfree(pools, a);
                                 ds.write_buffer(
@@ -1851,6 +1893,13 @@ impl VrooomDriver {
                                     false,
                                 );
                             }
+                        } else {
+                            ds.write_buffer(
+                                binding_idx,
+                                DescriptorBufferBinding::default(),
+                                0,
+                                false,
+                            );
                         }
                     }
                 }
