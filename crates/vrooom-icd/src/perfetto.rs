@@ -207,6 +207,14 @@ mod imp {
     #[inline(always)]
     pub fn record_counter(_kind: CounterKind, _value: i64) {}
     #[inline(always)]
+    pub fn begin_debug_label(_cat: Category, _name: &str) {}
+    #[inline(always)]
+    pub fn end_debug_label(_cat: Category) {}
+    #[inline(always)]
+    pub fn insert_debug_label(_cat: Category, _name: &str) {}
+    #[inline(always)]
+    pub fn record_object_name(_object_type: u32, _handle: u64, _name: &str) {}
+    #[inline(always)]
     pub fn refresh_atrace() {}
     #[inline(always)]
     pub fn flush_current_thread() {}
@@ -546,9 +554,19 @@ mod imp {
         name: String,
     }
 
+    struct DynamicEventRec {
+        ts_ns: u64,
+        track_uuid: u64,
+        cat: Category,
+        /// Perfetto TrackEvent::Type: 1 = TYPE_SLICE_BEGIN, 2 = TYPE_SLICE_END, 3 = TYPE_INSTANT.
+        event_type: u32,
+        name: String,
+    }
+
     enum WriterMsg {
         RegisterThread(ThreadInfo),
         Chunk(Vec<RawRecord>),
+        DynamicEvent(DynamicEventRec),
         Sync(mpsc::SyncSender<()>),
         Shutdown,
     }
@@ -619,7 +637,9 @@ mod imp {
             if !WRITER_ALIVE.load(Ordering::Acquire) {
                 return;
             }
-            if matches!(msg, WriterMsg::Chunk(_)) && g.len() >= MAX_MSG_QUEUE {
+            if matches!(msg, WriterMsg::Chunk(_) | WriterMsg::DynamicEvent(_))
+                && g.len() >= MAX_MSG_QUEUE
+            {
                 return;
             }
             g.push_back(msg);
@@ -1409,6 +1429,30 @@ mod imp {
         }
     }
 
+    /// Encode a dynamic-string `TrackEvent` (`VK_EXT_debug_utils` label or object name)
+    /// using Perfetto's inline `TrackEvent.name` (field 23).
+    fn encode_dynamic_event_packet(
+        pkt: &mut PbBuf,
+        ev: &DynamicEventRec,
+        trusted_seq_id: Option<u32>,
+    ) {
+        pkt.clear();
+        pkt.write_uint64(8, ev.ts_ns);
+        pkt.write_uint32(58, CLOCK_BOOTTIME);
+        if let Some(seq) = trusted_seq_id {
+            pkt.write_uint32(10, seq);
+        }
+        pkt.write_uint32(13, SEQ_NEEDS_INCREMENTAL_STATE);
+        pkt.write_msg(11, |te| {
+            if ev.event_type != 2 {
+                te.write_uint64(3, ev.cat as u64);
+                te.write_str(23, &ev.name);
+            }
+            te.write_uint32(9, ev.event_type);
+            te.write_uint64(11, ev.track_uuid);
+        });
+    }
+
     const COUNTERS: &[(u64, &str, u32, i32)] = &[
         (CounterKind::FreeBinBlocks as u64, "FreeBinBlocks", 2, 900),
         (CounterKind::FreeTriSlots as u64, "FreeTriSlots", 2, 901),
@@ -1654,6 +1698,39 @@ mod imp {
                                     }
                                 }
                                 tc.commit_pending(None);
+                            }
+                        }
+                    }
+                    WriterMsg::DynamicEvent(ev) => {
+                        if let Some(ref mut fs) = file_sink {
+                            if fs.written_bytes < fs.max_bytes && TraceLevel::Frame <= fs.level {
+                                encode_dynamic_event_packet(pkt, &ev, Some(TRUSTED_SEQ_ID));
+                                fs.write(pkt);
+                            }
+                        }
+                        if let Some(ref mut tc) = traced {
+                            if tc.has_active_instances() {
+                                let needing = tc.take_instances_needing_preamble();
+                                for (iid, kind) in needing {
+                                    emit_instance_preamble(
+                                        tc,
+                                        iid,
+                                        kind,
+                                        pid,
+                                        &proc_name,
+                                        known_threads,
+                                        pkt,
+                                    );
+                                }
+                                if tc.effective_track_event_level() > TraceLevel::Off {
+                                    encode_dynamic_event_packet(pkt, &ev, None);
+                                    tc.write_packet_to_kind(
+                                        DataSourceKind::TrackEvent,
+                                        TraceLevel::Frame,
+                                        pkt,
+                                    );
+                                    tc.commit_pending(None);
+                                }
                             }
                         }
                     }
@@ -2251,6 +2328,122 @@ mod imp {
         });
     }
 
+    fn truncate_label(name: &str) -> String {
+        let mut n = name.len().min(128);
+        while n > 0 && !name.is_char_boundary(n) {
+            n -= 1;
+        }
+        name[..n].to_string()
+    }
+
+    fn emit_dynamic_event(cat: Category, event_type: u32, name: String) {
+        let ts = now_ns();
+        let mut uuid = 0u64;
+        let _ = TLS.try_with(|c| {
+            let mut st = c.borrow_mut();
+            uuid = st.track_uuid;
+            // Flush preceding TLS records so the dynamic event stays strictly ordered on this track.
+            st.flush();
+        });
+        if uuid == 0 {
+            uuid = process_track_uuid();
+        }
+        send_msg(WriterMsg::DynamicEvent(DynamicEventRec {
+            ts_ns: ts,
+            track_uuid: uuid,
+            cat,
+            event_type,
+            name,
+        }));
+    }
+
+    /// Emit a `VK_EXT_debug_utils` begin-label slice (`vkCmdBeginDebugUtilsLabelEXT` /
+    /// `vkQueueBeginDebugUtilsLabelEXT`) on the current thread's Perfetto track and ATrace.
+    #[inline]
+    pub fn begin_debug_label(cat: Category, name: &str) {
+        let label = if name.is_empty() { "DebugLabel" } else { name };
+        if atrace::is_active() {
+            atrace::begin(label);
+        }
+        if level_enabled(TraceLevel::Frame) {
+            emit_dynamic_event(cat, 1, truncate_label(label));
+        }
+    }
+
+    /// Emit a `VK_EXT_debug_utils` end-label slice (`vkCmdEndDebugUtilsLabelEXT` /
+    /// `vkQueueEndDebugUtilsLabelEXT`).
+    #[inline]
+    pub fn end_debug_label(cat: Category) {
+        if atrace::is_active() {
+            atrace::end();
+        }
+        if level_enabled(TraceLevel::Frame) {
+            emit_dynamic_event(cat, 2, String::new());
+        }
+    }
+
+    /// Emit a `VK_EXT_debug_utils` instant marker (`vkCmdInsertDebugUtilsLabelEXT` /
+    /// `vkQueueInsertDebugUtilsLabelEXT`).
+    #[inline]
+    pub fn insert_debug_label(cat: Category, name: &str) {
+        let label = if name.is_empty() { "DebugMarker" } else { name };
+        if level_enabled(TraceLevel::Frame) {
+            emit_dynamic_event(cat, 3, truncate_label(label));
+        }
+    }
+
+    /// Emit an instant `TrackEvent` recording a `vkSetDebugUtilsObjectNameEXT` assignment.
+    #[inline]
+    pub fn record_object_name(object_type: u32, handle: u64, name: &str) {
+        if name.is_empty() || !level_enabled(TraceLevel::Frame) {
+            return;
+        }
+        let label = truncate_label(&format!("VkObj({object_type:#x}:{handle:#x})={name}"));
+        emit_dynamic_event(Category::Api, 3, label);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_dynamic_debug_label_encoding_for_test() {
+        use super::pb::{PbReader, WireType};
+        let mut pkt = PbBuf::with_capacity(128);
+        let track = uuid_base() + THREAD_UUID_OFFSET + 77;
+        for (ev_type, label) in [(1u32, "ShadowPass"), (3u32, "DrawHero"), (2u32, "")] {
+            let rec = DynamicEventRec {
+                ts_ns: 123_456,
+                track_uuid: track,
+                cat: Category::Cp,
+                event_type: ev_type,
+                name: label.to_string(),
+            };
+            encode_dynamic_event_packet(&mut pkt, &rec, Some(TRUSTED_SEQ_ID));
+            let mut r = PbReader::new(pkt.as_slice());
+            let mut saw_te = false;
+            while let Some((f, wt)) = r.next_tag() {
+                if f == 11 && wt == WireType::Len {
+                    saw_te = true;
+                    let mut tr = PbReader::new(r.read_bytes().unwrap());
+                    let mut got_type = 0u32;
+                    let mut got_name = String::new();
+                    let mut got_uuid = 0u64;
+                    while let Some((tf, twt)) = tr.next_tag() {
+                        match (tf, twt) {
+                            (9, WireType::Varint) => got_type = tr.read_varint().unwrap() as u32,
+                            (11, WireType::Varint) => got_uuid = tr.read_varint().unwrap(),
+                            (23, WireType::Len) => got_name = tr.read_str().unwrap().to_string(),
+                            _ => assert!(tr.skip(twt)),
+                        }
+                    }
+                    assert_eq!(got_type, ev_type);
+                    assert_eq!(got_uuid, track);
+                    assert_eq!(got_name, label);
+                } else {
+                    assert!(r.skip(wt));
+                }
+            }
+            assert!(saw_te, "missing TrackEvent field 11 for type={ev_type}");
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn write_synthetic_trace_for_test(path: &str) -> std::io::Result<u64> {
         let pid = current_pid();
@@ -2830,5 +3023,10 @@ mod tests {
     #[test]
     fn traced_ipc_end_to_end_mock_server_and_smb_readback() {
         imp::run_mock_traced_ipc_test();
+    }
+
+    #[test]
+    fn debug_utils_labels_encode_valid_perfetto_track_events() {
+        imp::verify_dynamic_debug_label_encoding_for_test();
     }
 }

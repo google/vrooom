@@ -2439,6 +2439,19 @@ impl TokenSink for CpTokenSink<'_> {
                     vrooom_jit::SharedCachePool::invalidate_textures_if_init();
                 }
             }
+            CmdOpcode::BeginDebugUtilsLabelEXT => {
+                if let Some(p) = unsafe { packet.read_pod::<CmdDebugUtilsLabelPayload>() } {
+                    crate::perfetto::begin_debug_label(crate::perfetto::Category::Cp, p.name_str());
+                }
+            }
+            CmdOpcode::EndDebugUtilsLabelEXT => {
+                crate::perfetto::end_debug_label(crate::perfetto::Category::Cp);
+            }
+            CmdOpcode::InsertDebugUtilsLabelEXT => {
+                if let Some(p) = unsafe { packet.read_pod::<CmdDebugUtilsLabelPayload>() } {
+                    crate::perfetto::insert_debug_label(crate::perfetto::Category::Cp, p.name_str());
+                }
+            }
             _ => {}
         }
     }

@@ -1121,6 +1121,41 @@ pub struct CmdAsJobPayload {
     pub job_ptr: u64,
 }
 
+/// Fixed-size POD payload for `vkCmdBeginDebugUtilsLabelEXT` / `vkCmdInsertDebugUtilsLabelEXT`.
+/// Stores up to 120 UTF-8 bytes of `pLabelName` plus RGBA color (144 bytes total, zero heap alloc).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CmdDebugUtilsLabelPayload {
+    pub color: [f32; 4],
+    pub name_len: u32,
+    pub _pad: u32,
+    pub name: [u8; 120],
+}
+
+impl CmdDebugUtilsLabelPayload {
+    #[inline]
+    pub fn from_name_and_color(name: &str, color: [f32; 4]) -> Self {
+        let mut buf = [0u8; 120];
+        let mut n = name.len().min(buf.len());
+        while n > 0 && !name.is_char_boundary(n) {
+            n -= 1;
+        }
+        buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+        Self {
+            color,
+            name_len: n as u32,
+            _pad: 0,
+            name: buf,
+        }
+    }
+
+    #[inline]
+    pub fn name_str(&self) -> &str {
+        let n = (self.name_len as usize).min(self.name.len());
+        core::str::from_utf8(&self.name[..n]).unwrap_or("")
+    }
+}
+
 /// Sink implemented by the per-device Command Processor token interpreter.
 pub trait TokenSink {
     fn on_token(&mut self, opcode: CmdOpcode, packet: TokenPacket<'_>);

@@ -442,6 +442,8 @@ pub struct DevicePools {
     pub private_data_slots: Mutex<SlotPool<PrivateDataSlotState, MAX_PRIVATE_DATA_SLOTS>>,
     pub deferred_ops: Mutex<SlotPool<Arc<DeferredOperationState>, MAX_DEFERRED_OPS>>,
     pub accel_structs: Mutex<SlotPool<AccelerationStructureState, MAX_ACCEL_STRUCTS>>,
+    /// Bounded `VK_EXT_debug_utils` object names (`(object_type, handle) -> name`, max 4096 entries).
+    pub object_names: Mutex<HashMap<(u32, u64), String>>,
     /// Monotonic epoch bumped whenever a buffer's backing memory is bound or a buffer is destroyed
     /// (invalidates the CP thread's cached resolved VB/IB pointers without taking `buffers` lock).
     pub buffer_epoch: AtomicU64,
@@ -932,6 +934,7 @@ impl DevicePools {
             private_data_slots: Mutex::new(SlotPool::new_boxed()),
             deferred_ops: Mutex::new(SlotPool::new_boxed()),
             accel_structs: Mutex::new(SlotPool::new_boxed()),
+            object_names: Mutex::new(HashMap::new()),
             buffer_epoch: AtomicU64::new(1),
             descriptor_epoch: AtomicU64::new(1),
             desc_sets_write_epoch: AtomicU64::new(0),

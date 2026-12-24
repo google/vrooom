@@ -1194,9 +1194,34 @@ impl VrooomDriver {
     }
 
     pub(crate) unsafe fn set_debug_utils_object_name_ext(
-        _device: sys::VkDevice,
-        _p_name_info: *const sys::VkDebugUtilsObjectNameInfoEXT,
+        device: sys::VkDevice,
+        p_name_info: *const sys::VkDebugUtilsObjectNameInfoEXT,
     ) -> sys::VkResult {
+        if device.is_null() || p_name_info.is_null() {
+            return sys::VK_SUCCESS;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let info = &*p_name_info;
+        let key = (info.objectType as u32, info.objectHandle);
+        const MAX_DEBUG_OBJECT_NAMES: usize = 4096;
+        if info.pObjectName.is_null() {
+            dev.pools.object_names.lock().unwrap().remove(&key);
+        } else {
+            let name = CStr::from_ptr(info.pObjectName).to_string_lossy();
+            if name.is_empty() {
+                dev.pools.object_names.lock().unwrap().remove(&key);
+            } else {
+                crate::perfetto::record_object_name(key.0, key.1, &name);
+                let mut map = dev.pools.object_names.lock().unwrap();
+                if map.len() < MAX_DEBUG_OBJECT_NAMES || map.contains_key(&key) {
+                    let mut n = name.len().min(128);
+                    while n > 0 && !name.is_char_boundary(n) {
+                        n -= 1;
+                    }
+                    map.insert(key, name[..n].to_string());
+                }
+            }
+        }
         sys::VK_SUCCESS
     }
 
@@ -1209,30 +1234,78 @@ impl VrooomDriver {
 
     pub(crate) unsafe fn queue_begin_debug_utils_label_ext(
         _queue: sys::VkQueue,
-        _p_label_info: *const sys::VkDebugUtilsLabelEXT,
+        p_label_info: *const sys::VkDebugUtilsLabelEXT,
     ) {
+        let name = if !p_label_info.is_null() && !(*p_label_info).pLabelName.is_null() {
+            CStr::from_ptr((*p_label_info).pLabelName).to_string_lossy()
+        } else {
+            std::borrow::Cow::Borrowed("QueueLabel")
+        };
+        crate::perfetto::begin_debug_label(crate::perfetto::Category::Api, &name);
     }
 
-    pub(crate) unsafe fn queue_end_debug_utils_label_ext(_queue: sys::VkQueue) {}
+    pub(crate) unsafe fn queue_end_debug_utils_label_ext(_queue: sys::VkQueue) {
+        crate::perfetto::end_debug_label(crate::perfetto::Category::Api);
+    }
 
     pub(crate) unsafe fn queue_insert_debug_utils_label_ext(
         _queue: sys::VkQueue,
-        _p_label_info: *const sys::VkDebugUtilsLabelEXT,
+        p_label_info: *const sys::VkDebugUtilsLabelEXT,
     ) {
+        let name = if !p_label_info.is_null() && !(*p_label_info).pLabelName.is_null() {
+            CStr::from_ptr((*p_label_info).pLabelName).to_string_lossy()
+        } else {
+            std::borrow::Cow::Borrowed("QueueMarker")
+        };
+        crate::perfetto::insert_debug_label(crate::perfetto::Category::Api, &name);
     }
 
     pub(crate) unsafe fn cmd_begin_debug_utils_label_ext(
-        _command_buffer: sys::VkCommandBuffer,
-        _p_label_info: *const sys::VkDebugUtilsLabelEXT,
+        command_buffer: sys::VkCommandBuffer,
+        p_label_info: *const sys::VkDebugUtilsLabelEXT,
     ) {
+        if command_buffer.is_null() || p_label_info.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let info = &*p_label_info;
+        let name = if !info.pLabelName.is_null() {
+            CStr::from_ptr(info.pLabelName).to_string_lossy()
+        } else {
+            std::borrow::Cow::Borrowed("CmdLabel")
+        };
+        let payload = CmdDebugUtilsLabelPayload::from_name_and_color(&name, info.color);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::BeginDebugUtilsLabelEXT, 0, &payload);
     }
 
-    pub(crate) unsafe fn cmd_end_debug_utils_label_ext(_command_buffer: sys::VkCommandBuffer) {}
+    pub(crate) unsafe fn cmd_end_debug_utils_label_ext(command_buffer: sys::VkCommandBuffer) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(CmdOpcode::EndDebugUtilsLabelEXT, 0, &());
+    }
 
     pub(crate) unsafe fn cmd_insert_debug_utils_label_ext(
-        _command_buffer: sys::VkCommandBuffer,
-        _p_label_info: *const sys::VkDebugUtilsLabelEXT,
+        command_buffer: sys::VkCommandBuffer,
+        p_label_info: *const sys::VkDebugUtilsLabelEXT,
     ) {
+        if command_buffer.is_null() || p_label_info.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let info = &*p_label_info;
+        let name = if !info.pLabelName.is_null() {
+            CStr::from_ptr(info.pLabelName).to_string_lossy()
+        } else {
+            std::borrow::Cow::Borrowed("CmdMarker")
+        };
+        let payload = CmdDebugUtilsLabelPayload::from_name_and_color(&name, info.color);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::InsertDebugUtilsLabelEXT, 0, &payload);
     }
 
     pub(crate) unsafe fn create_debug_report_callback_ext(
