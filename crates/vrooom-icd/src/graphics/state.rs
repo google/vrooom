@@ -909,6 +909,9 @@ pub struct GraphicsPipelineLibraryPart {
     pub depth_test_enable: bool,
     pub depth_write_enable: bool,
     pub depth_compare_op: sys::VkCompareOp,
+    pub depth_bounds_test_enable: bool,
+    pub min_depth_bounds: f32,
+    pub max_depth_bounds: f32,
     pub stencil_test_enable: bool,
     pub stencil_front: StencilFaceState,
     pub stencil_back: StencilFaceState,
@@ -980,6 +983,9 @@ impl Default for GraphicsPipelineLibraryPart {
             depth_test_enable: false,
             depth_write_enable: false,
             depth_compare_op: sys::VK_COMPARE_OP_ALWAYS,
+            depth_bounds_test_enable: false,
+            min_depth_bounds: 0.0,
+            max_depth_bounds: 1.0,
             stencil_test_enable: false,
             stencil_front: StencilFaceState::default(),
             stencil_back: StencilFaceState::default(),
@@ -1074,6 +1080,9 @@ impl GraphicsPipelineLibraryPart {
             self.depth_test_enable = other.depth_test_enable;
             self.depth_write_enable = other.depth_write_enable;
             self.depth_compare_op = other.depth_compare_op;
+            self.depth_bounds_test_enable = other.depth_bounds_test_enable;
+            self.min_depth_bounds = other.min_depth_bounds;
+            self.max_depth_bounds = other.max_depth_bounds;
             self.stencil_test_enable = other.stencil_test_enable;
             self.stencil_front = other.stencil_front;
             self.stencil_back = other.stencil_back;
@@ -1145,6 +1154,9 @@ pub struct GraphicsPipelineState {
     pub depth_test_enable: bool,
     pub depth_write_enable: bool,
     pub depth_compare_op: sys::VkCompareOp,
+    pub depth_bounds_test_enable: bool,
+    pub min_depth_bounds: f32,
+    pub max_depth_bounds: f32,
     pub stencil_test_enable: bool,
     pub stencil_front: StencilFaceState,
     pub stencil_back: StencilFaceState,
@@ -1201,6 +1213,7 @@ pub struct GraphicsDrawState {
     pub depth_test_enable: bool,
     pub depth_write_enable: bool,
     pub depth_compare_op: sys::VkCompareOp,
+    pub depth_bounds: DepthBounds,
     pub stencil_test_enable: bool,
     pub stencil_front: StencilFaceState,
     pub stencil_back: StencilFaceState,
@@ -1278,6 +1291,7 @@ impl Default for GraphicsDrawState {
             depth_test_enable: false,
             depth_write_enable: false,
             depth_compare_op: sys::VK_COMPARE_OP_LESS,
+            depth_bounds: DepthBounds::DISABLED,
             stencil_test_enable: false,
             stencil_front: StencilFaceState::default(),
             stencil_back: StencilFaceState::default(),

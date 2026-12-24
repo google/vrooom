@@ -411,9 +411,7 @@ pub(super) struct CpState {
     pub(super) dynamic_depth_bias_enable: Option<bool>,
     pub(super) dynamic_primitive_restart_enable: Option<bool>,
     pub(super) dynamic_logic_op: Option<sys::VkLogicOp>,
-    #[allow(dead_code)]
     pub(super) dynamic_depth_bounds_test_enable: Option<bool>,
-    #[allow(dead_code)]
     pub(super) dynamic_depth_bounds: Option<(f32, f32)>,
     pub(super) dynamic_sample_locations: Option<SampleLocations>,
     pub(super) subpass_sample_locations: [Option<SampleLocations>; MAX_SUBPASSES],
@@ -474,6 +472,36 @@ pub(super) struct CpTokenSink<'a> {
 }
 
 impl CpTokenSink<'_> {
+    /// Resolve static/dynamic depth-bounds state for the current graphics pipeline.
+    #[inline]
+    pub(super) fn effective_depth_bounds(
+        &self,
+        pipe: &crate::graphics::GraphicsPipelineState,
+    ) -> DepthBounds {
+        let dm = pipe.dynamic_state_mask;
+        let enable = if (dm & DYN_DEPTH_BOUNDS_TEST_ENABLE) != 0 {
+            self.state
+                .dynamic_depth_bounds_test_enable
+                .unwrap_or(pipe.depth_bounds_test_enable)
+        } else {
+            pipe.depth_bounds_test_enable
+        };
+        let (min, max) = if (dm & DYN_DEPTH_BOUNDS) != 0 {
+            self.state
+                .dynamic_depth_bounds
+                .unwrap_or((pipe.min_depth_bounds, pipe.max_depth_bounds))
+        } else {
+            (pipe.min_depth_bounds, pipe.max_depth_bounds)
+        };
+        DepthBounds {
+            enable: enable
+                && self.state.active_depth_enabled
+                && format_has_depth(self.state.active_depth.format),
+            min,
+            max,
+        }
+    }
+
     #[inline(always)]
     pub(super) fn invalidate_gfx_state_slot(&mut self) {
         self.state.gfx_state_dirty = true;

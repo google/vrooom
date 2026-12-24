@@ -167,6 +167,7 @@ pub(crate) fn fill_physical_device_features(features: &mut sys::VkPhysicalDevice
     features.drawIndirectFirstInstance = sys::VK_TRUE;
     features.depthClamp = sys::VK_TRUE;
     features.depthBiasClamp = sys::VK_TRUE;
+    features.depthBounds = sys::VK_TRUE;
     features.fillModeNonSolid = sys::VK_TRUE;
     features.wideLines = sys::VK_TRUE;
     features.largePoints = sys::VK_TRUE;

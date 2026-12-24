@@ -240,7 +240,6 @@ static void clamp_features_10(VkPhysicalDeviceFeatures* f) {
     if (!f) return;
     // Clamp only Vulkan 1.0 features that VROOOM does not currently support:
     f->tessellationShader = VK_FALSE;
-    f->depthBounds = VK_FALSE;
     f->shaderFloat64 = VK_FALSE;
     f->shaderResourceResidency = VK_FALSE;
     f->shaderResourceMinLod = VK_FALSE;

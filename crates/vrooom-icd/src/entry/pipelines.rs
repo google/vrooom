@@ -554,6 +554,9 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
             part.depth_test_enable = dss.depthTestEnable != 0;
             part.depth_write_enable = dss.depthWriteEnable != 0;
             part.depth_compare_op = dss.depthCompareOp;
+            part.depth_bounds_test_enable = dss.depthBoundsTestEnable != 0;
+            part.min_depth_bounds = dss.minDepthBounds;
+            part.max_depth_bounds = dss.maxDepthBounds;
             part.stencil_test_enable = dss.stencilTestEnable != 0;
             part.stencil_front = StencilFaceState::from(&dss.front);
             part.stencil_back = StencilFaceState::from(&dss.back);
@@ -747,6 +750,9 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
         fnv1a_update(&mut h, &ds.depthTestEnable.to_le_bytes());
         fnv1a_update(&mut h, &ds.depthWriteEnable.to_le_bytes());
         fnv1a_update(&mut h, &(ds.depthCompareOp as u32).to_le_bytes());
+        fnv1a_update(&mut h, &ds.depthBoundsTestEnable.to_le_bytes());
+        fnv1a_update(&mut h, &ds.minDepthBounds.to_le_bytes());
+        fnv1a_update(&mut h, &ds.maxDepthBounds.to_le_bytes());
         fnv1a_update(&mut h, &ds.stencilTestEnable.to_le_bytes());
     }
     if !rast_discard_static && !ci.pColorBlendState.is_null() {
@@ -1538,6 +1544,9 @@ impl VrooomDriver {
                     depth_test_enable: part.depth_test_enable,
                     depth_write_enable: part.depth_write_enable,
                     depth_compare_op: part.depth_compare_op,
+                    depth_bounds_test_enable: part.depth_bounds_test_enable,
+                    min_depth_bounds: part.min_depth_bounds,
+                    max_depth_bounds: part.max_depth_bounds,
                     stencil_test_enable: part.stencil_test_enable,
                     stencil_front: part.stencil_front,
                     stencil_back: part.stencil_back,

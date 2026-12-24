@@ -144,6 +144,7 @@ impl CpTokenSink<'_> {
             dst_state.depth_test_enable = eff_depth_test && self.state.active_depth_enabled;
             dst_state.depth_write_enable = eff_depth_write && self.state.active_depth_enabled;
             dst_state.depth_compare_op = eff_depth_cmp;
+            dst_state.depth_bounds = self.effective_depth_bounds(pipe.as_ref());
             dst_state.stencil_test_enable = eff_stencil_test && self.state.active_stencil_enabled;
             dst_state.stencil_front = eff_stencil_front;
             dst_state.stencil_back = eff_stencil_back;

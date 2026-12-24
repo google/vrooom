@@ -115,7 +115,7 @@ use vrooom_vk::{sys, DispatchableHeader, GenHandle};
 use crate::depth_stencil::{
     clear_depth_stencil_attachment, depth_stencil_bpp, format_has_depth, format_has_stencil,
     read_depth_stencil_sample, resolve_depth_stencil_attachment_msaa4, resolve_ds_wave_fn,
-    resolve_early_z_fn, write_depth_stencil_sample, StencilFaceState,
+    resolve_early_z_fn, write_depth_stencil_sample, DepthBounds, StencilFaceState,
 };
 use crate::rop::{
     is_cached_color_32_format, read_color_pixel_fast, resolve_color_attachment_msaa4,
@@ -130,7 +130,8 @@ use crate::graphics::{
     GraphicsPipelineState, ImageState, ImageViewState, MsaaPackedTable, RenderPassState,
     ResolvedVertexBuffer, ScreenCacheFlushOpts, TrackedCleanColor, TransferTask, VertexAttrDesc,
     VertexBindingDesc, DYN_BLEND_CONSTANTS, DYN_CULL_MODE, DYN_DEPTH_BIAS, DYN_DEPTH_BIAS_ENABLE,
-    DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE, DYN_DEPTH_WRITE_ENABLE, DYN_FRONT_FACE,
+    DYN_DEPTH_BOUNDS, DYN_DEPTH_BOUNDS_TEST_ENABLE, DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE,
+    DYN_DEPTH_WRITE_ENABLE, DYN_FRONT_FACE,
     DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT, DYN_LINE_WIDTH, DYN_LOGIC_OP_EXT,
     DYN_PRIMITIVE_RESTART_ENABLE, DYN_PRIMITIVE_TOPOLOGY, DYN_RASTERIZER_DISCARD_ENABLE,
     DYN_SAMPLE_LOCATIONS_EXT, DYN_SCISSOR, DYN_SCISSOR_WITH_COUNT, DYN_STENCIL_COMPARE_MASK,

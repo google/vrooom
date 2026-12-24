@@ -770,6 +770,25 @@ impl GraphicsArena {
                 return None;
             }
         }
+        if fs_early_frag_tests && state.depth_bounds.enable {
+            pre_live_mask = unsafe {
+                self.filter_depth_bounds_1x(
+                    cache,
+                    use_depth_cache,
+                    state,
+                    sub_idx,
+                    tile_px_x,
+                    tile_px_y,
+                    depth_interior,
+                    quad_base,
+                    pre_live_mask,
+                )
+            };
+            if pre_live_mask == 0 {
+                return None;
+            }
+            w_exec_eff = expand_to_quad_exec(pre_live_mask);
+        }
         let stencil_face = if tri.is_front_facing != 0 {
             &state.stencil_front
         } else {
@@ -797,7 +816,8 @@ impl GraphicsArena {
         };
         let stencil_allows_ez =
             !state.stencil_test_enable || stencil_face_allows_early_z_reject(stencil_face);
-        let mut early_z_passed = hiz_res == HiZResult::TrivialAccept;
+        let mut early_z_passed =
+            hiz_res == HiZResult::TrivialAccept && !state.depth_bounds.enable;
         let mut early_ds_done = false;
         let mut early_depth_write_info: Option<(f32, f32, u32)> = None;
 
@@ -810,6 +830,7 @@ impl GraphicsArena {
             && depth_interior
             && quad_base == 0
             && state.depth_test_enable
+            && !state.depth_bounds.enable
             && !state.stencil_test_enable
             && state.ds_wave_fn.is_some()
             && hiz_res != HiZResult::TrivialReject
@@ -1323,6 +1344,24 @@ impl GraphicsArena {
         if live_mask == 0 {
             return early_depth_write_info;
         }
+        if state.depth_bounds.enable && !early_ds_done {
+            live_mask = unsafe {
+                self.filter_depth_bounds_1x(
+                    cache,
+                    use_depth_cache,
+                    state,
+                    sub_idx,
+                    tile_px_x,
+                    tile_px_y,
+                    depth_interior,
+                    quad_base,
+                    live_mask,
+                )
+            };
+            if live_mask == 0 {
+                return early_depth_write_info;
+            }
+        }
         if state.alpha_to_one_enable && pipe.fs.is_some() {
             for rt in 0..color_count {
                 if (fs_color_mask & (1u8 << (rt as u8))) == 0 {
@@ -1665,6 +1704,27 @@ impl GraphicsArena {
                 return None;
             }
         }
+        if fs_early_frag_tests && state.depth_bounds.enable {
+            pre_live_mask = unsafe {
+                self.filter_depth_bounds_msaa4(
+                    cache,
+                    use_depth_cache,
+                    state,
+                    sub_idx,
+                    tile_idx,
+                    tile_px_x,
+                    tile_px_y,
+                    depth_interior,
+                    quad_base,
+                    pre_live_mask,
+                    sample_cov,
+                )
+            };
+            if pre_live_mask == 0 {
+                return None;
+            }
+            w_exec_eff = expand_to_quad_exec(pre_live_mask);
+        }
         let stencil_face = if tri.is_front_facing != 0 {
             &state.stencil_front
         } else {
@@ -1692,7 +1752,8 @@ impl GraphicsArena {
         };
         let stencil_allows_ez =
             !state.stencil_test_enable || stencil_face_allows_early_z_reject(stencil_face);
-        let mut early_z_passed = hiz_res == HiZResult::TrivialAccept;
+        let mut early_z_passed =
+            hiz_res == HiZResult::TrivialAccept && !state.depth_bounds.enable;
         if can_hiz
             && !fs_early_frag_tests
             && stencil_allows_ez
@@ -2072,6 +2133,26 @@ impl GraphicsArena {
                 if live == 0 {
                     continue;
                 }
+                if state.depth_bounds.enable && !early_ds_done {
+                    live = unsafe {
+                        self.filter_depth_bounds_msaa4(
+                            cache,
+                            use_depth_cache,
+                            state,
+                            sub_idx,
+                            tile_idx,
+                            tile_px_x,
+                            tile_px_y,
+                            depth_interior,
+                            quad_base,
+                            live,
+                            &mut pass_cov,
+                        )
+                    };
+                    if live == 0 {
+                        continue;
+                    }
+                }
                 if fs_writes_depth && !skip_ds_after_fs && tri.z_clamp_min.is_finite() {
                     unsafe {
                         clamp_frag_depth_lanes(tri, live, out_depth_ptr);
@@ -2332,6 +2413,26 @@ impl GraphicsArena {
         if live_mask == 0 {
             return early_depth_write_info;
         }
+        if state.depth_bounds.enable && !early_ds_done {
+            live_mask = unsafe {
+                self.filter_depth_bounds_msaa4(
+                    cache,
+                    use_depth_cache,
+                    state,
+                    sub_idx,
+                    tile_idx,
+                    tile_px_x,
+                    tile_px_y,
+                    depth_interior,
+                    quad_base,
+                    live_mask,
+                    sample_cov,
+                )
+            };
+            if live_mask == 0 {
+                return early_depth_write_info;
+            }
+        }
         if fs_writes_depth && !skip_ds_after_fs && tri.z_clamp_min.is_finite() {
             unsafe {
                 clamp_frag_depth_lanes(tri, live_mask, out_depth_ptr);
@@ -2421,6 +2522,110 @@ impl GraphicsArena {
         }
 
         depth_write_info
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn filter_depth_bounds_1x(
+        &self,
+        cache: &mut SuperTileCache,
+        use_depth_cache: bool,
+        state: &GraphicsDrawState,
+        sub_idx: usize,
+        tile_px_x: i32,
+        tile_px_y: i32,
+        depth_interior: bool,
+        quad_base: u32,
+        live_mask: u64,
+    ) -> u64 {
+        let depth_att = state.depth_target;
+        if !state.depth_bounds.enable || live_mask == 0 || depth_att.ptr.is_null() {
+            return live_mask;
+        }
+        if use_depth_cache {
+            let z_tile_ptr = cache.get_depth_tile_ptr_mut(
+                sub_idx,
+                tile_px_x,
+                tile_px_y,
+                depth_interior,
+                false,
+            );
+            apply_depth_bounds_tile_1x(
+                z_tile_ptr,
+                depth_att.format,
+                tile_px_x,
+                tile_px_y,
+                depth_att.width,
+                depth_att.height,
+                depth_interior,
+                quad_base,
+                live_mask,
+                state.depth_bounds,
+            )
+        } else {
+            apply_depth_bounds_attachment_1x(
+                &depth_att,
+                tile_px_x,
+                tile_px_y,
+                quad_base,
+                live_mask,
+                state.depth_bounds,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn filter_depth_bounds_msaa4(
+        &self,
+        cache: &mut SuperTileCache,
+        use_depth_cache: bool,
+        state: &GraphicsDrawState,
+        sub_idx: usize,
+        tile_idx: usize,
+        tile_px_x: i32,
+        tile_px_y: i32,
+        depth_interior: bool,
+        quad_base: u32,
+        live_mask: u64,
+        sample_cov: &mut [u8; 64],
+    ) -> u64 {
+        let depth_att = state.depth_target;
+        if !state.depth_bounds.enable || live_mask == 0 || depth_att.ptr.is_null() {
+            return live_mask;
+        }
+        if use_depth_cache && depth_att.format != sys::VK_FORMAT_S8_UINT {
+            let (z_tile, _z_s8, z_packed) = cache.get_depth_tile_msaa_mut(
+                sub_idx,
+                tile_idx,
+                tile_px_x,
+                tile_px_y,
+                depth_interior,
+                false,
+            );
+            apply_depth_bounds_tile_msaa4(
+                z_tile,
+                *z_packed,
+                depth_att.format,
+                tile_px_x,
+                tile_px_y,
+                depth_att.width,
+                depth_att.height,
+                depth_interior,
+                quad_base,
+                live_mask,
+                sample_cov,
+                state.depth_bounds,
+            )
+        } else {
+            apply_depth_bounds_attachment_msaa4(
+                &depth_att,
+                tile_px_x,
+                tile_px_y,
+                quad_base,
+                live_mask,
+                sample_cov,
+                state.depth_bounds,
+            )
+        }
     }
 }
 

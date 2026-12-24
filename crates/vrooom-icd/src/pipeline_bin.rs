@@ -27,12 +27,12 @@ use crate::graphics::{
 /// Global key encoding target architecture and serialization format version so cached
 /// binaries never silently mismatch across ISA/ABI/format upgrades.
 pub const GLOBAL_PIPELINE_BINARY_KEY: [u8; 32] = if cfg!(target_arch = "aarch64") {
-    *b"VROOOM-PIPEBIN-AARCH64-CL136-V02"
+    *b"VROOOM-PIPEBIN-AARCH64-CL136-V03"
 } else {
-    *b"VROOOM-PIPEBIN-X86_64--CL136-V02"
+    *b"VROOOM-PIPEBIN-X86_64--CL136-V03"
 };
 const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC2";
-const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG2";
+const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG3";
 
 pub fn hash_256(tag: &[u8], payload: &[u8]) -> [u8; 32] {
     vrooom_jit::sha256_tagged(tag, payload)
@@ -382,6 +382,9 @@ pub fn serialize_graphics_binary(part: &GraphicsPipelineLibraryPart) -> Vec<u8> 
     w.bool(part.depth_test_enable);
     w.bool(part.depth_write_enable);
     w.u32(part.depth_compare_op as u32);
+    w.bool(part.depth_bounds_test_enable);
+    w.f32(part.min_depth_bounds);
+    w.f32(part.max_depth_bounds);
     w.bool(part.stencil_test_enable);
     w.stencil(&part.stencil_front);
     w.stencil(&part.stencil_back);
@@ -534,6 +537,9 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     part.depth_test_enable = r.bool()?;
     part.depth_write_enable = r.bool()?;
     part.depth_compare_op = r.u32()? as sys::VkCompareOp;
+    part.depth_bounds_test_enable = r.bool()?;
+    part.min_depth_bounds = r.f32()?;
+    part.max_depth_bounds = r.f32()?;
     part.stencil_test_enable = r.bool()?;
     part.stencil_front = r.stencil()?;
     part.stencil_back = r.stencil()?;
@@ -610,10 +616,16 @@ mod tests {
         let mut part = GraphicsPipelineLibraryPart::default();
         part.rasterization_stream = 2;
         part.rasterization_samples = 4;
+        part.depth_bounds_test_enable = true;
+        part.min_depth_bounds = 0.2;
+        part.max_depth_bounds = 0.8;
         let encoded = serialize_graphics_binary(&part);
         let decoded = deserialize_graphics_binary(&encoded).expect("valid graphics binary");
         assert_eq!(decoded.rasterization_stream, 2);
         assert_eq!(decoded.rasterization_samples, 4);
+        assert!(decoded.depth_bounds_test_enable);
+        assert_eq!(decoded.min_depth_bounds, 0.2);
+        assert_eq!(decoded.max_depth_bounds, 0.8);
 
         let mut with_trailing = encoded.clone();
         with_trailing.push(0xAA);

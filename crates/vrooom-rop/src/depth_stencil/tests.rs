@@ -14,6 +14,7 @@
 
 //! Unit tests for `vrooom_rop::depth_stencil`.
 
+use super::depth_bounds::*;
 use super::msaa_hiz::*;
 use super::scalar::*;
 use super::tile::*;
@@ -1114,4 +1115,151 @@ fn multipass_equal_depth_invariance_early_ds_vs_eval_depth_at() {
         }
     }
     assert!(tested_tris >= 40);
+}
+
+#[test]
+fn depth_bounds_keeps_stored_depth_inside_inclusive_range() {
+    let bounds = DepthBounds {
+        enable: true,
+        min: 0.25,
+        max: 0.75,
+    };
+    assert!(bounds.contains(0.25));
+    assert!(bounds.contains(0.50));
+    assert!(bounds.contains(0.75));
+    assert!(!bounds.contains(0.249));
+    assert!(!bounds.contains(0.751));
+    assert!(!bounds.contains(f32::NAN));
+
+    let disabled = DepthBounds::DISABLED;
+    assert!(disabled.contains(0.0));
+    assert!(disabled.contains(1.0));
+    assert!(disabled.contains(f32::NAN));
+}
+
+#[test]
+fn depth_bounds_filters_1x_d32f_tile_by_stored_depth() {
+    let mut tile = TileU32([0u32; 64]);
+    // Quad-linear lane 0 is pixel (0,0). Store 0.10, 0.50, 0.90 in the first three lanes.
+    tile.0[0] = 0.10f32.to_bits();
+    tile.0[1] = 0.50f32.to_bits();
+    tile.0[2] = 0.90f32.to_bits();
+    tile.0[3] = 0.25f32.to_bits();
+
+    let bounds = DepthBounds {
+        enable: true,
+        min: 0.25,
+        max: 0.75,
+    };
+    let live = 0b1111u64;
+    let filtered = unsafe {
+        apply_depth_bounds_tile_1x(
+            tile.0.as_ptr() as *const u8,
+            sys::VK_FORMAT_D32_SFLOAT,
+            0,
+            0,
+            8,
+            8,
+            true,
+            0,
+            live,
+            bounds,
+        )
+    };
+    // Lane 0 (0.10) fails, lane 1 (0.50) passes, lane 2 (0.90) fails, lane 3 (0.25) passes.
+    assert_eq!(filtered, 0b1010);
+
+    let unchanged = unsafe {
+        apply_depth_bounds_tile_1x(
+            tile.0.as_ptr() as *const u8,
+            sys::VK_FORMAT_D32_SFLOAT,
+            0,
+            0,
+            8,
+            8,
+            true,
+            0,
+            live,
+            DepthBounds::DISABLED,
+        )
+    };
+    assert_eq!(unchanged, live);
+}
+
+#[test]
+fn depth_bounds_filters_attachment_and_skips_when_no_depth() {
+    let mut buf = [0u8; 8 * 8 * 4];
+    let att = ActiveAttachment {
+        ptr: buf.as_mut_ptr(),
+        width: 8,
+        height: 8,
+        row_stride: 32,
+        bpp: 4,
+        format: sys::VK_FORMAT_D32_SFLOAT,
+        samples: 1,
+        ..ActiveAttachment::default()
+    };
+    unsafe {
+        write_depth_stencil(&att, 0, 0, true, 0.10, false, 0);
+        write_depth_stencil(&att, 1, 0, true, 0.50, false, 0);
+    }
+    let bounds = DepthBounds {
+        enable: true,
+        min: 0.25,
+        max: 0.75,
+    };
+    // quad_base 0, lanes 0 and 1 cover pixels (0,0) and (1,0).
+    let filtered = unsafe { apply_depth_bounds_attachment_1x(&att, 0, 0, 0, 0b0011, bounds) };
+    assert_eq!(filtered, 0b0010);
+
+    let mut s8 = [0u8; 64];
+    let s8_att = ActiveAttachment {
+        ptr: s8.as_mut_ptr(),
+        width: 8,
+        height: 8,
+        row_stride: 8,
+        bpp: 1,
+        format: sys::VK_FORMAT_S8_UINT,
+        samples: 1,
+        ..ActiveAttachment::default()
+    };
+    let s8_live = unsafe { apply_depth_bounds_attachment_1x(&s8_att, 0, 0, 0, 0b0011, bounds) };
+    assert_eq!(s8_live, 0b0011, "depth bounds is a no-op without a depth aspect");
+}
+
+#[test]
+fn depth_bounds_filters_msaa4_per_sample_coverage() {
+    let mut tile = crate::rop::TileMsaa4([0u32; 256]);
+    // Pixel 0 samples: s0=0.10, s1=0.50, s2=0.90, s3=0.40. Unpacked layout: s0_idx = tlane.
+    tile.0[0] = 0.10f32.to_bits();
+    tile.0[4] = 0.50f32.to_bits();
+    tile.0[8] = 0.90f32.to_bits();
+    tile.0[12] = 0.40f32.to_bits();
+
+    let mut sample_cov = [0u8; 64];
+    sample_cov[0] = 0xF;
+    let packed = 0u64;
+    let bounds = DepthBounds {
+        enable: true,
+        min: 0.25,
+        max: 0.75,
+    };
+    let surviving = unsafe {
+        apply_depth_bounds_tile_msaa4(
+            &tile,
+            packed,
+            sys::VK_FORMAT_D32_SFLOAT,
+            0,
+            0,
+            8,
+            8,
+            true,
+            0,
+            0b0001,
+            &mut sample_cov,
+            bounds,
+        )
+    };
+    assert_eq!(surviving, 0b0001);
+    assert_eq!(sample_cov[0], 0b1010, "only samples 1 and 3 are inside [0.25, 0.75]");
 }
