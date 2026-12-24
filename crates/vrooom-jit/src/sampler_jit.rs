@@ -568,6 +568,13 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
                 crate::etc2::is_etc2_srgb_format(key.format),
             );
         }
+        if key.layout_kind == crate::runtime::IMG_LAYOUT_BC
+            && crate::bc::is_bc_8bit_format(key.format)
+        {
+            return crate::texture::select_wave_compressed_bc_8bit(
+                crate::bc::is_bc_srgb_format(key.format),
+            );
+        }
     }
 
     if key.layout_kind != 0 {

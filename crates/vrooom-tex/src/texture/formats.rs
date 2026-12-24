@@ -22,8 +22,8 @@ use vrooom_vk::{
 
 use crate::abi::{
     DescriptorImageBinding, DescriptorSamplerBinding, TexelReadFn, TexelWriteFn,
-    IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR,
-    IMG_LAYOUT_YCBCR_PACKED422, MAX_MIP_LEVELS, VIEW_TYPE_BUFFER,
+    IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC,
+    IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_PACKED422, MAX_MIP_LEVELS, VIEW_TYPE_BUFFER,
 };
 use crate::shared_cache::{tex_tile_shifts_for_bpp, SharedCachePool};
 
@@ -1578,6 +1578,7 @@ pub(super) unsafe fn read_special_layout_texel(
     let raw = match img.layout_kind {
         IMG_LAYOUT_ETC2_EAC => crate::etc2::decode_etc2_eac_texel(img.format, ptr, lx, ly),
         IMG_LAYOUT_ASTC_LDR => crate::astc::decode_astc_ldr_texel(img.format, ptr, lx, ly),
+        IMG_LAYOUT_BC => crate::bc::decode_bc_texel(img.format, ptr, lx, ly),
         IMG_LAYOUT_YCBCR_PACKED422 => {
             if img.format == crate::ycbcr::VK_FORMAT_G8B8G8R8_422_UNORM {
                 let g = if lx == 0 { *ptr } else { *ptr.add(2) };

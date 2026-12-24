@@ -173,6 +173,7 @@ pub(crate) fn fill_physical_device_features(features: &mut sys::VkPhysicalDevice
     features.samplerAnisotropy = sys::VK_TRUE;
     features.textureCompressionETC2 = sys::VK_TRUE;
     features.textureCompressionASTC_LDR = sys::VK_TRUE;
+    features.textureCompressionBC = sys::VK_TRUE;
     features.occlusionQueryPrecise = sys::VK_TRUE;
     features.pipelineStatisticsQuery = sys::VK_TRUE;
     features.fragmentStoresAndAtomics = sys::VK_TRUE;
@@ -1332,7 +1333,10 @@ pub(crate) fn compute_format_properties(format: sys::VkFormat) -> sys::VkFormatP
     let mut out = sys::VkFormatProperties::default();
     let fmt_u32 = format as u32;
 
-    if etc2::is_etc2_eac_format(fmt_u32) || astc::is_astc_ldr_format(fmt_u32) {
+    if etc2::is_etc2_eac_format(fmt_u32)
+        || astc::is_astc_ldr_format(fmt_u32)
+        || bc::is_bc_format(fmt_u32)
+    {
         let flags = sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
             | sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
             | sys::VK_FORMAT_FEATURE_BLIT_SRC_BIT
@@ -2501,7 +2505,9 @@ impl VrooomDriver {
             return sys::VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
         let fmt_u32 = format as u32;
-        let is_compressed = etc2::is_etc2_eac_format(fmt_u32) || astc::is_astc_ldr_format(fmt_u32);
+        let is_compressed = etc2::is_etc2_eac_format(fmt_u32)
+            || astc::is_astc_ldr_format(fmt_u32)
+            || bc::is_bc_format(fmt_u32);
         let is_ycbcr = ycbcr::is_supported_ycbcr_format(fmt_u32);
         let is_multiplane = is_ycbcr && ycbcr::ycbcr_plane_count(fmt_u32) > 1;
         let extended_usage = (flags & sys::VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) != 0;

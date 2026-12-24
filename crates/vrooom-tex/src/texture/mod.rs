@@ -46,7 +46,8 @@ pub use formats::{
     vrooom_f16_to_f32, vrooom_f32_to_f16, vrooom_f32_to_f16_rtz,
 };
 pub use quad_fast::{
-    select_wave_compressed_8bit, select_wave_rgba8_aniso, vrooom_sample_2d_mip_rgba8_fast,
+    select_wave_compressed_8bit, select_wave_compressed_bc_8bit, select_wave_rgba8_aniso,
+    vrooom_sample_2d_mip_rgba8_fast,
     vrooom_sample_2d_single_mip_cached, vrooom_sample_2d_single_mip_fast,
     vrooom_sample_wave_astc_unorm, vrooom_sample_wave_compressed_8bit, vrooom_sample_wave_fallback,
     vrooom_sample_wave_kill, vrooom_sample_wave_rgba8_aniso,

@@ -100,7 +100,7 @@ use vrooom_cmd::{
     CmdWaitEventsPayload, DynVertexAttr, DynVertexBinding, PushDescriptorWriteEntry, TokenChunk,
 };
 use vrooom_jit::{
-    astc, compile_compute_shader_in_arena, compile_fragment_shader_in_arena,
+    astc, bc, compile_compute_shader_in_arena, compile_fragment_shader_in_arena,
     compile_geometry_shader_in_arena, compile_vertex_shader_in_arena, etc2, ycbcr, CompileError,
     DescriptorBufferBinding, DescriptorImageBinding, DescriptorSamplerBinding,
     MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_PUSH_CONSTANT_BYTES,

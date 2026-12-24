@@ -1089,6 +1089,9 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                         IMG_LAYOUT_ASTC_LDR => unsafe {
                             astc::decode_astc_ldr_texel(src.format as u32, p, lx, ly)
                         },
+                        IMG_LAYOUT_BC => unsafe {
+                            bc::decode_bc_texel(src.format as u32, p, lx, ly)
+                        },
                         _ => [0.0, 0.0, 0.0, 1.0],
                     };
                 }

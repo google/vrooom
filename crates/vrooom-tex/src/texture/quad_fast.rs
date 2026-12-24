@@ -1620,12 +1620,16 @@ pub fn select_wave_rgba8_aniso(bgra: bool, srgb: bool) -> crate::abi::WaveSample
     }
 }
 
+pub(super) const COMPRESSED_CODEC_ETC2: u8 = 0;
+pub(super) const COMPRESSED_CODEC_ASTC: u8 = 1;
+pub(super) const COMPRESSED_CODEC_BC: u8 = 2;
+
 /// Fast 4-lane (2x2 quad) compressed 8-bit block-cached mip level sampler for
-/// ASTC LDR sRGB (`<= 8x8`, `IS_ASTC=true, SRGB=true`) and ETC2 8-bit (`IS_ASTC=false`,
-/// both UNORM & SRGB). Caches `(cur_bx, cur_by, cur_blk)` across all 4 lanes / 16 bilinear
-/// corners of the quad so same-block quads perform only 1 thread-local block lookup.
+/// ETC2 8-bit (`CODEC=0`), ASTC LDR sRGB `<= 8x8` (`CODEC=1`), and BC1/BC2/BC3/BC7
+/// (`CODEC=2`, both UNORM & SRGB). Caches `(cur_bx, cur_by, cur_blk)` across all 4 lanes /
+/// 16 bilinear corners of the quad so same-block quads perform only 1 thread-local block lookup.
 #[inline(always)]
-pub(super) unsafe fn sample_quad_compressed_8bit_soa<const IS_ASTC: bool, const SRGB: bool>(
+pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB: bool>(
     img: &DescriptorImageBinding,
     samp: &DescriptorSamplerBinding,
     mip: u32,
@@ -1674,26 +1678,26 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const IS_ASTC: bool, const 
     let mut fetch_px = |x: i32, y: i32| -> u32 {
         let xu = x as u32;
         let yu = y as u32;
-        let (bx, lx) = if IS_ASTC && bw == 8 {
+        let (bx, lx) = if CODEC == COMPRESSED_CODEC_ASTC && bw == 8 {
             (xu >> 3, xu & 7)
-        } else if !IS_ASTC || bw == 4 {
+        } else if CODEC != COMPRESSED_CODEC_ASTC || bw == 4 {
             (xu >> 2, xu & 3)
         } else {
             (xu / bw, xu % bw)
         };
-        let (by, ly) = if IS_ASTC && bh == 8 {
+        let (by, ly) = if CODEC == COMPRESSED_CODEC_ASTC && bh == 8 {
             (yu >> 3, yu & 7)
-        } else if !IS_ASTC || bh == 4 {
+        } else if CODEC != COMPRESSED_CODEC_ASTC || bh == 4 {
             (yu >> 2, yu & 3)
         } else {
             (yu / bh, yu % bh)
         };
         if bx != cur_bx || by != cur_by {
             let bptr = base_ptr.add((by as usize) * stride + (bx as usize) * block_bytes);
-            cur_blk = if IS_ASTC {
-                crate::astc::get_astc_srgb_le8_block(fmt, bptr)
-            } else {
-                crate::etc2::get_etc2_8bit_block(fmt, bptr)
+            cur_blk = match CODEC {
+                COMPRESSED_CODEC_ASTC => crate::astc::get_astc_srgb_le8_block(fmt, bptr),
+                COMPRESSED_CODEC_BC => crate::bc::get_bc_8bit_block(fmt, bptr),
+                _ => crate::etc2::get_etc2_8bit_block(fmt, bptr),
             };
             cur_bx = bx;
             cur_by = by;
@@ -1897,12 +1901,12 @@ unsafe fn sample_wave_compressed_impl(
     }
 }
 
-/// Fast wave sampler for 2D compressed ASTC sRGB (`<= 8x8`) and ETC2 8-bit textures.
-pub unsafe extern "C" fn vrooom_sample_wave_compressed_8bit<const IS_ASTC: bool, const SRGB: bool>(
+/// Fast wave sampler for 2D compressed ASTC sRGB (`<= 8x8`), ETC2 8-bit, and BC1/BC2/BC3/BC7 textures.
+pub unsafe extern "C" fn vrooom_sample_wave_compressed_8bit<const CODEC: u8, const SRGB: bool>(
     req: *mut TexWaveRequest,
 ) {
     sample_wave_compressed_impl(req, |img, samp, mip, u, v, linear| {
-        sample_quad_compressed_8bit_soa::<IS_ASTC, SRGB>(img, samp, mip, 0, u, v, linear)
+        sample_quad_compressed_8bit_soa::<CODEC, SRGB>(img, samp, mip, 0, u, v, linear)
     });
 }
 
@@ -2037,10 +2041,18 @@ pub unsafe extern "C" fn vrooom_sample_wave_astc_unorm(req: *mut TexWaveRequest)
 
 pub fn select_wave_compressed_8bit(is_astc: bool, srgb: bool) -> crate::abi::WaveSampleFn {
     match (is_astc, srgb) {
-        (true, true) => vrooom_sample_wave_compressed_8bit::<true, true>,
+        (true, true) => vrooom_sample_wave_compressed_8bit::<COMPRESSED_CODEC_ASTC, true>,
         (true, false) => vrooom_sample_wave_astc_unorm,
-        (false, false) => vrooom_sample_wave_compressed_8bit::<false, false>,
-        (false, true) => vrooom_sample_wave_compressed_8bit::<false, true>,
+        (false, false) => vrooom_sample_wave_compressed_8bit::<COMPRESSED_CODEC_ETC2, false>,
+        (false, true) => vrooom_sample_wave_compressed_8bit::<COMPRESSED_CODEC_ETC2, true>,
+    }
+}
+
+pub fn select_wave_compressed_bc_8bit(srgb: bool) -> crate::abi::WaveSampleFn {
+    if srgb {
+        vrooom_sample_wave_compressed_8bit::<COMPRESSED_CODEC_BC, true>
+    } else {
+        vrooom_sample_wave_compressed_8bit::<COMPRESSED_CODEC_BC, false>
     }
 }
 

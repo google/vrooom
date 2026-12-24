@@ -21,6 +21,7 @@
 //! - [`texture`]: Portable `fearless_simd` wave & quad texture samplers, format pack/unpack,
 //!   storage image ops, and SSBO atomics.
 //! - [`astc`]: ASTC LDR 2D block decoder + per-thread block cache.
+//! - [`bc`]: BC1–BC7 (S3TC / RGTC / BPTC) 4×4 block decoder + per-thread block cache.
 //! - [`etc2`]: ETC2 / EAC block decoder + per-thread block cache.
 //! - [`ycbcr`]: Multi-plane & packed-422 Y'CbCr sampling and colorspace conversion.
 //! - [`shared_cache`]: Lock-free shared 64 KiB read-only 2D texture tile & RT chunk cache pool.
@@ -28,6 +29,7 @@
 
 pub mod abi;
 pub mod astc;
+pub mod bc;
 pub mod etc2;
 pub mod hist;
 pub mod shared_cache;
@@ -38,9 +40,10 @@ pub use abi::{
     fallback_specialized_sample, DescriptorBufferBinding, DescriptorImageBinding,
     DescriptorSamplerBinding, DescriptorSetExt, DescriptorTable, SpecializedSampleFn,
     TexWaveRequest, TexelReadFn, TexelWriteFn, WaveSampleFn, IMG_CHROMA_UNCACHED_RO,
-    IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_MULTIPLANE,
-    IMG_LAYOUT_YCBCR_PACKED422, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS,
-    MAX_PUSH_CONSTANT_BYTES, MAX_SAMPLE_SITES, MAX_WAVE_LANES, VIEW_TYPE_BUFFER,
+    IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR,
+    IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_BINDINGS_PER_SET,
+    MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS, MAX_PUSH_CONSTANT_BYTES, MAX_SAMPLE_SITES,
+    MAX_WAVE_LANES, VIEW_TYPE_BUFFER,
 };
 pub use shared_cache::{SharedCachePool, SHARED_CHUNK_BYTES};
 pub use texture::{

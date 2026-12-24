@@ -21,7 +21,7 @@ pub mod rt;
 pub mod runtime;
 pub mod sampler_jit;
 
-pub use vrooom_tex::{astc, etc2, hist, shared_cache, texture, ycbcr};
+pub use vrooom_tex::{astc, bc, etc2, hist, shared_cache, texture, ycbcr};
 
 pub use compiler::{
     compile_compute_shader, compile_compute_shader_in_arena, compile_compute_shader_with_spec,
@@ -47,8 +47,9 @@ pub use runtime::{
     FragmentWaveFn,
     GeometryWaveContext, GeometryWaveFn, GsInVertex, GsOutVertex, TexWaveRequest, TexelReadFn,
     TexelWriteFn, VertexWaveContext, VertexWaveFn, WaveSampleFn, WaveWidth, FS_FLAG_SKIP_DEPTH,
-    IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR,
-    IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS,
+    IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC,
+    IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422,
+    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS,
     MAX_PUSH_CONSTANT_BYTES, MAX_SAMPLE_SITES, MAX_WAVE_LANES, VIEW_TYPE_BUFFER, Z_QUAD_F32_LUT,
     Z_QUAD_XY_LUT,
 };

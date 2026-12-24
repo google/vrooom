@@ -64,13 +64,13 @@ use vrooom_cmd::{
     CmdCopyBufferToImagePayload, CmdCopyImagePayload, CmdCopyImageToBufferPayload,
 };
 use vrooom_jit::{
-    astc, etc2, f16_to_f32_bits, resolve_texel_read_fn, resolve_texel_read_fn_with_aspect,
+    astc, bc, etc2, f16_to_f32_bits, resolve_texel_read_fn, resolve_texel_read_fn_with_aspect,
     resolve_texel_write_fn, ycbcr, CompiledFragmentShader, CompiledGeometryShader,
     CompiledVertexShader, DescriptorImageBinding, DescriptorTable, FragmentWaveContext,
     SharedCachePool, VertexWaveContext, FS_FLAG_SKIP_DEPTH, IMG_CHROMA_UNCACHED_RO,
-    IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_MULTIPLANE,
-    IMG_LAYOUT_YCBCR_PACKED422, MAX_MIP_LEVELS, MAX_PUSH_CONSTANT_BYTES, VIEW_TYPE_BUFFER,
-    Z_QUAD_F32_LUT,
+    IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR,
+    IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_MIP_LEVELS,
+    MAX_PUSH_CONSTANT_BYTES, VIEW_TYPE_BUFFER, Z_QUAD_F32_LUT,
 };
 use vrooom_rast::{
     clip_outcode_opts, clip_triangle_vulkan_guard_band, evaluate_supertile_conservative,

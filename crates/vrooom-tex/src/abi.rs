@@ -50,6 +50,7 @@ pub const IMG_LAYOUT_ETC2_EAC: u8 = 1;
 pub const IMG_LAYOUT_ASTC_LDR: u8 = 2;
 pub const IMG_LAYOUT_YCBCR_MULTIPLANE: u8 = 3;
 pub const IMG_LAYOUT_YCBCR_PACKED422: u8 = 4;
+pub const IMG_LAYOUT_BC: u8 = 5;
 
 /// Bit 7 of `DescriptorImageBinding::chroma_flags`: marks a read-only uncached external texture
 /// (`VM_IO` / `Normal-NC` / VRAM `dma-buf` / MTK GEM AHB) that should sample through the shared

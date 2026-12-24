@@ -437,8 +437,12 @@ static int test_physical_device_queries(const Ctx* c) {
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
     };
     VkImageFormatProperties2 ifp2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+    VkResult bc1_res = vkGetPhysicalDeviceImageFormatProperties2(c->phys, &ifi2, &ifp2);
+    CHECK_EQ(bc1_res, VK_SUCCESS, "BC1 supported returns VK_SUCCESS");
+
+    ifi2.format = VK_FORMAT_PVRTC1_2BPP_UNORM_BLOCK_IMG;
     VkResult unsup = vkGetPhysicalDeviceImageFormatProperties2(c->phys, &ifi2, &ifp2);
-    CHECK_EQ(unsup, VK_ERROR_FORMAT_NOT_SUPPORTED, "BC1 unsupported returns FORMAT_NOT_SUPPORTED");
+    CHECK_EQ(unsup, VK_ERROR_FORMAT_NOT_SUPPORTED, "PVRTC unsupported returns FORMAT_NOT_SUPPORTED");
 
     // Reject unsupported tessellation shader stage explicitly.
     VkShaderModule dummy = load_shader(c, "pre_deqp_point.vert");

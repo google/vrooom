@@ -218,6 +218,8 @@ impl ImageState {
                 (4u8, 4u8, IMG_LAYOUT_ETC2_EAC, etc2::etc2_eac_block_bytes(fmt_u32), 1u8, 1u8)
             } else if let Some((bw, bh, _)) = astc::astc_ldr_info(fmt_u32) {
                 (bw as u8, bh as u8, IMG_LAYOUT_ASTC_LDR, 16u32, 1u8, 1u8)
+            } else if bc::is_bc_format(fmt_u32) {
+                (4u8, 4u8, IMG_LAYOUT_BC, bc::bc_block_bytes(fmt_u32), 1u8, 1u8)
             } else if ycbcr::is_supported_ycbcr_format(fmt_u32) {
                 // Packed 422 (G8B8G8R8 / B8G8R8G8): 4 bytes per 2x1 texel block.
                 (2u8, 1u8, IMG_LAYOUT_YCBCR_PACKED422, 4u32, 2u8, 1u8)
@@ -413,9 +415,12 @@ impl ImageState {
         } else {
             self.format
         } as u32;
-        (self.layout_kind == IMG_LAYOUT_ASTC_LDR || self.layout_kind == IMG_LAYOUT_ETC2_EAC)
+        (self.layout_kind == IMG_LAYOUT_ASTC_LDR
+            || self.layout_kind == IMG_LAYOUT_ETC2_EAC
+            || self.layout_kind == IMG_LAYOUT_BC)
             && !etc2::is_etc2_eac_format(fmt)
             && !astc::is_astc_ldr_format(fmt)
+            && !bc::is_bc_format(fmt)
     }
 
     pub fn to_descriptor_binding(&self, view: &ImageViewState) -> DescriptorImageBinding {

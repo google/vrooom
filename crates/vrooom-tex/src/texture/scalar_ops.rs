@@ -19,16 +19,16 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::abi::{
     DescriptorImageBinding, DescriptorSamplerBinding, DescriptorTable, IMG_CHROMA_UNCACHED_RO,
-    IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_MULTIPLANE,
-    IMG_LAYOUT_YCBCR_PACKED422, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS,
-    VIEW_TYPE_BUFFER,
+    IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR,
+    IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_BINDINGS_PER_SET,
+    MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS, VIEW_TYPE_BUFFER,
 };
 
 use super::formats::*;
 use super::quad_fast::{
     lerp_soa_quad, sample_lane_rgba8_aniso_fast, sample_level_rgba8_fast,
     sample_quad_astc_unorm_soa, sample_quad_compressed_8bit_soa, sample_quad_rgba8_level_soa,
-    store_soa_quad,
+    store_soa_quad, COMPRESSED_CODEC_ASTC, COMPRESSED_CODEC_BC, COMPRESSED_CODEC_ETC2,
 };
 use super::*;
 
@@ -989,12 +989,17 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             && (crate::astc::is_astc_srgb_le8_format(img.format)
                 || crate::astc::is_astc_unorm_format(img.format)))
             || (img.layout_kind == IMG_LAYOUT_ETC2_EAC
-                && crate::etc2::is_etc2_8bit_format(img.format)));
+                && crate::etc2::is_etc2_8bit_format(img.format))
+            || (img.layout_kind == IMG_LAYOUT_BC
+                && crate::bc::is_bc_8bit_format(img.format)));
 
     if fast_compressed_8bit {
         let is_astc = img.layout_kind == IMG_LAYOUT_ASTC_LDR;
+        let is_bc = img.layout_kind == IMG_LAYOUT_BC;
         let is_srgb = if is_astc {
             crate::astc::is_astc_srgb_le8_format(img.format)
+        } else if is_bc {
+            crate::bc::is_bc_srgb_format(img.format)
         } else {
             crate::etc2::is_etc2_srgb_format(img.format)
         };
@@ -1021,19 +1026,35 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         };
         let sample_cq = |m: u32| -> [[f32; 4]; 4] {
             unsafe {
-                match (is_astc, is_srgb) {
-                    (true, true) => sample_quad_compressed_8bit_soa::<true, true>(
-                        img, samp, m, qlayer, &u, &v, use_linear,
-                    ),
-                    (true, false) => sample_quad_astc_unorm_soa(
-                        img, samp, m, qlayer, &u, &v, use_linear,
-                    ),
-                    (false, false) => sample_quad_compressed_8bit_soa::<false, false>(
-                        img, samp, m, qlayer, &u, &v, use_linear,
-                    ),
-                    (false, true) => sample_quad_compressed_8bit_soa::<false, true>(
-                        img, samp, m, qlayer, &u, &v, use_linear,
-                    ),
+                match (is_astc, is_bc, is_srgb) {
+                    (true, _, true) => {
+                        sample_quad_compressed_8bit_soa::<COMPRESSED_CODEC_ASTC, true>(
+                            img, samp, m, qlayer, &u, &v, use_linear,
+                        )
+                    }
+                    (true, _, false) => {
+                        sample_quad_astc_unorm_soa(img, samp, m, qlayer, &u, &v, use_linear)
+                    }
+                    (false, true, false) => {
+                        sample_quad_compressed_8bit_soa::<COMPRESSED_CODEC_BC, false>(
+                            img, samp, m, qlayer, &u, &v, use_linear,
+                        )
+                    }
+                    (false, true, true) => {
+                        sample_quad_compressed_8bit_soa::<COMPRESSED_CODEC_BC, true>(
+                            img, samp, m, qlayer, &u, &v, use_linear,
+                        )
+                    }
+                    (false, false, false) => {
+                        sample_quad_compressed_8bit_soa::<COMPRESSED_CODEC_ETC2, false>(
+                            img, samp, m, qlayer, &u, &v, use_linear,
+                        )
+                    }
+                    (false, false, true) => {
+                        sample_quad_compressed_8bit_soa::<COMPRESSED_CODEC_ETC2, true>(
+                            img, samp, m, qlayer, &u, &v, use_linear,
+                        )
+                    }
                 }
             }
         };
