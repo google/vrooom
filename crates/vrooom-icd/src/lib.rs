@@ -271,6 +271,7 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_device_fault",
     "VK_EXT_device_fault",
     "VK_EXT_device_memory_report",
+    "VK_EXT_memory_budget",
     "VK_EXT_device_address_binding_report",
     "VK_EXT_image_compression_control",
     #[cfg(not(target_os = "android"))]

@@ -1453,11 +1453,45 @@ pub(crate) fn fill_queue_family_properties(props: &mut sys::VkQueueFamilyPropert
     };
 }
 
+pub(crate) fn host_memory_heap_size() -> u64 {
+    const DEFAULT_HEAP: u64 = 8 * 1024 * 1024 * 1024;
+    const MIN_HEAP: u64 = 1024 * 1024 * 1024;
+    const MAX_HEAP: u64 = 8 * 1024 * 1024 * 1024;
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if pages > 0 && page_sz > 0 {
+        (pages as u64)
+            .saturating_mul(page_sz as u64)
+            .clamp(MIN_HEAP, MAX_HEAP)
+    } else {
+        DEFAULT_HEAP
+    }
+}
+
+pub(crate) fn host_max_allocation_size() -> u64 {
+    let heap = host_memory_heap_size();
+    (heap / 2)
+        .clamp(2 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024)
+        .min(heap)
+}
+
+fn host_available_memory_bytes(heap_size: u64) -> u64 {
+    let avail_pages = unsafe { libc::sysconf(libc::_SC_AVPHYS_PAGES) };
+    let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if avail_pages > 0 && page_sz > 0 {
+        (avail_pages as u64)
+            .saturating_mul(page_sz as u64)
+            .min(heap_size)
+    } else {
+        heap_size / 2
+    }
+}
+
 pub(crate) fn fill_memory_properties(props: &mut sys::VkPhysicalDeviceMemoryProperties) {
     *props = sys::VkPhysicalDeviceMemoryProperties::default();
     props.memoryHeapCount = 1;
     props.memoryHeaps[0] = sys::VkMemoryHeap {
-        size: 8u64 * 1024 * 1024 * 1024,
+        size: host_memory_heap_size(),
         flags: sys::VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
     };
     props.memoryTypeCount = 2;
@@ -1783,7 +1817,7 @@ impl VrooomDriver {
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES => {
                 let mp = zero_out_struct::<sys::VkPhysicalDeviceMaintenance3Properties>(node);
                 mp.maxPerSetDescriptors = 1024;
-                mp.maxMemoryAllocationSize = 2u64 * 1024 * 1024 * 1024;
+                mp.maxMemoryAllocationSize = host_max_allocation_size();
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES => {
                 let pp = zero_out_struct::<sys::VkPhysicalDevicePointClippingProperties>(node);
@@ -1947,7 +1981,7 @@ impl VrooomDriver {
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES => {
                 let m4 = zero_out_struct::<sys::VkPhysicalDeviceMaintenance4Properties>(node);
-                m4.maxBufferSize = 1u64 << 30;
+                m4.maxBufferSize = host_max_allocation_size();
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES => {
                 let m5 = zero_out_struct::<sys::VkPhysicalDeviceMaintenance5Properties>(node);
@@ -2103,7 +2137,7 @@ impl VrooomDriver {
                 p11.maxMultiviewInstanceIndex = (1u32 << 27) - 1;
                 p11.protectedNoFault = sys::VK_FALSE;
                 p11.maxPerSetDescriptors = 1024;
-                p11.maxMemoryAllocationSize = 2u64 * 1024 * 1024 * 1024;
+                p11.maxMemoryAllocationSize = host_max_allocation_size();
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES => {
                 let p12 = zero_out_struct::<sys::VkPhysicalDeviceVulkan12Properties>(node);
@@ -2215,7 +2249,7 @@ impl VrooomDriver {
                 p13.storageTexelBufferOffsetSingleTexelAlignment = sys::VK_TRUE;
                 p13.uniformTexelBufferOffsetAlignmentBytes = 64;
                 p13.uniformTexelBufferOffsetSingleTexelAlignment = sys::VK_TRUE;
-                p13.maxBufferSize = 1u64 << 30;
+                p13.maxBufferSize = host_max_allocation_size();
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES => {
                 let raw = &*(node as *const sys::VkPhysicalDeviceVulkan14Properties);
@@ -2380,9 +2414,22 @@ impl VrooomDriver {
         _physical_device: sys::VkPhysicalDevice,
         p_memory_properties: *mut sys::VkPhysicalDeviceMemoryProperties2,
     ) {
-        if !p_memory_properties.is_null() {
-            fill_memory_properties(&mut (*p_memory_properties).memoryProperties);
+        if p_memory_properties.is_null() {
+            return;
         }
+        fill_memory_properties(&mut (*p_memory_properties).memoryProperties);
+        let heap_size = (*p_memory_properties).memoryProperties.memoryHeaps[0].size;
+        walk_pnext_mut((*p_memory_properties).pNext, |node| {
+            if (*node).sType == sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT
+            {
+                let mb = zero_out_struct::<sys::VkPhysicalDeviceMemoryBudgetPropertiesEXT>(node);
+                let usage = crate::device::total_allocated_memory_bytes().min(heap_size);
+                let avail = host_available_memory_bytes(heap_size);
+                let budget = usage.saturating_add(avail).min(heap_size).max(usage);
+                mb.heapBudget[0] = budget;
+                mb.heapUsage[0] = usage;
+            }
+        });
     }
 
     pub(crate) unsafe fn get_physical_device_format_properties(

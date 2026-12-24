@@ -143,16 +143,16 @@ use crate::graphics::{
 use crate::wsi::{SwapchainState, MAX_SWAPCHAINS};
 use crate::VrooomPhysicalDevice;
 
-pub const MAX_COMMAND_POOLS: usize = 256;
-pub const MAX_FENCES: usize = 1024;
-pub const MAX_SEMAPHORES: usize = 1024;
-pub const MAX_MEMORIES: usize = 4096;
-pub const MAX_SHADER_MODULES: usize = 512;
-pub const MAX_DESC_SET_LAYOUTS: usize = 512;
-pub const MAX_PIPELINE_LAYOUTS: usize = 512;
-pub const MAX_DESC_POOLS: usize = 256;
+pub const MAX_COMMAND_POOLS: usize = 512;
+pub const MAX_FENCES: usize = 2048;
+pub const MAX_SEMAPHORES: usize = 2048;
+pub const MAX_MEMORIES: usize = 16384;
+pub const MAX_SHADER_MODULES: usize = 2048;
+pub const MAX_DESC_SET_LAYOUTS: usize = 2048;
+pub const MAX_PIPELINE_LAYOUTS: usize = 2048;
+pub const MAX_DESC_POOLS: usize = 1024;
 pub const MAX_PRIVATE_DATA_SLOTS: usize = 256;
-pub const MAX_PIPELINES: usize = 1024;
+pub const MAX_PIPELINES: usize = 4096;
 pub const MAX_PIPELINE_CACHES: usize = 256;
 pub const MAX_YCBCR_CONVERSIONS: usize = 256;
 pub const MAX_PIPELINE_BINARIES: usize = 1024;

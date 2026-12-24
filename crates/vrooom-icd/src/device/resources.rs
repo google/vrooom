@@ -76,6 +76,14 @@ type IoctlRequest = libc::c_ulong;
 #[cfg(not(target_env = "gnu"))]
 type IoctlRequest = libc::c_int;
 
+/// Live device-memory bytes tracked across all `DeviceMemoryState` instances for `VK_EXT_memory_budget`.
+static TOTAL_ALLOCATED_MEM_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn total_allocated_memory_bytes() -> u64 {
+    TOTAL_ALLOCATED_MEM_BYTES.load(Ordering::Relaxed)
+}
+
 impl DeviceMemoryState {
     pub fn allocate(size: usize) -> Option<Self> {
         let alloc_size = try_align_up_page(size)?;
@@ -93,6 +101,7 @@ impl DeviceMemoryState {
             return None;
         }
         vrooom_jit::register_device_memory_range(ptr as u64, alloc_size as u64);
+        TOTAL_ALLOCATED_MEM_BYTES.fetch_add(alloc_size as u64, Ordering::Relaxed);
         Some(Self {
             ptr: ptr as *mut u8,
             size: alloc_size,
@@ -151,6 +160,7 @@ impl DeviceMemoryState {
             0
         };
         vrooom_jit::register_device_memory_range(ptr as u64, alloc_size as u64);
+        TOTAL_ALLOCATED_MEM_BYTES.fetch_add(alloc_size as u64, Ordering::Relaxed);
         Some(Self {
             ptr: ptr as *mut u8,
             size: alloc_size,
@@ -241,6 +251,7 @@ impl DeviceMemoryState {
             return None;
         }
         vrooom_jit::register_device_memory_range(ptr as u64, map_size as u64);
+        TOTAL_ALLOCATED_MEM_BYTES.fetch_add(map_size as u64, Ordering::Relaxed);
         Some(Self {
             ptr: ptr as *mut u8,
             size: map_size,
@@ -274,6 +285,7 @@ impl DeviceMemoryState {
             && ahb_format != crate::android::AHARDWAREBUFFER_FORMAT_BLOB
             && !crate::android::is_ycbcr_ahb_format(ahb_format);
         vrooom_jit::register_device_memory_range(ptr as u64, size as u64);
+        TOTAL_ALLOCATED_MEM_BYTES.fetch_add(size as u64, Ordering::Relaxed);
         Self {
             ptr,
             size,
@@ -316,6 +328,18 @@ impl DeviceMemoryState {
 
 impl Drop for DeviceMemoryState {
     fn drop(&mut self) {
+        if self.size > 0 {
+            let sz = self.size as u64;
+            let mut cur = TOTAL_ALLOCATED_MEM_BYTES.load(Ordering::Relaxed);
+            while let Err(next) = TOTAL_ALLOCATED_MEM_BYTES.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(sz),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                cur = next;
+            }
+        }
         if !self.ptr.is_null() && self.size > 0 {
             vrooom_jit::unregister_device_memory_range(self.ptr as u64, self.size as u64);
         }

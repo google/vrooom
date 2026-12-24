@@ -110,9 +110,9 @@ use crate::rop::{
     TileU32,
 };
 
-pub const MAX_IMAGES: usize = 2048;
-pub const MAX_RENDER_PASSES: usize = 256;
-pub const MAX_FRAMEBUFFERS: usize = 1024;
+pub const MAX_IMAGES: usize = 8192;
+pub const MAX_RENDER_PASSES: usize = 2048;
+pub const MAX_FRAMEBUFFERS: usize = 2048;
 
 pub const BIN_BLOCK_POOL_CAP: usize = 65536;
 pub const TRI_POOL_CAP: usize = 65536;
