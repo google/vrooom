@@ -144,6 +144,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_KHR_device_fault",
     "VK_EXT_device_fault",
     "VK_EXT_device_memory_report",
+    "VK_EXT_memory_budget",
     "VK_EXT_device_address_binding_report",
     "VK_EXT_image_compression_control",
     "VK_EXT_image_compression_control_swapchain",
@@ -240,8 +241,6 @@ static void clamp_features_10(VkPhysicalDeviceFeatures* f) {
     // Clamp only Vulkan 1.0 features that VROOOM does not currently support:
     f->tessellationShader = VK_FALSE;
     f->depthBounds = VK_FALSE;
-    f->multiViewport = VK_FALSE;
-    f->textureCompressionBC = VK_FALSE;
     f->shaderFloat64 = VK_FALSE;
     f->shaderResourceResidency = VK_FALSE;
     f->shaderResourceMinLod = VK_FALSE;
@@ -273,7 +272,6 @@ static void clamp_features_pnext(void* pNext) {
                 VkPhysicalDeviceVulkan12Features* f = (VkPhysicalDeviceVulkan12Features*)s;
                 f->bufferDeviceAddressCaptureReplay = VK_FALSE;
                 f->bufferDeviceAddressMultiDevice = VK_FALSE;
-                f->shaderOutputViewportIndex = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
@@ -313,7 +311,7 @@ static void clamp_properties_10(VkPhysicalDeviceProperties* p) {
     l->storageImageSampleCounts &= kSupportedSamples;
 
     if (l->maxSamplerAnisotropy > 16.0f) l->maxSamplerAnisotropy = 16.0f;
-    if (l->maxViewports > 1) l->maxViewports = 1;
+    if (l->maxViewports > 16) l->maxViewports = 16;
     l->maxTessellationGenerationLevel = 0;
     l->maxTessellationPatchSize = 0;
     if (l->maxVertexInputAttributes > 16) l->maxVertexInputAttributes = 16;
