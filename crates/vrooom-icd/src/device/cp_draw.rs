@@ -25,6 +25,242 @@ use super::*;
 
 impl CpTokenSink<'_> {
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(super) fn run_cp_vs_wave(
+        &mut self,
+        pipe: &GraphicsPipelineState,
+        wave_width: u32,
+        instance_index: u32,
+        exec_mask: u64,
+        descriptors: *const DescriptorTable,
+        base_vertex: i32,
+        base_instance: u32,
+        draw_index: u32,
+        write_viewport_index: bool,
+        view_index: u32,
+    ) {
+        let out_viewport_index = if write_viewport_index {
+            self.state.vs_scratch.out_viewport_index.0.as_mut_ptr()
+        } else {
+            core::ptr::null_mut()
+        };
+        let mut vs_ctx = VertexWaveContext {
+            wave_width,
+            instance_index,
+            exec_mask,
+            vertex_indices: self.state.vs_scratch.vertex_indices.0.as_ptr(),
+            in_attrs: self.state.vs_scratch.in_attrs.0.as_ptr(),
+            out_pos: self.state.vs_scratch.out_pos.0.as_mut_ptr(),
+            out_attrs: self.state.vs_scratch.out_attrs.0.as_mut_ptr(),
+            descriptors,
+            push_constants: self.state.push_constants.as_ptr(),
+            push_constants_size: self.state.push_constants_size,
+            base_vertex,
+            base_instance,
+            draw_index,
+            out_point_size: self.state.vs_scratch.out_point_size.0.as_mut_ptr(),
+            out_clip_dist: self.state.vs_scratch.out_clip_dist.0.as_mut_ptr(),
+            out_cull_dist: self.state.vs_scratch.out_cull_dist.0.as_mut_ptr(),
+            out_viewport_index,
+            view_index,
+        };
+        unsafe {
+            (pipe.vs.entry_fn)(&mut vs_ctx);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn clip_and_submit_cp_tri(
+        &mut self,
+        c0: &ClipVertex,
+        c1: &ClipVertex,
+        c2: &ClipVertex,
+        active_varyings: usize,
+        depth_clamp: bool,
+        neg1_to_1: bool,
+        flat_mask: u64,
+        nopersp_mask: u64,
+        viewport: &Viewport,
+        clip_rect: PixelRect,
+        cull_mode: CullMode,
+        front_face: FrontFace,
+        rast_opts: &RasterOptions,
+        state_slot: usize,
+        clip_poly: &mut [ClipVertex],
+        n_clip_out: &mut u64,
+        n_cull_empty: &mut u64,
+        n_surv: &mut u64,
+    ) {
+        let poly_n = clip_triangle_vulkan_guard_band(
+            c0,
+            c1,
+            c2,
+            active_varyings,
+            depth_clamp,
+            neg1_to_1,
+            0,
+            0,
+            flat_mask,
+            nopersp_mask,
+            clip_poly,
+        );
+        if poly_n < 3 {
+            *n_clip_out += 1;
+            return;
+        }
+        for fi in 1..(poly_n - 1) {
+            let Some(pre) = precheck_triangle(
+                clip_poly[0].pos,
+                clip_poly[fi].pos,
+                clip_poly[fi + 1].pos,
+                viewport,
+                clip_rect,
+                cull_mode,
+                front_face,
+            ) else {
+                *n_cull_empty += 1;
+                continue;
+            };
+            let tri_idx = self.alloc_tri_slot();
+            unsafe {
+                self.shared
+                    .graphics_arena
+                    .tri_pool
+                    .get_mut(tri_idx)
+                    .fill_from_prechecked(
+                        &pre,
+                        &clip_poly[0].varyings[..active_varyings],
+                        &clip_poly[fi].varyings[..active_varyings],
+                        &clip_poly[fi + 1].varyings[..active_varyings],
+                        viewport,
+                        rast_opts,
+                    );
+            }
+            *n_surv += 1;
+            self.submit_tri_slot(tri_idx, state_slot);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn emit_soa_wave_tri_cp(
+        &mut self,
+        l0: usize,
+        l1: usize,
+        l2: usize,
+        active_varyings: usize,
+        depth_clamp: bool,
+        neg1_to_1: bool,
+        flat_mask: u64,
+        nopersp_mask: u64,
+        viewport: &Viewport,
+        clip_rect: PixelRect,
+        cull_mode: CullMode,
+        front_face: FrontFace,
+        rast_opts: &RasterOptions,
+        state_slot: usize,
+        clip_poly: &mut [ClipVertex],
+        n_clip_out: &mut u64,
+        n_cull_empty: &mut u64,
+        n_surv: &mut u64,
+    ) {
+        let oc0 = self.state.vs_scratch.pre_wave.oc[l0];
+        let oc1 = self.state.vs_scratch.pre_wave.oc[l1];
+        let oc2 = self.state.vs_scratch.pre_wave.oc[l2];
+        if (oc0 & oc1 & oc2) != 0 {
+            *n_clip_out += 1;
+            return;
+        }
+        if (oc0 | oc1 | oc2) == 0 {
+            let Some(pre) = precheck_triangle_from_wave(
+                &self.state.vs_scratch.pre_wave,
+                l0,
+                l1,
+                l2,
+                clip_rect,
+                cull_mode,
+                front_face,
+            ) else {
+                *n_cull_empty += 1;
+                return;
+            };
+            let tri_idx = self.alloc_tri_slot();
+            unsafe {
+                self.shared
+                    .graphics_arena
+                    .tri_pool
+                    .get_mut(tri_idx)
+                    .fill_from_prechecked_soa(
+                        &pre,
+                        &self.state.vs_scratch.out_attrs.0,
+                        l0,
+                        l1,
+                        l2,
+                        active_varyings,
+                        viewport,
+                        rast_opts,
+                    );
+            }
+            *n_surv += 1;
+            self.submit_tri_slot(tri_idx, state_slot);
+        } else {
+            let mut c0 = ClipVertex {
+                pos: [
+                    self.state.vs_scratch.out_pos.0[l0],
+                    self.state.vs_scratch.out_pos.0[64 + l0],
+                    self.state.vs_scratch.out_pos.0[128 + l0],
+                    self.state.vs_scratch.out_pos.0[192 + l0],
+                ],
+                ..ClipVertex::default()
+            };
+            let mut c1 = ClipVertex {
+                pos: [
+                    self.state.vs_scratch.out_pos.0[l1],
+                    self.state.vs_scratch.out_pos.0[64 + l1],
+                    self.state.vs_scratch.out_pos.0[128 + l1],
+                    self.state.vs_scratch.out_pos.0[192 + l1],
+                ],
+                ..ClipVertex::default()
+            };
+            let mut c2 = ClipVertex {
+                pos: [
+                    self.state.vs_scratch.out_pos.0[l2],
+                    self.state.vs_scratch.out_pos.0[64 + l2],
+                    self.state.vs_scratch.out_pos.0[128 + l2],
+                    self.state.vs_scratch.out_pos.0[192 + l2],
+                ],
+                ..ClipVertex::default()
+            };
+            for c in 0..active_varyings {
+                c0.varyings[c] = self.state.vs_scratch.out_attrs.0[c * 64 + l0];
+                c1.varyings[c] = self.state.vs_scratch.out_attrs.0[c * 64 + l1];
+                c2.varyings[c] = self.state.vs_scratch.out_attrs.0[c * 64 + l2];
+            }
+            self.clip_and_submit_cp_tri(
+                &c0,
+                &c1,
+                &c2,
+                active_varyings,
+                depth_clamp,
+                neg1_to_1,
+                flat_mask,
+                nopersp_mask,
+                viewport,
+                clip_rect,
+                cull_mode,
+                front_face,
+                rast_opts,
+                state_slot,
+                clip_poly,
+                n_clip_out,
+                n_cull_empty,
+                n_surv,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_draw(
         &mut self,
         indexed: bool,
@@ -1460,27 +1696,18 @@ impl CpTokenSink<'_> {
                 } else {
                     (1u64 << lanes) - 1
                 };
-                let mut vs_ctx = VertexWaveContext {
+                self.run_cp_vs_wave(
+                    &pipe,
                     wave_width,
-                    instance_index: first_instance.wrapping_add(cur_inst),
+                    first_instance.wrapping_add(cur_inst),
                     exec_mask,
-                    vertex_indices: self.state.vs_scratch.vertex_indices.0.as_ptr(),
-                    in_attrs: self.state.vs_scratch.in_attrs.0.as_ptr(),
-                    out_pos: self.state.vs_scratch.out_pos.0.as_mut_ptr(),
-                    out_attrs: self.state.vs_scratch.out_attrs.0.as_mut_ptr(),
-                    descriptors: desc_ptr_for_vs,
-                    push_constants: self.state.push_constants.as_ptr(),
-                    push_constants_size: self.state.push_constants_size,
+                    desc_ptr_for_vs,
                     base_vertex,
-                    base_instance: first_instance,
+                    first_instance,
                     draw_index,
-                    out_point_size: self.state.vs_scratch.out_point_size.0.as_mut_ptr(),
-                    out_clip_dist: self.state.vs_scratch.out_clip_dist.0.as_mut_ptr(),
-                    out_cull_dist: self.state.vs_scratch.out_cull_dist.0.as_mut_ptr(),
-                    out_viewport_index: core::ptr::null_mut(),
-                    view_index: pre_rast_view_idx,
-                };
-                unsafe { (pipe.vs.entry_fn)(&mut vs_ctx) };
+                    false,
+                    pre_rast_view_idx,
+                );
                 if let Some(t0) = t_vs {
                     crate::stats::STATS.verts.fetch_add(lanes as u64, Ordering::Relaxed);
                     crate::stats::STATS
@@ -1530,143 +1757,37 @@ impl CpTokenSink<'_> {
                                 (a, a + 1, a + 2)
                             }
                         };
-                        let oc0 = self.state.vs_scratch.pre_wave.oc[l0];
-                        let oc1 = self.state.vs_scratch.pre_wave.oc[l1];
-                        let oc2 = self.state.vs_scratch.pre_wave.oc[l2];
-                        if (oc0 & oc1 & oc2) != 0 {
-                            n_clip_out += 1;
-                            continue;
-                        }
-                        if (oc0 | oc1 | oc2) == 0 {
-                            let Some(pre) = precheck_triangle_from_wave(
-                                &self.state.vs_scratch.pre_wave,
-                                l0,
-                                l1,
-                                l2,
-                                clip_rect,
-                                cull_mode,
-                                front_face,
-                            ) else {
-                                n_cull_empty += 1;
-                                continue;
-                            };
-                            let rast_opts = RasterOptions {
-                                depth_clamp: pipe.depth_clamp_enable,
-                                depth_bias_enable: eff_depth_bias_enable,
-                                depth_bias_constant: eff_bias_const,
-                                depth_bias_slope: eff_bias_slope,
-                                depth_bias_clamp: eff_bias_clamp,
-                                depth_res_r,
-                                prim_id: t as u32,
-                                layer: 0,
-                                viewport_index: 0,
-                            };
-                            let tri_idx = self.alloc_tri_slot();
-                            unsafe {
-                                self.shared
-                                    .graphics_arena
-                                    .tri_pool
-                                    .get_mut(tri_idx)
-                                    .fill_from_prechecked_soa(
-                                        &pre,
-                                        &self.state.vs_scratch.out_attrs.0,
-                                        l0,
-                                        l1,
-                                        l2,
-                                        active_varyings,
-                                        &viewport,
-                                        &rast_opts,
-                                    );
-                            }
-                            n_surv += 1;
-                            self.submit_tri_slot(tri_idx, state_slot);
-                        } else {
-                            let p0 = [
-                                self.state.vs_scratch.out_pos.0[l0],
-                                self.state.vs_scratch.out_pos.0[64 + l0],
-                                self.state.vs_scratch.out_pos.0[128 + l0],
-                                self.state.vs_scratch.out_pos.0[192 + l0],
-                            ];
-                            let p1 = [
-                                self.state.vs_scratch.out_pos.0[l1],
-                                self.state.vs_scratch.out_pos.0[64 + l1],
-                                self.state.vs_scratch.out_pos.0[128 + l1],
-                                self.state.vs_scratch.out_pos.0[192 + l1],
-                            ];
-                            let p2 = [
-                                self.state.vs_scratch.out_pos.0[l2],
-                                self.state.vs_scratch.out_pos.0[64 + l2],
-                                self.state.vs_scratch.out_pos.0[128 + l2],
-                                self.state.vs_scratch.out_pos.0[192 + l2],
-                            ];
-                            let rast_opts = RasterOptions {
-                                depth_clamp: pipe.depth_clamp_enable,
-                                depth_bias_enable: eff_depth_bias_enable,
-                                depth_bias_constant: eff_bias_const,
-                                depth_bias_slope: eff_bias_slope,
-                                depth_bias_clamp: eff_bias_clamp,
-                                depth_res_r,
-                                prim_id: t as u32,
-                                layer: 0,
-                                viewport_index: 0,
-                            };
-                            let mut c0 = ClipVertex { pos: p0, ..ClipVertex::default() };
-                            let mut c1 = ClipVertex { pos: p1, ..ClipVertex::default() };
-                            let mut c2 = ClipVertex { pos: p2, ..ClipVertex::default() };
-                            for c in 0..active_varyings {
-                                c0.varyings[c] = self.state.vs_scratch.out_attrs.0[c * 64 + l0];
-                                c1.varyings[c] = self.state.vs_scratch.out_attrs.0[c * 64 + l1];
-                                c2.varyings[c] = self.state.vs_scratch.out_attrs.0[c * 64 + l2];
-                            }
-                            let poly_n = clip_triangle_vulkan_guard_band(
-                                &c0,
-                                &c1,
-                                &c2,
-                                active_varyings,
-                                pipe.depth_clamp_enable,
-                                neg1_to_1,
-                                0,
-                                0,
-                                flat_mask,
-                                nopersp_mask,
-                                clip_poly,
-                            );
-                            if poly_n < 3 {
-                                n_clip_out += 1;
-                            } else {
-                                for fi in 1..(poly_n - 1) {
-                                    let Some(pre) = precheck_triangle(
-                                        clip_poly[0].pos,
-                                        clip_poly[fi].pos,
-                                        clip_poly[fi + 1].pos,
-                                        &viewport,
-                                        clip_rect,
-                                        cull_mode,
-                                        front_face,
-                                    ) else {
-                                        n_cull_empty += 1;
-                                        continue;
-                                    };
-                                    let tri_idx = self.alloc_tri_slot();
-                                    unsafe {
-                                        self.shared
-                                            .graphics_arena
-                                            .tri_pool
-                                            .get_mut(tri_idx)
-                                            .fill_from_prechecked(
-                                                &pre,
-                                                &clip_poly[0].varyings[..active_varyings],
-                                                &clip_poly[fi].varyings[..active_varyings],
-                                                &clip_poly[fi + 1].varyings[..active_varyings],
-                                                &viewport,
-                                                &rast_opts,
-                                            );
-                                    }
-                                    n_surv += 1;
-                                    self.submit_tri_slot(tri_idx, state_slot);
-                                }
-                            }
-                        }
+                        let rast_opts = RasterOptions {
+                            depth_clamp: pipe.depth_clamp_enable,
+                            depth_bias_enable: eff_depth_bias_enable,
+                            depth_bias_constant: eff_bias_const,
+                            depth_bias_slope: eff_bias_slope,
+                            depth_bias_clamp: eff_bias_clamp,
+                            depth_res_r,
+                            prim_id: t as u32,
+                            layer: 0,
+                            viewport_index: 0,
+                        };
+                        self.emit_soa_wave_tri_cp(
+                            l0,
+                            l1,
+                            l2,
+                            active_varyings,
+                            pipe.depth_clamp_enable,
+                            neg1_to_1,
+                            flat_mask,
+                            nopersp_mask,
+                            &viewport,
+                            clip_rect,
+                            cull_mode,
+                            front_face,
+                            &rast_opts,
+                            state_slot,
+                            clip_poly,
+                            &mut n_clip_out,
+                            &mut n_cull_empty,
+                            &mut n_surv,
+                        );
                     }
                 }
                 if let Some(t0) = t_setup {
@@ -1794,29 +1915,18 @@ impl CpTokenSink<'_> {
                                 pipe.vs.input_int_loc_mask,
                                 &mut self.state.vs_scratch.in_attrs.0,
                             );
-                            let mut vs_ctx = VertexWaveContext {
+                            self.run_cp_vs_wave(
+                                &pipe,
                                 wave_width,
-                                instance_index: instance_idx,
-                                exec_mask: 0b111,
-                                vertex_indices: self.state.vs_scratch.vertex_indices.0.as_ptr(),
-                                in_attrs: self.state.vs_scratch.in_attrs.0.as_ptr(),
-                                out_pos: self.state.vs_scratch.out_pos.0.as_mut_ptr(),
-                                out_attrs: self.state.vs_scratch.out_attrs.0.as_mut_ptr(),
-                                descriptors: desc_ptr_for_vs,
-                                push_constants: self.state.push_constants.as_ptr(),
-                                push_constants_size: self.state.push_constants_size,
+                                instance_idx,
+                                0b111,
+                                desc_ptr_for_vs,
                                 base_vertex,
-                                base_instance: first_instance,
+                                first_instance,
                                 draw_index,
-                                out_point_size: self.state.vs_scratch.out_point_size.0.as_mut_ptr(),
-                                out_clip_dist: self.state.vs_scratch.out_clip_dist.0.as_mut_ptr(),
-                                out_cull_dist: self.state.vs_scratch.out_cull_dist.0.as_mut_ptr(),
-                                out_viewport_index: core::ptr::null_mut(),
-                                view_index: pre_rast_view_idx,
-                            };
-                            unsafe {
-                                (pipe.vs.entry_fn)(&mut vs_ctx);
-                            }
+                                false,
+                                pre_rast_view_idx,
+                            );
                             let mut cvs = [ClipVertex::default(); 3];
                             for l in 0..3 {
                                 cvs[l].pos = [
@@ -1847,47 +1957,27 @@ impl CpTokenSink<'_> {
                                 viewport_index: 0,
                             };
                             prim_id = prim_id.wrapping_add(1);
-                            let poly_n = clip_triangle_vulkan_guard_band(
+                            let (mut dummy_clip, mut dummy_cull, mut dummy_surv) = (0u64, 0u64, 0u64);
+                            self.clip_and_submit_cp_tri(
                                 &cvs[a],
                                 &cvs[b],
                                 &cvs[c_idx],
                                 active_varyings,
                                 pipe.depth_clamp_enable,
                                 neg1_to_1,
-                                0,
-                                0,
                                 flat_mask,
                                 nopersp_mask,
+                                &viewport,
+                                clip_rect,
+                                cull_mode,
+                                front_face,
+                                &rast_opts,
+                                state_slot,
                                 clip_poly,
+                                &mut dummy_clip,
+                                &mut dummy_cull,
+                                &mut dummy_surv,
                             );
-                            for fi in 1..poly_n.saturating_sub(1) {
-                                let tri_idx = self.alloc_tri_slot();
-                                let survived = unsafe {
-                                    self.shared
-                                        .graphics_arena
-                                        .tri_pool
-                                        .get_mut(tri_idx)
-                                        .build_with_opts(
-                                            &clip_poly[0],
-                                            &clip_poly[fi],
-                                            &clip_poly[fi + 1],
-                                            &viewport,
-                                            clip_rect,
-                                            cull_mode,
-                                            front_face,
-                                            active_varyings,
-                                            &rast_opts,
-                                        )
-                                };
-                                if survived {
-                                    self.submit_tri_slot(tri_idx, state_slot);
-                                } else {
-                                    self.shared
-                                        .graphics_arena
-                                        .tri_pool
-                                        .free_local(CP_WORKER_ID, tri_idx);
-                                }
-                            }
                             elem_cursor += 3;
                             continue;
                         }
@@ -1959,29 +2049,18 @@ impl CpTokenSink<'_> {
                             pipe.vs.input_int_loc_mask,
                             &mut self.state.vs_scratch.in_attrs.0,
                         );
-                        let mut vs_ctx = VertexWaveContext {
+                        self.run_cp_vs_wave(
+                            &pipe,
                             wave_width,
-                            instance_index: instance_idx,
+                            instance_idx,
                             exec_mask,
-                            vertex_indices: self.state.vs_scratch.vertex_indices.0.as_ptr(),
-                            in_attrs: self.state.vs_scratch.in_attrs.0.as_ptr(),
-                            out_pos: self.state.vs_scratch.out_pos.0.as_mut_ptr(),
-                            out_attrs: self.state.vs_scratch.out_attrs.0.as_mut_ptr(),
-                            descriptors: desc_ptr_for_vs,
-                            push_constants: self.state.push_constants.as_ptr(),
-                            push_constants_size: self.state.push_constants_size,
+                            desc_ptr_for_vs,
                             base_vertex,
-                            base_instance: first_instance,
+                            first_instance,
                             draw_index,
-                            out_point_size: self.state.vs_scratch.out_point_size.0.as_mut_ptr(),
-                            out_clip_dist: self.state.vs_scratch.out_clip_dist.0.as_mut_ptr(),
-                            out_cull_dist: self.state.vs_scratch.out_cull_dist.0.as_mut_ptr(),
-                            out_viewport_index: core::ptr::null_mut(),
-                            view_index: pre_rast_view_idx,
-                        };
-                        unsafe {
-                            (pipe.vs.entry_fn)(&mut vs_ctx);
-                        }
+                            false,
+                            pre_rast_view_idx,
+                        );
                         pretransform_wave_soa(
                             &self.state.vs_scratch.out_pos.0,
                             miss_count,
@@ -2144,54 +2223,26 @@ impl CpTokenSink<'_> {
                             ring_v[2].varyings[..active_varyings]
                                 .copy_from_slice(&vc.varyings[s2][..active_varyings]);
                         }
-                        let poly_n = clip_triangle_vulkan_guard_band(
+                        self.clip_and_submit_cp_tri(
                             &ring_v[0],
                             &ring_v[1],
                             &ring_v[2],
                             active_varyings,
                             pipe.depth_clamp_enable,
                             neg1_to_1,
-                            0,
-                            0,
                             flat_mask,
                             nopersp_mask,
+                            &viewport,
+                            clip_rect,
+                            cull_mode,
+                            front_face,
+                            &rast_opts,
+                            state_slot,
                             clip_poly,
+                            &mut n_clip_out,
+                            &mut n_cull_empty,
+                            &mut n_surv,
                         );
-                        if poly_n < 3 {
-                            n_clip_out += 1;
-                            continue;
-                        }
-                        for fi in 1..(poly_n - 1) {
-                            let Some(pre) = precheck_triangle(
-                                clip_poly[0].pos,
-                                clip_poly[fi].pos,
-                                clip_poly[fi + 1].pos,
-                                &viewport,
-                                clip_rect,
-                                cull_mode,
-                                front_face,
-                            ) else {
-                                n_cull_empty += 1;
-                                continue;
-                            };
-                            let tri_idx = self.alloc_tri_slot();
-                            unsafe {
-                                self.shared
-                                    .graphics_arena
-                                    .tri_pool
-                                    .get_mut(tri_idx)
-                                    .fill_from_prechecked(
-                                        &pre,
-                                        &clip_poly[0].varyings[..active_varyings],
-                                        &clip_poly[fi].varyings[..active_varyings],
-                                        &clip_poly[fi + 1].varyings[..active_varyings],
-                                        &viewport,
-                                        &rast_opts,
-                                    );
-                            }
-                            n_surv += 1;
-                            self.submit_tri_slot(tri_idx, state_slot);
-                        }
                     }
                     if let Some(t0) = t_setup {
                         crate::stats::STATS
@@ -2286,27 +2337,18 @@ impl CpTokenSink<'_> {
                     } else {
                         (1u64 << lanes) - 1
                     };
-                    let mut vs_ctx = VertexWaveContext {
+                    self.run_cp_vs_wave(
+                        &pipe,
                         wave_width,
-                        instance_index: instance_idx,
+                        instance_idx,
                         exec_mask,
-                        vertex_indices: self.state.vs_scratch.vertex_indices.0.as_ptr(),
-                        in_attrs: self.state.vs_scratch.in_attrs.0.as_ptr(),
-                        out_pos: self.state.vs_scratch.out_pos.0.as_mut_ptr(),
-                        out_attrs: self.state.vs_scratch.out_attrs.0.as_mut_ptr(),
-                        descriptors: desc_ptr_for_vs,
-                        push_constants: self.state.push_constants.as_ptr(),
-                        push_constants_size: self.state.push_constants_size,
+                        desc_ptr_for_vs,
                         base_vertex,
-                        base_instance: first_instance,
+                        first_instance,
                         draw_index,
-                        out_point_size: self.state.vs_scratch.out_point_size.0.as_mut_ptr(),
-                        out_clip_dist: self.state.vs_scratch.out_clip_dist.0.as_mut_ptr(),
-                        out_cull_dist: self.state.vs_scratch.out_cull_dist.0.as_mut_ptr(),
-                        out_viewport_index: core::ptr::null_mut(),
-                        view_index: pre_rast_view_idx,
-                    };
-                    unsafe { (pipe.vs.entry_fn)(&mut vs_ctx) };
+                        false,
+                        pre_rast_view_idx,
+                    );
                     if let Some(t0) = t_vs {
                         crate::stats::STATS.verts.fetch_add(lanes as u64, Ordering::Relaxed);
                         crate::stats::STATS
@@ -2354,143 +2396,37 @@ impl CpTokenSink<'_> {
                                     (b, b + 1, b + 2)
                                 }
                             };
-                            let oc0 = self.state.vs_scratch.pre_wave.oc[l0];
-                            let oc1 = self.state.vs_scratch.pre_wave.oc[l1];
-                            let oc2 = self.state.vs_scratch.pre_wave.oc[l2];
-                            if (oc0 & oc1 & oc2) != 0 {
-                                n_clip_out += 1;
-                                continue;
-                            }
-                            if (oc0 | oc1 | oc2) == 0 {
-                                let Some(pre) = precheck_triangle_from_wave(
-                                    &self.state.vs_scratch.pre_wave,
-                                    l0,
-                                    l1,
-                                    l2,
-                                    clip_rect,
-                                    cull_mode,
-                                    front_face,
-                                ) else {
-                                    n_cull_empty += 1;
-                                    continue;
-                                };
-                                let rast_opts = RasterOptions {
-                                    depth_clamp: pipe.depth_clamp_enable,
-                                    depth_bias_enable: eff_depth_bias_enable,
-                                    depth_bias_constant: eff_bias_const,
-                                    depth_bias_slope: eff_bias_slope,
-                                    depth_bias_clamp: eff_bias_clamp,
-                                    depth_res_r,
-                                    prim_id: t_idx,
-                                    layer: 0,
-                                    viewport_index: 0,
-                                };
-                                let tri_idx = self.alloc_tri_slot();
-                                unsafe {
-                                    self.shared
-                                        .graphics_arena
-                                        .tri_pool
-                                        .get_mut(tri_idx)
-                                        .fill_from_prechecked_soa(
-                                            &pre,
-                                            &self.state.vs_scratch.out_attrs.0,
-                                            l0,
-                                            l1,
-                                            l2,
-                                            active_varyings,
-                                            &viewport,
-                                            &rast_opts,
-                                        );
-                                }
-                                n_surv += 1;
-                                self.submit_tri_slot(tri_idx, state_slot);
-                            } else {
-                                let p0 = [
-                                    self.state.vs_scratch.out_pos.0[l0],
-                                    self.state.vs_scratch.out_pos.0[64 + l0],
-                                    self.state.vs_scratch.out_pos.0[128 + l0],
-                                    self.state.vs_scratch.out_pos.0[192 + l0],
-                                ];
-                                let p1 = [
-                                    self.state.vs_scratch.out_pos.0[l1],
-                                    self.state.vs_scratch.out_pos.0[64 + l1],
-                                    self.state.vs_scratch.out_pos.0[128 + l1],
-                                    self.state.vs_scratch.out_pos.0[192 + l1],
-                                ];
-                                let p2 = [
-                                    self.state.vs_scratch.out_pos.0[l2],
-                                    self.state.vs_scratch.out_pos.0[64 + l2],
-                                    self.state.vs_scratch.out_pos.0[128 + l2],
-                                    self.state.vs_scratch.out_pos.0[192 + l2],
-                                ];
-                                let rast_opts = RasterOptions {
-                                    depth_clamp: pipe.depth_clamp_enable,
-                                    depth_bias_enable: eff_depth_bias_enable,
-                                    depth_bias_constant: eff_bias_const,
-                                    depth_bias_slope: eff_bias_slope,
-                                    depth_bias_clamp: eff_bias_clamp,
-                                    depth_res_r,
-                                    prim_id: t_idx,
-                                    layer: 0,
-                                    viewport_index: 0,
-                                };
-                                let mut c0 = ClipVertex { pos: p0, ..ClipVertex::default() };
-                                let mut c1 = ClipVertex { pos: p1, ..ClipVertex::default() };
-                                let mut c2 = ClipVertex { pos: p2, ..ClipVertex::default() };
-                                for c in 0..active_varyings {
-                                    c0.varyings[c] = self.state.vs_scratch.out_attrs.0[c * 64 + l0];
-                                    c1.varyings[c] = self.state.vs_scratch.out_attrs.0[c * 64 + l1];
-                                    c2.varyings[c] = self.state.vs_scratch.out_attrs.0[c * 64 + l2];
-                                }
-                                let poly_n = clip_triangle_vulkan_guard_band(
-                                    &c0,
-                                    &c1,
-                                    &c2,
-                                    active_varyings,
-                                    pipe.depth_clamp_enable,
-                                    neg1_to_1,
-                                    0,
-                                    0,
-                                    flat_mask,
-                                    nopersp_mask,
-                                    clip_poly,
-                                );
-                                if poly_n < 3 {
-                                    n_clip_out += 1;
-                                } else {
-                                    for fi in 1..(poly_n - 1) {
-                                        let Some(pre) = precheck_triangle(
-                                            clip_poly[0].pos,
-                                            clip_poly[fi].pos,
-                                            clip_poly[fi + 1].pos,
-                                            &viewport,
-                                            clip_rect,
-                                            cull_mode,
-                                            front_face,
-                                        ) else {
-                                            n_cull_empty += 1;
-                                            continue;
-                                        };
-                                        let tri_idx = self.alloc_tri_slot();
-                                        unsafe {
-                                            self.shared
-                                                .graphics_arena
-                                                .tri_pool
-                                                .get_mut(tri_idx)
-                                                .fill_from_prechecked(
-                                                    &pre,
-                                                    &clip_poly[0].varyings[..active_varyings],
-                                                    &clip_poly[fi].varyings[..active_varyings],
-                                                    &clip_poly[fi + 1].varyings[..active_varyings],
-                                                    &viewport,
-                                                    &rast_opts,
-                                                );
-                                        }
-                                        n_surv += 1;
-                                        self.submit_tri_slot(tri_idx, state_slot);
-                                    }
-                                }
-                            }
+                            let rast_opts = RasterOptions {
+                                depth_clamp: pipe.depth_clamp_enable,
+                                depth_bias_enable: eff_depth_bias_enable,
+                                depth_bias_constant: eff_bias_const,
+                                depth_bias_slope: eff_bias_slope,
+                                depth_bias_clamp: eff_bias_clamp,
+                                depth_res_r,
+                                prim_id: t_idx,
+                                layer: 0,
+                                viewport_index: 0,
+                            };
+                            self.emit_soa_wave_tri_cp(
+                                l0,
+                                l1,
+                                l2,
+                                active_varyings,
+                                pipe.depth_clamp_enable,
+                                neg1_to_1,
+                                flat_mask,
+                                nopersp_mask,
+                                &viewport,
+                                clip_rect,
+                                cull_mode,
+                                front_face,
+                                &rast_opts,
+                                state_slot,
+                                clip_poly,
+                                &mut n_clip_out,
+                                &mut n_cull_empty,
+                                &mut n_surv,
+                            );
                         }
                         if let Some(t0) = t_setup {
                             crate::stats::STATS
@@ -2622,33 +2558,23 @@ impl CpTokenSink<'_> {
                 );
 
                 if exec_mask != 0 {
-                    let mut vs_ctx = VertexWaveContext {
-                        wave_width,
-                        instance_index: instance_idx,
-                        exec_mask,
-                        vertex_indices: self.state.vs_scratch.vertex_indices.0.as_ptr(),
-                        in_attrs: self.state.vs_scratch.in_attrs.0.as_ptr(),
-                        out_pos: self.state.vs_scratch.out_pos.0.as_mut_ptr(),
-                        out_attrs: self.state.vs_scratch.out_attrs.0.as_mut_ptr(),
-                        descriptors: desc_ptr_for_vs,
-                        push_constants: self.state.push_constants.as_ptr(),
-                        push_constants_size: self.state.push_constants_size,
-                        base_vertex,
-                        base_instance: first_instance,
-                        draw_index,
-                        out_point_size: self.state.vs_scratch.out_point_size.0.as_mut_ptr(),
-                        out_clip_dist: self.state.vs_scratch.out_clip_dist.0.as_mut_ptr(),
-                        out_cull_dist: self.state.vs_scratch.out_cull_dist.0.as_mut_ptr(),
-                        out_viewport_index: self.state.vs_scratch.out_viewport_index.0.as_mut_ptr(),
-                        view_index: if pipe.pre_raster_view_index_from_device_index {
-                            0
-                        } else {
-                            self.state.current_view_index
-                        },
+                    let view_idx = if pipe.pre_raster_view_index_from_device_index {
+                        0
+                    } else {
+                        self.state.current_view_index
                     };
-                    unsafe {
-                        (pipe.vs.entry_fn)(&mut vs_ctx);
-                    }
+                    self.run_cp_vs_wave(
+                        &pipe,
+                        wave_width,
+                        instance_idx,
+                        exec_mask,
+                        desc_ptr_for_vs,
+                        base_vertex,
+                        first_instance,
+                        draw_index,
+                        true,
+                        view_idx,
+                    );
                 }
                 if let Some(t0) = t_vs {
                     crate::stats::STATS
@@ -3121,246 +3047,24 @@ impl CpTokenSink<'_> {
                                     layer: 0,
                                     viewport_index: tv0.viewport_index,
                                 };
-                                if stats_on {
-                                    crate::stats::STATS
-                                        .tris_in
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
-
-                                let oc0 = clip_outcode_opts(tv0.pos, pipe.depth_clamp_enable, neg1_to_1);
-                                let oc1 = clip_outcode_opts(tv1.pos, pipe.depth_clamp_enable, neg1_to_1);
-                                let oc2 = clip_outcode_opts(tv2.pos, pipe.depth_clamp_enable, neg1_to_1);
-                                let trivially_out = (oc0 & oc1 & oc2) != 0
-                                    || (0..cull_dist_count).any(|k| {
-                                        tv0.cull_dist[k] < 0.0
-                                            && tv1.cull_dist[k] < 0.0
-                                            && tv2.cull_dist[k] < 0.0
-                                    });
-                                if trivially_out {
-                                    if stats_on {
-                                        crate::stats::STATS
-                                            .tris_clipped_out
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                } else if (oc0 | oc1 | oc2) == 0
-                                    && (0..clip_dist_count).all(|k| {
-                                        tv0.clip_dist[k] >= 0.0
-                                            && tv1.clip_dist[k] >= 0.0
-                                            && tv2.clip_dist[k] >= 0.0
-                                    })
-                                    && pipe.polygon_mode == sys::VK_POLYGON_MODE_FILL
-                                {
-                                    if let Some(pre) = precheck_triangle(
-                                        tv0.pos,
-                                        tv1.pos,
-                                        tv2.pos,
-                                        t_vp,
-                                        t_cr,
-                                        cull_mode,
-                                        front_face,
-                                    ) {
-                                        let tri_idx = self.alloc_tri_slot();
-                                        unsafe {
-                                            self.shared
-                                                .graphics_arena
-                                                .tri_pool
-                                                .get_mut(tri_idx)
-                                                .fill_from_prechecked(
-                                                    &pre,
-                                                    &tv0.varyings[..active_varyings],
-                                                    &tv1.varyings[..active_varyings],
-                                                    &tv2.varyings[..active_varyings],
-                                                    t_vp,
-                                                    &rast_opts,
-                                                );
-                                        }
-                                        if stats_on {
-                                            crate::stats::STATS
-                                                .tris_survived
-                                                .fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        self.submit_tri_slot(tri_idx, state_slot);
-                                    } else if stats_on {
-                                        crate::stats::STATS
-                                            .tris_culled_or_empty
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                } else {
-                                    let poly_n = clip_triangle_vulkan_guard_band(
-                                        tv0,
-                                        tv1,
-                                        tv2,
-                                        active_varyings,
-                                        pipe.depth_clamp_enable,
-                                        neg1_to_1,
-                                        clip_dist_count,
-                                        cull_dist_count,
-                                        flat_mask,
-                                        nopersp_mask,
-                                        clip_poly,
-                                    );
-                                    if poly_n < 3 {
-                                        if stats_on {
-                                            crate::stats::STATS
-                                                .tris_clipped_out
-                                                .fetch_add(1, Ordering::Relaxed);
-                                        }
-                                    } else if pipe.polygon_mode == sys::VK_POLYGON_MODE_FILL {
-                                        for fi in 1..(poly_n - 1) {
-                                            if let Some(pre) = precheck_triangle(
-                                                clip_poly[0].pos,
-                                                clip_poly[fi].pos,
-                                                clip_poly[fi + 1].pos,
-                                                t_vp,
-                                                t_cr,
-                                                cull_mode,
-                                                front_face,
-                                            ) {
-                                                let tri_idx = self.alloc_tri_slot();
-                                                unsafe {
-                                                    self.shared
-                                                        .graphics_arena
-                                                        .tri_pool
-                                                        .get_mut(tri_idx)
-                                                        .fill_from_prechecked(
-                                                            &pre,
-                                                            &clip_poly[0].varyings
-                                                                [..active_varyings],
-                                                            &clip_poly[fi].varyings
-                                                                [..active_varyings],
-                                                            &clip_poly[fi + 1].varyings
-                                                                [..active_varyings],
-                                                            t_vp,
-                                                            &rast_opts,
-                                                        );
-                                                }
-                                                if stats_on {
-                                                    crate::stats::STATS
-                                                        .tris_survived
-                                                        .fetch_add(1, Ordering::Relaxed);
-                                                }
-                                                self.submit_tri_slot(tri_idx, state_slot);
-                                            } else if stats_on {
-                                                crate::stats::STATS
-                                                    .tris_culled_or_empty
-                                                    .fetch_add(1, Ordering::Relaxed);
-                                            }
-                                        }
-                                    } else {
-                                        // Check triangle face culling before non-fill decomposition.
-                                        let p0 = &clip_poly[0];
-                                        let p1 = &clip_poly[1];
-                                        let p2 = &clip_poly[2];
-                                        let sx0 = t_vp.x
-                                            + (p0.pos[0] / p0.pos[3] * 0.5 + 0.5) * t_vp.width;
-                                        let sy0 = t_vp.y
-                                            + (p0.pos[1] / p0.pos[3] * 0.5 + 0.5) * t_vp.height;
-                                        let sx1 = t_vp.x
-                                            + (p1.pos[0] / p1.pos[3] * 0.5 + 0.5) * t_vp.width;
-                                        let sy1 = t_vp.y
-                                            + (p1.pos[1] / p1.pos[3] * 0.5 + 0.5) * t_vp.height;
-                                        let sx2 = t_vp.x
-                                            + (p2.pos[0] / p2.pos[3] * 0.5 + 0.5) * t_vp.width;
-                                        let sy2 = t_vp.y
-                                            + (p2.pos[1] / p2.pos[3] * 0.5 + 0.5) * t_vp.height;
-                                        let det =
-                                            (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
-                                        let is_front = match front_face {
-                                            FrontFace::CounterClockwise => det < 0.0,
-                                            FrontFace::Clockwise => det > 0.0,
-                                        };
-                                        let culled = match cull_mode {
-                                            CullMode::None => false,
-                                            CullMode::Front => is_front,
-                                            CullMode::Back => !is_front,
-                                            CullMode::FrontAndBack => true,
-                                        };
-                                        if !culled {
-                                            let poly_bias = if rast_opts.depth_bias_enable
-                                                && det.abs() > 1e-20
-                                            {
-                                                let (z_bias, z_scale) = t_vp.ndc_z_bias_scale();
-                                                let sz0 = z_bias + (p0.pos[2] / p0.pos[3]) * z_scale;
-                                                let sz1 = z_bias + (p1.pos[2] / p1.pos[3]) * z_scale;
-                                                let sz2 = z_bias + (p2.pos[2] / p2.pos[3]) * z_scale;
-                                                let inv_det = 1.0 / det;
-                                                let db1_dx = (sy2 - sy0) * inv_det;
-                                                let db1_dy = -(sx2 - sx0) * inv_det;
-                                                let db2_dx = -(sy1 - sy0) * inv_det;
-                                                let db2_dy = (sx1 - sx0) * inv_det;
-                                                let dz_dx = db1_dx * (sz1 - sz0) + db2_dx * (sz2 - sz0);
-                                                let dz_dy = db1_dy * (sz1 - sz0) + db2_dy * (sz2 - sz0);
-                                                compute_depth_bias_offset(
-                                                    &rast_opts, sz0, sz1, sz2, dz_dx, dz_dy,
-                                                )
-                                            } else {
-                                                0.0
-                                            };
-                                            let quad_opts = RasterOptions {
-                                                depth_bias_enable: false,
-                                                ..rast_opts
-                                            };
-                                            if pipe.polygon_mode == sys::VK_POLYGON_MODE_LINE {
-                                                let edges =
-                                                    [(tv0, tv1), (tv1, tv2), (tv2, tv0)];
-                                                for (ea, eb) in edges {
-                                                    if let Some((mut q, _)) =
-                                                        clip_and_expand_line_vulkan_mode(
-                                                            ea,
-                                                            eb,
-                                                            active_varyings,
-                                                            t_vp,
-                                                            eff_line_width,
-                                                            pipe.depth_clamp_enable,
-                                                            clip_dist_count,
-                                                            cull_dist_count,
-                                                            pipe.line_rasterization_mode,
-                                                            0.0,
-                                                        )
-                                                    {
-                                                        if poly_bias != 0.0 {
-                                                            for c in &mut q.corners {
-                                                                c[2] += poly_bias;
-                                                            }
-                                                        }
-                                                        self.submit_expanded_quad(
-                                                            &q,
-                                                            t_vp,
-                                                            t_cr,
-                                                            active_varyings,
-                                                            &quad_opts,
-                                                            state_slot,
-                                                        );
-                                                    }
-                                                }
-                                            } else {
-                                                for pv in [tv0, tv1, tv2] {
-                                                    if let Some(mut q) = expand_point_vulkan(
-                                                        pv,
-                                                        t_vp,
-                                                        pipe.depth_clamp_enable,
-                                                        clip_dist_count,
-                                                        cull_dist_count,
-                                                    ) {
-                                                        if poly_bias != 0.0 {
-                                                            for c in &mut q.corners {
-                                                                c[2] += poly_bias;
-                                                            }
-                                                        }
-                                                        self.submit_expanded_quad(
-                                                            &q,
-                                                            t_vp,
-                                                            t_cr,
-                                                            active_varyings,
-                                                            &quad_opts,
-                                                            state_slot,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                                self.submit_clipped_triangle(
+                                    tv0,
+                                    tv1,
+                                    tv2,
+                                    &pipe,
+                                    t_vp,
+                                    t_cr,
+                                    cull_mode,
+                                    front_face,
+                                    eff_line_width,
+                                    active_varyings,
+                                    clip_dist_count,
+                                    cull_dist_count,
+                                    &rast_opts,
+                                    state_slot,
+                                    clip_poly,
+                                    stats_on,
+                                );
 
                             }
                         }

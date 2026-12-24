@@ -16,7 +16,287 @@
 
 use super::*;
 
+#[inline(always)]
+fn read_shard_index_raw(params: &GeomBatchParams, elem_idx: u64) -> Option<(u32, bool)> {
+    if params.ib_ptr.is_null() {
+        return None;
+    }
+    if params.ib_type == sys::VK_INDEX_TYPE_UINT8 as u32 {
+        if elem_idx >= params.ib_size {
+            return None;
+        }
+        let v = unsafe { *params.ib_ptr.add(elem_idx as usize) };
+        Some((v as u32, params.prim_restart && v == u8::MAX))
+    } else if params.ib_type == sys::VK_INDEX_TYPE_UINT16 as u32 {
+        let off = elem_idx.saturating_mul(2);
+        if !off.checked_add(2).is_some_and(|e| e <= params.ib_size) {
+            return None;
+        }
+        let v = unsafe { core::ptr::read_unaligned(params.ib_ptr.add(off as usize) as *const u16) };
+        Some((v as u32, params.prim_restart && v == u16::MAX))
+    } else {
+        let off = elem_idx.saturating_mul(4);
+        if !off.checked_add(4).is_some_and(|e| e <= params.ib_size) {
+            return None;
+        }
+        let v = unsafe { core::ptr::read_unaligned(params.ib_ptr.add(off as usize) as *const u32) };
+        Some((v, params.prim_restart && v == u32::MAX))
+    }
+}
+
+#[inline(always)]
+fn read_shard_vidx(params: &GeomBatchParams, elem_idx: u64) -> i32 {
+    if !params.indexed {
+        return elem_idx as i32;
+    }
+    let raw = read_shard_index_raw(params, elem_idx).map_or(0, |(v, _)| v);
+    (raw as i32).wrapping_add(params.base_vertex)
+}
+
+#[inline(always)]
+fn shard_rast_opts(params: &GeomBatchParams, prim_id: u32) -> RasterOptions {
+    RasterOptions {
+        depth_clamp: params.depth_clamp,
+        depth_bias_enable: params.depth_bias_enable,
+        depth_bias_constant: params.depth_bias_constant,
+        depth_bias_slope: params.depth_bias_slope,
+        depth_bias_clamp: params.depth_bias_clamp,
+        depth_res_r: params.depth_res_r,
+        prim_id,
+        layer: 0,
+        viewport_index: 0,
+    }
+}
+
+#[inline(always)]
+fn run_shard_vs_wave(
+    pipe: &GraphicsPipelineState,
+    state: &GraphicsDrawState,
+    params: &GeomBatchParams,
+    scratch: &mut GeomWorkerScratch,
+    lanes: usize,
+    instance_index: u32,
+    stat_verts: &mut u64,
+) {
+    let exec_mask = if lanes == 64 {
+        u64::MAX
+    } else {
+        (1u64 << lanes) - 1
+    };
+    let mut vs_ctx = VertexWaveContext {
+        wave_width: state.wave_width,
+        instance_index,
+        exec_mask,
+        vertex_indices: scratch.vertex_indices.0.as_ptr(),
+        in_attrs: scratch.in_attrs.0.as_ptr(),
+        out_pos: scratch.out_pos.0.as_mut_ptr(),
+        out_attrs: scratch.out_attrs.0.as_mut_ptr(),
+        descriptors: params.desc_ptr_for_vs,
+        push_constants: state.push_constants.as_ptr(),
+        push_constants_size: state.push_constants_size,
+        base_vertex: params.base_vertex,
+        base_instance: params.first_instance,
+        draw_index: params.draw_index,
+        out_point_size: scratch.out_point_size.0.as_mut_ptr(),
+        out_clip_dist: scratch.out_clip_dist.0.as_mut_ptr(),
+        out_cull_dist: scratch.out_cull_dist.0.as_mut_ptr(),
+        out_viewport_index: core::ptr::null_mut(),
+        view_index: if pipe.pre_raster_view_index_from_device_index {
+            0
+        } else {
+            state.view_index
+        },
+    };
+    unsafe { (pipe.vs.entry_fn)(&mut vs_ctx) };
+    *stat_verts += lanes as u64;
+}
+
 impl GraphicsArena {
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn clip_and_bin_shard_tri(
+        &self,
+        worker_id: usize,
+        params: &GeomBatchParams,
+        c0: &ClipVertex,
+        c1: &ClipVertex,
+        c2: &ClipVertex,
+        prim_id: u32,
+        flat_mask: u64,
+        nopersp_mask: u64,
+        clip_poly: &mut [ClipVertex],
+        buckets: &mut [Vec<BinEmit>; NUM_BIN_BUCKETS],
+        bucket_mask: &mut u32,
+        stat_clip_out: &mut u64,
+        stat_cull_empty: &mut u64,
+        stat_surv: &mut u64,
+    ) {
+        let active_varyings = params.active_varyings;
+        let rast_opts = shard_rast_opts(params, prim_id);
+        let poly_n = clip_triangle_vulkan_guard_band(
+            c0,
+            c1,
+            c2,
+            active_varyings,
+            params.depth_clamp,
+            params.viewport.negative_one_to_one,
+            0,
+            0,
+            flat_mask,
+            nopersp_mask,
+            clip_poly,
+        );
+        if poly_n < 3 {
+            *stat_clip_out += 1;
+            return;
+        }
+        for fi in 1..poly_n - 1 {
+            let tri_idx = self.alloc_tri_slot_worker(worker_id);
+            let survived = unsafe {
+                self.tri_pool.get_mut(tri_idx).build_with_opts(
+                    &clip_poly[0],
+                    &clip_poly[fi],
+                    &clip_poly[fi + 1],
+                    &params.viewport,
+                    params.clip_rect,
+                    params.cull_mode,
+                    params.front_face,
+                    active_varyings,
+                    &rast_opts,
+                )
+            };
+            if survived {
+                self.emit_tri_to_shard_buckets(
+                    worker_id,
+                    tri_idx,
+                    params.clip_rect,
+                    params.kill_after_setup,
+                    buckets,
+                    bucket_mask,
+                );
+                *stat_surv += 1;
+            } else {
+                self.tri_pool.free_local(worker_id, tri_idx);
+                *stat_cull_empty += 1;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn emit_soa_wave_tri_shard(
+        &self,
+        worker_id: usize,
+        params: &GeomBatchParams,
+        scratch: &GeomWorkerScratch,
+        l0: usize,
+        l1: usize,
+        l2: usize,
+        prim_id: u32,
+        flat_mask: u64,
+        nopersp_mask: u64,
+        clip_poly: &mut [ClipVertex],
+        buckets: &mut [Vec<BinEmit>; NUM_BIN_BUCKETS],
+        bucket_mask: &mut u32,
+        stat_clip_out: &mut u64,
+        stat_cull_empty: &mut u64,
+        stat_surv: &mut u64,
+    ) {
+        let oc0 = scratch.pre_wave.oc[l0];
+        let oc1 = scratch.pre_wave.oc[l1];
+        let oc2 = scratch.pre_wave.oc[l2];
+        if (oc0 & oc1 & oc2) != 0 {
+            *stat_clip_out += 1;
+            return;
+        }
+        let active_varyings = params.active_varyings;
+        if (oc0 | oc1 | oc2) == 0 {
+            let Some(pre) = precheck_triangle_from_wave(
+                &scratch.pre_wave,
+                l0,
+                l1,
+                l2,
+                params.clip_rect,
+                params.cull_mode,
+                params.front_face,
+            ) else {
+                *stat_cull_empty += 1;
+                return;
+            };
+            let rast_opts = shard_rast_opts(params, prim_id);
+            let tri_idx = self.alloc_tri_slot_worker(worker_id);
+            unsafe {
+                self.tri_pool.get_mut(tri_idx).fill_from_prechecked_soa(
+                    &pre,
+                    &scratch.out_attrs.0,
+                    l0,
+                    l1,
+                    l2,
+                    active_varyings,
+                    &params.viewport,
+                    &rast_opts,
+                );
+            }
+            self.emit_tri_to_shard_buckets(
+                worker_id,
+                tri_idx,
+                params.clip_rect,
+                params.kill_after_setup,
+                buckets,
+                bucket_mask,
+            );
+            *stat_surv += 1;
+        } else {
+            let mut c0 = ClipVertex {
+                pos: [
+                    scratch.out_pos.0[l0],
+                    scratch.out_pos.0[64 + l0],
+                    scratch.out_pos.0[128 + l0],
+                    scratch.out_pos.0[192 + l0],
+                ],
+                ..ClipVertex::default()
+            };
+            let mut c1 = ClipVertex {
+                pos: [
+                    scratch.out_pos.0[l1],
+                    scratch.out_pos.0[64 + l1],
+                    scratch.out_pos.0[128 + l1],
+                    scratch.out_pos.0[192 + l1],
+                ],
+                ..ClipVertex::default()
+            };
+            let mut c2 = ClipVertex {
+                pos: [
+                    scratch.out_pos.0[l2],
+                    scratch.out_pos.0[64 + l2],
+                    scratch.out_pos.0[128 + l2],
+                    scratch.out_pos.0[192 + l2],
+                ],
+                ..ClipVertex::default()
+            };
+            for c in 0..active_varyings {
+                c0.varyings[c] = scratch.out_attrs.0[c * 64 + l0];
+                c1.varyings[c] = scratch.out_attrs.0[c * 64 + l1];
+                c2.varyings[c] = scratch.out_attrs.0[c * 64 + l2];
+            }
+            self.clip_and_bin_shard_tri(
+                worker_id,
+                params,
+                &c0,
+                &c1,
+                &c2,
+                prim_id,
+                flat_mask,
+                nopersp_mask,
+                clip_poly,
+                buckets,
+                bucket_mask,
+                stat_clip_out,
+                stat_cull_empty,
+                stat_surv,
+            );
+        }
+    }
     #[inline]
     pub(super) fn alloc_tri_slot_worker(&self, worker_id: usize) -> u32 {
         if let Some(idx) = self.tri_pool.alloc_local(worker_id) {
@@ -542,45 +822,6 @@ impl GraphicsArena {
                 if vpi < 3 || tpi == 0 || inst_start >= inst_end {
                     return;
                 }
-                let ib_is_u16 = params.ib_type == sys::VK_INDEX_TYPE_UINT16 as u32;
-                let ib_is_u8 = params.ib_type == sys::VK_INDEX_TYPE_UINT8 as u32;
-                let read_vidx = |local_e: u32| -> i32 {
-                    if !params.indexed {
-                        return params.first_elem.wrapping_add(local_e) as i32;
-                    }
-                    if params.ib_ptr.is_null() {
-                        return params.base_vertex;
-                    }
-                    let e = params.first_elem.wrapping_add(local_e);
-                    let raw = if ib_is_u8 {
-                        let off = e as u64;
-                        if off < params.ib_size {
-                            unsafe { *params.ib_ptr.add(off as usize) as u32 }
-                        } else {
-                            0
-                        }
-                    } else if ib_is_u16 {
-                        let off = (e as u64) * 2;
-                        if off + 2 <= params.ib_size {
-                            unsafe {
-                                core::ptr::read_unaligned(params.ib_ptr.add(off as usize) as *const u16)
-                                    as u32
-                            }
-                        } else {
-                            0
-                        }
-                    } else {
-                        let off = (e as u64) * 4;
-                        if off + 4 <= params.ib_size {
-                            unsafe {
-                                core::ptr::read_unaligned(params.ib_ptr.add(off as usize) as *const u32)
-                            }
-                        } else {
-                            0
-                        }
-                    };
-                    (raw as i32).wrapping_add(params.base_vertex)
-                };
 
                 let ww = (wave_width as usize).min(64);
                 let max_batch = if !params.prim_restart && vpi <= ww {
@@ -599,7 +840,8 @@ impl GraphicsArena {
                     // attributes ONCE per shard!
                     let mut base_vidxs = [0i32; 64];
                     for v in 0..vpi {
-                        base_vidxs[v] = read_vidx(v as u32);
+                        base_vidxs[v] =
+                            read_shard_vidx(params, (params.first_elem as u64) + (v as u64));
                     }
                     for bi in 0..max_batch {
                         let off = bi * vpi;
@@ -629,37 +871,15 @@ impl GraphicsArena {
                             &mut scratch.in_attrs.0,
                         );
                         per_vertex_ready = true;
-                        let exec_mask = if lanes == 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << lanes) - 1
-                        };
-                        let mut vs_ctx = VertexWaveContext {
-                            wave_width,
-                            instance_index: params.first_instance.wrapping_add(cur_inst),
-                            exec_mask,
-                            vertex_indices: scratch.vertex_indices.0.as_ptr(),
-                            in_attrs: scratch.in_attrs.0.as_ptr(),
-                            out_pos: scratch.out_pos.0.as_mut_ptr(),
-                            out_attrs: scratch.out_attrs.0.as_mut_ptr(),
-                            descriptors: params.desc_ptr_for_vs,
-                            push_constants: state.push_constants.as_ptr(),
-                            push_constants_size: state.push_constants_size,
-                            base_vertex: params.base_vertex,
-                            base_instance: params.first_instance,
-                            draw_index: params.draw_index,
-                            out_point_size: scratch.out_point_size.0.as_mut_ptr(),
-                            out_clip_dist: scratch.out_clip_dist.0.as_mut_ptr(),
-                            out_cull_dist: scratch.out_cull_dist.0.as_mut_ptr(),
-                            out_viewport_index: core::ptr::null_mut(),
-                            view_index: if pipe.pre_raster_view_index_from_device_index {
-                                0
-                            } else {
-                                state.view_index
-                            },
-                        };
-                        unsafe { (pipe.vs.entry_fn)(&mut vs_ctx) };
-                        stat_verts += lanes as u64;
+                        run_shard_vs_wave(
+                            pipe,
+                            state,
+                            params,
+                            scratch,
+                            lanes,
+                            params.first_instance.wrapping_add(cur_inst),
+                            &mut stat_verts,
+                        );
 
                         if !params.kill_after_vs {
                             pretransform_wave_soa(
@@ -692,145 +912,23 @@ impl GraphicsArena {
                                             (a, a + 1, a + 2)
                                         }
                                     };
-                                    let oc0 = scratch.pre_wave.oc[l0];
-                                    let oc1 = scratch.pre_wave.oc[l1];
-                                    let oc2 = scratch.pre_wave.oc[l2];
-                                    if (oc0 & oc1 & oc2) != 0 {
-                                        stat_clip_out += 1;
-                                        continue;
-                                    }
-                                    if (oc0 | oc1 | oc2) == 0 {
-                                        let Some(pre) = precheck_triangle_from_wave(
-                                            &scratch.pre_wave,
-                                            l0,
-                                            l1,
-                                            l2,
-                                            params.clip_rect,
-                                            params.cull_mode,
-                                            params.front_face,
-                                        ) else {
-                                            stat_cull_empty += 1;
-                                            continue;
-                                        };
-                                        let rast_opts = RasterOptions {
-                                            depth_clamp,
-                                            depth_bias_enable: params.depth_bias_enable,
-                                            depth_bias_constant: params.depth_bias_constant,
-                                            depth_bias_slope: params.depth_bias_slope,
-                                            depth_bias_clamp: params.depth_bias_clamp,
-                                            depth_res_r: params.depth_res_r,
-                                            prim_id: t as u32,
-                                            layer: 0,
-                                            viewport_index: 0,
-                                        };
-                                        let tri_idx = self.alloc_tri_slot_worker(worker_id);
-                                        unsafe {
-                                            self.tri_pool.get_mut(tri_idx).fill_from_prechecked_soa(
-                                                &pre,
-                                                &scratch.out_attrs.0,
-                                                l0,
-                                                l1,
-                                                l2,
-                                                active_varyings,
-                                                &params.viewport,
-                                                &rast_opts,
-                                            );
-                                        }
-                                        self.emit_tri_to_shard_buckets(
-                                            worker_id,
-                                            tri_idx,
-                                            params.clip_rect,
-                                            params.kill_after_setup,
-                                            buckets,
-                                            &mut bucket_mask,
-                                        );
-                                        stat_surv += 1;
-                                    } else {
-                                        let p0 = [
-                                            scratch.out_pos.0[l0],
-                                            scratch.out_pos.0[64 + l0],
-                                            scratch.out_pos.0[128 + l0],
-                                            scratch.out_pos.0[192 + l0],
-                                        ];
-                                        let p1 = [
-                                            scratch.out_pos.0[l1],
-                                            scratch.out_pos.0[64 + l1],
-                                            scratch.out_pos.0[128 + l1],
-                                            scratch.out_pos.0[192 + l1],
-                                        ];
-                                        let p2 = [
-                                            scratch.out_pos.0[l2],
-                                            scratch.out_pos.0[64 + l2],
-                                            scratch.out_pos.0[128 + l2],
-                                            scratch.out_pos.0[192 + l2],
-                                        ];
-                                        let rast_opts = RasterOptions {
-                                            depth_clamp,
-                                            depth_bias_enable: params.depth_bias_enable,
-                                            depth_bias_constant: params.depth_bias_constant,
-                                            depth_bias_slope: params.depth_bias_slope,
-                                            depth_bias_clamp: params.depth_bias_clamp,
-                                            depth_res_r: params.depth_res_r,
-                                            prim_id: t as u32,
-                                            layer: 0,
-                                            viewport_index: 0,
-                                        };
-                                        let mut c0 = ClipVertex { pos: p0, ..ClipVertex::default() };
-                                        let mut c1 = ClipVertex { pos: p1, ..ClipVertex::default() };
-                                        let mut c2 = ClipVertex { pos: p2, ..ClipVertex::default() };
-                                        for c in 0..active_varyings {
-                                            c0.varyings[c] = scratch.out_attrs.0[c * 64 + l0];
-                                            c1.varyings[c] = scratch.out_attrs.0[c * 64 + l1];
-                                            c2.varyings[c] = scratch.out_attrs.0[c * 64 + l2];
-                                        }
-                                        let poly_n = clip_triangle_vulkan_guard_band(
-                                            &c0,
-                                            &c1,
-                                            &c2,
-                                            active_varyings,
-                                            depth_clamp,
-                                            neg1_to_1,
-                                            0,
-                                            0,
-                                            flat_mask,
-                                            nopersp_mask,
-                                            clip_poly,
-                                        );
-                                        if poly_n < 3 {
-                                            stat_clip_out += 1;
-                                        } else {
-                                            for fi in 1..poly_n - 1 {
-                                                let tri_idx = self.alloc_tri_slot_worker(worker_id);
-                                                let survived = unsafe {
-                                                    self.tri_pool.get_mut(tri_idx).build_with_opts(
-                                                        &clip_poly[0],
-                                                        &clip_poly[fi],
-                                                        &clip_poly[fi + 1],
-                                                        &params.viewport,
-                                                        params.clip_rect,
-                                                        params.cull_mode,
-                                                        params.front_face,
-                                                        active_varyings,
-                                                        &rast_opts,
-                                                    )
-                                                };
-                                                if survived {
-                                                    self.emit_tri_to_shard_buckets(
-                                                        worker_id,
-                                                        tri_idx,
-                                                        params.clip_rect,
-                                                        params.kill_after_setup,
-                                                        buckets,
-                                                        &mut bucket_mask,
-                                                    );
-                                                    stat_surv += 1;
-                                                } else {
-                                                    self.tri_pool.free_local(worker_id, tri_idx);
-                                                    stat_cull_empty += 1;
-                                                }
-                                            }
-                                        }
-                                    }
+                                    self.emit_soa_wave_tri_shard(
+                                        worker_id,
+                                        params,
+                                        scratch,
+                                        l0,
+                                        l1,
+                                        l2,
+                                        t as u32,
+                                        flat_mask,
+                                        nopersp_mask,
+                                        clip_poly,
+                                        buckets,
+                                        &mut bucket_mask,
+                                        &mut stat_clip_out,
+                                        &mut stat_cull_empty,
+                                        &mut stat_surv,
+                                    );
                                 }
                             }
                         }
@@ -854,13 +952,11 @@ impl GraphicsArena {
                             ((total_v - local_v) as usize).min(list_step as usize)
                         };
                         for l in 0..lanes {
-                            scratch.vertex_indices.0[l] = read_vidx(local_v + l as u32);
+                            scratch.vertex_indices.0[l] = read_shard_vidx(
+                                params,
+                                (params.first_elem as u64) + (local_v as u64) + (l as u64),
+                            );
                         }
-                        let exec_mask = if lanes == 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << lanes) - 1
-                        };
                         gather_vertex_inputs_soa_descs(
                             &params.vertex_bindings,
                             &params.vertex_attrs,
@@ -874,32 +970,15 @@ impl GraphicsArena {
                             pipe.vs.input_int_loc_mask,
                             &mut scratch.in_attrs.0,
                         );
-                        let mut vs_ctx = VertexWaveContext {
-                            wave_width,
-                            instance_index: instance_idx,
-                            exec_mask,
-                            vertex_indices: scratch.vertex_indices.0.as_ptr(),
-                            in_attrs: scratch.in_attrs.0.as_ptr(),
-                            out_pos: scratch.out_pos.0.as_mut_ptr(),
-                            out_attrs: scratch.out_attrs.0.as_mut_ptr(),
-                            descriptors: params.desc_ptr_for_vs,
-                            push_constants: state.push_constants.as_ptr(),
-                            push_constants_size: state.push_constants_size,
-                            base_vertex: params.base_vertex,
-                            base_instance: params.first_instance,
-                            draw_index: params.draw_index,
-                            out_point_size: scratch.out_point_size.0.as_mut_ptr(),
-                            out_clip_dist: scratch.out_clip_dist.0.as_mut_ptr(),
-                            out_cull_dist: scratch.out_cull_dist.0.as_mut_ptr(),
-                            out_viewport_index: core::ptr::null_mut(),
-                            view_index: if pipe.pre_raster_view_index_from_device_index {
-                                0
-                            } else {
-                                state.view_index
-                            },
-                        };
-                        unsafe { (pipe.vs.entry_fn)(&mut vs_ctx) };
-                        stat_verts += lanes as u64;
+                        run_shard_vs_wave(
+                            pipe,
+                            state,
+                            params,
+                            scratch,
+                            lanes,
+                            instance_idx,
+                            &mut stat_verts,
+                        );
 
                         if !params.kill_after_vs {
                             pretransform_wave_soa(
@@ -937,136 +1016,23 @@ impl GraphicsArena {
                                         (b, b + 1, b + 2)
                                     }
                                 };
-                                let oc0 = scratch.pre_wave.oc[l0];
-                                let oc1 = scratch.pre_wave.oc[l1];
-                                let oc2 = scratch.pre_wave.oc[l2];
-                                if (oc0 & oc1 & oc2) != 0 {
-                                    stat_clip_out += 1;
-                                    continue;
-                                }
-                                if (oc0 | oc1 | oc2) == 0 {
-                                    let Some(pre) = precheck_triangle_from_wave(
-                                        &scratch.pre_wave,
-                                        l0,
-                                        l1,
-                                        l2,
-                                        params.clip_rect,
-                                        params.cull_mode,
-                                        params.front_face,
-                                    ) else {
-                                        stat_cull_empty += 1;
-                                        continue;
-                                    };
-                                    let rast_opts = RasterOptions {
-                                        depth_clamp,
-                                        depth_bias_enable: params.depth_bias_enable,
-                                        depth_bias_constant: params.depth_bias_constant,
-                                        depth_bias_slope: params.depth_bias_slope,
-                                        depth_bias_clamp: params.depth_bias_clamp,
-                                        depth_res_r: params.depth_res_r,
-                                        prim_id: t_idx,
-                                        layer: 0,
-                                        viewport_index: 0,
-                                    };
-                                    let tri_idx = self.alloc_tri_slot_worker(worker_id);
-                                    unsafe {
-                                        self.tri_pool.get_mut(tri_idx).fill_from_prechecked_soa(
-                                            &pre,
-                                            &scratch.out_attrs.0,
-                                            l0,
-                                            l1,
-                                            l2,
-                                            active_varyings,
-                                            &params.viewport,
-                                            &rast_opts,
-                                        );
-                                    }
-                                    self.emit_tri_to_shard_buckets(
-                                        worker_id,
-                                        tri_idx,
-                                        params.clip_rect,
-                                        params.kill_after_setup,
-                                        buckets,
-                                        &mut bucket_mask,
-                                    );
-                                    stat_surv += 1;
-                                } else {
-                                    let p0 = [
-                                        scratch.out_pos.0[l0],
-                                        scratch.out_pos.0[64 + l0],
-                                        scratch.out_pos.0[128 + l0],
-                                        scratch.out_pos.0[192 + l0],
-                                    ];
-                                    let p1 = [
-                                        scratch.out_pos.0[l1],
-                                        scratch.out_pos.0[64 + l1],
-                                        scratch.out_pos.0[128 + l1],
-                                        scratch.out_pos.0[192 + l1],
-                                    ];
-                                    let p2 = [
-                                        scratch.out_pos.0[l2],
-                                        scratch.out_pos.0[64 + l2],
-                                        scratch.out_pos.0[128 + l2],
-                                        scratch.out_pos.0[192 + l2],
-                                    ];
-                                    let rast_opts = RasterOptions {
-                                        depth_clamp,
-                                        depth_bias_enable: params.depth_bias_enable,
-                                        depth_bias_constant: params.depth_bias_constant,
-                                        depth_bias_slope: params.depth_bias_slope,
-                                        depth_bias_clamp: params.depth_bias_clamp,
-                                        depth_res_r: params.depth_res_r,
-                                        prim_id: t_idx,
-                                        layer: 0,
-                                        viewport_index: 0,
-                                    };
-                                    let mut c0 = ClipVertex { pos: p0, ..ClipVertex::default() };
-                                    let mut c1 = ClipVertex { pos: p1, ..ClipVertex::default() };
-                                    let mut c2 = ClipVertex { pos: p2, ..ClipVertex::default() };
-                                    for c in 0..active_varyings {
-                                        c0.varyings[c] = scratch.out_attrs.0[c * 64 + l0];
-                                        c1.varyings[c] = scratch.out_attrs.0[c * 64 + l1];
-                                        c2.varyings[c] = scratch.out_attrs.0[c * 64 + l2];
-                                    }
-                                    let poly_n = clip_triangle_vulkan_guard_band(
-                                        &c0, &c1, &c2, active_varyings, depth_clamp, neg1_to_1, 0,
-                                        0, flat_mask, nopersp_mask, clip_poly,
-                                    );
-                                    if poly_n < 3 {
-                                        stat_clip_out += 1;
-                                    } else {
-                                        for fi in 1..poly_n - 1 {
-                                            let tri_idx = self.alloc_tri_slot_worker(worker_id);
-                                            let survived = unsafe {
-                                                self.tri_pool.get_mut(tri_idx).build_with_opts(
-                                                    &clip_poly[0],
-                                                    &clip_poly[fi],
-                                                    &clip_poly[fi + 1],
-                                                    &params.viewport,
-                                                    params.clip_rect,
-                                                    params.cull_mode,
-                                                    params.front_face,
-                                                    active_varyings,
-                                                    &rast_opts,
-                                                )
-                                            };
-                                            if survived {
-                                                self.emit_tri_to_shard_buckets(
-                                                    worker_id,
-                                                    tri_idx,
-                                                    params.clip_rect,
-                                                    params.kill_after_setup,
-                                                    buckets,
-                                                    &mut bucket_mask,
-                                                );
-                                                stat_surv += 1;
-                                            } else {
-                                                self.tri_pool.free_local(worker_id, tri_idx);
-                                                stat_cull_empty += 1;
-                                            }
-                                        }
-                                    }
-                                }
+                                self.emit_soa_wave_tri_shard(
+                                    worker_id,
+                                    params,
+                                    scratch,
+                                    l0,
+                                    l1,
+                                    l2,
+                                    t_idx,
+                                    flat_mask,
+                                    nopersp_mask,
+                                    clip_poly,
+                                    buckets,
+                                    &mut bucket_mask,
+                                    &mut stat_clip_out,
+                                    &mut stat_cull_empty,
+                                    &mut stat_surv,
+                                );
                             }
                         }
                         if params.is_strip {
@@ -1084,40 +1050,6 @@ impl GraphicsArena {
 
             if params.indexed && !params.is_strip {
                 // Indexed TRIANGLE_LIST with per-worker 2048-entry PostTransformCache!
-                let ib_is_u16 = params.ib_type == sys::VK_INDEX_TYPE_UINT16 as u32;
-                let ib_is_u8 = params.ib_type == sys::VK_INDEX_TYPE_UINT8 as u32;
-                let read_raw_idx = |elem_idx: u64| -> Option<(u32, bool)> {
-                    if params.ib_ptr.is_null() {
-                        return None;
-                    }
-                    if ib_is_u8 {
-                        let off = elem_idx;
-                        if off >= params.ib_size {
-                            return None;
-                        }
-                        let v = unsafe { *params.ib_ptr.add(off as usize) };
-                        Some((v as u32, params.prim_restart && v == u8::MAX))
-                    } else if ib_is_u16 {
-                        let off = elem_idx.saturating_mul(2);
-                        if !off.checked_add(2).is_some_and(|e| e <= params.ib_size) {
-                            return None;
-                        }
-                        let v = unsafe {
-                            core::ptr::read_unaligned(params.ib_ptr.add(off as usize) as *const u16)
-                        };
-                        Some((v as u32, params.prim_restart && v == u16::MAX))
-                    } else {
-                        let off = elem_idx.saturating_mul(4);
-                        if !off.checked_add(4).is_some_and(|e| e <= params.ib_size) {
-                            return None;
-                        }
-                        let v = unsafe {
-                            core::ptr::read_unaligned(params.ib_ptr.add(off as usize) as *const u32)
-                        };
-                        Some((v, params.prim_restart && v == u32::MAX))
-                    }
-                };
-
                 let inst_gen = scratch.begin_shard_cache();
                 let mut elem_cursor = (params.first_elem as u64) + (tri_start as u64) * 3;
                 let elem_limit = (params.first_elem as u64) + (tri_end as u64) * 3;
@@ -1133,9 +1065,9 @@ impl GraphicsArena {
 
                     while elem_cursor + 3 <= elem_limit && chunk_tri_count < 256 {
                         let (Some((r0, rst0)), Some((r1, rst1)), Some((r2, rst2))) = (
-                            read_raw_idx(elem_cursor),
-                            read_raw_idx(elem_cursor + 1),
-                            read_raw_idx(elem_cursor + 2),
+                            read_shard_index_raw(params, elem_cursor),
+                            read_shard_index_raw(params, elem_cursor + 1),
+                            read_shard_index_raw(params, elem_cursor + 2),
                         ) else {
                             elem_cursor = elem_limit;
                             break;
@@ -1160,7 +1092,6 @@ impl GraphicsArena {
                             if chunk_tri_count > 0 {
                                 break;
                             }
-                            let verts = [v0, v1, v2];
                             scratch.vertex_indices.0[0] = v0;
                             scratch.vertex_indices.0[1] = v1;
                             scratch.vertex_indices.0[2] = v2;
@@ -1177,36 +1108,18 @@ impl GraphicsArena {
                                 pipe.vs.input_int_loc_mask,
                                 &mut scratch.in_attrs.0,
                             );
-                            let mut vs_ctx = VertexWaveContext {
-                                wave_width,
-                                instance_index: params.first_instance.wrapping_add(params.inst_offset),
-                                exec_mask: 0b111,
-                                vertex_indices: scratch.vertex_indices.0.as_ptr(),
-                                in_attrs: scratch.in_attrs.0.as_ptr(),
-                                out_pos: scratch.out_pos.0.as_mut_ptr(),
-                                out_attrs: scratch.out_attrs.0.as_mut_ptr(),
-                                descriptors: params.desc_ptr_for_vs,
-                                push_constants: state.push_constants.as_ptr(),
-                                push_constants_size: state.push_constants_size,
-                                base_vertex: params.base_vertex,
-                                base_instance: params.first_instance,
-                                draw_index: params.draw_index,
-                                out_point_size: scratch.out_point_size.0.as_mut_ptr(),
-                                out_clip_dist: scratch.out_clip_dist.0.as_mut_ptr(),
-                                out_cull_dist: scratch.out_cull_dist.0.as_mut_ptr(),
-                                out_viewport_index: core::ptr::null_mut(),
-                                view_index: if pipe.pre_raster_view_index_from_device_index {
-                                0
-                            } else {
-                                state.view_index
-                            },
-                            };
-                            unsafe { (pipe.vs.entry_fn)(&mut vs_ctx) };
-                            stat_verts += 3;
+                            run_shard_vs_wave(
+                                pipe,
+                                state,
+                                params,
+                                scratch,
+                                3,
+                                params.first_instance.wrapping_add(params.inst_offset),
+                                &mut stat_verts,
+                            );
                             let pid = cur_prim_id;
                             cur_prim_id = cur_prim_id.wrapping_add(1);
                             elem_cursor += 3;
-                            let _ = verts;
                             if params.kill_after_vs {
                                 continue;
                             }
@@ -1227,64 +1140,22 @@ impl GraphicsArena {
                             } else {
                                 (0, 1, 2)
                             };
-                            let rast_opts = RasterOptions {
-                                depth_clamp,
-                                depth_bias_enable: params.depth_bias_enable,
-                                depth_bias_constant: params.depth_bias_constant,
-                                depth_bias_slope: params.depth_bias_slope,
-                                depth_bias_clamp: params.depth_bias_clamp,
-                                depth_res_r: params.depth_res_r,
-                                prim_id: pid,
-                                layer: 0,
-                                viewport_index: 0,
-                            };
-                            let poly_n = clip_triangle_vulkan_guard_band(
+                            self.clip_and_bin_shard_tri(
+                                worker_id,
+                                params,
                                 &cvs[a],
                                 &cvs[b],
                                 &cvs[c_idx],
-                                active_varyings,
-                                depth_clamp,
-                                neg1_to_1,
-                                0,
-                                0,
+                                pid,
                                 flat_mask,
                                 nopersp_mask,
                                 clip_poly,
+                                buckets,
+                                &mut bucket_mask,
+                                &mut stat_clip_out,
+                                &mut stat_cull_empty,
+                                &mut stat_surv,
                             );
-                            if poly_n < 3 {
-                                stat_clip_out += 1;
-                            } else {
-                                for fi in 1..poly_n - 1 {
-                                    let tri_idx = self.alloc_tri_slot_worker(worker_id);
-                                    let survived = unsafe {
-                                        self.tri_pool.get_mut(tri_idx).build_with_opts(
-                                            &clip_poly[0],
-                                            &clip_poly[fi],
-                                            &clip_poly[fi + 1],
-                                            &params.viewport,
-                                            params.clip_rect,
-                                            params.cull_mode,
-                                            params.front_face,
-                                            active_varyings,
-                                            &rast_opts,
-                                        )
-                                    };
-                                    if survived {
-                                        self.emit_tri_to_shard_buckets(
-                                            worker_id,
-                                            tri_idx,
-                                            params.clip_rect,
-                                            params.kill_after_setup,
-                                            buckets,
-                                            &mut bucket_mask,
-                                        );
-                                        stat_surv += 1;
-                                    } else {
-                                        self.tri_pool.free_local(worker_id, tri_idx);
-                                        stat_cull_empty += 1;
-                                    }
-                                }
-                            }
                             continue;
                         }
 
@@ -1330,11 +1201,6 @@ impl GraphicsArena {
                     }
 
                     if miss_count > 0 {
-                        let exec_mask = if miss_count == 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << miss_count) - 1
-                        };
                         gather_vertex_inputs_soa_descs(
                             &params.vertex_bindings,
                             &params.vertex_attrs,
@@ -1348,32 +1214,15 @@ impl GraphicsArena {
                             pipe.vs.input_int_loc_mask,
                             &mut scratch.in_attrs.0,
                         );
-                        let mut vs_ctx = VertexWaveContext {
-                            wave_width,
-                            instance_index: params.first_instance.wrapping_add(params.inst_offset),
-                            exec_mask,
-                            vertex_indices: scratch.vertex_indices.0.as_ptr(),
-                            in_attrs: scratch.in_attrs.0.as_ptr(),
-                            out_pos: scratch.out_pos.0.as_mut_ptr(),
-                            out_attrs: scratch.out_attrs.0.as_mut_ptr(),
-                            descriptors: params.desc_ptr_for_vs,
-                            push_constants: state.push_constants.as_ptr(),
-                            push_constants_size: state.push_constants_size,
-                            base_vertex: params.base_vertex,
-                            base_instance: params.first_instance,
-                            draw_index: params.draw_index,
-                            out_point_size: scratch.out_point_size.0.as_mut_ptr(),
-                            out_clip_dist: scratch.out_clip_dist.0.as_mut_ptr(),
-                            out_cull_dist: scratch.out_cull_dist.0.as_mut_ptr(),
-                            out_viewport_index: core::ptr::null_mut(),
-                            view_index: if pipe.pre_raster_view_index_from_device_index {
-                                0
-                            } else {
-                                state.view_index
-                            },
-                        };
-                        unsafe { (pipe.vs.entry_fn)(&mut vs_ctx) };
-                        stat_verts += miss_count as u64;
+                        run_shard_vs_wave(
+                            pipe,
+                            state,
+                            params,
+                            scratch,
+                            miss_count,
+                            params.first_instance.wrapping_add(params.inst_offset),
+                            &mut stat_verts,
+                        );
                         for l in 0..miss_count {
                             let s = miss_slots[l] as usize;
                             let p = [
@@ -1408,17 +1257,6 @@ impl GraphicsArena {
                         let p0 = scratch.vc_pos[s0];
                         let p1 = scratch.vc_pos[s1];
                         let p2 = scratch.vc_pos[s2];
-                        let rast_opts = RasterOptions {
-                            depth_clamp,
-                            depth_bias_enable: params.depth_bias_enable,
-                            depth_bias_constant: params.depth_bias_constant,
-                            depth_bias_slope: params.depth_bias_slope,
-                            depth_bias_clamp: params.depth_bias_clamp,
-                            depth_res_r: params.depth_res_r,
-                            prim_id: pid,
-                            layer: 0,
-                            viewport_index: 0,
-                        };
                         if (oc0 | oc1 | oc2) == 0 {
                             let Some(pre) = precheck_triangle(
                                 p0,
@@ -1432,6 +1270,7 @@ impl GraphicsArena {
                                 stat_cull_empty += 1;
                                 continue;
                             };
+                            let rast_opts = shard_rast_opts(params, pid);
                             let tri_idx = self.alloc_tri_slot_worker(worker_id);
                             unsafe {
                                 self.tri_pool.get_mut(tri_idx).fill_from_prechecked(
@@ -1462,53 +1301,22 @@ impl GraphicsArena {
                                 .copy_from_slice(&scratch.vc_varyings[s1][..active_varyings]);
                             c2.varyings[..active_varyings]
                                 .copy_from_slice(&scratch.vc_varyings[s2][..active_varyings]);
-                            let poly_n = clip_triangle_vulkan_guard_band(
+                            self.clip_and_bin_shard_tri(
+                                worker_id,
+                                params,
                                 &c0,
                                 &c1,
                                 &c2,
-                                active_varyings,
-                                depth_clamp,
-                                neg1_to_1,
-                                0,
-                                0,
+                                pid,
                                 flat_mask,
                                 nopersp_mask,
                                 clip_poly,
+                                buckets,
+                                &mut bucket_mask,
+                                &mut stat_clip_out,
+                                &mut stat_cull_empty,
+                                &mut stat_surv,
                             );
-                            if poly_n < 3 {
-                                stat_clip_out += 1;
-                            } else {
-                                for fi in 1..poly_n - 1 {
-                                    let tri_idx = self.alloc_tri_slot_worker(worker_id);
-                                    let survived = unsafe {
-                                        self.tri_pool.get_mut(tri_idx).build_with_opts(
-                                            &clip_poly[0],
-                                            &clip_poly[fi],
-                                            &clip_poly[fi + 1],
-                                            &params.viewport,
-                                            params.clip_rect,
-                                            params.cull_mode,
-                                            params.front_face,
-                                            active_varyings,
-                                            &rast_opts,
-                                        )
-                                    };
-                                    if survived {
-                                        self.emit_tri_to_shard_buckets(
-                                            worker_id,
-                                            tri_idx,
-                                            params.clip_rect,
-                                            params.kill_after_setup,
-                                            buckets,
-                                            &mut bucket_mask,
-                                        );
-                                        stat_surv += 1;
-                                    } else {
-                                        self.tri_pool.free_local(worker_id, tri_idx);
-                                        stat_cull_empty += 1;
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -1520,61 +1328,14 @@ impl GraphicsArena {
                 let v_total = (tri_end - tri_start) + 2;
                 let max_lanes = (wave_width as usize).min(64);
                 let strip_step = max_lanes.saturating_sub(2).max(1) as u32;
-                let ib_is_u16 = params.ib_type == sys::VK_INDEX_TYPE_UINT16 as u32;
-                let ib_is_u8 = params.ib_type == sys::VK_INDEX_TYPE_UINT8 as u32;
                 let mut local_v = 0u32;
 
                 while local_v + 3 <= v_total {
                     let lanes = ((v_total - local_v) as usize).min(max_lanes);
-                    if params.indexed {
-                        for l in 0..lanes {
-                            let e = v_start + (local_v as u64) + (l as u64);
-                            let raw = if params.ib_ptr.is_null() {
-                                0u32
-                            } else if ib_is_u16 {
-                                let off = e.saturating_mul(2);
-                                if off + 2 <= params.ib_size {
-                                    unsafe {
-                                        core::ptr::read_unaligned(
-                                            params.ib_ptr.add(off as usize) as *const u16,
-                                        ) as u32
-                                    }
-                                } else {
-                                    0
-                                }
-                            } else if ib_is_u8 {
-                                let off = e;
-                                if off < params.ib_size {
-                                    unsafe { *params.ib_ptr.add(off as usize) as u32 }
-                                } else {
-                                    0
-                                }
-                            } else {
-                                let off = e.saturating_mul(4);
-                                if off.checked_add(4).is_some_and(|end| end <= params.ib_size) {
-                                    unsafe {
-                                        core::ptr::read_unaligned(
-                                            params.ib_ptr.add(off as usize) as *const u32,
-                                        )
-                                    }
-                                } else {
-                                    0
-                                }
-                            };
-                            scratch.vertex_indices.0[l] =
-                                (raw as i32).wrapping_add(params.base_vertex);
-                        }
-                    } else {
-                        for l in 0..lanes {
-                            scratch.vertex_indices.0[l] =
-                                v_start.wrapping_add((local_v as u64) + (l as u64)) as i32;
-                        }
+                    for l in 0..lanes {
+                        scratch.vertex_indices.0[l] =
+                            read_shard_vidx(params, v_start + (local_v as u64) + (l as u64));
                     }
-                    let exec_mask = if lanes == 64 {
-                        u64::MAX
-                    } else {
-                        (1u64 << lanes) - 1
-                    };
                     gather_vertex_inputs_soa_descs(
                         &params.vertex_bindings,
                         &params.vertex_attrs,
@@ -1588,28 +1349,15 @@ impl GraphicsArena {
                         pipe.vs.input_int_loc_mask,
                         &mut scratch.in_attrs.0,
                     );
-                    let mut vs_ctx = VertexWaveContext {
-                        wave_width,
-                        instance_index: params.first_instance.wrapping_add(params.inst_offset),
-                        exec_mask,
-                        vertex_indices: scratch.vertex_indices.0.as_ptr(),
-                        in_attrs: scratch.in_attrs.0.as_ptr(),
-                        out_pos: scratch.out_pos.0.as_mut_ptr(),
-                        out_attrs: scratch.out_attrs.0.as_mut_ptr(),
-                        descriptors: params.desc_ptr_for_vs,
-                        push_constants: state.push_constants.as_ptr(),
-                        push_constants_size: state.push_constants_size,
-                        base_vertex: params.base_vertex,
-                        base_instance: params.first_instance,
-                        draw_index: params.draw_index,
-                        out_point_size: scratch.out_point_size.0.as_mut_ptr(),
-                        out_clip_dist: scratch.out_clip_dist.0.as_mut_ptr(),
-                        out_cull_dist: scratch.out_cull_dist.0.as_mut_ptr(),
-                        out_viewport_index: core::ptr::null_mut(),
-                        view_index: state.view_index,
-                    };
-                    unsafe { (pipe.vs.entry_fn)(&mut vs_ctx) };
-                    stat_verts += lanes as u64;
+                    run_shard_vs_wave(
+                        pipe,
+                        state,
+                        params,
+                        scratch,
+                        lanes,
+                        params.first_instance.wrapping_add(params.inst_offset),
+                        &mut stat_verts,
+                    );
 
                     if !params.kill_after_vs {
                         pretransform_wave_soa(
@@ -1633,145 +1381,23 @@ impl GraphicsArena {
                             } else {
                                 (a, c, b)
                             };
-                            let oc0 = scratch.pre_wave.oc[l0];
-                            let oc1 = scratch.pre_wave.oc[l1];
-                            let oc2 = scratch.pre_wave.oc[l2];
-                            if (oc0 & oc1 & oc2) != 0 {
-                                stat_clip_out += 1;
-                                continue;
-                            }
-                            if (oc0 | oc1 | oc2) == 0 {
-                                let Some(pre) = precheck_triangle_from_wave(
-                                    &scratch.pre_wave,
-                                    l0,
-                                    l1,
-                                    l2,
-                                    params.clip_rect,
-                                    params.cull_mode,
-                                    params.front_face,
-                                ) else {
-                                    stat_cull_empty += 1;
-                                    continue;
-                                };
-                                let rast_opts = RasterOptions {
-                                    depth_clamp,
-                                    depth_bias_enable: params.depth_bias_enable,
-                                    depth_bias_constant: params.depth_bias_constant,
-                                    depth_bias_slope: params.depth_bias_slope,
-                                    depth_bias_clamp: params.depth_bias_clamp,
-                                    depth_res_r: params.depth_res_r,
-                                    prim_id: k_global,
-                                    layer: 0,
-                                    viewport_index: 0,
-                                };
-                                let tri_idx = self.alloc_tri_slot_worker(worker_id);
-                                unsafe {
-                                    self.tri_pool.get_mut(tri_idx).fill_from_prechecked_soa(
-                                        &pre,
-                                        &scratch.out_attrs.0,
-                                        l0,
-                                        l1,
-                                        l2,
-                                        active_varyings,
-                                        &params.viewport,
-                                        &rast_opts,
-                                    );
-                                }
-                                self.emit_tri_to_shard_buckets(
-                                    worker_id,
-                                    tri_idx,
-                                    params.clip_rect,
-                                    params.kill_after_setup,
-                                    buckets,
-                                    &mut bucket_mask,
-                                );
-                                stat_surv += 1;
-                            } else {
-                                let p0 = [
-                                    scratch.out_pos.0[l0],
-                                    scratch.out_pos.0[64 + l0],
-                                    scratch.out_pos.0[128 + l0],
-                                    scratch.out_pos.0[192 + l0],
-                                ];
-                                let p1 = [
-                                    scratch.out_pos.0[l1],
-                                    scratch.out_pos.0[64 + l1],
-                                    scratch.out_pos.0[128 + l1],
-                                    scratch.out_pos.0[192 + l1],
-                                ];
-                                let p2 = [
-                                    scratch.out_pos.0[l2],
-                                    scratch.out_pos.0[64 + l2],
-                                    scratch.out_pos.0[128 + l2],
-                                    scratch.out_pos.0[192 + l2],
-                                ];
-                                let rast_opts = RasterOptions {
-                                    depth_clamp,
-                                    depth_bias_enable: params.depth_bias_enable,
-                                    depth_bias_constant: params.depth_bias_constant,
-                                    depth_bias_slope: params.depth_bias_slope,
-                                    depth_bias_clamp: params.depth_bias_clamp,
-                                    depth_res_r: params.depth_res_r,
-                                    prim_id: k_global,
-                                    layer: 0,
-                                    viewport_index: 0,
-                                };
-                                let mut c0 = ClipVertex { pos: p0, ..ClipVertex::default() };
-                                let mut c1 = ClipVertex { pos: p1, ..ClipVertex::default() };
-                                let mut c2 = ClipVertex { pos: p2, ..ClipVertex::default() };
-                                for c in 0..active_varyings {
-                                    c0.varyings[c] = scratch.out_attrs.0[c * 64 + l0];
-                                    c1.varyings[c] = scratch.out_attrs.0[c * 64 + l1];
-                                    c2.varyings[c] = scratch.out_attrs.0[c * 64 + l2];
-                                }
-                                let poly_n = clip_triangle_vulkan_guard_band(
-                                    &c0,
-                                    &c1,
-                                    &c2,
-                                    active_varyings,
-                                    depth_clamp,
-                                    neg1_to_1,
-                                    0,
-                                    0,
-                                    flat_mask,
-                                    nopersp_mask,
-                                    clip_poly,
-                                );
-                                if poly_n < 3 {
-                                    stat_clip_out += 1;
-                                } else {
-                                    for fi in 1..poly_n - 1 {
-                                        let tri_idx = self.alloc_tri_slot_worker(worker_id);
-                                        let survived = unsafe {
-                                            self.tri_pool.get_mut(tri_idx).build_with_opts(
-                                                &clip_poly[0],
-                                                &clip_poly[fi],
-                                                &clip_poly[fi + 1],
-                                                &params.viewport,
-                                                params.clip_rect,
-                                                params.cull_mode,
-                                                params.front_face,
-                                                active_varyings,
-                                                &rast_opts,
-                                            )
-                                        };
-                                        if survived {
-                                            self.emit_tri_to_shard_buckets(
-                                                worker_id,
-                                                tri_idx,
-                                                params.clip_rect,
-                                                params.kill_after_setup,
-                                                buckets,
-                                                &mut bucket_mask,
-                                            );
-                                            stat_surv += 1;
-                                        } else {
-                                            self.tri_pool.free_local(worker_id, tri_idx);
-                                            stat_cull_empty += 1;
-                                        }
-                                    }
-                                }
-                            }
+                            self.emit_soa_wave_tri_shard(
+                                worker_id,
+                                params,
+                                scratch,
+                                l0,
+                                l1,
+                                l2,
+                                k_global,
+                                flat_mask,
+                                nopersp_mask,
+                                clip_poly,
+                                buckets,
+                                &mut bucket_mask,
+                                &mut stat_clip_out,
+                                &mut stat_cull_empty,
+                                &mut stat_surv,
+                            );
                         }
                     }
                     if lanes < max_lanes {
@@ -1790,11 +1416,6 @@ impl GraphicsArena {
                     for l in 0..lanes {
                         scratch.vertex_indices.0[l] = base_v.wrapping_add(l as u64) as i32;
                     }
-                    let exec_mask = if lanes == 64 {
-                        u64::MAX
-                    } else {
-                        (1u64 << lanes) - 1
-                    };
                     gather_vertex_inputs_soa_descs(
                         &params.vertex_bindings,
                         &params.vertex_attrs,
@@ -1808,28 +1429,15 @@ impl GraphicsArena {
                         pipe.vs.input_int_loc_mask,
                         &mut scratch.in_attrs.0,
                     );
-                    let mut vs_ctx = VertexWaveContext {
-                        wave_width,
-                        instance_index: params.first_instance.wrapping_add(params.inst_offset),
-                        exec_mask,
-                        vertex_indices: scratch.vertex_indices.0.as_ptr(),
-                        in_attrs: scratch.in_attrs.0.as_ptr(),
-                        out_pos: scratch.out_pos.0.as_mut_ptr(),
-                        out_attrs: scratch.out_attrs.0.as_mut_ptr(),
-                        descriptors: params.desc_ptr_for_vs,
-                        push_constants: state.push_constants.as_ptr(),
-                        push_constants_size: state.push_constants_size,
-                        base_vertex: params.base_vertex,
-                        base_instance: params.first_instance,
-                        draw_index: params.draw_index,
-                        out_point_size: scratch.out_point_size.0.as_mut_ptr(),
-                        out_clip_dist: scratch.out_clip_dist.0.as_mut_ptr(),
-                        out_cull_dist: scratch.out_cull_dist.0.as_mut_ptr(),
-                        out_viewport_index: core::ptr::null_mut(),
-                        view_index: state.view_index,
-                    };
-                    unsafe { (pipe.vs.entry_fn)(&mut vs_ctx) };
-                    stat_verts += lanes as u64;
+                    run_shard_vs_wave(
+                        pipe,
+                        state,
+                        params,
+                        scratch,
+                        lanes,
+                        params.first_instance.wrapping_add(params.inst_offset),
+                        &mut stat_verts,
+                    );
 
                     if params.kill_after_vs {
                         cur_t += batch_tris as u32;
@@ -1851,145 +1459,23 @@ impl GraphicsArena {
                         } else {
                             (b, b + 1, b + 2)
                         };
-                        let oc0 = scratch.pre_wave.oc[l0];
-                        let oc1 = scratch.pre_wave.oc[l1];
-                        let oc2 = scratch.pre_wave.oc[l2];
-                        if (oc0 & oc1 & oc2) != 0 {
-                            stat_clip_out += 1;
-                            continue;
-                        }
-                        if (oc0 | oc1 | oc2) == 0 {
-                            let Some(pre) = precheck_triangle_from_wave(
-                                &scratch.pre_wave,
-                                l0,
-                                l1,
-                                l2,
-                                params.clip_rect,
-                                params.cull_mode,
-                                params.front_face,
-                            ) else {
-                                stat_cull_empty += 1;
-                                continue;
-                            };
-                            let rast_opts = RasterOptions {
-                                depth_clamp,
-                                depth_bias_enable: params.depth_bias_enable,
-                                depth_bias_constant: params.depth_bias_constant,
-                                depth_bias_slope: params.depth_bias_slope,
-                                depth_bias_clamp: params.depth_bias_clamp,
-                                depth_res_r: params.depth_res_r,
-                                prim_id: cur_t + ti as u32,
-                                layer: 0,
-                                viewport_index: 0,
-                            };
-                            let tri_idx = self.alloc_tri_slot_worker(worker_id);
-                            unsafe {
-                                self.tri_pool.get_mut(tri_idx).fill_from_prechecked_soa(
-                                    &pre,
-                                    &scratch.out_attrs.0,
-                                    l0,
-                                    l1,
-                                    l2,
-                                    active_varyings,
-                                    &params.viewport,
-                                    &rast_opts,
-                                );
-                            }
-                            self.emit_tri_to_shard_buckets(
-                                worker_id,
-                                tri_idx,
-                                params.clip_rect,
-                                params.kill_after_setup,
-                                buckets,
-                                &mut bucket_mask,
-                            );
-                            stat_surv += 1;
-                        } else {
-                            let p0 = [
-                                scratch.out_pos.0[l0],
-                                scratch.out_pos.0[64 + l0],
-                                scratch.out_pos.0[128 + l0],
-                                scratch.out_pos.0[192 + l0],
-                            ];
-                            let p1 = [
-                                scratch.out_pos.0[l1],
-                                scratch.out_pos.0[64 + l1],
-                                scratch.out_pos.0[128 + l1],
-                                scratch.out_pos.0[192 + l1],
-                            ];
-                            let p2 = [
-                                scratch.out_pos.0[l2],
-                                scratch.out_pos.0[64 + l2],
-                                scratch.out_pos.0[128 + l2],
-                                scratch.out_pos.0[192 + l2],
-                            ];
-                            let rast_opts = RasterOptions {
-                                depth_clamp,
-                                depth_bias_enable: params.depth_bias_enable,
-                                depth_bias_constant: params.depth_bias_constant,
-                                depth_bias_slope: params.depth_bias_slope,
-                                depth_bias_clamp: params.depth_bias_clamp,
-                                depth_res_r: params.depth_res_r,
-                                prim_id: cur_t + ti as u32,
-                                layer: 0,
-                                viewport_index: 0,
-                            };
-                            let mut c0 = ClipVertex { pos: p0, ..ClipVertex::default() };
-                            let mut c1 = ClipVertex { pos: p1, ..ClipVertex::default() };
-                            let mut c2 = ClipVertex { pos: p2, ..ClipVertex::default() };
-                            for c in 0..active_varyings {
-                                c0.varyings[c] = scratch.out_attrs.0[c * 64 + l0];
-                                c1.varyings[c] = scratch.out_attrs.0[c * 64 + l1];
-                                c2.varyings[c] = scratch.out_attrs.0[c * 64 + l2];
-                            }
-                            let poly_n = clip_triangle_vulkan_guard_band(
-                                &c0,
-                                &c1,
-                                &c2,
-                                active_varyings,
-                                depth_clamp,
-                                neg1_to_1,
-                                0,
-                                0,
-                                flat_mask,
-                                nopersp_mask,
-                                clip_poly,
-                            );
-                            if poly_n < 3 {
-                                stat_clip_out += 1;
-                            } else {
-                                for fi in 1..poly_n - 1 {
-                                    let tri_idx = self.alloc_tri_slot_worker(worker_id);
-                                    let survived = unsafe {
-                                        self.tri_pool.get_mut(tri_idx).build_with_opts(
-                                            &clip_poly[0],
-                                            &clip_poly[fi],
-                                            &clip_poly[fi + 1],
-                                            &params.viewport,
-                                            params.clip_rect,
-                                            params.cull_mode,
-                                            params.front_face,
-                                            active_varyings,
-                                            &rast_opts,
-                                        )
-                                    };
-                                    if survived {
-                                        self.emit_tri_to_shard_buckets(
-                                            worker_id,
-                                            tri_idx,
-                                            params.clip_rect,
-                                            params.kill_after_setup,
-                                            buckets,
-                                            &mut bucket_mask,
-                                        );
-                                        stat_surv += 1;
-                                    } else {
-                                        self.tri_pool.free_local(worker_id, tri_idx);
-                                        stat_cull_empty += 1;
-                                    }
-                                }
-                            }
-                        }
+                        self.emit_soa_wave_tri_shard(
+                            worker_id,
+                            params,
+                            scratch,
+                            l0,
+                            l1,
+                            l2,
+                            cur_t + ti as u32,
+                            flat_mask,
+                            nopersp_mask,
+                            clip_poly,
+                            buckets,
+                            &mut bucket_mask,
+                            &mut stat_clip_out,
+                            &mut stat_cull_empty,
+                            &mut stat_surv,
+                        );
                     }
                     cur_t += batch_tris as u32;
                 }

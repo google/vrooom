@@ -358,9 +358,11 @@ impl CpTokenSink<'_> {
         cv
     }
 
-    /// Clip, cull, setup, and bin one triangle emitted by a Geometry Shader into `target_slot`.
+    /// Clip, cull, setup, and bin one triangle (with full polygon-mode, clip/cull-distance,
+    /// and depth-bias support) into `target_slot`. Shared by general VS and GS paths.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn submit_gs_triangle(
+    #[inline(always)]
+    pub(super) fn submit_clipped_triangle(
         &mut self,
         tv0: &ClipVertex,
         tv1: &ClipVertex,
@@ -951,7 +953,7 @@ impl CpTokenSink<'_> {
                                         layer: a.layer,
                                         viewport_index: a.viewport_index,
                                     };
-                                    self.submit_gs_triangle(
+                                    self.submit_clipped_triangle(
                                         &tv0,
                                         &tv1,
                                         &tv2,
@@ -1627,33 +1629,23 @@ impl CpTokenSink<'_> {
                 );
 
                 if exec_mask != 0 {
-                    let mut vs_ctx = VertexWaveContext {
-                        wave_width,
-                        instance_index: instance_idx,
-                        exec_mask,
-                        vertex_indices: self.state.vs_scratch.vertex_indices.0.as_ptr(),
-                        in_attrs: self.state.vs_scratch.in_attrs.0.as_ptr(),
-                        out_pos: self.state.vs_scratch.out_pos.0.as_mut_ptr(),
-                        out_attrs: self.state.vs_scratch.out_attrs.0.as_mut_ptr(),
-                        descriptors: desc_ptr_for_vs,
-                        push_constants: self.state.push_constants.as_ptr(),
-                        push_constants_size: self.state.push_constants_size,
-                        base_vertex,
-                        base_instance: first_instance,
-                        draw_index,
-                        out_point_size: self.state.vs_scratch.out_point_size.0.as_mut_ptr(),
-                        out_clip_dist: self.state.vs_scratch.out_clip_dist.0.as_mut_ptr(),
-                        out_cull_dist: self.state.vs_scratch.out_cull_dist.0.as_mut_ptr(),
-                        out_viewport_index: core::ptr::null_mut(),
-                        view_index: if pipe.pre_raster_view_index_from_device_index {
-                            0
-                        } else {
-                            self.state.current_view_index
-                        },
+                    let view_idx = if pipe.pre_raster_view_index_from_device_index {
+                        0
+                    } else {
+                        self.state.current_view_index
                     };
-                    unsafe {
-                        (pipe.vs.entry_fn)(&mut vs_ctx);
-                    }
+                    self.run_cp_vs_wave(
+                        pipe,
+                        wave_width,
+                        instance_idx,
+                        exec_mask,
+                        desc_ptr_for_vs,
+                        base_vertex,
+                        first_instance,
+                        draw_index,
+                        false,
+                        view_idx,
+                    );
                 }
                 if let Some(t0) = t_vs {
                     crate::stats::STATS
