@@ -192,6 +192,17 @@ pub struct SpirvInst {
     pub operands: Vec<u32>,
 }
 
+impl SpirvInst {
+    /// Return `(result_type, result_id)` when both are present on this instruction.
+    #[inline]
+    pub const fn result_pair(&self) -> Option<(u32, u32)> {
+        match (self.result_type, self.result_id) {
+            (Some(rt), Some(rid)) => Some((rt, rid)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MergeInfo {
     Selection { merge_block: u32 },

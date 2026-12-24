@@ -2672,7 +2672,7 @@ impl<'a> WaveLowerer<'a> {
                 {
                     self.emit_wave_tex_store_coords(inst, &plan.samples[s_idx], slots[s_idx])?;
                 } else if let Some(&alias_val_id) = plan.load_alias.get(&inst_idx) {
-                    let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                    let (rt, rid) = self.inst_result_pair(inst)?;
                     let v = self.eval_val(alias_val_id)?;
                     self.define_ssa(rid, rt, v);
                 } else {
@@ -3969,8 +3969,7 @@ impl<'a> WaveLowerer<'a> {
     /// `in`/`out`/`inout` pointer parameters, resource parameters, nested/repeated calls,
     /// divergent early `OpReturn`/`OpReturnValue`, and `OpControlBarrier`.
     pub(super) fn emit_function_call(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
-        let ret_ty = inst.result_type.unwrap();
-        let rid = inst.result_id.unwrap();
+        let (ret_ty, rid) = self.inst_result_pair(inst)?;
         let callee_id = inst.operands[2];
         let arg_ids = &inst.operands[3..];
 

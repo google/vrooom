@@ -19,6 +19,7 @@
 //! rasterizer, and fragment workers, printing periodic summaries and immediate
 //! anomaly/error diagnostics to stderr.
 
+use vrooom_sched::PoisonExt;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -394,7 +395,7 @@ pub fn record_compute_dispatch(
     if !profile_enabled() {
         return;
     }
-    let mut g = profile_map().lock().unwrap();
+    let mut g = profile_map().lock().unpoisoned();
     let e = g.compute.entry(fn_addr).or_default();
     e.local_size = local_size;
     e.has_barrier = has_barrier;
@@ -407,7 +408,7 @@ pub fn record_compute_worker_ns(fn_addr: usize, ns: u64) {
     if !profile_enabled() {
         return;
     }
-    let mut g = profile_map().lock().unwrap();
+    let mut g = profile_map().lock().unpoisoned();
     let e = g.compute.entry(fn_addr).or_default();
     e.worker_ns += ns;
 }
@@ -425,7 +426,7 @@ pub fn record_blit_ns(
     if !profile_enabled() {
         return;
     }
-    let mut g = profile_map().lock().unwrap();
+    let mut g = profile_map().lock().unpoisoned();
     let e = g
         .blits
         .entry((src_fmt, dst_fmt, sw, sh, dw, dh, filter))
@@ -445,7 +446,7 @@ pub fn record_resolve_img_ns(
     if !profile_enabled() {
         return;
     }
-    let mut g = profile_map().lock().unwrap();
+    let mut g = profile_map().lock().unpoisoned();
     let e = g
         .resolves
         .entry((src_fmt, dst_fmt, samples, w, h))
@@ -458,7 +459,7 @@ pub fn dump_profile() {
     if !profile_enabled() {
         return;
     }
-    let g = profile_map().lock().unwrap();
+    let g = profile_map().lock().unpoisoned();
     let mut comps: Vec<_> = g.compute.iter().collect();
     comps.sort_by(|a, b| b.1.worker_ns.cmp(&a.1.worker_ns));
     let total_cs_ns: u64 = comps.iter().map(|(_, e)| e.worker_ns).sum();
@@ -897,17 +898,17 @@ fn dump_inner(pools: &crate::device::DevicePools, now: u64) {
     let s = &STATS;
     let ms = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1_000_000.0;
     let u = |a: &AtomicU64| a.load(Ordering::Relaxed);
-    let mem = pools.memories.lock().unwrap().live_count();
-    let buf = pools.buffers.lock().unwrap().live_count();
-    let img = pools.images.lock().unwrap().live_count();
-    let iv = pools.image_views.lock().unwrap().live_count();
-    let ds = pools.desc_sets.lock().unwrap().live_count();
-    let dp = pools.desc_pools.lock().unwrap().live_count();
-    let pipe = pools.pipelines.lock().unwrap().live_count();
-    let fb = pools.framebuffers.lock().unwrap().live_count();
-    let rp = pools.render_passes.lock().unwrap().live_count();
-    let sem = pools.semaphores.lock().unwrap().live_count();
-    let fnc = pools.fences.lock().unwrap().live_count();
+    let mem = pools.memories.lock().unpoisoned().live_count();
+    let buf = pools.buffers.lock().unpoisoned().live_count();
+    let img = pools.images.lock().unpoisoned().live_count();
+    let iv = pools.image_views.lock().unpoisoned().live_count();
+    let ds = pools.desc_sets.lock().unpoisoned().live_count();
+    let dp = pools.desc_pools.lock().unpoisoned().live_count();
+    let pipe = pools.pipelines.lock().unpoisoned().live_count();
+    let fb = pools.framebuffers.lock().unpoisoned().live_count();
+    let rp = pools.render_passes.lock().unpoisoned().live_count();
+    let sem = pools.semaphores.lock().unpoisoned().live_count();
+    let fnc = pools.fences.lock().unpoisoned().live_count();
 
     eprintln!(
         "[vrooom-stats t={:.1}s] submits={} presents={} draws={} (idx={}) verts={} tris(in={} clipOut={} cullEmpty={} surv={}) waves(enq={} hizRej={} ezRej={} fsRan={} dsSurv={}) tiles={}",

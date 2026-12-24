@@ -225,7 +225,7 @@ impl FenceState {
 
     pub fn signal(&self) {
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unpoisoned();
             if !g.transferred_sync_efds.is_empty() {
                 let one: u64 = 1;
                 for fd in g.transferred_sync_efds.drain(..) {
@@ -267,7 +267,7 @@ impl FenceState {
     }
 
     pub fn reset(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unpoisoned();
         for fd in g.transferred_sync_efds.drain(..) {
             if fd >= 0 {
                 unsafe { libc::close(fd) };
@@ -294,13 +294,13 @@ impl FenceState {
     }
 
     pub fn is_signaled(&self) -> bool {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unpoisoned();
         Self::is_signaled_locked(&g)
     }
 
     #[inline]
     pub fn has_external_wait(&self) -> bool {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unpoisoned();
         g.temp_is_sync_fd || !g.temp_shared.is_null() || !g.perm_shared.is_null()
     }
 
@@ -309,7 +309,7 @@ impl FenceState {
             let sync_poll_fd: Option<i32>;
             let shared_poll: bool;
             {
-                let mut g = self.inner.lock().unwrap();
+                let mut g = self.inner.lock().unpoisoned();
                 if Self::is_signaled_locked(&g) {
                     return true;
                 }
@@ -334,7 +334,7 @@ impl FenceState {
                     match deadline {
                         None => {
                             while !Self::is_signaled_locked(&g) {
-                                g = self.cv.wait(g).unwrap();
+                                g = self.cv.wait(g).unpoisoned();
                             }
                             return true;
                         }
@@ -348,7 +348,7 @@ impl FenceState {
                                 .wait_timeout_while(g, dl - now, |inner| {
                                     !Self::is_signaled_locked(inner)
                                 })
-                                .unwrap();
+                                .unpoisoned();
                             return Self::is_signaled_locked(&guard);
                         }
                     }
@@ -388,20 +388,20 @@ impl FenceState {
                         return false;
                     }
                     let rem = dl - now;
-                    let g = self.inner.lock().unwrap();
+                    let g = self.inner.lock().unpoisoned();
                     if Self::is_signaled_locked(&g) {
                         return true;
                     }
                     let _ = self
                         .cv
                         .wait_timeout(g, rem.min(Duration::from_millis(1)))
-                        .unwrap();
+                        .unpoisoned();
                 } else {
-                    let g = self.inner.lock().unwrap();
+                    let g = self.inner.lock().unpoisoned();
                     if Self::is_signaled_locked(&g) {
                         return true;
                     }
-                    let _ = self.cv.wait_timeout(g, Duration::from_millis(1)).unwrap();
+                    let _ = self.cv.wait_timeout(g, Duration::from_millis(1)).unpoisoned();
                 }
             }
         }
@@ -454,7 +454,7 @@ impl FenceState {
                 return false;
             }
             let any_ext = fences.iter().any(|f| f.has_external_wait());
-            let g = wake_notify.lock.lock().unwrap();
+            let g = wake_notify.lock.lock().unpoisoned();
             // Re-check under wake_notify.lock to close any lost-wakeup window with `signal()`.
             if fences.iter().any(|f| f.is_signaled()) {
                 return true;
@@ -465,9 +465,9 @@ impl FenceState {
                         let _ = wake_notify
                             .cv
                             .wait_timeout(g, Duration::from_millis(1))
-                            .unwrap();
+                            .unpoisoned();
                     } else {
-                        drop(wake_notify.cv.wait(g).unwrap());
+                        drop(wake_notify.cv.wait(g).unpoisoned());
                     }
                 }
                 Some(dl) => {
@@ -479,7 +479,7 @@ impl FenceState {
                     if any_ext {
                         rem = rem.min(Duration::from_millis(1));
                     }
-                    let _ = wake_notify.cv.wait_timeout(g, rem).unwrap();
+                    let _ = wake_notify.cv.wait_timeout(g, rem).unpoisoned();
                 }
             }
         }
@@ -489,7 +489,7 @@ impl FenceState {
         &self,
         handle_type: sys::VkExternalFenceHandleTypeFlagBits,
     ) -> Option<i32> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unpoisoned();
         if handle_type == sys::VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT {
             #[cfg(target_os = "android")]
             {
@@ -597,7 +597,7 @@ impl FenceState {
         handle_type: sys::VkExternalFenceHandleTypeFlagBits,
         temporary: bool,
     ) -> bool {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unpoisoned();
         if handle_type == sys::VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT {
             if !g.temp_shared.is_null() {
                 unsafe { libc::munmap(g.temp_shared as *mut c_void, os_page_size()) };
@@ -664,7 +664,7 @@ impl WakeNotify {
     }
 
     pub fn notify_all(&self) {
-        let mut g = self.lock.lock().unwrap();
+        let mut g = self.lock.lock().unpoisoned();
         *g = g.wrapping_add(1);
         self.cv.notify_all();
     }
@@ -833,17 +833,17 @@ impl SemaphoreState {
 
     #[inline]
     pub fn is_timeline(&self) -> bool {
-        self.inner.lock().unwrap().is_timeline
+        self.inner.lock().unpoisoned().is_timeline
     }
 
     #[inline]
     pub fn has_external_timeline(&self) -> bool {
-        !self.inner.lock().unwrap().shared_counter.is_null()
+        !self.inner.lock().unpoisoned().shared_counter.is_null()
     }
 
     #[inline]
     pub fn get_counter_value(&self) -> u64 {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unpoisoned();
         if !g.shared_counter.is_null() {
             unsafe { (*g.shared_counter).load(Ordering::Acquire) }
         } else {
@@ -853,7 +853,7 @@ impl SemaphoreState {
 
     pub fn signal_timeline(&self, value: u64) {
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unpoisoned();
             if !g.shared_counter.is_null() {
                 unsafe {
                     (*g.shared_counter).fetch_max(value, Ordering::AcqRel);
@@ -871,7 +871,7 @@ impl SemaphoreState {
 
     #[inline]
     pub fn is_binary_ready_nonblocking(&self) -> bool {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unpoisoned();
         if g.is_timeline {
             return true;
         }
@@ -891,7 +891,7 @@ impl SemaphoreState {
 
     pub fn signal(&self) {
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unpoisoned();
             if let Some(tfd) = g.temp_fd {
                 if tfd >= 0 && !crate::sync_file::is_sync_file(tfd) {
                     let one: u64 = 1;
@@ -919,7 +919,7 @@ impl SemaphoreState {
         // Check external FD payload first so cross-device waits synchronize properly.
         // Dup `perm_fd` under lock so concurrent import/destroy can never close our polled FD.
         let ext_wait = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unpoisoned();
             if let Some(tfd) = g.temp_fd.take() {
                 Some((tfd, true))
             } else if let Some(pfd) = g.perm_fd {
@@ -935,7 +935,7 @@ impl SemaphoreState {
                     let (guard, _) = self
                         .cv
                         .wait_timeout(g, Duration::from_millis(2))
-                        .unwrap();
+                        .unpoisoned();
                     g = guard;
                 }
                 g.signaled = false;
@@ -978,7 +978,7 @@ impl SemaphoreState {
         &self,
         handle_type: sys::VkExternalSemaphoreHandleTypeFlagBits,
     ) -> Option<i32> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unpoisoned();
         if g.is_timeline {
             if handle_type != sys::VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT {
                 return None;
@@ -1078,7 +1078,7 @@ impl SemaphoreState {
         handle_type: sys::VkExternalSemaphoreHandleTypeFlagBits,
         temporary: bool,
     ) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unpoisoned();
         if g.is_timeline {
             if !g.shared_counter.is_null() {
                 unsafe {
@@ -1138,24 +1138,24 @@ impl EventState {
     }
 
     pub fn set(&self) {
-        let mut g = self.signaled.lock().unwrap();
+        let mut g = self.signaled.lock().unpoisoned();
         *g = true;
         self.cv.notify_all();
     }
 
     pub fn reset(&self) {
-        let mut g = self.signaled.lock().unwrap();
+        let mut g = self.signaled.lock().unpoisoned();
         *g = false;
     }
 
     pub fn is_set(&self) -> bool {
-        *self.signaled.lock().unwrap()
+        *self.signaled.lock().unpoisoned()
     }
 
     pub fn wait_until_set(&self, shutdown: &AtomicBool) {
-        let mut g = self.signaled.lock().unwrap();
+        let mut g = self.signaled.lock().unpoisoned();
         while !*g && !shutdown.load(Ordering::Acquire) {
-            let (ng, _) = self.cv.wait_timeout(g, Duration::from_millis(2)).unwrap();
+            let (ng, _) = self.cv.wait_timeout(g, Duration::from_millis(2)).unpoisoned();
             g = ng;
         }
     }

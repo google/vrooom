@@ -251,14 +251,14 @@ impl CpTokenSink<'_> {
             return ActiveAttachment::default();
         }
         let view_opt = {
-            let views = self.shared.pools.image_views.lock().unwrap();
+            let views = self.shared.pools.image_views.lock().unpoisoned();
             views.get(view_h.slot(), view_h.generation()).copied()
         };
         let Some(view) = view_opt else {
             return ActiveAttachment::default();
         };
         let img_opt = {
-            let imgs = self.shared.pools.images.lock().unwrap();
+            let imgs = self.shared.pools.images.lock().unpoisoned();
             imgs.get(view.image.slot(), view.image.generation()).copied()
         };
         let Some(img) = img_opt else {
@@ -366,10 +366,10 @@ impl CpTokenSink<'_> {
             return None;
         }
         let view = {
-            let views = self.shared.pools.image_views.lock().unwrap();
+            let views = self.shared.pools.image_views.lock().unpoisoned();
             views.get(view_h.slot(), view_h.generation()).copied()
         }?;
-        let imgs = self.shared.pools.images.lock().unwrap();
+        let imgs = self.shared.pools.images.lock().unpoisoned();
         imgs.get(view.image.slot(), view.image.generation()).copied()
     }
 
@@ -386,7 +386,7 @@ impl CpTokenSink<'_> {
                     return;
                 };
                 let fd = {
-                    let mems = self.shared.pools.memories.lock().unwrap();
+                    let mems = self.shared.pools.memories.lock().unpoisoned();
                     mems.get(mh.slot(), mh.generation()).and_then(|m| m.fd)
                 };
                 if let Some(fd) = fd {
@@ -1452,11 +1452,11 @@ impl CpTokenSink<'_> {
         let rp_h = GenHandle(p.render_pass);
         let fb_h = GenHandle(p.framebuffer);
         let rp = {
-            let rps = self.shared.pools.render_passes.lock().unwrap();
+            let rps = self.shared.pools.render_passes.lock().unpoisoned();
             rps.get(rp_h.slot(), rp_h.generation()).cloned()
         };
         let fb_orig = {
-            let fbs = self.shared.pools.framebuffers.lock().unwrap();
+            let fbs = self.shared.pools.framebuffers.lock().unpoisoned();
             fbs.get(fb_h.slot(), fb_h.generation()).cloned()
         };
         let (Some(rp), Some(fb_orig)) = (rp, fb_orig) else {

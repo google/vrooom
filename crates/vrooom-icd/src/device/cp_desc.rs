@@ -61,7 +61,7 @@ impl CpTokenSink<'_> {
                 .pools
                 .retained_push_layouts
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .get(&hdr.layout)
                 .cloned()
         } else {
@@ -211,7 +211,7 @@ impl CpTokenSink<'_> {
                             if let Some(ref binding) = view.cached_desc_binding {
                                 ds.write_image_ref(binding_idx, binding);
                             } else {
-                                let imgs = pools.images.lock().unwrap();
+                                let imgs = pools.images.lock().unpoisoned();
                                 if let Some(img) =
                                     imgs.get(view.image.slot(), view.image.generation())
                                 {
@@ -292,7 +292,7 @@ impl CpTokenSink<'_> {
                         continue;
                     }
                     let ash = GenHandle(e.handle_a);
-                    let accel_structs = pools.accel_structs.lock().unwrap();
+                    let accel_structs = pools.accel_structs.lock().unpoisoned();
                     if let Some(a) = accel_structs.get(ash.slot(), ash.generation()) {
                         let (a_ptr, a_size) = unsafe { resolve_as_ptr_size_lockfree(pools, a) };
                         ds.write_buffer(
@@ -344,7 +344,7 @@ impl CpTokenSink<'_> {
                             .desc_sets
                             .get_ref_lockfree(h.slot(), h.generation())
                     }
-                    .map(|slot| slot.inner.read().unwrap())
+                    .map(|slot| slot.inner.read().unpoisoned())
                 } else {
                     None
                 }

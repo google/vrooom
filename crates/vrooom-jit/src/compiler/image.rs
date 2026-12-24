@@ -118,7 +118,7 @@ impl<'a> WaveLowerer<'a> {
         is_dref: bool,
         is_proj: bool,
     ) -> Result<(), CompileError> {
-        let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        let (rt, rid) = self.inst_result_pair(inst)?;
         if !is_dref && self.type_component_types(rt).len() > 4 {
             return Err(CompileError::Unsupported(
                 "OpImageSample result type exceeds 4 components".into(),
@@ -572,7 +572,7 @@ impl<'a> WaveLowerer<'a> {
         inst: &SpirvInst,
         is_dref: bool,
     ) -> Result<(), CompileError> {
-        let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        let (rt, rid) = self.inst_result_pair(inst)?;
         if self.type_component_types(rt).len() > 4 {
             return Err(CompileError::Unsupported(
                 "OpImageGather result type exceeds 4 components".into(),
@@ -820,7 +820,7 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_image_query_lod(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
-        let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        let (rt, rid) = self.inst_result_pair(inst)?;
         let ops = &inst.operands;
         let (img_set, img_binding, img_dyn_binding, samp_set, samp_binding, samp_dyn_binding) =
             match self.resolve_resource(ops[2])? {
@@ -906,7 +906,7 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_image_fetch_or_read(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
-        let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        let (rt, rid) = self.inst_result_pair(inst)?;
         if self.type_component_types(rt).len() > 4 {
             return Err(CompileError::Unsupported(
                 "OpImageFetch/OpImageRead result type exceeds 4 components".into(),
@@ -3205,7 +3205,7 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_image_query_samples(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
-        let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        let (rt, rid) = self.inst_result_pair(inst)?;
         let ops = &inst.operands;
         let (set, binding, dyn_binding) = match self.resolve_resource(ops[2])? {
             ResourceVal::Image {
@@ -3277,7 +3277,7 @@ impl<'a> WaveLowerer<'a> {
         has_lod: bool,
         levels_only: bool,
     ) -> Result<(), CompileError> {
-        let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        let (rt, rid) = self.inst_result_pair(inst)?;
         let ops = &inst.operands;
         let (set, binding, dyn_binding) = match self.resolve_resource(ops[2])? {
             ResourceVal::Image {
@@ -3476,7 +3476,7 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_array_length(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
-        let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        let (rt, rid) = self.inst_result_pair(inst)?;
         let ptr = self.resolve_ptr(inst.operands[2])?;
         let member_idx = inst.operands[3] as usize;
         let (set, binding, dyn_binding, pointee_ty) = match ptr {
@@ -3547,7 +3547,7 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_image_texel_pointer(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
-        let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        let (rt, rid) = self.inst_result_pair(inst)?;
         let ops = &inst.operands;
         let (set, binding, dyn_binding, image_ty) = match self.resolve_ptr(ops[2]) {
             Ok(PtrVal::UniformConstant {

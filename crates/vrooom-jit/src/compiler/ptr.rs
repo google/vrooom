@@ -719,8 +719,7 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_ptr_access_chain(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
-        let res_ty = inst.result_type.unwrap();
-        let res_id = inst.result_id.unwrap();
+        let (res_ty, res_id) = self.inst_result_pair(inst)?;
         let base_id = inst.operands[2];
         let elem_idx_id = inst.operands[3];
         let indices = &inst.operands[4..];
@@ -838,8 +837,7 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_access_chain(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
-        let res_ty = inst.result_type.unwrap();
-        let res_id = inst.result_id.unwrap();
+        let (res_ty, res_id) = self.inst_result_pair(inst)?;
         let base_id = inst.operands[2];
         let indices = &inst.operands[3..];
         self.verify_ptr_storage_class(res_ty, base_id, "OpAccessChain")?;

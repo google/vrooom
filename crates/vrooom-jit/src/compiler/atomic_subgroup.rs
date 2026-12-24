@@ -234,7 +234,7 @@ impl<'a> WaveLowerer<'a> {
                 res_lanes[lane as usize] = self.fb.block_params(join_blk)[0];
             }
             if has_result {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 self.define_ssa(rid, rt, SimdVal::Vector(res_lanes.to_vec()));
             }
             return Ok(());
@@ -338,7 +338,7 @@ impl<'a> WaveLowerer<'a> {
         }
 
         if has_result {
-            let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+            let (rt, rid) = self.inst_result_pair(inst)?;
             let out_v = if self.clif_scalar_vec_ty(rt) == types::F32X4 {
                 self.fb
                     .ins()
@@ -514,7 +514,7 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_integer_dot_product(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
-        let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        let (rt, rid) = self.inst_result_pair(inst)?;
         let ops = &inst.operands;
         let is_accsat = matches!(
             inst.op,
@@ -616,7 +616,7 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_subgroup_op(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
-        let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        let (rt, rid) = self.inst_result_pair(inst)?;
         let ops = &inst.operands;
         let out = match inst.op {
             Op::GroupNonUniformElect => {
@@ -1077,7 +1077,7 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_icmp(&mut self, inst: &SpirvInst, cc: IntCC) -> Result<(), CompileError> {
-        let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        let (rt, rid) = self.inst_result_pair(inst)?;
         let (mut a, mut b) = (
             self.eval_val(inst.operands[2])?,
             self.eval_val(inst.operands[3])?,
@@ -1149,7 +1149,7 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_fcmp(&mut self, inst: &SpirvInst, cc: FloatCC) -> Result<(), CompileError> {
-        let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        let (rt, rid) = self.inst_result_pair(inst)?;
         let (a, b) = (
             self.eval_val(inst.operands[2])?,
             self.eval_val(inst.operands[3])?,

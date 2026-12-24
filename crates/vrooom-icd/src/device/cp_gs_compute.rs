@@ -1906,7 +1906,7 @@ impl CpTokenSink<'_> {
         }
         let buf_h = GenHandle(buffer_raw);
         let (buf_ptr, buf_size) = {
-            let bufs = self.shared.pools.buffers.lock().unwrap();
+            let bufs = self.shared.pools.buffers.lock().unpoisoned();
             match bufs.get(buf_h.slot(), buf_h.generation()) {
                 Some(b) if !b.bound_ptr.is_null() => (b.bound_ptr as *const u8, b.bound_size),
                 _ => return,

@@ -68,7 +68,7 @@ pub(crate) unsafe fn emit_address_binding_report(
         return;
     }
     let targets: Vec<(sys::PFN_vkDebugUtilsMessengerCallbackEXT, *mut c_void)> = {
-        let guard = inst.debug_messengers.lock().unwrap();
+        let guard = inst.debug_messengers.lock().unpoisoned();
         guard
             .iter()
             .filter(|e| {
@@ -326,9 +326,9 @@ impl VrooomDriver {
             return sys::VK_SUCCESS;
         }
         dev.cp_shared.idle_waiters.fetch_add(1, Ordering::SeqCst);
-        let mut g = dev.cp_shared.idle_lock.lock().unwrap();
+        let mut g = dev.cp_shared.idle_lock.lock().unpoisoned();
         while dev.cp_shared.completed_submit_seq.load(Ordering::Acquire) < target {
-            g = dev.cp_shared.idle_cv.wait(g).unwrap();
+            g = dev.cp_shared.idle_cv.wait(g).unpoisoned();
         }
         drop(g);
         dev.cp_shared.idle_waiters.fetch_sub(1, Ordering::Relaxed);
@@ -398,7 +398,7 @@ impl VrooomDriver {
         {
             let (w, h, layers, fmt, usage) = if !dedicated_image.is_null() {
                 let ih = GenHandle::from_raw_handle(dedicated_image);
-                let imgs = dev.pools.images.lock().unwrap();
+                let imgs = dev.pools.images.lock().unpoisoned();
                 imgs.get(ih.slot(), ih.generation())
                     .map(|img| {
                         (
@@ -498,7 +498,7 @@ impl VrooomDriver {
         let mem_ptr = mem.ptr as u64;
         let mem_size = mem.size as u64;
         let was_imported = mem.imported;
-        let mut guard = dev.pools.memories.lock().unwrap();
+        let mut guard = dev.pools.memories.lock().unpoisoned();
         let (slot, gen) = match guard.try_insert(mem) {
             Ok(pair) => pair,
             Err(mut rejected) => {
@@ -551,7 +551,7 @@ impl VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let info = &*p_get_fd_info;
         let h = GenHandle::from_raw_handle(info.memory);
-        let guard = dev.pools.memories.lock().unwrap();
+        let guard = dev.pools.memories.lock().unpoisoned();
         let Some(mem) = guard.get(h.slot(), h.generation()) else {
             return sys::VK_ERROR_INVALID_EXTERNAL_HANDLE;
         };
@@ -606,7 +606,7 @@ impl VrooomDriver {
                 .pools
                 .memories
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
             if let Some(mem) = removed {
                 let mem_id = mem.memory_object_id;
@@ -626,13 +626,13 @@ impl VrooomDriver {
                         let a = p as u64;
                         a >= mem_ptr && a < mem_end
                     };
-                    dev.pools.buffers.lock().unwrap().for_each_live_mut(|b| {
+                    dev.pools.buffers.lock().unpoisoned().for_each_live_mut(|b| {
                         if in_mem(b.bound_ptr) {
                             b.bound_ptr = core::ptr::null_mut();
                             b.bound_size = 0;
                         }
                     });
-                    dev.pools.images.lock().unwrap().for_each_live_mut(|img| {
+                    dev.pools.images.lock().unpoisoned().for_each_live_mut(|img| {
                         if in_mem(img.bound_ptr) {
                             img.bound_ptr = core::ptr::null_mut();
                             img.bound_size = 0;
@@ -647,7 +647,7 @@ impl VrooomDriver {
                             img.bound_mem = None;
                         }
                     });
-                    dev.pools.image_views.lock().unwrap().for_each_live_mut(|iv| {
+                    dev.pools.image_views.lock().unpoisoned().for_each_live_mut(|iv| {
                         if let Some(ref mut c) = iv.cached_desc_binding {
                             if in_mem(c.ptr) {
                                 c.ptr = core::ptr::null_mut();
@@ -661,7 +661,7 @@ impl VrooomDriver {
                             }
                         }
                     });
-                    dev.pools.buffer_views.lock().unwrap().for_each_live_mut(|bv| {
+                    dev.pools.buffer_views.lock().unpoisoned().for_each_live_mut(|bv| {
                         if let Some(ref mut c) = bv.cached_desc_binding {
                             if in_mem(c.ptr) {
                                 c.ptr = core::ptr::null_mut();
@@ -669,7 +669,7 @@ impl VrooomDriver {
                             }
                         }
                     });
-                    dev.pools.accel_structs.lock().unwrap().for_each_live_mut(|a| {
+                    dev.pools.accel_structs.lock().unpoisoned().for_each_live_mut(|a| {
                         if in_mem(a.ptr) {
                             vrooom_jit::unregister_as_range(a.ptr as u64);
                             a.ptr = core::ptr::null_mut();
@@ -677,9 +677,9 @@ impl VrooomDriver {
                         }
                     });
                     {
-                        let mut ds_slab = dev.pools.desc_sets.lock().unwrap();
+                        let mut ds_slab = dev.pools.desc_sets.lock().unpoisoned();
                         ds_slab.for_each_live_mut(|slot| {
-                            let mut ds = slot.inner.write().unwrap();
+                            let mut ds = slot.inner.write().unpoisoned();
                             let mut mutated = false;
                             for b in &mut ds.buffers {
                                 if in_mem(b.ptr) {
@@ -783,7 +783,7 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(memory);
-        let mut guard = dev.pools.memories.lock().unwrap();
+        let mut guard = dev.pools.memories.lock().unpoisoned();
         let Some(mem) = guard.get_mut(h.slot(), h.generation()) else {
             return sys::VK_ERROR_MEMORY_MAP_FAILED;
         };
@@ -809,7 +809,7 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(memory);
-        let mut guard = dev.pools.memories.lock().unwrap();
+        let mut guard = dev.pools.memories.lock().unpoisoned();
         if let Some(mem) = guard.get_mut(h.slot(), h.generation()) {
             mem.mapped = false;
             if mem.is_uncached_external {
@@ -939,7 +939,7 @@ impl VrooomDriver {
         core::sync::atomic::fence(Ordering::SeqCst);
         if !device.is_null() && !p_memory_ranges.is_null() && memory_range_count > 0 {
             let dev = &*(device as *const VrooomDevice);
-            let mems = dev.pools.memories.lock().unwrap();
+            let mems = dev.pools.memories.lock().unpoisoned();
             let ranges = core::slice::from_raw_parts(p_memory_ranges, memory_range_count as usize);
             if ranges.iter().any(|r| {
                 let h = GenHandle::from_raw_handle(r.memory);
@@ -960,7 +960,7 @@ impl VrooomDriver {
         core::sync::atomic::fence(Ordering::SeqCst);
         if !device.is_null() && !p_memory_ranges.is_null() && memory_range_count > 0 {
             let dev = &*(device as *const VrooomDevice);
-            let mems = dev.pools.memories.lock().unwrap();
+            let mems = dev.pools.memories.lock().unpoisoned();
             let ranges = core::slice::from_raw_parts(p_memory_ranges, memory_range_count as usize);
             if ranges.iter().any(|r| {
                 let h = GenHandle::from_raw_handle(r.memory);
@@ -995,7 +995,7 @@ impl VrooomDriver {
                 usage = u2.usage as u32;
             }
         });
-        let mut guard = dev.pools.buffers.lock().unwrap();
+        let mut guard = dev.pools.buffers.lock().unpoisoned();
         let Some((slot, gen)) = guard.insert(BufferState {
             size: info.size,
             usage,
@@ -1030,7 +1030,7 @@ impl VrooomDriver {
                 .pools
                 .buffers
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
             dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);
             dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
@@ -1059,7 +1059,7 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(buffer);
-        let guard = dev.pools.buffers.lock().unwrap();
+        let guard = dev.pools.buffers.lock().unpoisoned();
         let (size, protected) = guard
             .get(h.slot(), h.generation())
             .map(|b| (b.size, b.protected))
@@ -1131,7 +1131,7 @@ impl VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let mem_h = GenHandle::from_raw_handle(memory);
         let (mem_ptr, mem_size) = {
-            let mems = dev.pools.memories.lock().unwrap();
+            let mems = dev.pools.memories.lock().unpoisoned();
             let Some(m) = mems.get(mem_h.slot(), mem_h.generation()) else {
                 return sys::VK_ERROR_INITIALIZATION_FAILED;
             };
@@ -1140,7 +1140,7 @@ impl VrooomDriver {
         let buf_h = GenHandle::from_raw_handle(buffer);
         #[cfg(feature = "hardened")]
         dev.cp_shared.wait_cp_idle();
-        let mut bufs = dev.pools.buffers.lock().unwrap();
+        let mut bufs = dev.pools.buffers.lock().unpoisoned();
         let Some(buf) = bufs.get_mut(buf_h.slot(), buf_h.generation()) else {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         };
@@ -1286,7 +1286,7 @@ impl VrooomDriver {
                     let ptr = mem.ptr;
                     let sz = mem.size as u64;
                     let uncached_ext = mem.is_uncached_external;
-                    let mut mguard = dev.pools.memories.lock().unwrap();
+                    let mut mguard = dev.pools.memories.lock().unpoisoned();
                     if let Some((mslot, mgen)) = mguard.insert(mem) {
                         let mh = GenHandle::pack(HandleKind::DeviceMemory, mslot, mgen);
                         img.native_buffer_mem = Some(mh);
@@ -1299,11 +1299,11 @@ impl VrooomDriver {
             }
         }
         let native_mem_h = img.native_buffer_mem;
-        let mut guard = dev.pools.images.lock().unwrap();
+        let mut guard = dev.pools.images.lock().unpoisoned();
         let Some((slot, gen)) = guard.insert(img) else {
             drop(guard);
             if let Some(mh) = native_mem_h {
-                let mut mguard = dev.pools.memories.lock().unwrap();
+                let mut mguard = dev.pools.memories.lock().unpoisoned();
                 mguard.remove(mh.slot(), mh.generation());
             }
             stats::STATS.pool_errors.fetch_add(1, Ordering::Relaxed);
@@ -1332,7 +1332,7 @@ impl VrooomDriver {
                 .pools
                 .images
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
             dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
             if let Some(img) = removed {
@@ -1345,7 +1345,7 @@ impl VrooomDriver {
                         .pools
                         .memories
                         .lock()
-                        .unwrap()
+                        .unpoisoned()
                         .remove(mh.slot(), mh.generation());
                 }
                 if !img.bound_ptr.is_null() && img.bound_size > 0 {
@@ -1372,7 +1372,7 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(image);
-        let guard = dev.pools.images.lock().unwrap();
+        let guard = dev.pools.images.lock().unpoisoned();
         let (size, protected) = guard
             .get(h.slot(), h.generation())
             .map(|img| (img.alloc_size, img.protected))
@@ -1411,7 +1411,7 @@ impl VrooomDriver {
         if plane_aspect != 0 && !device.is_null() && !info.image.is_null() {
             let dev = &*(device as *const VrooomDevice);
             let h = GenHandle::from_raw_handle(info.image);
-            let guard = dev.pools.images.lock().unwrap();
+            let guard = dev.pools.images.lock().unpoisoned();
             if let Some(img) = guard.get(h.slot(), h.generation()) {
                 if img.plane_count > 1 {
                     if let Some(pl) = ImageState::plane_index_from_aspect(plane_aspect) {
@@ -1561,7 +1561,7 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(image);
-        let guard = dev.pools.images.lock().unwrap();
+        let guard = dev.pools.images.lock().unpoisoned();
         if let Some(img) = guard.get(h.slot(), h.generation()) {
             let (mip, layer, aspect) = if !p_subresource.is_null() {
                 let sr = &*p_subresource;
@@ -1727,7 +1727,7 @@ impl VrooomDriver {
         let info = &*p_copy_memory_to_image_info;
         let dst_h = GenHandle::from_raw_handle(info.dstImage);
         let img_opt = {
-            let imgs = dev.pools.images.lock().unwrap();
+            let imgs = dev.pools.images.lock().unpoisoned();
             imgs.get(dst_h.slot(), dst_h.generation()).copied()
         };
         let Some(img) = img_opt else {
@@ -1817,7 +1817,7 @@ impl VrooomDriver {
         let info = &*p_copy_image_to_memory_info;
         let src_h = GenHandle::from_raw_handle(info.srcImage);
         let img_opt = {
-            let imgs = dev.pools.images.lock().unwrap();
+            let imgs = dev.pools.images.lock().unpoisoned();
             imgs.get(src_h.slot(), src_h.generation()).copied()
         };
         let Some(img) = img_opt else {
@@ -1904,7 +1904,7 @@ impl VrooomDriver {
         let src_h = GenHandle::from_raw_handle(info.srcImage);
         let dst_h = GenHandle::from_raw_handle(info.dstImage);
         let (src_opt, dst_opt) = {
-            let imgs = dev.pools.images.lock().unwrap();
+            let imgs = dev.pools.images.lock().unpoisoned();
             (
                 imgs.get(src_h.slot(), src_h.generation()).copied(),
                 imgs.get(dst_h.slot(), dst_h.generation()).copied(),
@@ -1985,7 +1985,7 @@ impl VrooomDriver {
             ahb_stride_pixels,
             mem_uncached_ext,
         ) = {
-            let mems = dev.pools.memories.lock().unwrap();
+            let mems = dev.pools.memories.lock().unpoisoned();
             let Some(m) = mems.get(mem_h.slot(), mem_h.generation()) else {
                 return sys::VK_ERROR_INITIALIZATION_FAILED;
             };
@@ -1999,7 +1999,7 @@ impl VrooomDriver {
             )
         };
         let img_h = GenHandle::from_raw_handle(image);
-        let mut imgs = dev.pools.images.lock().unwrap();
+        let mut imgs = dev.pools.images.lock().unpoisoned();
         let Some(img) = imgs.get_mut(img_h.slot(), img_h.generation()) else {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         };
@@ -2118,7 +2118,7 @@ impl VrooomDriver {
                 }
                 let sc_h = GenHandle::from_raw_handle(sc_raw);
                 let sc_img_h = {
-                    let scs = dev.pools.swapchains.lock().unwrap();
+                    let scs = dev.pools.swapchains.lock().unpoisoned();
                     scs.get(sc_h.slot(), sc_h.generation()).and_then(|sc| {
                         let idx = sc_idx as usize;
                         (idx < sc.image_count).then_some(sc.image_handles[idx])
@@ -2129,7 +2129,7 @@ impl VrooomDriver {
                     continue;
                 };
                 let dst_h = GenHandle::from_raw_handle(info.image);
-                let mut imgs = dev.pools.images.lock().unwrap();
+                let mut imgs = dev.pools.images.lock().unpoisoned();
                 let src_state = imgs.get(src_h.slot(), src_h.generation()).copied();
                 if let (Some(src), Some(dst)) =
                     (src_state, imgs.get_mut(dst_h.slot(), dst_h.generation()))
@@ -2153,7 +2153,7 @@ impl VrooomDriver {
                 if !info.image.is_null() && !nb.handle.is_null() {
                     let img_h = GenHandle::from_raw_handle(info.image);
                     let alloc_sz = {
-                        let mut imgs = dev.pools.images.lock().unwrap();
+                        let mut imgs = dev.pools.images.lock().unpoisoned();
                         if let Some(im) = imgs.get_mut(img_h.slot(), img_h.generation()) {
                             if nb.stride > 0 && im.plane_count <= 1 {
                                 let stride_bytes = (nb.stride as u32).saturating_mul(im.bpp.max(1));
@@ -2171,10 +2171,10 @@ impl VrooomDriver {
                         let ptr = mem.ptr;
                         let sz = mem.size as u64;
                         let uncached_ext = mem.is_uncached_external;
-                        let mut mguard = dev.pools.memories.lock().unwrap();
+                        let mut mguard = dev.pools.memories.lock().unpoisoned();
                         if let Some((mslot, mgen)) = mguard.insert(mem) {
                             let new_mh = GenHandle::pack(HandleKind::DeviceMemory, mslot, mgen);
-                            let mut imgs = dev.pools.images.lock().unwrap();
+                            let mut imgs = dev.pools.images.lock().unpoisoned();
                             if let Some(img) = imgs.get_mut(img_h.slot(), img_h.generation()) {
                                 if let Some(old_mh) = img.native_buffer_mem.replace(new_mh) {
                                     vrooom_jit::SharedCachePool::invalidate_textures_if_init();
@@ -2199,14 +2199,14 @@ impl VrooomDriver {
                 }
                 let is_multiplane = {
                     let img_h = GenHandle::from_raw_handle(info.image);
-                    let imgs = dev.pools.images.lock().unwrap();
+                    let imgs = dev.pools.images.lock().unpoisoned();
                     imgs.get(img_h.slot(), img_h.generation())
                         .is_some_and(|im| im.plane_count > 1)
                 };
                 if is_multiplane {
                     let mem_h = GenHandle::from_raw_handle(info.memory);
                     let (mem_ptr, mem_size) = {
-                        let mems = dev.pools.memories.lock().unwrap();
+                        let mems = dev.pools.memories.lock().unpoisoned();
                         let Some(m) = mems.get(mem_h.slot(), mem_h.generation()) else {
                             set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
                             continue;
@@ -2218,7 +2218,7 @@ impl VrooomDriver {
                         continue;
                     }
                     let img_h = GenHandle::from_raw_handle(info.image);
-                    let mut imgs = dev.pools.images.lock().unwrap();
+                    let mut imgs = dev.pools.images.lock().unpoisoned();
                     let Some(img) = imgs.get_mut(img_h.slot(), img_h.generation()) else {
                         set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
                         continue;
@@ -2291,7 +2291,7 @@ impl VrooomDriver {
             cached_desc_binding: None,
         };
         {
-            let imgs = dev.pools.images.lock().unwrap();
+            let imgs = dev.pools.images.lock().unpoisoned();
             if let Some(img) = imgs.get(image_h.slot(), image_h.generation()) {
                 // Vulkan §12.5 format compatibility: ensure view texel/block byte size matches the
                 // image's backing texel/block size so reinterpreted views (e.g. 8B BC1 viewed as
@@ -2327,7 +2327,7 @@ impl VrooomDriver {
                 }
             }
         }
-        let mut guard = dev.pools.image_views.lock().unwrap();
+        let mut guard = dev.pools.image_views.lock().unpoisoned();
         let Some((slot, gen)) = guard.insert(view_state) else {
             stats::STATS.pool_errors.fetch_add(1, Ordering::Relaxed);
             stats::log_anomaly("pool", "image_views pool exhausted!");
@@ -2355,7 +2355,7 @@ impl VrooomDriver {
             dev.pools
                 .image_views
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
             dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
         }
@@ -2385,14 +2385,14 @@ impl VrooomDriver {
             cached_desc_binding: None,
         };
         {
-            let bufs = dev.pools.buffers.lock().unwrap();
+            let bufs = dev.pools.buffers.lock().unpoisoned();
             if let Some(buf) = bufs.get(buf_h.slot(), buf_h.generation()) {
                 if !buf.bound_ptr.is_null() {
                     bv_state.cached_desc_binding = Some(bv_state.to_descriptor_binding(buf));
                 }
             }
         }
-        let mut guard = dev.pools.buffer_views.lock().unwrap();
+        let mut guard = dev.pools.buffer_views.lock().unpoisoned();
         let Some((slot, gen)) = guard.insert(bv_state) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
@@ -2418,7 +2418,7 @@ impl VrooomDriver {
             dev.pools
                 .buffer_views
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
             dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
         }
@@ -2433,7 +2433,7 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let buf_h = GenHandle::from_raw_handle((*p_info).buffer);
-        let bufs = dev.pools.buffers.lock().unwrap();
+        let bufs = dev.pools.buffers.lock().unpoisoned();
         bufs.get(buf_h.slot(), buf_h.generation())
             .map(|b| b.bound_ptr as u64)
             .unwrap_or(0)
@@ -2552,7 +2552,7 @@ impl VrooomDriver {
         }
         rp.recompute_used_attachments();
         let dev = &*(device as *const VrooomDevice);
-        let mut guard = dev.pools.render_passes.lock().unwrap();
+        let mut guard = dev.pools.render_passes.lock().unpoisoned();
         let Some((slot, gen)) = guard.insert(Arc::new(rp)) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
@@ -2681,7 +2681,7 @@ impl VrooomDriver {
         }
         rp.recompute_used_attachments();
         let dev = &*(device as *const VrooomDevice);
-        let mut guard = dev.pools.render_passes.lock().unwrap();
+        let mut guard = dev.pools.render_passes.lock().unpoisoned();
         let Some((slot, gen)) = guard.insert(Arc::new(rp)) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
@@ -2718,7 +2718,7 @@ impl VrooomDriver {
             dev.pools
                 .render_passes
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
         }
     }
@@ -2755,7 +2755,7 @@ impl VrooomDriver {
                 attachments.push(GenHandle::from_raw_handle(*info.pAttachments.add(i)));
             }
         }
-        let mut guard = dev.pools.framebuffers.lock().unwrap();
+        let mut guard = dev.pools.framebuffers.lock().unpoisoned();
         let Some((slot, gen)) = guard.insert(Arc::new(FramebufferState {
             width: info.width,
             height: info.height,
@@ -2785,7 +2785,7 @@ impl VrooomDriver {
             dev.pools
                 .framebuffers
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
         }
     }

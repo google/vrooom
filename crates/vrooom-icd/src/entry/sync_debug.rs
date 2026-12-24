@@ -62,7 +62,7 @@ impl VrooomDriver {
                 Some(Arc::clone(&dev.cp_shared.wake_notify)),
             )
         };
-        let mut sems = dev.pools.semaphores.lock().unwrap();
+        let mut sems = dev.pools.semaphores.lock().unpoisoned();
         let Some((slot, gen)) = sems.insert(Arc::new(sem_state)) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
@@ -80,7 +80,7 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(semaphore);
-        let sems = dev.pools.semaphores.lock().unwrap();
+        let sems = dev.pools.semaphores.lock().unpoisoned();
         let Some(sem) = sems.get(h.slot(), h.generation()) else {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         };
@@ -99,7 +99,7 @@ impl VrooomDriver {
         let info = &*p_signal_info;
         let h = GenHandle::from_raw_handle(info.semaphore);
         let sem = {
-            let sems = dev.pools.semaphores.lock().unwrap();
+            let sems = dev.pools.semaphores.lock().unpoisoned();
             sems.get(h.slot(), h.generation()).cloned()
         };
         let Some(sem) = sem else {
@@ -138,7 +138,7 @@ impl VrooomDriver {
             Vec::new()
         };
         {
-            let sems = dev.pools.semaphores.lock().unwrap();
+            let sems = dev.pools.semaphores.lock().unpoisoned();
             for i in 0..count {
                 let Some(h) = typed_handle(*info.pSemaphores.add(i), HandleKind::Semaphore) else {
                     continue;
@@ -187,7 +187,7 @@ impl VrooomDriver {
         } else {
             heap_targets.iter().any(|(s, _)| s.has_external_timeline())
         };
-        let mut seq = dev.cp_shared.wake_notify.lock.lock().unwrap();
+        let mut seq = dev.cp_shared.wake_notify.lock.lock().unpoisoned();
         if check_ready() {
             return sys::VK_SUCCESS;
         }
@@ -202,10 +202,10 @@ impl VrooomDriver {
                         .wake_notify
                         .cv
                         .wait_timeout(seq, Duration::from_millis(1))
-                        .unwrap();
+                        .unpoisoned();
                     seq = next_seq;
                 } else {
-                    seq = dev.cp_shared.wake_notify.cv.wait(seq).unwrap();
+                    seq = dev.cp_shared.wake_notify.cv.wait(seq).unpoisoned();
                 }
             }
         }
@@ -215,7 +215,7 @@ impl VrooomDriver {
                 return sys::VK_SUCCESS;
             }
             let Some(dl) = deadline else {
-                seq = dev.cp_shared.wake_notify.cv.wait(seq).unwrap();
+                seq = dev.cp_shared.wake_notify.cv.wait(seq).unpoisoned();
                 continue;
             };
             let now = Instant::now();
@@ -233,7 +233,7 @@ impl VrooomDriver {
                 .wake_notify
                 .cv
                 .wait_timeout(seq, step)
-                .unwrap();
+                .unpoisoned();
             seq = next_seq;
         }
     }
@@ -250,7 +250,7 @@ impl VrooomDriver {
         let info = &*p_get_fd_info;
         let h = GenHandle::from_raw_handle(info.semaphore);
         let sem = {
-            let sems = dev.pools.semaphores.lock().unwrap();
+            let sems = dev.pools.semaphores.lock().unpoisoned();
             sems.get(h.slot(), h.generation()).cloned()
         };
         let Some(sem) = sem else {
@@ -282,7 +282,7 @@ impl VrooomDriver {
         let info = &*p_import_semaphore_fd_info;
         let h = GenHandle::from_raw_handle(info.semaphore);
         let sem = {
-            let sems = dev.pools.semaphores.lock().unwrap();
+            let sems = dev.pools.semaphores.lock().unpoisoned();
             sems.get(h.slot(), h.generation()).cloned()
         };
         let Some(sem) = sem else {
@@ -323,7 +323,7 @@ impl VrooomDriver {
             force_explicit_reconstruction: ci.forceExplicitReconstruction != 0,
         };
         let dev = &*(device as *const VrooomDevice);
-        let mut guard = dev.pools.ycbcr_conversions.lock().unwrap();
+        let mut guard = dev.pools.ycbcr_conversions.lock().unpoisoned();
         let Some((slot, gen)) = guard.insert(state) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
@@ -343,7 +343,7 @@ impl VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(ycbcr_conversion);
         if h.matches_kind(HandleKind::SamplerYcbcrConversion) {
-            let mut guard = dev.pools.ycbcr_conversions.lock().unwrap();
+            let mut guard = dev.pools.ycbcr_conversions.lock().unpoisoned();
             guard.remove(h.slot(), h.generation());
         }
     }
@@ -364,7 +364,7 @@ impl VrooomDriver {
             dev.pools
                 .semaphores
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
         }
     }
@@ -388,7 +388,7 @@ impl VrooomDriver {
                 export_handle_types = exp.handleTypes;
             }
         });
-        let mut fences = dev.pools.fences.lock().unwrap();
+        let mut fences = dev.pools.fences.lock().unpoisoned();
         let Some((slot, gen)) =
             fences.insert(Arc::new(FenceState::new_with_export_and_wake(
                 signaled,
@@ -417,7 +417,7 @@ impl VrooomDriver {
             .pools
             .fences
             .lock()
-            .unwrap()
+            .unpoisoned()
             .get(h.slot(), h.generation())
             .cloned();
         let Some(f) = f_opt else {
@@ -452,7 +452,7 @@ impl VrooomDriver {
             .pools
             .fences
             .lock()
-            .unwrap()
+            .unpoisoned()
             .get(h.slot(), h.generation())
             .cloned();
         let Some(f) = f_opt else {
@@ -482,7 +482,7 @@ impl VrooomDriver {
             dev.pools
                 .fences
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
         }
     }
@@ -493,7 +493,7 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(fence);
-        let fences = dev.pools.fences.lock().unwrap();
+        let fences = dev.pools.fences.lock().unpoisoned();
         match fences.get(h.slot(), h.generation()) {
             Some(f) if f.is_signaled() => sys::VK_SUCCESS,
             Some(_) => sys::VK_NOT_READY,
@@ -510,7 +510,7 @@ impl VrooomDriver {
             return sys::VK_ERROR_DEVICE_LOST;
         }
         let dev = &*(device as *const VrooomDevice);
-        let fences = dev.pools.fences.lock().unwrap();
+        let fences = dev.pools.fences.lock().unpoisoned();
         for i in 0..fence_count as usize {
             let h = GenHandle::from_raw_handle(*p_fences.add(i));
             if let Some(f) = fences.get(h.slot(), h.generation()) {
@@ -547,7 +547,7 @@ impl VrooomDriver {
         let mut heap_list: Vec<Arc<FenceState>> = Vec::new();
         let mut stack_len = 0usize;
         {
-            let fences = dev.pools.fences.lock().unwrap();
+            let fences = dev.pools.fences.lock().unpoisoned();
             let n = fence_count as usize;
             if n > 8 {
                 heap_list.reserve(n);
@@ -617,7 +617,7 @@ impl VrooomDriver {
             dev.pools
                 .fences
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .get(h.slot(), h.generation())
                 .cloned()
         } else {
@@ -714,7 +714,7 @@ impl VrooomDriver {
             let mut signal_sem_count = 0usize;
             let mut extra_signals: Vec<(Arc<SemaphoreState>, u64)> = Vec::new();
             if has_waits || has_signals {
-                let sems = dev.pools.semaphores.lock().unwrap();
+                let sems = dev.pools.semaphores.lock().unpoisoned();
                 if has_waits {
                     let n = sub.waitSemaphoreCount as usize;
                     for i in 0..n {
@@ -855,7 +855,7 @@ impl VrooomDriver {
             dev.pools
                 .fences
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .get(h.slot(), h.generation())
                 .cloned()
         } else {
@@ -939,7 +939,7 @@ impl VrooomDriver {
             let mut signal_sem_count = 0usize;
             let mut extra_signals: Vec<(Arc<SemaphoreState>, u64)> = Vec::new();
             if has_waits || has_signals {
-                let sems = dev.pools.semaphores.lock().unwrap();
+                let sems = dev.pools.semaphores.lock().unpoisoned();
                 if has_waits {
                     let n = sub.waitSemaphoreInfoCount as usize;
                     for i in 0..n {
@@ -1056,7 +1056,7 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
-        let mut slots = dev.pools.private_data_slots.lock().unwrap();
+        let mut slots = dev.pools.private_data_slots.lock().unpoisoned();
         let Some((slot, gen)) = slots.insert(PrivateDataSlotState::default()) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
@@ -1079,7 +1079,7 @@ impl VrooomDriver {
             dev.pools
                 .private_data_slots
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
         }
     }
@@ -1096,13 +1096,13 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(private_data_slot);
-        let slots = dev.pools.private_data_slots.lock().unwrap();
+        let slots = dev.pools.private_data_slots.lock().unpoisoned();
         let Some(slot) = slots.get(h.slot(), h.generation()) else {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         };
         slot.entries
             .lock()
-            .unwrap()
+            .unpoisoned()
             .insert((object_type as u32, object_handle), data);
         sys::VK_SUCCESS
     }
@@ -1123,12 +1123,12 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(private_data_slot);
-        let slots = dev.pools.private_data_slots.lock().unwrap();
+        let slots = dev.pools.private_data_slots.lock().unpoisoned();
         if let Some(slot) = slots.get(h.slot(), h.generation()) {
             if let Some(&val) = slot
                 .entries
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .get(&(object_type as u32, object_handle))
             {
                 *p_data = val;
@@ -1154,7 +1154,7 @@ impl VrooomDriver {
         let id = inst.next_debug_id.fetch_add(1, Ordering::AcqRel);
         inst.debug_messengers
             .lock()
-            .unwrap()
+            .unpoisoned()
             .push(DebugUtilsMessengerEntry {
                 id,
                 severity: ci.messageSeverity,
@@ -1177,7 +1177,7 @@ impl VrooomDriver {
         }
         let inst = &*(instance as *const VrooomInstance);
         let id = messenger as usize as u64;
-        let mut guard = inst.debug_messengers.lock().unwrap();
+        let mut guard = inst.debug_messengers.lock().unpoisoned();
         guard.retain(|e| e.id != id);
         inst.debug_messenger_count
             .store(guard.len() as u32, Ordering::Release);
@@ -1194,7 +1194,7 @@ impl VrooomDriver {
         }
         let inst = &*(instance as *const VrooomInstance);
         let targets: Vec<(sys::PFN_vkDebugUtilsMessengerCallbackEXT, *mut c_void)> = {
-            let guard = inst.debug_messengers.lock().unwrap();
+            let guard = inst.debug_messengers.lock().unpoisoned();
             guard
                 .iter()
                 .filter(|e| (e.severity & message_severity) != 0 && (e.msg_type & message_types) != 0)
@@ -1230,7 +1230,7 @@ impl VrooomDriver {
             } else {
                 crate::perfetto::record_object_name(key.0, key.1, &name);
                 dev.pools.has_object_names.store(true, Ordering::Relaxed);
-                let mut map = dev.pools.object_names.lock().unwrap();
+                let mut map = dev.pools.object_names.lock().unpoisoned();
                 if map.len() < MAX_DEBUG_OBJECT_NAMES || map.contains_key(&key) {
                     let mut n = name.len().min(128);
                     while n > 0 && !name.is_char_boundary(n) {
@@ -1340,7 +1340,7 @@ impl VrooomDriver {
         let id = inst.next_debug_id.fetch_add(1, Ordering::AcqRel);
         inst.debug_reports
             .lock()
-            .unwrap()
+            .unpoisoned()
             .push(DebugReportCallbackEntry {
                 id,
                 flags: ci.flags,
@@ -1361,7 +1361,7 @@ impl VrooomDriver {
         }
         let inst = &*(instance as *const VrooomInstance);
         let id = callback as usize as u64;
-        inst.debug_reports.lock().unwrap().retain(|e| e.id != id);
+        inst.debug_reports.lock().unpoisoned().retain(|e| e.id != id);
     }
 
     pub(crate) unsafe fn debug_report_message_ext(
@@ -1379,7 +1379,7 @@ impl VrooomDriver {
         }
         let inst = &*(instance as *const VrooomInstance);
         let targets: Vec<(sys::PFN_vkDebugReportCallbackEXT, *mut c_void)> = {
-            let guard = inst.debug_reports.lock().unwrap();
+            let guard = inst.debug_reports.lock().unpoisoned();
             guard
                 .iter()
                 .filter(|e| (e.flags & flags) != 0)

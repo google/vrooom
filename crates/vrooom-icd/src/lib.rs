@@ -107,6 +107,7 @@ use vrooom_jit::{
     MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_PUSH_CONSTANT_BYTES,
 };
 use vrooom_rast::{PixelRect, SampleLocations, Viewport};
+pub(crate) use vrooom_sched::PoisonExt;
 use vrooom_sched::{WaveWidth, MAX_FB_DIM};
 use vrooom_spirv::SpirvModuleView;
 use vrooom_vk::cmd_opcodes::CmdOpcode;

@@ -603,6 +603,13 @@ pub(super) struct InlineImg2DHeader {
 }
 
 impl<'a> WaveLowerer<'a> {
+    #[inline]
+    pub(super) fn inst_result_pair(&self, inst: &SpirvInst) -> Result<(u32, u32), CompileError> {
+        inst.result_pair().ok_or_else(|| {
+            CompileError::Unsupported(format!("{:?} missing result type/id", inst.op))
+        })
+    }
+
     pub(super) fn new(
         spv: &'a SpirvModule,
         func: &'a SpirvFunction,
@@ -1388,7 +1395,7 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_ray_query_proceed(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
-        let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        let (rt, rid) = self.inst_result_pair(inst)?;
         let (storage, elem_offset, dyn_elem_offset, total_elems) =
             self.resolve_ray_query_ptr(inst.operands[2])?;
         let exec_mask = self.emit_active_exec_mask_u32();
@@ -1483,7 +1490,7 @@ impl<'a> WaveLowerer<'a> {
         prop: u32,
         has_intersection_op: bool,
     ) -> Result<(), CompileError> {
-        let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        let (rt, rid) = self.inst_result_pair(inst)?;
         let (storage, elem_offset, dyn_elem_offset, total_elems) =
             self.resolve_ray_query_ptr(inst.operands[2])?;
         let comm_v = if has_intersection_op {

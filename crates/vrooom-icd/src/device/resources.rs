@@ -111,7 +111,7 @@ fn track_budget_alloc(budget_id: u64, bytes: u64) {
         return;
     }
     let map = SHARED_MEM_BUDGET_REFS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut g = map.lock().unwrap();
+    let mut g = map.lock().unpoisoned();
     match g.entry(budget_id) {
         std::collections::hash_map::Entry::Occupied(mut e) => {
             e.get_mut().0 += 1;
@@ -132,7 +132,7 @@ fn track_budget_free(budget_id: u64, bytes: u64) {
         return;
     }
     if let Some(map) = SHARED_MEM_BUDGET_REFS.get() {
-        let mut g = map.lock().unwrap();
+        let mut g = map.lock().unpoisoned();
         if let std::collections::hash_map::Entry::Occupied(mut e) = g.entry(budget_id) {
             let entry = e.get_mut();
             if entry.0 <= 1 {
@@ -1100,7 +1100,7 @@ impl DescriptorSetSlot {
 
     #[inline]
     pub fn reset_for_reuse(&mut self) {
-        self.inner.get_mut().unwrap().reset_for_reuse();
+        self.inner.get_mut().unpoisoned().reset_for_reuse();
         self.update_version.fetch_add(1, Ordering::Release);
     }
 }

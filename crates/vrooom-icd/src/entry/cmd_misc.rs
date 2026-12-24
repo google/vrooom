@@ -95,7 +95,7 @@ impl VrooomDriver {
         else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
-        let mut pools = dev.pools.query_pools.lock().unwrap();
+        let mut pools = dev.pools.query_pools.lock().unpoisoned();
         let Some((slot, gen)) = pools.insert(Arc::new(qp)) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
@@ -118,7 +118,7 @@ impl VrooomDriver {
                 .pools
                 .query_pools
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
         }
     }
@@ -139,7 +139,7 @@ impl VrooomDriver {
                 .pools
                 .query_pools
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .get(h.slot(), h.generation())
                 .cloned();
             if let Some(qp) = qp_opt {
@@ -170,7 +170,7 @@ impl VrooomDriver {
             .pools
             .query_pools
             .lock()
-            .unwrap()
+            .unpoisoned()
             .get(h.slot(), h.generation())
             .cloned();
         let Some(qp) = qp_opt else {
@@ -1013,7 +1013,7 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
-        let mut events = dev.pools.events.lock().unwrap();
+        let mut events = dev.pools.events.lock().unpoisoned();
         let Some((slot, gen)) = events.insert(Arc::new(EventState::new())) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
@@ -1036,7 +1036,7 @@ impl VrooomDriver {
                 .pools
                 .events
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
         }
     }
@@ -1054,7 +1054,7 @@ impl VrooomDriver {
             .pools
             .events
             .lock()
-            .unwrap()
+            .unpoisoned()
             .get(h.slot(), h.generation())
             .cloned();
         match ev_opt {
@@ -1075,7 +1075,7 @@ impl VrooomDriver {
                 .pools
                 .events
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .get(h.slot(), h.generation())
                 .cloned();
             if let Some(ev) = ev_opt {
@@ -1097,7 +1097,7 @@ impl VrooomDriver {
                 .pools
                 .events
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .get(h.slot(), h.generation())
                 .cloned();
             if let Some(ev) = ev_opt {

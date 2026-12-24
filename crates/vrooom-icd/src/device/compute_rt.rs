@@ -474,7 +474,7 @@ impl DevicePools {
     #[inline]
     pub fn remove_object_name(&self, obj_type: sys::VkObjectType, handle: u64) {
         if handle != 0 && self.has_object_names.load(Ordering::Relaxed) {
-            self.object_names.lock().unwrap().remove(&(obj_type as u32, handle));
+            self.object_names.lock().unpoisoned().remove(&(obj_type as u32, handle));
         }
     }
 
@@ -566,7 +566,7 @@ pub fn resolve_as_ptr_size(pools: &DevicePools, a: &AccelerationStructureState) 
     if !a.ptr.is_null() {
         return (a.ptr, a.size);
     }
-    let bufs = pools.buffers.lock().unwrap();
+    let bufs = pools.buffers.lock().unpoisoned();
     resolve_as_ptr_size_with_bufs(a, &bufs)
 }
 
@@ -619,7 +619,7 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
         AsCmdJob::Build { entries } => {
             for entry in entries {
                 let dst_opt = {
-                    let guard = pools.accel_structs.lock().unwrap();
+                    let guard = pools.accel_structs.lock().unpoisoned();
                     guard
                         .get(entry.dst_as.slot(), entry.dst_as.generation())
                         .copied()
@@ -670,8 +670,8 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                         // Vulkan §38.2.3: For host TLAS builds (`vkBuildAccelerationStructuresKHR`),
                         // `VkAccelerationStructureInstanceKHR::accelerationStructureReference` is a
                         // `VkAccelerationStructureKHR` handle, NOT a `VkDeviceAddress`!
-                        let bufs = pools.buffers.lock().unwrap();
-                        let as_guard = pools.accel_structs.lock().unwrap();
+                        let bufs = pools.buffers.lock().unpoisoned();
+                        let as_guard = pools.accel_structs.lock().unpoisoned();
                         resolved_host_insts.reserve(tgeoms.len());
                         for g in &mut tgeoms {
                             let mut resolved =
@@ -802,7 +802,7 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
         }
         AsCmdJob::Copy { src, dst, mode: _ } => {
             let (src_opt, dst_opt) = {
-                let guard = pools.accel_structs.lock().unwrap();
+                let guard = pools.accel_structs.lock().unpoisoned();
                 (
                     guard.get(src.slot(), src.generation()).copied(),
                     guard.get(dst.slot(), dst.generation()).copied(),
@@ -825,7 +825,7 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                 return;
             }
             let src_opt = {
-                let guard = pools.accel_structs.lock().unwrap();
+                let guard = pools.accel_structs.lock().unpoisoned();
                 guard.get(src.slot(), src.generation()).copied()
             };
             if let Some(s) = src_opt {
@@ -853,7 +853,7 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                 return;
             }
             let dst_opt = {
-                let guard = pools.accel_structs.lock().unwrap();
+                let guard = pools.accel_structs.lock().unpoisoned();
                 guard.get(dst.slot(), dst.generation()).copied()
             };
             if let Some(d) = dst_opt {
@@ -870,7 +870,7 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             first_query,
         } => {
             let qp_opt = {
-                let guard = pools.query_pools.lock().unwrap();
+                let guard = pools.query_pools.lock().unpoisoned();
                 guard
                     .get(query_pool.slot(), query_pool.generation())
                     .cloned()
@@ -878,8 +878,8 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             let Some(qp) = qp_opt else {
                 return;
             };
-            let bufs = pools.buffers.lock().unwrap();
-            let as_guard = pools.accel_structs.lock().unwrap();
+            let bufs = pools.buffers.lock().unpoisoned();
+            let as_guard = pools.accel_structs.lock().unpoisoned();
             for (i, as_h) in accel_structs.iter().enumerate() {
                 let q = (*first_query as usize) + i;
                 if q >= qp.values.len() {

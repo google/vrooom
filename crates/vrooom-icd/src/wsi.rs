@@ -17,6 +17,7 @@
 //!   automatic `wl_shm` fallback, or forced `wl_shm` via `VROOOM_WSI_SHM=1`).
 //! - Priority 2: Headless (`VK_EXT_headless_surface`) backed by page-aligned `mmap`.
 
+use vrooom_sched::PoisonExt;
 use core::ffi::c_void;
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
@@ -607,7 +608,7 @@ impl SwapchainState {
     }
 
     pub fn acquire_next_image(&self, timeout_ns: u64) -> Result<u32, sys::VkResult> {
-        let mut guard = self.backend.lock().unwrap();
+        let mut guard = self.backend.lock().unpoisoned();
         let _ = timeout_ns;
         match &mut *guard {
             #[cfg(not(target_os = "android"))]
@@ -647,7 +648,7 @@ impl SwapchainState {
         if (image_index as usize) >= self.image_count {
             return sys::VK_ERROR_OUT_OF_DATE_KHR;
         }
-        let mut guard = self.backend.lock().unwrap();
+        let mut guard = self.backend.lock().unpoisoned();
         match &mut *guard {
             #[cfg(not(target_os = "android"))]
             SwapchainBackend::Wayland(raw) => {
@@ -716,7 +717,7 @@ impl SwapchainState {
     }
 
     pub fn is_ext_timing_queue_full(&self) -> bool {
-        let t = self.timing.lock().unwrap();
+        let t = self.timing.lock().unpoisoned();
         t.timing_queue_size == 0 || t.past_ext.len() >= t.timing_queue_size
     }
 
@@ -732,7 +733,7 @@ impl SwapchainState {
         )>,
         now_ns: u64,
     ) {
-        let mut t = self.timing.lock().unwrap();
+        let mut t = self.timing.lock().unpoisoned();
         if let Some(id) = present_id {
             if id > t.last_present_id {
                 t.last_present_id = id;
@@ -791,7 +792,7 @@ impl SwapchainState {
         if present_id == 0 {
             return sys::VK_SUCCESS;
         }
-        let mut g = self.timing.lock().unwrap();
+        let mut g = self.timing.lock().unpoisoned();
         if g.last_present_id >= present_id {
             return sys::VK_SUCCESS;
         }
@@ -800,7 +801,7 @@ impl SwapchainState {
         }
         if timeout_ns == u64::MAX {
             while g.last_present_id < present_id && !g.destroyed {
-                g = self.present_cv.wait(g).unwrap();
+                g = self.present_cv.wait(g).unpoisoned();
             }
             return if g.last_present_id >= present_id {
                 sys::VK_SUCCESS
@@ -812,7 +813,7 @@ impl SwapchainState {
         let (guard, _) = self
             .present_cv
             .wait_timeout_while(g, dur, |st| st.last_present_id < present_id && !st.destroyed)
-            .unwrap();
+            .unpoisoned();
         if guard.last_present_id >= present_id {
             sys::VK_SUCCESS
         } else if guard.destroyed {

@@ -60,7 +60,7 @@ pub(crate) unsafe fn extract_stage_spirv_words(
         if !sm_h.matches_kind(HandleKind::ShaderModule) {
             return None;
         }
-        let sms = dev.pools.shader_modules.lock().unwrap();
+        let sms = dev.pools.shader_modules.lock().unpoisoned();
         let sm = sms.get(sm_h.slot(), sm_h.generation())?;
         return Some((Some(sm_h), sm.words.clone()));
     }
@@ -147,7 +147,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
 
     let mut part = GraphicsPipelineLibraryPart::default();
     if !lib_handles.is_empty() {
-        let pipes = dev.pools.pipelines.lock().unwrap();
+        let pipes = dev.pools.pipelines.lock().unpoisoned();
         for lh in &lib_handles {
             if let Some(ps) = pipes.get(lh.slot(), lh.generation()) {
                 if let Some(ref gl) = ps.graphics_library {
@@ -174,7 +174,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
 
     if !ci.layout.is_null() {
         let pl_h = GenHandle::from_raw_handle(ci.layout);
-        let pls = dev.pools.pipeline_layouts.lock().unwrap();
+        let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
         if let Some(pl) = pls.get(pl_h.slot(), pl_h.generation()) {
             for &entry in &pl.binding_remap {
                 if !part.binding_remap.contains(&entry) {
@@ -657,7 +657,7 @@ pub(crate) unsafe fn compute_pipeline_key_from_create_info(
                 spec_key.sort_unstable_by_key(|&(k, _)| k);
                 let binding_remap: Vec<(u32, u32, u32)> = {
                     let pl_h = GenHandle::from_raw_handle(ci.layout);
-                    let pls = dev.pools.pipeline_layouts.lock().unwrap();
+                    let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
                     pls.get(pl_h.slot(), pl_h.generation())
                         .map(|pl| pl.binding_remap.clone())
                         .unwrap_or_default()
@@ -836,7 +836,7 @@ impl VrooomDriver {
                             u64::from_le_bytes(bytes[hdr_sz..hdr_sz + 8].try_into().unwrap());
                         let max_cnt = ((bytes.len() - hdr_sz - 8) / 8) as u64;
                         let n = cnt.min(max_cnt) as usize;
-                        let mut keys = cache.keys.lock().unwrap();
+                        let mut keys = cache.keys.lock().unpoisoned();
                         for k in 0..n {
                             let off = hdr_sz + 8 + k * 8;
                             let h = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
@@ -847,7 +847,7 @@ impl VrooomDriver {
             }
         }
         let dev = &*(device as *const VrooomDevice);
-        let mut guard = dev.pools.pipeline_caches.lock().unwrap();
+        let mut guard = dev.pools.pipeline_caches.lock().unpoisoned();
         let Some((slot, gen)) = guard.insert(Arc::new(cache)) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
@@ -869,7 +869,7 @@ impl VrooomDriver {
         dev.pools
             .remove_object_name(sys::VK_OBJECT_TYPE_PIPELINE_CACHE, h.0);
         if h.matches_kind(HandleKind::PipelineCache) {
-            let mut guard = dev.pools.pipeline_caches.lock().unwrap();
+            let mut guard = dev.pools.pipeline_caches.lock().unpoisoned();
             guard.remove(h.slot(), h.generation());
         }
     }
@@ -898,7 +898,7 @@ impl VrooomDriver {
                 dev.pools
                     .pipeline_caches
                     .lock()
-                    .unwrap()
+                    .unpoisoned()
                     .get(h.slot(), h.generation())
                     .cloned()
             } else {
@@ -908,7 +908,7 @@ impl VrooomDriver {
             None
         };
         let mut sorted_keys: Vec<u64> = cache_arc
-            .map(|c| c.keys.lock().unwrap().iter().copied().collect())
+            .map(|c| c.keys.lock().unpoisoned().iter().copied().collect())
             .unwrap_or_default();
         sorted_keys.sort_unstable();
         let total_sz = hdr_sz + 8 + sorted_keys.len() * 8;
@@ -966,7 +966,7 @@ impl VrooomDriver {
             return sys::VK_SUCCESS;
         }
         let dst = {
-            let g = dev.pools.pipeline_caches.lock().unwrap();
+            let g = dev.pools.pipeline_caches.lock().unpoisoned();
             g.get(dst_h.slot(), dst_h.generation()).cloned()
         };
         let Some(dst) = dst else {
@@ -982,12 +982,12 @@ impl VrooomDriver {
                 continue;
             }
             let src = {
-                let g = dev.pools.pipeline_caches.lock().unwrap();
+                let g = dev.pools.pipeline_caches.lock().unpoisoned();
                 g.get(src_h.slot(), src_h.generation()).cloned()
             };
             if let Some(src) = src {
-                let src_keys: Vec<u64> = src.keys.lock().unwrap().iter().copied().collect();
-                dst.keys.lock().unwrap().extend(src_keys);
+                let src_keys: Vec<u64> = src.keys.lock().unpoisoned().iter().copied().collect();
+                dst.keys.lock().unpoisoned().extend(src_keys);
             }
         }
         sys::VK_SUCCESS
@@ -1033,7 +1033,7 @@ impl VrooomDriver {
                 if !bin_handles.is_empty() {
                     let bh = bin_handles[0];
                     let data = {
-                        let bins = dev.pools.pipeline_binaries.lock().unwrap();
+                        let bins = dev.pools.pipeline_binaries.lock().unpoisoned();
                         bins.get(bh.slot(), bh.generation()).map(|b| b.data.clone())
                     };
                     let Some(bytes) = data else {
@@ -1063,7 +1063,7 @@ impl VrooomDriver {
                     spec_key.sort_unstable_by_key(|&(k, _)| k);
                     let binding_remap: Vec<(u32, u32, u32)> = {
                         let pl_h = GenHandle::from_raw_handle(ci.layout);
-                        let pls = dev.pools.pipeline_layouts.lock().unwrap();
+                        let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
                         pls.get(pl_h.slot(), pl_h.generation())
                             .map(|pl| pl.binding_remap.clone())
                             .unwrap_or_default()
@@ -1087,7 +1087,7 @@ impl VrooomDriver {
                     dev.pools
                         .pipeline_caches
                         .lock()
-                        .unwrap()
+                        .unpoisoned()
                         .get(ch.slot(), ch.generation())
                         .cloned()
                 } else {
@@ -1099,7 +1099,7 @@ impl VrooomDriver {
             let cache_hit = if !from_binary {
                 cache_arc
                     .as_ref()
-                    .is_some_and(|c| c.keys.lock().unwrap().contains(&pipe_hash))
+                    .is_some_and(|c| c.keys.lock().unpoisoned().contains(&pipe_hash))
             } else {
                 false
             };
@@ -1116,9 +1116,9 @@ impl VrooomDriver {
             }
             let cache_key = (entry_name.clone(), spec_key.clone(), binding_remap.clone());
             let cached_cs = sm_h_opt.and_then(|sm_h| {
-                let sms = dev.pools.shader_modules.lock().unwrap();
+                let sms = dev.pools.shader_modules.lock().unpoisoned();
                 sms.get(sm_h.slot(), sm_h.generation())
-                    .and_then(|sm| sm.cs_cache.lock().unwrap().get(&cache_key).cloned())
+                    .and_then(|sm| sm.cs_cache.lock().unpoisoned().get(&cache_key).cloned())
             });
             let compiled = if let Some(c) = cached_cs {
                 c
@@ -1132,11 +1132,11 @@ impl VrooomDriver {
                 ) {
                     Ok(arc) => {
                         if let Some(sm_h) = sm_h_opt {
-                            let sms = dev.pools.shader_modules.lock().unwrap();
+                            let sms = dev.pools.shader_modules.lock().unpoisoned();
                             if let Some(sm) = sms.get(sm_h.slot(), sm_h.generation()) {
                                 sm.cs_cache
                                     .lock()
-                                    .unwrap()
+                                    .unpoisoned()
                                     .insert(cache_key, Arc::clone(&arc));
                             }
                         }
@@ -1162,7 +1162,7 @@ impl VrooomDriver {
                 );
                 let key = pipeline_bin::hash_256(b"CMP", &data);
                 if !dev.disable_pipeline_binary_internal_cache {
-                    let mut pbc = dev.pools.pipeline_binary_cache.lock().unwrap();
+                    let mut pbc = dev.pools.pipeline_binary_cache.lock().unpoisoned();
                     if pbc.len() >= 512 {
                         pbc.clear();
                     }
@@ -1177,9 +1177,9 @@ impl VrooomDriver {
                 None
             };
             if let Some(ref cache) = cache_arc {
-                cache.keys.lock().unwrap().insert(pipe_hash);
+                cache.keys.lock().unpoisoned().insert(pipe_hash);
             }
-            let mut pipes = dev.pools.pipelines.lock().unwrap();
+            let mut pipes = dev.pools.pipelines.lock().unpoisoned();
             let Some((slot, gen)) = pipes.insert(PipelineState {
                 compute: Some(compiled),
                 graphics: None,
@@ -1244,7 +1244,7 @@ impl VrooomDriver {
             let (mut part, stage_sm_handles) = if from_binary {
                 let bh = bin_handles[0];
                 let data = {
-                    let bins = dev.pools.pipeline_binaries.lock().unwrap();
+                    let bins = dev.pools.pipeline_binaries.lock().unpoisoned();
                     bins.get(bh.slot(), bh.generation()).map(|b| b.data.clone())
                 };
                 let Some(bytes) = data else {
@@ -1268,7 +1268,7 @@ impl VrooomDriver {
                     dev.pools
                         .pipeline_caches
                         .lock()
-                        .unwrap()
+                        .unpoisoned()
                         .get(ch.slot(), ch.generation())
                         .cloned()
                 } else {
@@ -1280,7 +1280,7 @@ impl VrooomDriver {
             let cache_hit = if !from_binary {
                 cache_arc
                     .as_ref()
-                    .is_some_and(|c| c.keys.lock().unwrap().contains(&pipe_hash))
+                    .is_some_and(|c| c.keys.lock().unpoisoned().contains(&pipe_hash))
             } else {
                 false
             };
@@ -1306,9 +1306,9 @@ impl VrooomDriver {
                         part.binding_remap.clone(),
                     );
                     let cached = stage_sm_handles[0].and_then(|sm_h| {
-                        let sms = dev.pools.shader_modules.lock().unwrap();
+                        let sms = dev.pools.shader_modules.lock().unpoisoned();
                         sms.get(sm_h.slot(), sm_h.generation())
-                            .and_then(|sm| sm.vs_cache.lock().unwrap().get(&cache_key).cloned())
+                            .and_then(|sm| sm.vs_cache.lock().unpoisoned().get(&cache_key).cloned())
                     });
                     if let Some(c) = cached {
                         part.vs = Some(c);
@@ -1324,11 +1324,11 @@ impl VrooomDriver {
                         ) {
                             Ok(arc) => {
                                 if let Some(sm_h) = stage_sm_handles[0] {
-                                    let sms = dev.pools.shader_modules.lock().unwrap();
+                                    let sms = dev.pools.shader_modules.lock().unpoisoned();
                                     if let Some(sm) = sms.get(sm_h.slot(), sm_h.generation()) {
                                         sm.vs_cache
                                             .lock()
-                                            .unwrap()
+                                            .unpoisoned()
                                             .insert(cache_key, Arc::clone(&arc));
                                     }
                                 }
@@ -1354,9 +1354,9 @@ impl VrooomDriver {
                         part.binding_remap.clone(),
                     );
                     let cached = stage_sm_handles[1].and_then(|sm_h| {
-                        let sms = dev.pools.shader_modules.lock().unwrap();
+                        let sms = dev.pools.shader_modules.lock().unpoisoned();
                         sms.get(sm_h.slot(), sm_h.generation())
-                            .and_then(|sm| sm.gs_cache.lock().unwrap().get(&cache_key).cloned())
+                            .and_then(|sm| sm.gs_cache.lock().unpoisoned().get(&cache_key).cloned())
                     });
                     if let Some(c) = cached {
                         part.gs = Some(c);
@@ -1372,11 +1372,11 @@ impl VrooomDriver {
                         ) {
                             Ok(arc) => {
                                 if let Some(sm_h) = stage_sm_handles[1] {
-                                    let sms = dev.pools.shader_modules.lock().unwrap();
+                                    let sms = dev.pools.shader_modules.lock().unpoisoned();
                                     if let Some(sm) = sms.get(sm_h.slot(), sm_h.generation()) {
                                         sm.gs_cache
                                             .lock()
-                                            .unwrap()
+                                            .unpoisoned()
                                             .insert(cache_key, Arc::clone(&arc));
                                     }
                                 }
@@ -1402,9 +1402,9 @@ impl VrooomDriver {
                         part.binding_remap.clone(),
                     );
                     let cached = stage_sm_handles[2].and_then(|sm_h| {
-                        let sms = dev.pools.shader_modules.lock().unwrap();
+                        let sms = dev.pools.shader_modules.lock().unpoisoned();
                         sms.get(sm_h.slot(), sm_h.generation())
-                            .and_then(|sm| sm.fs_cache.lock().unwrap().get(&cache_key).cloned())
+                            .and_then(|sm| sm.fs_cache.lock().unpoisoned().get(&cache_key).cloned())
                     });
                     if let Some(c) = cached {
                         part.fs = Some(c);
@@ -1420,11 +1420,11 @@ impl VrooomDriver {
                         ) {
                             Ok(arc) => {
                                 if let Some(sm_h) = stage_sm_handles[2] {
-                                    let sms = dev.pools.shader_modules.lock().unwrap();
+                                    let sms = dev.pools.shader_modules.lock().unpoisoned();
                                     if let Some(sm) = sms.get(sm_h.slot(), sm_h.generation()) {
                                         sm.fs_cache
                                             .lock()
-                                            .unwrap()
+                                            .unpoisoned()
                                             .insert(cache_key, Arc::clone(&arc));
                                     }
                                 }
@@ -1448,7 +1448,7 @@ impl VrooomDriver {
                 let data = pipeline_bin::serialize_graphics_binary(&part);
                 let key = pipeline_bin::hash_256(b"GFX", &data);
                 if !dev.disable_pipeline_binary_internal_cache {
-                    let mut pbc = dev.pools.pipeline_binary_cache.lock().unwrap();
+                    let mut pbc = dev.pools.pipeline_binary_cache.lock().unpoisoned();
                     if pbc.len() >= 512 {
                         pbc.clear();
                     }
@@ -1565,9 +1565,9 @@ impl VrooomDriver {
             };
 
             if let Some(ref cache) = cache_arc {
-                cache.keys.lock().unwrap().insert(pipe_hash);
+                cache.keys.lock().unpoisoned().insert(pipe_hash);
             }
-            let mut pipes = dev.pools.pipelines.lock().unwrap();
+            let mut pipes = dev.pools.pipelines.lock().unpoisoned();
             let Some((slot, gen)) = pipes.insert(pipe_state) else {
                 stats::STATS.pool_errors.fetch_add(1, Ordering::Relaxed);
                 stats::log_anomaly("pool", "pipelines pool exhausted!");
@@ -1652,12 +1652,12 @@ impl VrooomDriver {
             }
         } else if !ci.pipeline.is_null() {
             let ph = GenHandle::from_raw_handle(ci.pipeline);
-            let pipes = dev.pools.pipelines.lock().unwrap();
+            let pipes = dev.pools.pipelines.lock().unpoisoned();
             let Some(ps) = pipes.get(ph.slot(), ph.generation()) else {
                 out.pipelineBinaryCount = 0;
                 return sys::VK_PIPELINE_BINARY_MISSING_KHR;
             };
-            let cap = ps.captured_binary.lock().unwrap().clone();
+            let cap = ps.captured_binary.lock().unpoisoned().clone();
             match cap {
                 Some(b) => blobs.push(b),
                 None => {
@@ -1679,7 +1679,7 @@ impl VrooomDriver {
                 .pools
                 .pipeline_binary_cache
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .get(&key)
                 .cloned();
             match cached {
@@ -1701,7 +1701,7 @@ impl VrooomDriver {
         }
         let cap = out.pipelineBinaryCount;
         let n = cap.min(total);
-        let mut pool = dev.pools.pipeline_binaries.lock().unwrap();
+        let mut pool = dev.pools.pipeline_binaries.lock().unpoisoned();
         for (i, blob) in blobs.into_iter().take(n as usize).enumerate() {
             let Some((slot, gen)) = pool.insert(blob) else {
                 out.pipelineBinaryCount = i as u32;
@@ -1732,7 +1732,7 @@ impl VrooomDriver {
             dev.pools
                 .pipeline_binaries
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
         }
     }
@@ -1749,7 +1749,7 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let bh = GenHandle::from_raw_handle((*p_info).pipelineBinary);
-        let pool = dev.pools.pipeline_binaries.lock().unwrap();
+        let pool = dev.pools.pipeline_binaries.lock().unpoisoned();
         let Some(bin) = pool.get(bh.slot(), bh.generation()) else {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         };
@@ -1787,9 +1787,9 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let ph = GenHandle::from_raw_handle((*p_info).pipeline);
-        let pipes = dev.pools.pipelines.lock().unwrap();
+        let pipes = dev.pools.pipelines.lock().unpoisoned();
         if let Some(ps) = pipes.get(ph.slot(), ph.generation()) {
-            *ps.captured_binary.lock().unwrap() = None;
+            *ps.captured_binary.lock().unpoisoned() = None;
         }
         sys::VK_SUCCESS
     }
@@ -1851,7 +1851,7 @@ impl VrooomDriver {
             dev.pools
                 .pipelines
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
             dev.pools.pipeline_epoch.fetch_add(1, Ordering::Release);
         }
@@ -1869,7 +1869,7 @@ impl VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle((*p_pipeline_info).pipeline);
         let execs = {
-            let guard = dev.pools.pipelines.lock().unwrap();
+            let guard = dev.pools.pipelines.lock().unpoisoned();
             let Some(ps) = guard.get(h.slot(), h.generation()) else {
                 *p_executable_count = 0;
                 return sys::VK_SUCCESS;
@@ -1910,7 +1910,7 @@ impl VrooomDriver {
         let info = &*p_executable_info;
         let h = GenHandle::from_raw_handle(info.pipeline);
         let execs = {
-            let guard = dev.pools.pipelines.lock().unwrap();
+            let guard = dev.pools.pipelines.lock().unpoisoned();
             let Some(ps) = guard.get(h.slot(), h.generation()) else {
                 *p_statistic_count = 0;
                 return sys::VK_SUCCESS;
@@ -1959,7 +1959,7 @@ impl VrooomDriver {
         let info = &*p_executable_info;
         let h = GenHandle::from_raw_handle(info.pipeline);
         let execs = {
-            let guard = dev.pools.pipelines.lock().unwrap();
+            let guard = dev.pools.pipelines.lock().unpoisoned();
             let Some(ps) = guard.get(h.slot(), h.generation()) else {
                 *p_internal_representation_count = 0;
                 return sys::VK_SUCCESS;

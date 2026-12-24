@@ -19,8 +19,7 @@ use super::*;
 
 impl<'a> WaveLowerer<'a> {
     pub(super) fn emit_load(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
-        let res_ty = inst.result_type.unwrap();
-        let res_id = inst.result_id.unwrap();
+        let (res_ty, res_id) = self.inst_result_pair(inst)?;
         let ptr_id = inst.operands[2];
         // Vulkan Memory Model (`VK_KHR_vulkan_memory_model`): `MakePointerVisible` (0x10)
         // requires a memory fence before reading so device/workgroup writes become visible.

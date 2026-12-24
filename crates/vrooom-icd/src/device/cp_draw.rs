@@ -124,7 +124,7 @@ impl CpTokenSink<'_> {
         }
         let need_ib_resolve = indexed && self.state.ib_dirty;
         if self.state.vb_dirty_mask != 0 || need_ib_resolve {
-            let bufs = self.shared.pools.buffers.lock().unwrap();
+            let bufs = self.shared.pools.buffers.lock().unpoisoned();
             let mut m = self.state.vb_dirty_mask;
             while m != 0 {
                 let b = m.trailing_zeros() as usize;

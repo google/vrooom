@@ -521,7 +521,7 @@ impl<'a> WaveLowerer<'a> {
 
     pub(super) fn emit_shift(&mut self, inst: &SpirvInst, kind: u8) -> Result<(), CompileError> {
         // kind: 0 = shl, 1 = ushr, 2 = sshr
-        let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        let (rt, rid) = self.inst_result_pair(inst)?;
         let a_comps = self.eval_val(inst.operands[2])?.as_components();
         let b_comps = self.eval_val(inst.operands[3])?.as_components();
         let is_a64 = !a_comps.is_empty() && self.fb.func.dfg.value_type(a_comps[0]) == types::I64;
@@ -628,8 +628,7 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_ext_inst(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
-        let res_ty = inst.result_type.unwrap();
-        let res_id = inst.result_id.unwrap();
+        let (res_ty, res_id) = self.inst_result_pair(inst)?;
         let set_id = inst.operands[2];
         if self.spv.non_semantic_ext_ids.contains(&set_id) {
             if !matches!(self.spv.types.get(&res_ty), Some(SpirvType::Void)) {
@@ -1791,7 +1790,7 @@ impl<'a> WaveLowerer<'a> {
             Op::Nop | Op::Line | Op::NoLine => Ok(()),
             Op::FunctionCall => self.emit_function_call(inst),
             Op::BitReverse => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let a_comps = self.eval_val(ops[2])?.as_components();
                 let (w, _) = self.int_scalar_info(rt).unwrap_or((32, false));
                 let is_64 =
@@ -1828,7 +1827,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::BitCount => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let a_comps = self.eval_val(ops[2])?.as_components();
                 let src_w = self
                     .value_type_id(ops[2])
@@ -1900,7 +1899,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::BitFieldInsert => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let base = self.eval_val(ops[2])?.as_components();
                 let insert = self.eval_val(ops[3])?.as_components();
                 let offset = self.eval_val(ops[4])?.as_components();
@@ -2031,7 +2030,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::BitFieldUExtract | Op::BitFieldSExtract => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let is_signed = inst.op == Op::BitFieldSExtract;
                 let base = self.eval_val(ops[2])?.as_components();
                 let offset = self.eval_val(ops[3])?.as_components();
@@ -2161,7 +2160,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::UMulExtended | Op::SMulExtended => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let is_signed = inst.op == Op::SMulExtended;
                 let a = self.eval_val(ops[2])?.as_components();
                 let b = self.eval_val(ops[3])?.as_components();
@@ -2245,7 +2244,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::IAddCarry | Op::ISubBorrow => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let is_sub = inst.op == Op::ISubBorrow;
                 let a = self.eval_val(ops[2])?.as_components();
                 let b = self.eval_val(ops[3])?.as_components();
@@ -2286,7 +2285,7 @@ impl<'a> WaveLowerer<'a> {
             Op::AccessChain | Op::InBoundsAccessChain => self.emit_access_chain(inst),
             Op::PtrAccessChain | Op::InBoundsPtrAccessChain => self.emit_ptr_access_chain(inst),
             Op::ConvertUToPtr => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let comps = self.eval_val(ops[2])?.as_components();
                 let addrs = if comps.len() >= 4 && self.fb.func.dfg.value_type(comps[0]) == types::I64 {
                     [comps[0], comps[1], comps[2], comps[3]]
@@ -2323,7 +2322,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::ConvertPtrToU => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 #[cfg(feature = "hardened")]
                 {
                     let ptr_ty = self.ssa_types.get(&ops[2]).copied().unwrap_or(0);
@@ -2360,7 +2359,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::ConvertUToAccelerationStructureKHR => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let comps = self.eval_val(ops[2])?.as_components();
                 let ptrs =
                     if comps.len() >= 4 && self.fb.func.dfg.value_type(comps[0]) == types::I64 {
@@ -2466,21 +2465,21 @@ impl<'a> WaveLowerer<'a> {
 
             // Screen-space 2×2 quad derivatives (exact single-quad lane diffs!)
             Op::DPdx | Op::DPdxCoarse | Op::DPdxFine => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
                 let r = self.map_unary(&a, |s, v| s.emit_quad_deriv(v, false));
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::DPdy | Op::DPdyCoarse | Op::DPdyFine => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
                 let r = self.map_unary(&a, |s, v| s.emit_quad_deriv(v, true));
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::Fwidth | Op::FwidthCoarse | Op::FwidthFine => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
                 let r = self.map_unary(&a, |s, v| {
                     let dx = s.emit_quad_deriv(v, false);
@@ -2502,7 +2501,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::IsHelperInvocationEXT => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let live = self.fb.use_var(self.fs_live_mask_var);
                 let is_helper = self.fb.ins().bnot(live);
                 self.define_ssa(rid, rt, SimdVal::Scalar(is_helper));
@@ -2511,7 +2510,7 @@ impl<'a> WaveLowerer<'a> {
 
             // Float arithmetic
             Op::FAdd => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().fadd(x, y));
                 let r = self.maybe_round_f16(r, rt);
@@ -2519,7 +2518,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::FSub => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().fsub(x, y));
                 let r = self.maybe_round_f16(r, rt);
@@ -2527,7 +2526,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::FMul | Op::VectorTimesScalar | Op::MatrixTimesScalar => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().fmul(x, y));
                 let r = self.maybe_round_f16(r, rt);
@@ -2535,7 +2534,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::OuterProduct => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let col = self.eval_val(ops[2])?.as_components();
                 let row = self.eval_val(ops[3])?.as_components();
                 let mut out = Vec::with_capacity(col.len() * row.len());
@@ -2549,7 +2548,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::MatrixTimesVector => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let m = self.eval_val(ops[2])?.as_components();
                 let v = self.eval_val(ops[3])?.as_components();
                 let cols = v.len();
@@ -2571,7 +2570,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::VectorTimesMatrix => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let v = self.eval_val(ops[2])?.as_components();
                 let m = self.eval_val(ops[3])?.as_components();
                 let rows = v.len();
@@ -2593,7 +2592,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::MatrixTimesMatrix => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?.as_components();
                 let b = self.eval_val(ops[3])?.as_components();
                 let (rows_a, cols_b) = match self.spv.types.get(&rt) {
@@ -2627,7 +2626,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::Transpose => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let m = self.eval_val(ops[2])?.as_components();
                 let (out_rows, out_cols) = match self.spv.types.get(&rt) {
                     Some(SpirvType::Matrix { col_ty, col_count }) => {
@@ -2652,7 +2651,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::FDiv => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let const_div = self.try_const_uniform_f32(ops[3]);
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let bs = b.as_components();
@@ -2681,7 +2680,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::FRem => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| {
                     let q = s.fb.ins().fdiv(x, y);
@@ -2693,7 +2692,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::FMod => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| {
                     let q = s.fb.ins().fdiv(x, y);
@@ -2705,14 +2704,14 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::FNegate => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
                 let r = self.map_unary(&a, |s, x| s.fb.ins().fneg(x));
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::Dot => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?.as_components();
                 let b = self.eval_val(ops[3])?.as_components();
                 let mut acc = self.fb.ins().fmul(a[0], b[0]);
@@ -2725,7 +2724,7 @@ impl<'a> WaveLowerer<'a> {
 
             // Integer arithmetic & bitwise
             Op::IAdd => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().iadd(x, y));
                 let r = self.normalize_int_result(r, rt);
@@ -2733,7 +2732,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::ISub => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().isub(x, y));
                 let r = self.normalize_int_result(r, rt);
@@ -2741,7 +2740,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::IMul => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().imul(x, y));
                 let r = self.normalize_int_result(r, rt);
@@ -2749,7 +2748,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::SNegate => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
                 let r = self.map_unary(&a, |s, x| s.fb.ins().ineg(x));
                 let r = self.normalize_int_result(r, rt);
@@ -2757,7 +2756,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::SDiv => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 if let Some((w, _)) = self.int_scalar_info(rt) {
                     if w == 8 || w == 16 {
@@ -2771,7 +2770,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::UDiv => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 if let Some((w, _)) = self.int_scalar_info(rt) {
                     if w == 8 || w == 16 {
@@ -2785,7 +2784,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::SRem => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 if let Some((w, _)) = self.int_scalar_info(rt) {
                     if w == 8 || w == 16 {
@@ -2799,7 +2798,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::SMod => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 if let Some((w, _)) = self.int_scalar_info(rt) {
                     if w == 8 || w == 16 {
@@ -2831,7 +2830,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::UMod => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 if let Some((w, _)) = self.int_scalar_info(rt) {
                     if w == 8 || w == 16 {
@@ -2845,28 +2844,28 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::BitwiseAnd | Op::LogicalAnd => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().band(x, y));
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::BitwiseOr | Op::LogicalOr => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().bor(x, y));
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::BitwiseXor => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().bxor(x, y));
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::Not | Op::LogicalNot => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
                 let r = self.map_unary(&a, |s, x| s.fb.ins().bnot(x));
                 self.define_ssa(rid, rt, r);
@@ -2888,7 +2887,7 @@ impl<'a> WaveLowerer<'a> {
             Op::SLessThanEqual => self.emit_icmp(inst, IntCC::SignedLessThanOrEqual),
 
             Op::All => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let comps = self.eval_val(ops[2])?.as_components();
                 let mut acc = comps[0];
                 for &c in &comps[1..] {
@@ -2898,7 +2897,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::Any => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let comps = self.eval_val(ops[2])?.as_components();
                 let mut acc = comps[0];
                 for &c in &comps[1..] {
@@ -2908,14 +2907,14 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::IsNan => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
                 let r = self.map_unary(&a, |s, x| s.fb.ins().fcmp(FloatCC::NotEqual, x, x));
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::IsInf => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
                 let r = self.map_unary(&a, |s, x| {
                     let bits = s.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), x);
@@ -2928,14 +2927,14 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::QuantizeToF16 => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
                 let r = self.map_unary(&a, |s, x| s.emit_f32x4_op_quantize_to_f16(x));
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::Ordered => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| {
                     let xn = s.fb.ins().fcmp(FloatCC::NotEqual, x, x);
@@ -2947,7 +2946,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::Unordered => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| {
                     let xn = s.fb.ins().fcmp(FloatCC::NotEqual, x, x);
@@ -2959,7 +2958,7 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::FOrdEqual => self.emit_fcmp(inst, FloatCC::Equal),
             Op::FOrdNotEqual => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| {
                     let ne = s.fb.ins().fcmp(FloatCC::NotEqual, x, y);
@@ -2977,7 +2976,7 @@ impl<'a> WaveLowerer<'a> {
             Op::FOrdGreaterThan => self.emit_fcmp(inst, FloatCC::GreaterThan),
             Op::FOrdGreaterThanEqual => self.emit_fcmp(inst, FloatCC::GreaterThanOrEqual),
             Op::FUnordEqual => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| {
                     let eq = s.fb.ins().fcmp(FloatCC::Equal, x, y);
@@ -2991,7 +2990,7 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::FUnordNotEqual => self.emit_fcmp(inst, FloatCC::NotEqual),
             Op::FUnordLessThan => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| {
                     let ge = s.fb.ins().fcmp(FloatCC::GreaterThanOrEqual, x, y);
@@ -3001,7 +3000,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::FUnordLessThanEqual => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| {
                     let gt = s.fb.ins().fcmp(FloatCC::GreaterThan, x, y);
@@ -3011,7 +3010,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::FUnordGreaterThan => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| {
                     let le = s.fb.ins().fcmp(FloatCC::LessThanOrEqual, x, y);
@@ -3021,7 +3020,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::FUnordGreaterThanEqual => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| {
                     let lt = s.fb.ins().fcmp(FloatCC::LessThan, x, y);
@@ -3032,7 +3031,7 @@ impl<'a> WaveLowerer<'a> {
             }
 
             Op::Select => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let cond = self.eval_val(ops[2])?.as_components();
                 if let Some(SpirvType::Pointer {
                     storage_class,
@@ -3131,7 +3130,7 @@ impl<'a> WaveLowerer<'a> {
             }
 
             Op::UConvert | Op::SConvert => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let signed = inst.op == Op::SConvert;
                 let src_comps = self.eval_val(ops[2])?.as_components();
                 let src_is_64 =
@@ -3209,7 +3208,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::FConvert => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let src_id = ops[2];
                 let a = self.eval_val(src_id)?;
                 let dst_w = self.float_scalar_width(rt).unwrap_or(32);
@@ -3257,7 +3256,7 @@ impl<'a> WaveLowerer<'a> {
             }
 
             Op::ConvertSToF | Op::ConvertUToF => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let signed = inst.op == Op::ConvertSToF;
                 let a = self.eval_val(ops[2])?.as_components();
                 let is_64 = !a.is_empty() && self.fb.func.dfg.value_type(a[0]) == types::I64;
@@ -3300,7 +3299,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::ConvertFToS | Op::ConvertFToU => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let signed = inst.op == Op::ConvertFToS;
                 let a = self.eval_val(ops[2])?.as_components();
                 let (dst_w, dst_signed) = self.int_scalar_info(rt).unwrap_or((32, signed));
@@ -3338,7 +3337,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::Bitcast => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let src_ty_id = self.value_type_id(ops[2]).unwrap_or(0);
                 #[cfg(feature = "hardened")]
                 {
@@ -3509,7 +3508,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::CopyObject | Op::CopyLogical => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 if let Some(SpirvType::Pointer { .. }) = self.spv.types.get(&rt) {
                     self.verify_ptr_storage_class(rt, ops[2], "OpCopyObject")?;
                     if let Ok(p) = self.resolve_ptr(ops[2]) {
@@ -3536,13 +3535,13 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::AssumeTrueKHR => Ok(()),
             Op::ExpectKHR => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
                 self.define_ssa(rid, rt, a);
                 Ok(())
             }
             Op::PtrEqual | Op::PtrNotEqual => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let pa = self.resolve_ptr(ops[2])?;
                 let pb = self.resolve_ptr(ops[3])?;
                 let a = self.emit_ptr_to_raw_addrs(&pa)?;
@@ -3564,7 +3563,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::PtrDiff => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let pa = self.resolve_ptr(ops[2])?;
                 let pb = self.resolve_ptr(ops[3])?;
                 #[cfg(feature = "hardened")]
@@ -3699,7 +3698,7 @@ impl<'a> WaveLowerer<'a> {
             }
 
             Op::CompositeConstruct => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let mut comps = Vec::new();
                 for &cid in &ops[2..] {
                     comps.extend(self.eval_val(cid)?.as_components());
@@ -3711,7 +3710,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::CompositeExtract => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 if self.exact_f16_ssa.contains(&ops[2]) {
                     self.exact_f16_ssa.insert(rid);
                 }
@@ -3767,7 +3766,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::CompositeInsert => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let obj = self.eval_val(ops[2])?.as_components();
                 let mut base = self.eval_val(ops[3])?.as_components();
                 let mut cur_ty = self.value_type_id(ops[3]).unwrap_or(rt);
@@ -3812,7 +3811,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::VectorShuffle => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let v1 = self.eval_val(ops[2])?.as_components();
                 let v2 = self.eval_val(ops[3])?.as_components();
                 let step = if !v1.is_empty() && self.fb.func.dfg.value_type(v1[0]) == types::I64 {
@@ -3854,7 +3853,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::VectorExtractDynamic => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let vec_comps = self.eval_val(ops[2])?.as_components();
                 let idx_v = self.eval_index_i32x4(ops[3])?;
                 let step = if !vec_comps.is_empty()
@@ -3884,7 +3883,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::VectorInsertDynamic => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let vec_comps = self.eval_val(ops[2])?.as_components();
                 let ins_comps = self.eval_val(ops[3])?.as_components();
                 let idx_v = self.eval_index_i32x4(ops[4])?;
@@ -3992,7 +3991,7 @@ impl<'a> WaveLowerer<'a> {
 
             // Descriptor / Texture / Storage Image / Buffer Length / Atomics
             Op::SampledImage => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let img = self.resolve_resource(ops[2])?;
                 let samp = self.resolve_resource(ops[3])?;
                 let (img_set, img_binding, img_dyn_binding, image_ty) = match img {
@@ -4049,7 +4048,7 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::Image => {
-                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let (rt, rid) = self.inst_result_pair(inst)?;
                 let r = self.resolve_resource(ops[2])?;
                 let img_res = match r {
                     ResourceVal::SampledImage {

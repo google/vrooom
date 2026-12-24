@@ -25,6 +25,7 @@
 //! (`libnativewindow`) and the exported `HMI` HAL symbol are gated on
 //! `#[cfg(target_os = "android")]`.
 
+use vrooom_sched::PoisonExt;
 use core::ffi::{c_char, c_int, c_void, CStr};
 
 use vrooom_vk::handles::HandleKind;
@@ -1341,7 +1342,7 @@ unsafe fn sync_native_image_dmabuf(dev: &VrooomDevice, image: sys::VkImage, end:
         return;
     }
     let mem_h = {
-        let imgs = dev.pools.images.lock().unwrap();
+        let imgs = dev.pools.images.lock().unpoisoned();
         imgs.get(img_h.slot(), img_h.generation())
             .and_then(|im| im.bound_mem.or(im.native_buffer_mem))
     };
@@ -1349,7 +1350,7 @@ unsafe fn sync_native_image_dmabuf(dev: &VrooomDevice, image: sys::VkImage, end:
         return;
     };
     let fd = {
-        let mems = dev.pools.memories.lock().unwrap();
+        let mems = dev.pools.memories.lock().unpoisoned();
         mems.get(mh.slot(), mh.generation()).and_then(|m| m.fd)
     };
     if let Some(fd) = fd {
@@ -1385,7 +1386,7 @@ pub unsafe extern "system" fn vk_acquire_image_android(
         if !semaphore.is_null() {
             let h = GenHandle::from_raw_handle(semaphore);
             if h.matches_kind(HandleKind::Semaphore) {
-                let guard = dev.pools.semaphores.lock().unwrap();
+                let guard = dev.pools.semaphores.lock().unpoisoned();
                 if let Some(sem) = guard.get(h.slot(), h.generation()) {
                     sem.signal();
                 }
@@ -1394,7 +1395,7 @@ pub unsafe extern "system" fn vk_acquire_image_android(
         if !fence.is_null() {
             let h = GenHandle::from_raw_handle(fence);
             if h.matches_kind(HandleKind::Fence) {
-                let guard = dev.pools.fences.lock().unwrap();
+                let guard = dev.pools.fences.lock().unpoisoned();
                 if let Some(f) = guard.get(h.slot(), h.generation()) {
                     f.signal();
                 }
@@ -1428,7 +1429,7 @@ pub unsafe extern "system" fn vk_queue_signal_release_image_android(
                 let h = GenHandle::from_raw_handle(sem_h);
                 if h.matches_kind(HandleKind::Semaphore) {
                     let sem = {
-                        let guard = dev.pools.semaphores.lock().unwrap();
+                        let guard = dev.pools.semaphores.lock().unpoisoned();
                         guard.get(h.slot(), h.generation()).cloned()
                     };
                     if let Some(s) = sem {
@@ -1523,7 +1524,7 @@ pub unsafe extern "system" fn vk_get_memory_android_hardware_buffer_android(
         {
             let dev = &*(device as *const VrooomDevice);
             let h = GenHandle::from_raw_handle((*p_info).memory);
-            let guard = dev.pools.memories.lock().unwrap();
+            let guard = dev.pools.memories.lock().unpoisoned();
             let Some(mem) = guard.get(h.slot(), h.generation()) else {
                 return sys::VK_ERROR_INVALID_EXTERNAL_HANDLE;
             };

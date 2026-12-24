@@ -32,7 +32,7 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let info = &*p_create_info;
-        let mut pools = dev.pools.command_pools.lock().unwrap();
+        let mut pools = dev.pools.command_pools.lock().unpoisoned();
         let Some((slot, gen)) = pools.insert(CommandPoolState {
             queue_family_index: info.queueFamilyIndex,
             flags: info.flags,
@@ -59,7 +59,7 @@ impl VrooomDriver {
                 .pools
                 .command_pools
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
             if let Some(pool) = removed {
                 // Ensure no command buffer from this pool is still executing on CP before drop.
@@ -97,7 +97,7 @@ impl VrooomDriver {
         let h = GenHandle::from_raw_handle(command_pool);
         if h.matches_kind(HandleKind::CommandPool) {
             let addrs: Vec<usize> = {
-                let pools = dev.pools.command_pools.lock().unwrap();
+                let pools = dev.pools.command_pools.lock().unpoisoned();
                 pools
                     .get(h.slot(), h.generation())
                     .map(|p| p.allocated_cbs.clone())
@@ -164,7 +164,7 @@ impl VrooomDriver {
             newly_alloc.push(Box::into_raw(cb));
         }
         if pool_h.matches_kind(HandleKind::CommandPool) {
-            let mut pools = dev.pools.command_pools.lock().unwrap();
+            let mut pools = dev.pools.command_pools.lock().unpoisoned();
             if let Some(pool) = pools.get_mut(pool_h.slot(), pool_h.generation()) {
                 if pool.allocated_cbs.try_reserve(newly_alloc.len()).is_err() {
                     drop(pools);
@@ -197,7 +197,7 @@ impl VrooomDriver {
             let dev = &*(device as *const VrooomDevice);
             let pool_h = GenHandle::from_raw_handle(command_pool);
             if pool_h.matches_kind(HandleKind::CommandPool) {
-                let mut pools = dev.pools.command_pools.lock().unwrap();
+                let mut pools = dev.pools.command_pools.lock().unpoisoned();
                 if let Some(pool) = pools.get_mut(pool_h.slot(), pool_h.generation()) {
                     for i in 0..command_buffer_count as usize {
                         let ptr = *p_command_buffers.add(i);
@@ -453,7 +453,7 @@ impl VrooomDriver {
         let dsl_id = if !layout.is_null() && (set as usize) < MAX_DESCRIPTOR_SETS {
             let lh = GenHandle::from_raw_handle(layout);
             let dsl_opt = {
-                let pls = dev.pools.pipeline_layouts.lock().unwrap();
+                let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
                 pls.get(lh.slot(), lh.generation())
                     .and_then(|pl| pl.set_layouts[set as usize].clone())
             };
@@ -462,7 +462,7 @@ impl VrooomDriver {
                 dev.pools
                     .retained_push_layouts
                     .lock()
-                    .unwrap()
+                    .unpoisoned()
                     .entry(id)
                     .or_insert(dsl_arc);
                 id
@@ -741,7 +741,7 @@ impl VrooomDriver {
             && (eff_set as usize) < MAX_DESCRIPTOR_SETS
         {
             let dsl_opt = {
-                let pls = dev.pools.pipeline_layouts.lock().unwrap();
+                let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
                 pls.get(eff_layout_h.slot(), eff_layout_h.generation())
                     .and_then(|pl| pl.set_layouts[eff_set as usize].clone())
             };
@@ -750,7 +750,7 @@ impl VrooomDriver {
                 dev.pools
                     .retained_push_layouts
                     .lock()
-                    .unwrap()
+                    .unpoisoned()
                     .entry(id)
                     .or_insert(dsl_arc);
                 id

@@ -16,6 +16,7 @@
 //! super-tile rasterization/clear execution.
 
 use super::*;
+use vrooom_sched::PoisonExt;
 
 // ============================================================================
 // GraphicsArena: Lock-Free 64×64 Super-Tile Scheduler + Separate TriangleSetupPool
@@ -526,10 +527,10 @@ impl GraphicsArena {
                 return;
             }
         }
-        let mut g = self.tile_drain_lock.lock().unwrap();
+        let mut g = self.tile_drain_lock.lock().unpoisoned();
         self.tile_drain_waiters.fetch_add(1, Ordering::SeqCst);
         while self.in_flight_tile_waves.load(Ordering::SeqCst) > 0 {
-            g = self.tile_drain_cv.wait(g).unwrap();
+            g = self.tile_drain_cv.wait(g).unpoisoned();
         }
         self.tile_drain_waiters.fetch_sub(1, Ordering::Relaxed);
     }
@@ -834,7 +835,7 @@ impl GraphicsArena {
                 == ran_blocks as u64
                 && self.tile_drain_waiters.load(Ordering::SeqCst) > 0
             {
-                let _g = self.tile_drain_lock.lock().unwrap();
+                let _g = self.tile_drain_lock.lock().unpoisoned();
                 self.tile_drain_cv.notify_all();
             }
         }

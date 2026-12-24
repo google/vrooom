@@ -30,8 +30,21 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
+
+/// Recover the inner guard or value from a `std::sync::LockResult`, avoiding
+/// cascading poison panics across FFI boundaries or worker threads.
+pub trait PoisonExt<T> {
+    fn unpoisoned(self) -> T;
+}
+
+impl<T> PoisonExt<T> for LockResult<T> {
+    #[inline]
+    fn unpoisoned(self) -> T {
+        self.unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// Cache-line padded wrapper (`128 B` to eliminate both x86-64 L2 spatial-prefetcher pair
 /// contention and ARM64 / Apple Silicon 128 B cache-line false sharing).
@@ -1383,7 +1396,7 @@ impl DeviceScheduler {
             && self.in_flight_jobs.fetch_sub(1, Ordering::SeqCst) == 1
             && self.drain_waiters.load(Ordering::SeqCst) > 0
         {
-            let _g = self.drain_lock.lock().unwrap();
+            let _g = self.drain_lock.lock().unpoisoned();
             self.drain_cv.notify_all();
         }
         res
@@ -1393,7 +1406,7 @@ impl DeviceScheduler {
     pub fn wake_all(&self) {
         core::sync::atomic::fence(Ordering::SeqCst);
         if self.sleeping_workers.load(Ordering::SeqCst) > 0 {
-            let mut g = self.wake_lock.lock().unwrap();
+            let mut g = self.wake_lock.lock().unpoisoned();
             *g = g.wrapping_add(1);
             self.wake_cv.notify_all();
         }
@@ -1417,7 +1430,7 @@ impl DeviceScheduler {
         if self.in_flight_jobs.fetch_sub(1, Ordering::SeqCst) == 1
             && self.drain_waiters.load(Ordering::SeqCst) > 0
         {
-            let _g = self.drain_lock.lock().unwrap();
+            let _g = self.drain_lock.lock().unpoisoned();
             self.drain_cv.notify_all();
         }
     }
@@ -1434,10 +1447,10 @@ impl DeviceScheduler {
                 return;
             }
         }
-        let mut g = self.drain_lock.lock().unwrap();
+        let mut g = self.drain_lock.lock().unpoisoned();
         self.drain_waiters.fetch_add(1, Ordering::SeqCst);
         while self.in_flight_jobs.load(Ordering::SeqCst) > 0 {
-            g = self.drain_cv.wait(g).unwrap();
+            g = self.drain_cv.wait(g).unpoisoned();
         }
         self.drain_waiters.fetch_sub(1, Ordering::Relaxed);
     }
@@ -1535,7 +1548,7 @@ impl DeviceScheduler {
                             if sched.in_flight_jobs.fetch_sub(1, Ordering::SeqCst) == 1
                                 && sched.drain_waiters.load(Ordering::SeqCst) > 0
                             {
-                                let _g = sched.drain_lock.lock().unwrap();
+                                let _g = sched.drain_lock.lock().unpoisoned();
                                 sched.drain_cv.notify_all();
                             }
                             continue;
@@ -1601,7 +1614,7 @@ impl DeviceScheduler {
                         if let Some(ref t) = tiles_clone {
                             (t.flush_worker_caches)(idx);
                         }
-                        let seq = sched.wake_lock.lock().unwrap();
+                        let seq = sched.wake_lock.lock().unpoisoned();
                         sched.sleeping_workers.fetch_add(1, Ordering::SeqCst);
                         // Formal Dekker StoreLoad barrier pairing with `wake_all()`'s SeqCst
                         // fence + `sleeping_workers.load(SeqCst)` so Relaxed `approx_len()`
@@ -1622,7 +1635,7 @@ impl DeviceScheduler {
                             } else {
                                 None
                             };
-                            let guard = sched.wake_cv.wait(seq).unwrap();
+                            let guard = sched.wake_cv.wait(seq).unpoisoned();
                             sched.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
                             if let Some(t0) = sleep_t0 {
                                 let dt = t0.elapsed().as_nanos() as u64;
@@ -1661,7 +1674,7 @@ impl Drop for WorkerPool {
     fn drop(&mut self) {
         self.sched.shutdown.store(true, Ordering::Release);
         {
-            let mut g = self.sched.wake_lock.lock().unwrap();
+            let mut g = self.sched.wake_lock.lock().unpoisoned();
             *g = g.wrapping_add(1);
             self.sched.wake_cv.notify_all();
         }

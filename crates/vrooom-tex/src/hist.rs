@@ -492,7 +492,7 @@ mod enabled {
             REGISTRY
                 .get_or_init(|| Mutex::new(Vec::new()))
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .push(Arc::clone(&arc));
             arc
         }
@@ -522,7 +522,7 @@ mod enabled {
                 }
                 idx = (idx + 1) & SLOT_MASK;
             }
-            let mut ov = self.overflow.lock().unwrap();
+            let mut ov = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
             let e = ov.entry((k0, k1)).or_insert((0, 0));
             e.0 = e.0.wrapping_add(calls);
             e.1 = e.1.wrapping_add(units);
@@ -855,7 +855,7 @@ mod enabled {
         let Some(reg) = REGISTRY.get() else {
             return;
         };
-        let shards = reg.lock().unwrap().clone();
+        let shards = reg.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut agg: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
         for sh in &shards {
             for s in sh.slots.iter() {

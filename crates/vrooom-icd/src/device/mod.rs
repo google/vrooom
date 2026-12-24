@@ -52,6 +52,7 @@ pub use self::cp_threaded::{
 };
 pub use self::resources::*;
 pub use self::sync::*;
+use vrooom_sched::PoisonExt;
 use self::cp_threaded::*;
 
 use core::cell::UnsafeCell;
@@ -714,7 +715,7 @@ impl VrooomDevice {
                             .store(contiguous_retired, Ordering::Release);
                         core::sync::atomic::fence(Ordering::SeqCst);
                         if cp_clone.idle_waiters.load(Ordering::Relaxed) > 0 {
-                            let mut idle = cp_clone.idle_lock.lock().unwrap();
+                            let mut idle = cp_clone.idle_lock.lock().unpoisoned();
                             if contiguous_retired > *idle {
                                 *idle = contiguous_retired;
                                 cp_clone.idle_cv.notify_all();
@@ -724,20 +725,20 @@ impl VrooomDevice {
                         crate::perfetto::flush_current_thread();
                         continue;
                     }
-                    let seq = cp_clone.wake_notify.lock.lock().unwrap();
+                    let seq = cp_clone.wake_notify.lock.lock().unpoisoned();
                     cp_clone.cp_sleeping.store(true, Ordering::SeqCst);
                     if !cp_clone.shutdown.load(Ordering::Acquire)
                         && cp_clone.submit_ring.approx_len() == 0
                     {
                         if deferred.is_empty() {
-                            let guard = cp_clone.wake_notify.cv.wait(seq).unwrap();
+                            let guard = cp_clone.wake_notify.cv.wait(seq).unpoisoned();
                             drop(guard);
                         } else {
                             let (guard, _) = cp_clone
                                 .wake_notify
                                 .cv
                                 .wait_timeout(seq, Duration::from_millis(1))
-                                .unwrap();
+                                .unpoisoned();
                             drop(guard);
                         }
                     }

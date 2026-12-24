@@ -24,6 +24,7 @@
 //! compiled shader retains `Arc<CompiledSamplerHelper>` for every fetch specialization it
 //! uses. When all shaders using a specialization are destroyed, its JIT code is freed.
 
+use vrooom_sched::PoisonExt;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
@@ -307,14 +308,14 @@ impl SamplerHelperCache {
     ) -> Arc<CompiledSamplerHelper> {
         // Fast path: shader already holds an Arc for this exact key.
         {
-            let local = shader_refs.lock().unwrap();
+            let local = shader_refs.lock().unpoisoned();
             if let Some(h) = local.get(&key) {
                 return Arc::clone(h);
             }
         }
         // Check shared device cache without holding the lock during Cranelift compilation!
         let existing = {
-            let global = self.entries.lock().unwrap();
+            let global = self.entries.lock().unpoisoned();
             global.get(&key).and_then(Weak::upgrade)
         };
         let helper = if let Some(h) = existing {
@@ -322,7 +323,7 @@ impl SamplerHelperCache {
         } else {
             // Compile OUTSIDE the mutex so concurrent threads never block on cold compiles.
             let compiled = Arc::new(compile_specialized_sampler(&self.arena, key));
-            let mut global = self.entries.lock().unwrap();
+            let mut global = self.entries.lock().unpoisoned();
             if let Some(winner) = global.get(&key).and_then(Weak::upgrade) {
                 // Another thread compiled the same key concurrently; drop our duplicate cleanly.
                 drop(global);
@@ -337,7 +338,7 @@ impl SamplerHelperCache {
                 compiled
             }
         };
-        let mut local = shader_refs.lock().unwrap();
+        let mut local = shader_refs.lock().unpoisoned();
         if local.len() >= MAX_BOUND_SAMPLERS_PER_SHADER && !local.contains_key(&key) {
             // Bound per-shader sampler retention and move evicted helpers into the quiescent
             // epoch retirement bin so any in-flight raw fn pointers remain valid.
@@ -354,7 +355,7 @@ impl SamplerHelperCache {
     pub fn live_entry_count(&self) -> usize {
         self.entries
             .lock()
-            .unwrap()
+            .unpoisoned()
             .values()
             .filter(|w| w.strong_count() > 0)
             .count()

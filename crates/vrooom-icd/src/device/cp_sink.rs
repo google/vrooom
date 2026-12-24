@@ -104,11 +104,11 @@ impl CpShared {
             return;
         }
         self.idle_waiters.fetch_add(1, Ordering::SeqCst);
-        let mut g = self.idle_lock.lock().unwrap();
+        let mut g = self.idle_lock.lock().unpoisoned();
         while self.completed_submit_seq.load(Ordering::Acquire) < target_seq
             && !self.shutdown.load(Ordering::Acquire)
         {
-            g = self.idle_cv.wait(g).unwrap();
+            g = self.idle_cv.wait(g).unpoisoned();
         }
         drop(g);
         self.idle_waiters.fetch_sub(1, Ordering::Relaxed);
@@ -498,7 +498,7 @@ impl CpTokenSink<'_> {
             if p.bind_point == sys::VK_PIPELINE_BIND_POINT_COMPUTE as u32 {
                 if self.state.bound_compute_pipe_handle != h {
                     let pipe = {
-                        let guard = self.shared.pools.pipelines.lock().unwrap();
+                        let guard = self.shared.pools.pipelines.lock().unpoisoned();
                         guard
                             .get(h.slot(), h.generation())
                             .and_then(|ps| ps.compute.clone())
@@ -509,7 +509,7 @@ impl CpTokenSink<'_> {
             } else if p.bind_point == sys::VK_PIPELINE_BIND_POINT_GRAPHICS as u32 {
                 if self.state.bound_graphics_pipe_handle != h {
                     let pipe = {
-                        let guard = self.shared.pools.pipelines.lock().unwrap();
+                        let guard = self.shared.pools.pipelines.lock().unpoisoned();
                         guard
                             .get(h.slot(), h.generation())
                             .and_then(|ps| ps.graphics.clone())
@@ -580,7 +580,7 @@ impl CpTokenSink<'_> {
             }
         } else {
             let mut dyn_cursor = 0usize;
-            let sets_guard = self.shared.pools.desc_sets.lock().unwrap();
+            let sets_guard = self.shared.pools.desc_sets.lock().unpoisoned();
             for i in 0..count {
                 let slot = first + i;
                 let bit = 1u8 << slot;
@@ -590,7 +590,7 @@ impl CpTokenSink<'_> {
                 let mut any_nonzero = false;
                 if dyn_cursor < dyn_total && set_h.matches_kind(HandleKind::DescriptorSet) {
                     if let Some(ds_slot) = sets_guard.get(set_h.slot(), set_h.generation()) {
-                        let ds = ds_slot.inner.read().unwrap();
+                        let ds = ds_slot.inner.read().unpoisoned();
                         let dc = (ds.dynamic_count as usize).min(MAX_BINDINGS_PER_SET);
                         for k in 0..dc {
                             if dyn_cursor >= dyn_total {
@@ -1179,7 +1179,7 @@ impl TokenSink for CpTokenSink<'_> {
                     self.flush_and_wait_idle();
                     let src_h = GenHandle(p.src_buffer);
                     let dst_h = GenHandle(p.dst_buffer);
-                    let guard = self.shared.pools.buffers.lock().unwrap();
+                    let guard = self.shared.pools.buffers.lock().unpoisoned();
                     if let (Some(src), Some(dst)) = (
                         guard.get(src_h.slot(), src_h.generation()),
                         guard.get(dst_h.slot(), dst_h.generation()),
@@ -1211,7 +1211,7 @@ impl TokenSink for CpTokenSink<'_> {
                 if let Some(p) = unsafe { packet.read_pod::<CmdFillBufferPayload>() } {
                     self.flush_and_wait_idle();
                     let dst_h = GenHandle(p.dst_buffer);
-                    let guard = self.shared.pools.buffers.lock().unwrap();
+                    let guard = self.shared.pools.buffers.lock().unpoisoned();
                     if let Some(dst) = guard.get(dst_h.slot(), dst_h.generation()) {
                         if !dst.bound_ptr.is_null() {
                             let avail = dst.bound_size.saturating_sub(p.dst_offset);
@@ -1239,11 +1239,11 @@ impl TokenSink for CpTokenSink<'_> {
                     let img_h = GenHandle(p.src_image);
                     let buf_h = GenHandle(p.dst_buffer);
                     let img_opt = {
-                        let imgs = self.shared.pools.images.lock().unwrap();
+                        let imgs = self.shared.pools.images.lock().unpoisoned();
                         imgs.get(img_h.slot(), img_h.generation()).copied()
                     };
                     let buf_opt = {
-                        let bufs = self.shared.pools.buffers.lock().unwrap();
+                        let bufs = self.shared.pools.buffers.lock().unpoisoned();
                         bufs.get(buf_h.slot(), buf_h.generation()).copied()
                     };
                     if let (Some(img), Some(dst)) = (img_opt, buf_opt) {
@@ -1258,11 +1258,11 @@ impl TokenSink for CpTokenSink<'_> {
                     let buf_h = GenHandle(p.src_buffer);
                     let img_h = GenHandle(p.dst_image);
                     let buf_opt = {
-                        let bufs = self.shared.pools.buffers.lock().unwrap();
+                        let bufs = self.shared.pools.buffers.lock().unpoisoned();
                         bufs.get(buf_h.slot(), buf_h.generation()).copied()
                     };
                     let img_opt = {
-                        let imgs = self.shared.pools.images.lock().unwrap();
+                        let imgs = self.shared.pools.images.lock().unpoisoned();
                         imgs.get(img_h.slot(), img_h.generation()).copied()
                     };
                     if let (Some(src), Some(dst)) = (buf_opt, img_opt) {
@@ -1292,7 +1292,7 @@ impl TokenSink for CpTokenSink<'_> {
                     let src_h = GenHandle(p.src_image);
                     let dst_h = GenHandle(p.dst_image);
                     let (src_opt, dst_opt) = {
-                        let imgs = self.shared.pools.images.lock().unwrap();
+                        let imgs = self.shared.pools.images.lock().unpoisoned();
                         (
                             imgs.get(src_h.slot(), src_h.generation()).copied(),
                             imgs.get(dst_h.slot(), dst_h.generation()).copied(),
@@ -1319,7 +1319,7 @@ impl TokenSink for CpTokenSink<'_> {
                     let src_h = GenHandle(p.src_image);
                     let dst_h = GenHandle(p.dst_image);
                     let (src_opt, dst_opt) = {
-                        let imgs = self.shared.pools.images.lock().unwrap();
+                        let imgs = self.shared.pools.images.lock().unpoisoned();
                         (
                             imgs.get(src_h.slot(), src_h.generation()).copied(),
                             imgs.get(dst_h.slot(), dst_h.generation()).copied(),
@@ -1389,7 +1389,7 @@ impl TokenSink for CpTokenSink<'_> {
                     let src_h = GenHandle(p.src_image);
                     let dst_h = GenHandle(p.dst_image);
                     let (src_opt, dst_opt) = {
-                        let imgs = self.shared.pools.images.lock().unwrap();
+                        let imgs = self.shared.pools.images.lock().unpoisoned();
                         (
                             imgs.get(src_h.slot(), src_h.generation()).copied(),
                             imgs.get(dst_h.slot(), dst_h.generation()).copied(),
@@ -1426,7 +1426,7 @@ impl TokenSink for CpTokenSink<'_> {
                     let data_len = (hdr.data_size as usize)
                         .min(packet.payload.len().saturating_sub(hdr_len));
                     let dst_h = GenHandle(hdr.dst_buffer);
-                    let guard = self.shared.pools.buffers.lock().unwrap();
+                    let guard = self.shared.pools.buffers.lock().unpoisoned();
                     if let Some(dst) = guard.get(dst_h.slot(), dst_h.generation()) {
                         if !dst.bound_ptr.is_null() && hdr.dst_offset <= dst.bound_size {
                             let avail = (dst.bound_size - hdr.dst_offset) as usize;
@@ -1471,7 +1471,7 @@ impl TokenSink for CpTokenSink<'_> {
                     {
                         let img_h = GenHandle(p.image);
                         let img_opt = {
-                            let imgs = self.shared.pools.images.lock().unwrap();
+                            let imgs = self.shared.pools.images.lock().unpoisoned();
                             imgs.get(img_h.slot(), img_h.generation()).copied()
                         };
                         if let Some(dst) = img_opt {
@@ -1514,7 +1514,7 @@ impl TokenSink for CpTokenSink<'_> {
                     {
                         let img_h = GenHandle(p.image);
                         let img_opt = {
-                            let imgs = self.shared.pools.images.lock().unwrap();
+                            let imgs = self.shared.pools.images.lock().unpoisoned();
                             imgs.get(img_h.slot(), img_h.generation()).copied()
                         };
                         if let Some(img) = img_opt {
@@ -1588,7 +1588,7 @@ impl TokenSink for CpTokenSink<'_> {
                     self.flush_and_wait_idle();
                     let img_h = GenHandle(p.image);
                     let img_opt = {
-                        let imgs = self.shared.pools.images.lock().unwrap();
+                        let imgs = self.shared.pools.images.lock().unpoisoned();
                         imgs.get(img_h.slot(), img_h.generation()).copied()
                     };
                     if let Some(img) = img_opt {
@@ -1607,7 +1607,7 @@ impl TokenSink for CpTokenSink<'_> {
                     self.flush_and_wait_idle();
                     let img_h = GenHandle(p.image);
                     let img_opt = {
-                        let imgs = self.shared.pools.images.lock().unwrap();
+                        let imgs = self.shared.pools.images.lock().unpoisoned();
                         imgs.get(img_h.slot(), img_h.generation()).copied()
                     };
                     if let Some(img) = img_opt {
@@ -1863,7 +1863,7 @@ impl TokenSink for CpTokenSink<'_> {
                     }
                     let buf_h = GenHandle(p.buffer);
                     let cmd_opt = {
-                        let bufs = self.shared.pools.buffers.lock().unwrap();
+                        let bufs = self.shared.pools.buffers.lock().unpoisoned();
                         bufs.get(buf_h.slot(), buf_h.generation()).and_then(|b| {
                             if !b.bound_ptr.is_null()
                                 && p.offset.saturating_add(12) <= b.bound_size
@@ -1957,7 +1957,7 @@ impl TokenSink for CpTokenSink<'_> {
                     }
                     let cnt_h = GenHandle(p.count_buffer);
                     let actual_count = {
-                        let bufs = self.shared.pools.buffers.lock().unwrap();
+                        let bufs = self.shared.pools.buffers.lock().unpoisoned();
                         bufs.get(cnt_h.slot(), cnt_h.generation())
                             .and_then(|b| {
                                 if !b.bound_ptr.is_null()
@@ -2038,7 +2038,7 @@ impl TokenSink for CpTokenSink<'_> {
                     let first = p.first_binding as usize;
                     let count = (p.binding_count as usize).min(4usize.saturating_sub(first));
                     let bufs = if p.is_addr == 0 {
-                        Some(self.shared.pools.buffers.lock().unwrap())
+                        Some(self.shared.pools.buffers.lock().unpoisoned())
                     } else {
                         None
                     };
@@ -2086,7 +2086,7 @@ impl TokenSink for CpTokenSink<'_> {
                     let count = (p.counter_count as usize).min(4usize.saturating_sub(first));
                     if count > 0 {
                         let bufs = if p.is_addr == 0 {
-                            Some(self.shared.pools.buffers.lock().unwrap())
+                            Some(self.shared.pools.buffers.lock().unpoisoned())
                         } else {
                             None
                         };
@@ -2141,7 +2141,7 @@ impl TokenSink for CpTokenSink<'_> {
                     let count = (p.counter_count as usize).min(4usize.saturating_sub(first));
                     if count > 0 {
                         let bufs = if p.is_addr == 0 {
-                            Some(self.shared.pools.buffers.lock().unwrap())
+                            Some(self.shared.pools.buffers.lock().unpoisoned())
                         } else {
                             None
                         };
@@ -2195,7 +2195,7 @@ impl TokenSink for CpTokenSink<'_> {
                         }
                     } else {
                         let h = GenHandle(p.buffer_or_addr);
-                        let bufs = self.shared.pools.buffers.lock().unwrap();
+                        let bufs = self.shared.pools.buffers.lock().unpoisoned();
                         if h.matches_kind(HandleKind::Buffer) {
                             bufs.get(h.slot(), h.generation())
                                 .and_then(|b| {
@@ -2246,7 +2246,7 @@ impl TokenSink for CpTokenSink<'_> {
                     let h = GenHandle(p.query_pool);
                     if h.matches_kind(HandleKind::QueryPool) {
                         let qp_opt = {
-                            let guard = self.shared.pools.query_pools.lock().unwrap();
+                            let guard = self.shared.pools.query_pools.lock().unpoisoned();
                             guard.get(h.slot(), h.generation()).cloned()
                         };
                         if let Some(qp) = qp_opt {
@@ -2261,7 +2261,7 @@ impl TokenSink for CpTokenSink<'_> {
                     let h = GenHandle(p.query_pool);
                     if h.matches_kind(HandleKind::QueryPool) {
                         let qp_opt = {
-                            let guard = self.shared.pools.query_pools.lock().unwrap();
+                            let guard = self.shared.pools.query_pools.lock().unpoisoned();
                             guard.get(h.slot(), h.generation()).cloned()
                         };
                         if let Some(qp) = qp_opt {
@@ -2307,7 +2307,7 @@ impl TokenSink for CpTokenSink<'_> {
                     let h = GenHandle(p.query_pool);
                     if h.matches_kind(HandleKind::QueryPool) {
                         let qp_opt = {
-                            let guard = self.shared.pools.query_pools.lock().unwrap();
+                            let guard = self.shared.pools.query_pools.lock().unpoisoned();
                             guard.get(h.slot(), h.generation()).cloned()
                         };
                         if let Some(qp) = qp_opt {
@@ -2351,7 +2351,7 @@ impl TokenSink for CpTokenSink<'_> {
                     let h = GenHandle(p.query_pool);
                     if h.matches_kind(HandleKind::QueryPool) {
                         let qp_opt = {
-                            let guard = self.shared.pools.query_pools.lock().unwrap();
+                            let guard = self.shared.pools.query_pools.lock().unpoisoned();
                             guard.get(h.slot(), h.generation()).cloned()
                         };
                         if let Some(qp) = qp_opt {
@@ -2376,11 +2376,11 @@ impl TokenSink for CpTokenSink<'_> {
                     if qh.matches_kind(HandleKind::QueryPool) && bh.matches_kind(HandleKind::Buffer)
                     {
                         let qp_opt = {
-                            let guard = self.shared.pools.query_pools.lock().unwrap();
+                            let guard = self.shared.pools.query_pools.lock().unpoisoned();
                             guard.get(qh.slot(), qh.generation()).cloned()
                         };
                         let buf_opt = {
-                            let guard = self.shared.pools.buffers.lock().unwrap();
+                            let guard = self.shared.pools.buffers.lock().unpoisoned();
                             guard.get(bh.slot(), bh.generation()).copied()
                         };
                         if let (Some(qp), Some(buf)) = (qp_opt, buf_opt) {
@@ -2411,7 +2411,7 @@ impl TokenSink for CpTokenSink<'_> {
                         && vrooom_jit::validate_device_addr_range(p.dst_address, p.dst_size)
                     {
                         let qp_opt = {
-                            let guard = self.shared.pools.query_pools.lock().unwrap();
+                            let guard = self.shared.pools.query_pools.lock().unpoisoned();
                             guard.get(qh.slot(), qh.generation()).cloned()
                         };
                         if let Some(qp) = qp_opt {
@@ -2433,7 +2433,7 @@ impl TokenSink for CpTokenSink<'_> {
                     let h = GenHandle(p.event);
                     if h.matches_kind(HandleKind::Event) {
                         let ev_opt = {
-                            let guard = self.shared.pools.events.lock().unwrap();
+                            let guard = self.shared.pools.events.lock().unpoisoned();
                             guard.get(h.slot(), h.generation()).cloned()
                         };
                         if let Some(ev) = ev_opt {
@@ -2448,7 +2448,7 @@ impl TokenSink for CpTokenSink<'_> {
                     let h = GenHandle(p.event);
                     if h.matches_kind(HandleKind::Event) {
                         let ev_opt = {
-                            let guard = self.shared.pools.events.lock().unwrap();
+                            let guard = self.shared.pools.events.lock().unpoisoned();
                             guard.get(h.slot(), h.generation()).cloned()
                         };
                         if let Some(ev) = ev_opt {
@@ -2481,7 +2481,7 @@ impl TokenSink for CpTokenSink<'_> {
                         let h = GenHandle(p.events[i]);
                         if h.matches_kind(HandleKind::Event) {
                             let ev_opt = {
-                                let guard = self.shared.pools.events.lock().unwrap();
+                                let guard = self.shared.pools.events.lock().unpoisoned();
                                 guard.get(h.slot(), h.generation()).cloned()
                             };
                             if let Some(ev) = ev_opt {

@@ -662,7 +662,7 @@ impl VrooomDriver {
         // Register swapchain images directly in DevicePools.images backed by the zero-copy
         // udmabuf / wl_shm / headless mapped pointers!
         {
-            let mut imgs = dev.pools.images.lock().unwrap();
+            let mut imgs = dev.pools.images.lock().unpoisoned();
             for (i, m) in mems.iter().enumerate() {
                 let img_state = ImageState::new_swapchain(
                     sc.width,
@@ -686,10 +686,10 @@ impl VrooomDriver {
 
         let img_handles = sc.image_handles;
         let img_cnt = sc.image_count;
-        let mut scs = dev.pools.swapchains.lock().unwrap();
+        let mut scs = dev.pools.swapchains.lock().unpoisoned();
         let Some((slot, gen)) = scs.insert(Arc::new(sc)) else {
             drop(scs);
-            let mut imgs = dev.pools.images.lock().unwrap();
+            let mut imgs = dev.pools.images.lock().unpoisoned();
             for &h in &img_handles[..img_cnt] {
                 imgs.remove(h.slot(), h.generation());
             }
@@ -728,10 +728,10 @@ impl VrooomDriver {
             .pools
             .swapchains
             .lock()
-            .unwrap()
+            .unpoisoned()
             .remove(h.slot(), h.generation());
         if let Some(sc) = removed {
-            let mut imgs = dev.pools.images.lock().unwrap();
+            let mut imgs = dev.pools.images.lock().unpoisoned();
             for i in 0..sc.image_count {
                 let ih = sc.image_handles[i];
                 imgs.remove(ih.slot(), ih.generation());
@@ -750,7 +750,7 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(swapchain);
-        let scs = dev.pools.swapchains.lock().unwrap();
+        let scs = dev.pools.swapchains.lock().unpoisoned();
         let Some(sc) = scs.get(h.slot(), h.generation()) else {
             return sys::VK_ERROR_OUT_OF_DATE_KHR;
         };
@@ -786,7 +786,7 @@ impl VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let sc_arc = {
             let h = GenHandle::from_raw_handle(swapchain);
-            let scs = dev.pools.swapchains.lock().unwrap();
+            let scs = dev.pools.swapchains.lock().unpoisoned();
             scs.get(h.slot(), h.generation()).cloned()
         };
         let Some(sc) = sc_arc else {
@@ -802,14 +802,14 @@ impl VrooomDriver {
 
         if !semaphore.is_null() {
             let sh = GenHandle::from_raw_handle(semaphore);
-            let sems = dev.pools.semaphores.lock().unwrap();
+            let sems = dev.pools.semaphores.lock().unpoisoned();
             if let Some(sem) = sems.get(sh.slot(), sh.generation()) {
                 sem.signal();
             }
         }
         if !fence.is_null() {
             let fh = GenHandle::from_raw_handle(fence);
-            let fences = dev.pools.fences.lock().unwrap();
+            let fences = dev.pools.fences.lock().unpoisoned();
             if let Some(f) = fences.get(fh.slot(), fh.generation()) {
                 f.signal();
             }
@@ -872,7 +872,7 @@ impl VrooomDriver {
             let mut extra_waits: Vec<Arc<SemaphoreState>> = Vec::new();
             let mut stack_len = 0usize;
             {
-                let sems = dev.pools.semaphores.lock().unwrap();
+                let sems = dev.pools.semaphores.lock().unpoisoned();
                 for i in 0..n {
                     let h = GenHandle::from_raw_handle(*pi.pWaitSemaphores.add(i));
                     if let Some(sem) = sems.get(h.slot(), h.generation()) {
@@ -965,7 +965,7 @@ impl VrooomDriver {
                 let sc_h = GenHandle::from_raw_handle(*pi.pSwapchains.add(i));
                 let img_idx = *pi.pImageIndices.add(i);
                 let sc_arc = {
-                    let scs = dev.pools.swapchains.lock().unwrap();
+                    let scs = dev.pools.swapchains.lock().unpoisoned();
                     scs.get(sc_h.slot(), sc_h.generation()).cloned()
                 };
                 let res = match sc_arc {
@@ -1004,7 +1004,7 @@ impl VrooomDriver {
                     let fh_raw = *present_fences.add(i);
                     if !fh_raw.is_null() {
                         let fh = GenHandle::from_raw_handle(fh_raw);
-                        let fences = dev.pools.fences.lock().unwrap();
+                        let fences = dev.pools.fences.lock().unpoisoned();
                         if let Some(f) = fences.get(fh.slot(), fh.generation()) {
                             f.signal();
                         }
@@ -1051,7 +1051,7 @@ impl VrooomDriver {
             .pools
             .swapchains
             .lock()
-            .unwrap()
+            .unpoisoned()
             .get(h.slot(), h.generation())
             .cloned();
         let Some(sc) = sc_opt else {
@@ -1075,11 +1075,11 @@ impl VrooomDriver {
             return;
         }
         let dev = &*(device as *const VrooomDevice);
-        let scs = dev.pools.swapchains.lock().unwrap();
+        let scs = dev.pools.swapchains.lock().unpoisoned();
         for i in 0..swapchain_count as usize {
             let h = GenHandle::from_raw_handle(*p_swapchains.add(i));
             if let Some(sc) = scs.get(h.slot(), h.generation()) {
-                sc.timing.lock().unwrap().hdr_metadata = Some(*p_metadata.add(i));
+                sc.timing.lock().unpoisoned().hdr_metadata = Some(*p_metadata.add(i));
             }
         }
     }
@@ -1099,7 +1099,7 @@ impl VrooomDriver {
             .pools
             .swapchains
             .lock()
-            .unwrap()
+            .unpoisoned()
             .get(h.slot(), h.generation())
             .cloned();
         match sc_opt {
@@ -1147,13 +1147,13 @@ impl VrooomDriver {
             .pools
             .swapchains
             .lock()
-            .unwrap()
+            .unpoisoned()
             .get(h.slot(), h.generation())
             .cloned();
         let Some(sc) = sc_opt else {
             return sys::VK_ERROR_OUT_OF_DATE_KHR;
         };
-        let mut t = sc.timing.lock().unwrap();
+        let mut t = sc.timing.lock().unpoisoned();
         let total = t.past_google.len() as u32;
         if p_presentation_timings.is_null() {
             *p_presentation_timing_count = total;
@@ -1188,13 +1188,13 @@ impl VrooomDriver {
             .pools
             .swapchains
             .lock()
-            .unwrap()
+            .unpoisoned()
             .get(h.slot(), h.generation())
             .cloned();
         let Some(sc) = sc_opt else {
             return sys::VK_ERROR_OUT_OF_DATE_KHR;
         };
-        let mut t = sc.timing.lock().unwrap();
+        let mut t = sc.timing.lock().unpoisoned();
         let new_size = (size as usize).min(65536);
         if new_size < t.past_ext.len() {
             return sys::VK_NOT_READY;
@@ -1218,13 +1218,13 @@ impl VrooomDriver {
             .pools
             .swapchains
             .lock()
-            .unwrap()
+            .unpoisoned()
             .get(h.slot(), h.generation())
             .cloned();
         let Some(sc) = sc_opt else {
             return sys::VK_ERROR_OUT_OF_DATE_KHR;
         };
-        let t = sc.timing.lock().unwrap();
+        let t = sc.timing.lock().unpoisoned();
         (*p_swapchain_timing_properties).refreshDuration = 16_666_667;
         (*p_swapchain_timing_properties).refreshInterval = 0;
         if !p_swapchain_timing_properties_counter.is_null() {
@@ -1248,13 +1248,13 @@ impl VrooomDriver {
             .pools
             .swapchains
             .lock()
-            .unwrap()
+            .unpoisoned()
             .get(h.slot(), h.generation())
             .cloned();
         let Some(sc) = sc_opt else {
             return sys::VK_ERROR_OUT_OF_DATE_KHR;
         };
-        let t = sc.timing.lock().unwrap();
+        let t = sc.timing.lock().unpoisoned();
         if !p_time_domains_counter.is_null() {
             *p_time_domains_counter = t.time_domains_counter;
         }
@@ -1306,13 +1306,13 @@ impl VrooomDriver {
             .pools
             .swapchains
             .lock()
-            .unwrap()
+            .unpoisoned()
             .get(h.slot(), h.generation())
             .cloned();
         let Some(sc) = sc_opt else {
             return sys::VK_ERROR_OUT_OF_DATE_KHR;
         };
-        let mut t = sc.timing.lock().unwrap();
+        let mut t = sc.timing.lock().unpoisoned();
         out.timingPropertiesCounter = t.timing_props_counter;
         out.timeDomainsCounter = t.time_domains_counter;
         let total = t.past_ext.len() as u32;
@@ -1391,7 +1391,7 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
-        let mut ops = dev.pools.deferred_ops.lock().unwrap();
+        let mut ops = dev.pools.deferred_ops.lock().unpoisoned();
         let Some((slot, gen)) = ops.insert(Arc::new(DeferredOperationState::new())) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
@@ -1414,7 +1414,7 @@ impl VrooomDriver {
             dev.pools
                 .deferred_ops
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
         }
     }
@@ -1436,7 +1436,7 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(operation);
-        let ops = dev.pools.deferred_ops.lock().unwrap();
+        let ops = dev.pools.deferred_ops.lock().unpoisoned();
         ops.get(h.slot(), h.generation())
             .map(|op| op.result.load(Ordering::Acquire))
             .unwrap_or(sys::VK_SUCCESS)
@@ -1469,7 +1469,7 @@ impl VrooomDriver {
         // memory will be bound later via `vkBindBufferMemory` (`m_creationBufferUnbounded` in CTS).
         // When unbound, store `ptr = null` and resolve dynamically via `resolve_as_ptr_size`.
         let (ptr, as_size) = {
-            let bufs = dev.pools.buffers.lock().unwrap();
+            let bufs = dev.pools.buffers.lock().unpoisoned();
             let Some(buf) = bufs.get(buf_h.slot(), buf_h.generation()) else {
                 return sys::VK_ERROR_INITIALIZATION_FAILED;
             };
@@ -1482,7 +1482,7 @@ impl VrooomDriver {
                 (core::ptr::null_mut(), ci.size)
             }
         };
-        let mut pool = dev.pools.accel_structs.lock().unwrap();
+        let mut pool = dev.pools.accel_structs.lock().unpoisoned();
         let Some((slot, gen)) = pool.insert(AccelerationStructureState {
             ptr,
             size: as_size,
@@ -1516,7 +1516,7 @@ impl VrooomDriver {
         if !vrooom_jit::validate_device_addr_range(ptr as u64, as_size) {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
-        let mut pool = dev.pools.accel_structs.lock().unwrap();
+        let mut pool = dev.pools.accel_structs.lock().unpoisoned();
         let Some((slot, gen)) = pool.insert(AccelerationStructureState {
             ptr,
             size: as_size,
@@ -1551,7 +1551,7 @@ impl VrooomDriver {
                 .pools
                 .accel_structs
                 .lock()
-                .unwrap()
+                .unpoisoned()
                 .remove(h.slot(), h.generation());
             if let Some(a) = removed {
                 let (p, _) = resolve_as_ptr_size(&dev.pools, &a);
@@ -1609,7 +1609,7 @@ impl VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle((*p_info).accelerationStructure);
         let a_opt = {
-            let pool = dev.pools.accel_structs.lock().unwrap();
+            let pool = dev.pools.accel_structs.lock().unpoisoned();
             pool.get(h.slot(), h.generation()).copied()
         };
         a_opt
@@ -1892,8 +1892,8 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
-        let bufs = dev.pools.buffers.lock().unwrap();
-        let as_guard = dev.pools.accel_structs.lock().unwrap();
+        let bufs = dev.pools.buffers.lock().unpoisoned();
+        let as_guard = dev.pools.accel_structs.lock().unpoisoned();
         let step = stride.max(core::mem::size_of::<u64>());
         let dst_bytes = p_data as *mut u8;
         for i in 0..acceleration_structure_count as usize {
@@ -1938,7 +1938,7 @@ pub(crate) unsafe fn finish_host_as_op(
         .pools
         .deferred_ops
         .lock()
-        .unwrap()
+        .unpoisoned()
         .get(h.slot(), h.generation())
     {
         op.result.store(sys::VK_SUCCESS, Ordering::Release);
