@@ -307,7 +307,7 @@ impl<'a> WaveLowerer<'a> {
                             pointee_ty,
                             matrix_stride: 0,
                             row_major: false,
-                            is_image: false,
+                            is_image: *storage_class == StorageClass::Image,
                         });
                     }
                 }
@@ -724,6 +724,7 @@ impl<'a> WaveLowerer<'a> {
         let base_id = inst.operands[2];
         let elem_idx_id = inst.operands[3];
         let indices = &inst.operands[4..];
+        self.verify_ptr_storage_class(res_ty, base_id, "OpPtrAccessChain")?;
         let base_ptr = self.resolve_ptr(base_id)?;
         let mut ptr = self.clone_ptr_fresh(base_ptr);
 
@@ -841,6 +842,7 @@ impl<'a> WaveLowerer<'a> {
         let res_id = inst.result_id.unwrap();
         let base_id = inst.operands[2];
         let indices = &inst.operands[3..];
+        self.verify_ptr_storage_class(res_ty, base_id, "OpAccessChain")?;
         let base_ptr = self.resolve_ptr(base_id)?;
         let ptr = self.clone_ptr_fresh(base_ptr);
         self.apply_access_chain_indices(res_ty, res_id, ptr, indices)

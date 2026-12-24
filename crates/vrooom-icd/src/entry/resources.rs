@@ -613,11 +613,12 @@ impl VrooomDriver {
                 let mem_ptr = mem.ptr as u64;
                 let mem_size = mem.size as u64;
                 let was_imported = mem.imported;
+                dev.cp_shared.wait_cp_idle();
                 if mem.is_uncached_external {
-                    // Prevent VA-reuse ABA hazard if the kernel remaps a new dma-buf at this address.
+                    // Invalidate AFTER CP+workers are idle so no in-flight worker can re-populate
+                    // stale texture cache lines before the kernel remaps a new dma-buf at this VA.
                     vrooom_jit::SharedCachePool::invalidate_textures_if_init();
                 }
-                dev.cp_shared.wait_cp_idle();
                 #[cfg(feature = "hardened")]
                 if mem_ptr != 0 && mem_size > 0 {
                     let mem_end = mem_ptr.saturating_add(mem_size);
@@ -1342,7 +1343,7 @@ impl VrooomDriver {
                 if img.plane_count > 1 {
                     if let Some(pl) = ImageState::plane_index_from_aspect(plane_aspect) {
                         if pl < img.plane_count as usize {
-                            let sz = (img.plane_alloc_sizes[pl].max(64) + 63) & !63;
+                            let sz = img.plane_alloc_sizes[pl].max(64).saturating_add(63) & !63;
                             (*p_memory_requirements).memoryRequirements = sys::VkMemoryRequirements {
                                 size: sz,
                                 alignment: 64,

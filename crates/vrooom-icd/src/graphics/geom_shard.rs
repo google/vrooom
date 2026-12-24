@@ -1086,20 +1086,20 @@ impl GraphicsArena {
                 // Indexed TRIANGLE_LIST with per-worker 2048-entry PostTransformCache!
                 let ib_is_u16 = params.ib_type == sys::VK_INDEX_TYPE_UINT16 as u32;
                 let ib_is_u8 = params.ib_type == sys::VK_INDEX_TYPE_UINT8 as u32;
-                let read_raw_idx = |elem_idx: u32| -> Option<(u32, bool)> {
+                let read_raw_idx = |elem_idx: u64| -> Option<(u32, bool)> {
                     if params.ib_ptr.is_null() {
                         return None;
                     }
                     if ib_is_u8 {
-                        let off = elem_idx as u64;
+                        let off = elem_idx;
                         if off >= params.ib_size {
                             return None;
                         }
                         let v = unsafe { *params.ib_ptr.add(off as usize) };
                         Some((v as u32, params.prim_restart && v == u8::MAX))
                     } else if ib_is_u16 {
-                        let off = (elem_idx as u64) * 2;
-                        if off + 2 > params.ib_size {
+                        let off = elem_idx.saturating_mul(2);
+                        if !off.checked_add(2).is_some_and(|e| e <= params.ib_size) {
                             return None;
                         }
                         let v = unsafe {
@@ -1107,8 +1107,8 @@ impl GraphicsArena {
                         };
                         Some((v as u32, params.prim_restart && v == u16::MAX))
                     } else {
-                        let off = (elem_idx as u64) * 4;
-                        if off + 4 > params.ib_size {
+                        let off = elem_idx.saturating_mul(4);
+                        if !off.checked_add(4).is_some_and(|e| e <= params.ib_size) {
                             return None;
                         }
                         let v = unsafe {
@@ -1119,8 +1119,8 @@ impl GraphicsArena {
                 };
 
                 let inst_gen = scratch.begin_shard_cache();
-                let mut elem_cursor = params.first_elem + tri_start * 3;
-                let elem_limit = params.first_elem + tri_end * 3;
+                let mut elem_cursor = (params.first_elem as u64) + (tri_start as u64) * 3;
+                let elem_limit = (params.first_elem as u64) + (tri_end as u64) * 3;
                 let mut cur_prim_id = tri_start;
                 let max_misses = (wave_width as usize).min(64);
                 let mut chunk_tris = [(0u16, 0u16, 0u16, 0u32); 256];
@@ -1516,7 +1516,7 @@ impl GraphicsArena {
                 // Non-indexed or indexed (no prim-restart) TRIANGLE_STRIP shard:
                 // elements [first_elem + tri_start .. first_elem + tri_end + 2)
                 // Uses 2-vertex wave overlap + AVX2 `pretransform_wave_soa` + zero-copy SOA setup!
-                let v_start = params.first_elem + tri_start;
+                let v_start = (params.first_elem as u64) + (tri_start as u64);
                 let v_total = (tri_end - tri_start) + 2;
                 let max_lanes = (wave_width as usize).min(64);
                 let strip_step = max_lanes.saturating_sub(2).max(1) as u32;
@@ -1528,11 +1528,11 @@ impl GraphicsArena {
                     let lanes = ((v_total - local_v) as usize).min(max_lanes);
                     if params.indexed {
                         for l in 0..lanes {
-                            let e = v_start + local_v + l as u32;
+                            let e = v_start + (local_v as u64) + (l as u64);
                             let raw = if params.ib_ptr.is_null() {
                                 0u32
                             } else if ib_is_u16 {
-                                let off = (e as u64) * 2;
+                                let off = e.saturating_mul(2);
                                 if off + 2 <= params.ib_size {
                                     unsafe {
                                         core::ptr::read_unaligned(
@@ -1543,15 +1543,15 @@ impl GraphicsArena {
                                     0
                                 }
                             } else if ib_is_u8 {
-                                let off = e as u64;
+                                let off = e;
                                 if off < params.ib_size {
                                     unsafe { *params.ib_ptr.add(off as usize) as u32 }
                                 } else {
                                     0
                                 }
                             } else {
-                                let off = (e as u64) * 4;
-                                if off + 4 <= params.ib_size {
+                                let off = e.saturating_mul(4);
+                                if off.checked_add(4).is_some_and(|end| end <= params.ib_size) {
                                     unsafe {
                                         core::ptr::read_unaligned(
                                             params.ib_ptr.add(off as usize) as *const u32,
@@ -1566,7 +1566,8 @@ impl GraphicsArena {
                         }
                     } else {
                         for l in 0..lanes {
-                            scratch.vertex_indices.0[l] = (v_start + local_v + l as u32) as i32;
+                            scratch.vertex_indices.0[l] =
+                                v_start.wrapping_add((local_v as u64) + (l as u64)) as i32;
                         }
                     }
                     let exec_mask = if lanes == 64 {
@@ -1785,9 +1786,9 @@ impl GraphicsArena {
                 while cur_t < tri_end {
                     let batch_tris = ((tri_end - cur_t) as usize).min(max_tris_per_wave);
                     let lanes = batch_tris * 3;
-                    let base_v = params.first_elem + cur_t * 3;
+                    let base_v = (params.first_elem as u64) + (cur_t as u64) * 3;
                     for l in 0..lanes {
-                        scratch.vertex_indices.0[l] = (base_v + l as u32) as i32;
+                        scratch.vertex_indices.0[l] = base_v.wrapping_add(l as u64) as i32;
                     }
                     let exec_mask = if lanes == 64 {
                         u64::MAX

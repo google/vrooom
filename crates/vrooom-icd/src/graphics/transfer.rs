@@ -729,16 +729,23 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
     }
     let src_mip = p.src_mip_level.min(src.mip_levels.saturating_sub(1));
     let dst_mip = p.dst_mip_level.min(dst.mip_levels.saturating_sub(1));
-    let sw = ImageState::mip_dim(src.width, src_mip) as i32;
-    let sh = ImageState::mip_dim(src.height, src_mip) as i32;
-    let sd = ImageState::mip_dim(src.depth, src_mip) as i32;
-    let dw = ImageState::mip_dim(dst.width, dst_mip) as i32;
-    let dh = ImageState::mip_dim(dst.height, dst_mip) as i32;
-    let dd = ImageState::mip_dim(dst.depth, dst_mip) as i32;
+    let sw = ImageState::mip_dim(src.width, src_mip).min(i32::MAX as u32) as i32;
+    let sh = ImageState::mip_dim(src.height, src_mip).min(i32::MAX as u32) as i32;
+    let sd = ImageState::mip_dim(src.depth, src_mip).min(i32::MAX as u32) as i32;
+    let dw = ImageState::mip_dim(dst.width, dst_mip).min(i32::MAX as u32) as i32;
+    let dh = ImageState::mip_dim(dst.height, dst_mip).min(i32::MAX as u32) as i32;
+    let dd = ImageState::mip_dim(dst.depth, dst_mip).min(i32::MAX as u32) as i32;
     let s_stride = src.mip_stride(src_mip) as usize;
     let d_stride = dst.mip_stride(dst_mip) as usize;
-    let s_slice_stride = (sh as usize).div_ceil(src.block_h.max(1) as usize) * s_stride;
-    let d_slice_stride = (dh as usize) * d_stride;
+    let Some(s_slice_stride) = (sh as usize)
+        .div_ceil(src.block_h.max(1) as usize)
+        .checked_mul(s_stride)
+    else {
+        return;
+    };
+    let Some(d_slice_stride) = (dh as usize).checked_mul(d_stride) else {
+        return;
+    };
 
     let sx0 = p.src_offsets[0][0] as f32;
     let sy0 = p.src_offsets[0][1] as f32;
@@ -852,24 +859,32 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                 let s_base = src.subresource_offset(src_mip, p.src_base_layer + l) as usize;
                 let d_base = dst.subresource_offset(dst_mip, p.dst_base_layer + l) as usize;
                 if contiguous_blit && rows > 0 {
-                    let s_off = s_base + (s_y_min as usize) * s_stride;
-                    let d_off = d_base + (d_min_y as usize) * d_stride;
-                    let total_bytes = rows * s_stride;
-                    if s_off
-                        .checked_add(total_bytes)
-                        .is_some_and(|e| e <= src.bound_size as usize)
-                        && d_off
-                            .checked_add(total_bytes)
-                            .is_some_and(|e| e <= dst.bound_size as usize)
+                    let s_off = (s_y_min as usize)
+                        .checked_mul(s_stride)
+                        .and_then(|o| s_base.checked_add(o));
+                    let d_off = (d_min_y as usize)
+                        .checked_mul(d_stride)
+                        .and_then(|o| d_base.checked_add(o));
+                    let total_bytes = rows.checked_mul(s_stride);
+                    if let (Some(s_off), Some(d_off), Some(total_bytes)) =
+                        (s_off, d_off, total_bytes)
                     {
-                        unsafe {
-                            core::ptr::copy(
-                                src.bound_ptr.add(s_off),
-                                dst.bound_ptr.add(d_off),
-                                total_bytes,
-                            );
+                        if s_off
+                            .checked_add(total_bytes)
+                            .is_some_and(|e| e <= src.bound_size as usize)
+                            && d_off
+                                .checked_add(total_bytes)
+                                .is_some_and(|e| e <= dst.bound_size as usize)
+                        {
+                            unsafe {
+                                core::ptr::copy(
+                                    src.bound_ptr.add(s_off),
+                                    dst.bound_ptr.add(d_off),
+                                    total_bytes,
+                                );
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
                 for step in 0..rows {
@@ -880,22 +895,38 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                     } else {
                         (s_y_min as usize) + r
                     };
-                    let s_off = s_base + sy * s_stride + (s_x_start as usize) * bpp;
-                    let d_off = d_base + dy * d_stride + (d_min_x as usize) * bpp;
-                    if s_off
-                        .checked_add(row_bytes)
-                        .is_some_and(|e| e <= src.bound_size as usize)
-                        && d_off
+                    let s_off = sy
+                        .checked_mul(s_stride)
+                        .and_then(|o| s_base.checked_add(o))
+                        .and_then(|o| {
+                            (s_x_start as usize)
+                                .checked_mul(bpp)
+                                .and_then(|x| o.checked_add(x))
+                        });
+                    let d_off = dy
+                        .checked_mul(d_stride)
+                        .and_then(|o| d_base.checked_add(o))
+                        .and_then(|o| {
+                            (d_min_x as usize)
+                                .checked_mul(bpp)
+                                .and_then(|x| o.checked_add(x))
+                        });
+                    if let (Some(s_off), Some(d_off)) = (s_off, d_off) {
+                        if s_off
                             .checked_add(row_bytes)
-                            .is_some_and(|e| e <= dst.bound_size as usize)
-                    {
-                        unsafe {
-                            let sp = src.bound_ptr.add(s_off);
-                            let dp = dst.bound_ptr.add(d_off);
-                            if same_fmt_exact {
-                                core::ptr::copy(sp, dp, row_bytes);
-                            } else {
-                                swap_rb_row_u32(sp, dp, copy_w);
+                            .is_some_and(|e| e <= src.bound_size as usize)
+                            && d_off
+                                .checked_add(row_bytes)
+                                .is_some_and(|e| e <= dst.bound_size as usize)
+                        {
+                            unsafe {
+                                let sp = src.bound_ptr.add(s_off);
+                                let dp = dst.bound_ptr.add(d_off);
+                                if same_fmt_exact {
+                                    core::ptr::copy(sp, dp, row_bytes);
+                                } else {
+                                    swap_rb_row_u32(sp, dp, copy_w);
+                                }
                             }
                         }
                     }
@@ -1256,6 +1287,15 @@ pub fn clear_color_image(img: &ImageState, p: &CmdClearColorImagePayload) {
             let Some(slice_stride) = (mh as usize).checked_mul(row_stride as usize) else {
                 continue;
             };
+            let Some(required_span) = (if img.samples > 1 {
+                ((img.samples as usize) - 1)
+                    .checked_mul(img.sample_stride as usize)
+                    .and_then(|s| s.checked_add(slice_stride))
+            } else {
+                Some(slice_stride)
+            }) else {
+                continue;
+            };
             for z in 0..md as usize {
                 let Some(z_off) = z
                     .checked_mul(slice_stride)
@@ -1264,7 +1304,7 @@ pub fn clear_color_image(img: &ImageState, p: &CmdClearColorImagePayload) {
                     break;
                 };
                 if !z_off
-                    .checked_add(slice_stride)
+                    .checked_add(required_span)
                     .is_some_and(|end| end <= img.bound_size as usize)
                 {
                     break;
@@ -1328,6 +1368,15 @@ pub fn clear_depth_stencil_image(img: &ImageState, p: &CmdClearDepthStencilImage
             let Some(slice_stride) = (mh as usize).checked_mul(row_stride as usize) else {
                 continue;
             };
+            let Some(required_span) = (if img.samples > 1 {
+                ((img.samples as usize) - 1)
+                    .checked_mul(img.sample_stride as usize)
+                    .and_then(|s| s.checked_add(slice_stride))
+            } else {
+                Some(slice_stride)
+            }) else {
+                continue;
+            };
             for z in 0..md as usize {
                 let Some(z_off) = z
                     .checked_mul(slice_stride)
@@ -1336,7 +1385,7 @@ pub fn clear_depth_stencil_image(img: &ImageState, p: &CmdClearDepthStencilImage
                     break;
                 };
                 if !z_off
-                    .checked_add(slice_stride)
+                    .checked_add(required_span)
                     .is_some_and(|end| end <= img.bound_size as usize)
                 {
                     break;

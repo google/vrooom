@@ -30,6 +30,11 @@ impl VrooomDriver {
             return;
         }
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        // Vulkan VUID-vkCmdExecuteCommands-commandBuffer-00093: only primary command buffers may
+        // record vkCmdExecuteCommands (prevents nested secondary CB snapshot UAF).
+        if cb.level != sys::VK_COMMAND_BUFFER_LEVEL_PRIMARY {
+            return;
+        }
         let mut idx = 0usize;
         let total = command_buffer_count as usize;
         while idx < total {
@@ -59,6 +64,10 @@ impl VrooomDriver {
                 };
                 let ptr_u64 = Arc::as_ptr(&snap) as u64;
                 cb.kept_secondaries.push((snap, sec.as_jobs.clone()));
+                if !sec.kept_secondaries.is_empty() {
+                    cb.kept_secondaries
+                        .extend(sec.kept_secondaries.iter().cloned());
+                }
                 payload.cbs[out_n] = ptr_u64;
                 out_n += 1;
             }

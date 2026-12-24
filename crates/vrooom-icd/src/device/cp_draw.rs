@@ -1355,27 +1355,27 @@ impl CpTokenSink<'_> {
         unsafe fn read_index_val(
             ib_ptr: *const u8,
             ib_size: u64,
-            e: u32,
+            e: u64,
             ib_is_u16: bool,
             ib_is_u8: bool,
         ) -> u32 {
             if ib_is_u16 {
-                let byte_off = (e as u64) * 2;
-                if byte_off + 2 <= ib_size {
+                let byte_off = e.saturating_mul(2);
+                if byte_off.checked_add(2).is_some_and(|end| end <= ib_size) {
                     core::ptr::read_unaligned(ib_ptr.add(byte_off as usize) as *const u16) as u32
                 } else {
                     0
                 }
             } else if ib_is_u8 {
-                let byte_off = e as u64;
+                let byte_off = e;
                 if byte_off < ib_size {
                     *ib_ptr.add(byte_off as usize) as u32
                 } else {
                     0
                 }
             } else {
-                let byte_off = (e as u64) * 4;
-                if byte_off + 4 <= ib_size {
+                let byte_off = e.saturating_mul(4);
+                if byte_off.checked_add(4).is_some_and(|end| end <= ib_size) {
                     core::ptr::read_unaligned(ib_ptr.add(byte_off as usize) as *const u32)
                 } else {
                     0
@@ -1411,7 +1411,7 @@ impl CpTokenSink<'_> {
             };
             let mut base_vidxs = [0i32; 64];
             for v in 0..vpi {
-                let e = first_elem.wrapping_add(v as u32);
+                let e = (first_elem as u64) + (v as u64);
                 base_vidxs[v] = if indexed {
                     let raw = unsafe { read_index_val(ib_ptr, ib_size, e, ib_is_u16, ib_is_u8) };
                     (raw as i32).wrapping_add(vertex_offset)
@@ -1738,7 +1738,7 @@ impl CpTokenSink<'_> {
                     let mut miss_count = 0usize;
 
                     while elem_cursor + 3 <= count && chunk_tri_count < CHUNK_MAX_TRIS {
-                        let e0 = first_elem + elem_cursor;
+                        let e0 = (first_elem as u64) + (elem_cursor as u64);
                         let r0 =
                             unsafe { read_index_val(ib_ptr, ib_size, e0, ib_is_u16, ib_is_u8) };
                         if eff_prim_restart && r0 == restart_val {
@@ -2250,7 +2250,7 @@ impl CpTokenSink<'_> {
                         ((count - local_v) as usize).min(list_step as usize)
                     };
                     for l in 0..lanes {
-                        let e = first_elem.wrapping_add(local_v + l as u32);
+                        let e = (first_elem as u64) + (local_v as u64) + (l as u64);
                         self.state.vs_scratch.vertex_indices.0[l] = if indexed {
                             let raw = unsafe {
                                 read_index_val(ib_ptr, ib_size, e, ib_is_u16, ib_is_u8)
@@ -2576,7 +2576,7 @@ impl CpTokenSink<'_> {
                 let mut restart_mask = 0u64;
 
                 for lane in 0..lanes {
-                    let e = first_elem + elem + (lane as u32);
+                    let e = (first_elem as u64) + (elem as u64) + (lane as u64);
                     let vidx = if indexed {
                         let raw_u32 =
                             unsafe { read_index_val(ib_ptr, ib_size, e, ib_is_u16, ib_is_u8) };

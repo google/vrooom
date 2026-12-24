@@ -550,6 +550,8 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) phi_ptr_bounds: HashMap<u32, ([Variable; 4], [Variable; 4])>,
     pub(super) call_ret_stack: Vec<Vec<Variable>>,
     pub(super) call_depth: usize,
+    /// Total SPIR-V basic-block emissions across `emit_region` to prevent exponential diamond-CFG DoS.
+    pub(super) emitted_blocks: u32,
 }
 
 /// Returns `true` if `OpControlBarrier` has execution scope <= `Scope::Workgroup` (2),
@@ -834,6 +836,7 @@ impl<'a> WaveLowerer<'a> {
             phi_ptr_bounds: HashMap::new(),
             call_ret_stack: Vec::new(),
             call_depth: 0,
+            emitted_blocks: 0,
         }
     }
 
@@ -1812,6 +1815,46 @@ impl<'a> WaveLowerer<'a> {
             return Some(gv.ptr_ty);
         }
         None
+    }
+
+    /// Resolve the SPIR-V `StorageClass` of any pointer ID (SSA, constant, global, or Function local).
+    pub(super) fn ptr_storage_class(&self, id: u32) -> Option<StorageClass> {
+        if let Some(ty_id) = self.value_type_id(id) {
+            if let Some(SpirvType::Pointer { storage_class, .. }) = self.spv.types.get(&ty_id) {
+                return Some(*storage_class);
+            }
+        }
+        if self.local_var_tys.contains_key(&id)
+            || self.local_vars.contains_key(&id)
+            || self.ray_query_vars.contains_key(&id)
+        {
+            return Some(StorageClass::Function);
+        }
+        None
+    }
+
+    /// Enforce exact SPIR-V `StorageClass` equality between an expected pointer type and a pointer
+    /// operand, preventing storage-class re-tagging (`Workgroup`/`Image`/`StorageBuffer` -> BDA).
+    pub(super) fn verify_ptr_storage_class(
+        &self,
+        expected_ptr_ty: u32,
+        operand_id: u32,
+        op_name: &str,
+    ) -> Result<(), CompileError> {
+        let Some(SpirvType::Pointer {
+            storage_class: expected_sc,
+            ..
+        }) = self.spv.types.get(&expected_ptr_ty)
+        else {
+            return Ok(());
+        };
+        let actual_sc = self.ptr_storage_class(operand_id);
+        if actual_sc != Some(*expected_sc) {
+            return Err(CompileError::Unsupported(format!(
+                "{op_name} pointer storage class mismatch: expected {expected_sc:?}, got {actual_sc:?} for %{operand_id}"
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn emit_ptr_to_raw_addrs(&mut self, ptr: &PtrVal) -> Result<[Value; 4], CompileError> {

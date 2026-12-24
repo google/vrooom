@@ -196,8 +196,13 @@ impl ImageState {
                 } else {
                     1
                 };
-                let pstride = ((pw.saturating_mul(pbpp).saturating_add(63)) & !63).max(64);
-                let player_stride = ((pstride as u64).saturating_mul(ph as u64).saturating_add(63) & !63).max(64);
+                let pstride64 = (((pw as u64)
+                    .saturating_mul(pbpp as u64)
+                    .saturating_add(63))
+                    & !63)
+                .max(64);
+                let pstride = pstride64.min(u32::MAX as u64) as u32;
+                let player_stride = ((pstride64.saturating_mul(ph as u64).saturating_add(63)) & !63).max(64);
                 let palloc = player_stride.saturating_mul(array_layers as u64);
                 plane_bpps[p] = pbpp as u8;
                 plane_strides[p] = pstride;

@@ -1008,6 +1008,17 @@ pub unsafe fn resolve_rgba8_to_nv12_ycbcr(
     const INV255: f32 = 1.0 / 255.0;
     let w = width as usize;
     let h = height as usize;
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    if w.checked_mul(4).is_none_or(|min_s| src_stride < min_s)
+        || dst_y_stride < w
+        || cw.checked_mul(2).is_none_or(|min_uv| dst_uv_stride < min_uv)
+        || (h - 1).checked_mul(src_stride).is_none()
+        || (h - 1).checked_mul(dst_y_stride).is_none()
+        || (ch - 1).checked_mul(dst_uv_stride).is_none()
+    {
+        return;
+    }
 
     // Plane 0: full-resolution Y.
     for y in 0..h {
@@ -1024,8 +1035,6 @@ pub unsafe fn resolve_rgba8_to_nv12_ycbcr(
     }
 
     // Plane 1: 2×2 box-downsampled interleaved CbCr (midpoint chroma offset).
-    let cw = (w + 1) / 2;
-    let ch = (h + 1) / 2;
     for cy in 0..ch {
         let y0 = cy * 2;
         let y1 = (y0 + 1).min(h - 1);
@@ -1105,6 +1114,29 @@ pub unsafe fn resolve_color_to_external_ycbcr_planes(
         dst_pixel_strides[1].max(if dst_is_p010 { 2 } else { 1 }),
         dst_pixel_strides[2].max(if dst_is_p010 { 2 } else { 1 }),
     );
+    let elem_b = if dst_is_p010 { 2usize } else { 1usize };
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    let stride_ok = |count: usize, ps: usize, rs: usize| -> bool {
+        if count == 0 {
+            return true;
+        }
+        (count - 1)
+            .checked_mul(ps)
+            .and_then(|o| o.checked_add(elem_b))
+            .is_some_and(|need| rs >= need)
+    };
+    if w.checked_mul(4).is_none_or(|min_s| src_stride < min_s)
+        || !stride_ok(w, y_ps, y_rs)
+        || !stride_ok(cw, cb_ps, cb_rs)
+        || !stride_ok(cw, cr_ps, cr_rs)
+        || (h - 1).checked_mul(src_stride).is_none()
+        || (h - 1).checked_mul(y_rs).is_none()
+        || (ch - 1).checked_mul(cb_rs).is_none()
+        || (ch - 1).checked_mul(cr_rs).is_none()
+    {
+        return;
+    }
 
     if dst_is_p010 {
         let read_rgb10 = |x: usize, y: usize| -> (u32, u32, u32) {
@@ -1720,29 +1752,29 @@ pub unsafe fn import_ahb_memory(
                 lock_usage
             };
             if AHardwareBuffer_lockPlanes(ahb, probe_usage, -1, core::ptr::null(), &mut planes) == 0
-                && planes.plane_count > 0
-                && !planes.planes[0].data.is_null()
             {
-                let base0 = planes.planes[0].data as usize;
-                let cnt = (planes.plane_count as usize).min(3);
-                let mut valid = true;
-                for i in 0..cnt {
-                    let p_addr = planes.planes[i].data as usize;
-                    if p_addr < base0 || (p_addr - base0) >= mem.size {
-                        valid = false;
-                        break;
+                if planes.plane_count > 0 && !planes.planes[0].data.is_null() {
+                    let base0 = planes.planes[0].data as usize;
+                    let cnt = (planes.plane_count as usize).min(3);
+                    let mut valid = true;
+                    for i in 0..cnt {
+                        let p_addr = planes.planes[i].data as usize;
+                        if p_addr < base0 || (p_addr - base0) >= mem.size {
+                            valid = false;
+                            break;
+                        }
+                        mem.ahb_planes[i] = crate::device::AhbLockedPlane {
+                            ptr: mem.ptr.add(p_addr - base0),
+                            row_stride: planes.planes[i].row_stride,
+                            pixel_stride: planes.planes[i].pixel_stride,
+                        };
                     }
-                    mem.ahb_planes[i] = crate::device::AhbLockedPlane {
-                        ptr: mem.ptr.add(p_addr - base0),
-                        row_stride: planes.planes[i].row_stride,
-                        pixel_stride: planes.planes[i].pixel_stride,
-                    };
-                }
-                if valid {
-                    mem.ahb_plane_count = cnt as u8;
-                } else {
-                    mem.ahb_planes = [crate::device::AhbLockedPlane::default(); 3];
-                    mem.ahb_plane_count = 0;
+                    if valid {
+                        mem.ahb_plane_count = cnt as u8;
+                    } else {
+                        mem.ahb_planes = [crate::device::AhbLockedPlane::default(); 3];
+                        mem.ahb_plane_count = 0;
+                    }
                 }
                 let _ = AHardwareBuffer_unlock(ahb, core::ptr::null_mut());
             }

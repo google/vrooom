@@ -2792,13 +2792,34 @@ impl<'a> WaveLowerer<'a> {
                 let val_id = inst.operands[i];
                 let pred_lbl = inst.operands[i + 1];
                 if pred_lbl == from_label {
+                    if let Some(res_ty) = self.ssa_types.get(&res_id).copied() {
+                        if let Some(SpirvType::Pointer { storage_class, .. }) =
+                            self.spv.types.get(&res_ty)
+                        {
+                            if *storage_class == StorageClass::Image {
+                                return Err(CompileError::Unsupported(
+                                    "OpPhi on StorageClass::Image pointer is not permitted".into(),
+                                ));
+                            }
+                            self.verify_ptr_storage_class(res_ty, val_id, "OpPhi")?;
+                        }
+                    }
                     let incoming = self.eval_val(val_id)?.as_components();
                     let old_vals: Vec<Value> = vars.iter().map(|&v| self.fb.use_var(v)).collect();
+                    if incoming.len() != old_vals.len() {
+                        return Err(CompileError::Unsupported(format!(
+                            "OpPhi %{res_id} component count mismatch ({} vs {})",
+                            incoming.len(),
+                            old_vals.len()
+                        )));
+                    }
                     for (ci, (&iv, &ov)) in incoming.iter().zip(old_vals.iter()).enumerate() {
                         let it = self.fb.func.dfg.value_type(iv);
                         let ot = self.fb.func.dfg.value_type(ov);
                         if it != ot {
-                            eprintln!("[vrooom-jit] OpPhi %{res_id} comp {ci} from %{from_label} -> %{target_label} (val %{val_id}): var={ot} vs incoming={it}");
+                            return Err(CompileError::Unsupported(format!(
+                                "OpPhi %{res_id} comp {ci} type mismatch: var={ot} vs incoming={it}"
+                            )));
                         }
                     }
                     let merged = self.masked_select_slice(mask, &incoming, &old_vals);
@@ -3058,6 +3079,13 @@ impl<'a> WaveLowerer<'a> {
         loop {
             if Some(cur_label) == stop_label {
                 return Ok(());
+            }
+            const MAX_EMITTED_BLOCKS: u32 = 16_384;
+            self.emitted_blocks = self.emitted_blocks.saturating_add(1);
+            if self.emitted_blocks > MAX_EMITTED_BLOCKS {
+                return Err(CompileError::Unsupported(
+                    "CFG block emission budget exceeded (possible exponential diamond CFG)".into(),
+                ));
             }
             if !self.region_active.insert(cur_label) {
                 return Err(CompileError::Unsupported(format!(
@@ -3963,6 +3991,7 @@ impl<'a> WaveLowerer<'a> {
         for (&(param_ty, param_id), &arg_id) in callee.params.iter().zip(arg_ids.iter()) {
             match self.spv.types.get(&param_ty) {
                 Some(SpirvType::Pointer { .. }) => {
+                    self.verify_ptr_storage_class(param_ty, arg_id, "OpFunctionCall")?;
                     let p = self.resolve_ptr(arg_id)?;
                     let cloned = self.clone_ptr_fresh(p);
                     bound_ptrs.push((param_id, param_ty, cloned));

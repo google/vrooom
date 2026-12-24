@@ -1171,14 +1171,22 @@ impl SpirvModule {
                 let mut offsets = Vec::with_capacity(member_tys.len());
                 let mut cur = 0u32;
                 for &mty in member_tys {
+                    let mut trunc = false;
                     let align = module
-                        .type_alignment_memo(mty, 0, &mut size_memo, &mut align_memo)
+                        .type_alignment_memo(mty, 0, &mut size_memo, &mut align_memo, &mut trunc)
                         .max(1);
                     cur = cur.saturating_add(align - 1) & !(align - 1);
                     offsets.push(cur);
+                    let mut trunc_sz = false;
                     cur = cur.saturating_add(
                         module
-                            .type_byte_size_memo(mty, 0, &mut size_memo, &mut align_memo)
+                            .type_byte_size_memo(
+                                mty,
+                                0,
+                                &mut size_memo,
+                                &mut align_memo,
+                                &mut trunc_sz,
+                            )
                             .max(1),
                     );
                 }
@@ -1207,7 +1215,8 @@ impl SpirvModule {
     pub fn type_alignment(&self, ty_id: u32) -> u32 {
         let mut size_memo = HashMap::new();
         let mut align_memo = HashMap::new();
-        self.type_alignment_memo(ty_id, 0, &mut size_memo, &mut align_memo)
+        let mut trunc = false;
+        self.type_alignment_memo(ty_id, 0, &mut size_memo, &mut align_memo, &mut trunc)
     }
 
     fn type_alignment_memo(
@@ -1216,13 +1225,16 @@ impl SpirvModule {
         depth: u32,
         size_memo: &mut HashMap<u32, u32>,
         align_memo: &mut HashMap<u32, u32>,
+        truncated: &mut bool,
     ) -> u32 {
         if depth > 64 {
+            *truncated = true;
             return 4;
         }
         if let Some(&cached) = align_memo.get(&ty_id) {
             return cached;
         }
+        let mut sub_trunc = false;
         let res = match self.types.get(&ty_id) {
             Some(SpirvType::Int { width, .. }) | Some(SpirvType::Float { width }) => {
                 (width / 8).clamp(1, 16)
@@ -1234,25 +1246,37 @@ impl SpirvModule {
             }) => 8,
             Some(SpirvType::Vector { elem_ty, count }) => {
                 let esz = self
-                    .type_byte_size_memo(*elem_ty, depth + 1, size_memo, align_memo)
+                    .type_byte_size_memo(*elem_ty, depth + 1, size_memo, align_memo, &mut sub_trunc)
                     .max(1);
                 let n = if *count == 3 { 4 } else { *count };
                 esz.saturating_mul(n).clamp(1, 16)
             }
-            Some(SpirvType::Matrix { col_ty, .. }) => {
-                self.type_alignment_memo(*col_ty, depth + 1, size_memo, align_memo)
-            }
-            Some(SpirvType::Array { elem_ty, .. }) => {
-                self.type_alignment_memo(*elem_ty, depth + 1, size_memo, align_memo)
-            }
+            Some(SpirvType::Matrix { col_ty, .. }) => self.type_alignment_memo(
+                *col_ty,
+                depth + 1,
+                size_memo,
+                align_memo,
+                &mut sub_trunc,
+            ),
+            Some(SpirvType::Array { elem_ty, .. }) => self.type_alignment_memo(
+                *elem_ty,
+                depth + 1,
+                size_memo,
+                align_memo,
+                &mut sub_trunc,
+            ),
             Some(SpirvType::Struct { member_tys, .. }) => member_tys
                 .iter()
-                .map(|&m| self.type_alignment_memo(m, depth + 1, size_memo, align_memo))
+                .map(|&m| {
+                    self.type_alignment_memo(m, depth + 1, size_memo, align_memo, &mut sub_trunc)
+                })
                 .max()
                 .unwrap_or(4),
             _ => 4,
         };
-        if depth < 64 {
+        if sub_trunc {
+            *truncated = true;
+        } else {
             align_memo.insert(ty_id, res);
         }
         res
@@ -1262,7 +1286,8 @@ impl SpirvModule {
     pub fn type_byte_size(&self, ty_id: u32) -> u32 {
         let mut size_memo = HashMap::new();
         let mut align_memo = HashMap::new();
-        self.type_byte_size_memo(ty_id, 0, &mut size_memo, &mut align_memo)
+        let mut trunc = false;
+        self.type_byte_size_memo(ty_id, 0, &mut size_memo, &mut align_memo, &mut trunc)
     }
 
     fn type_byte_size_memo(
@@ -1271,13 +1296,16 @@ impl SpirvModule {
         depth: u32,
         size_memo: &mut HashMap<u32, u32>,
         align_memo: &mut HashMap<u32, u32>,
+        truncated: &mut bool,
     ) -> u32 {
         if depth > 64 {
+            *truncated = true;
             return 0;
         }
         if let Some(&cached) = size_memo.get(&ty_id) {
             return cached;
         }
+        let mut sub_trunc = false;
         let res = match self.types.get(&ty_id) {
             Some(SpirvType::Int { width, .. }) | Some(SpirvType::Float { width }) => width / 8,
             Some(SpirvType::Bool) => 4,
@@ -1286,10 +1314,10 @@ impl SpirvModule {
                 ..
             }) => 8,
             Some(SpirvType::Vector { elem_ty, count }) => self
-                .type_byte_size_memo(*elem_ty, depth + 1, size_memo, align_memo)
+                .type_byte_size_memo(*elem_ty, depth + 1, size_memo, align_memo, &mut sub_trunc)
                 .saturating_mul(*count),
             Some(SpirvType::Matrix { col_ty, col_count }) => self
-                .type_byte_size_memo(*col_ty, depth + 1, size_memo, align_memo)
+                .type_byte_size_memo(*col_ty, depth + 1, size_memo, align_memo, &mut sub_trunc)
                 .saturating_mul(*col_count),
             Some(SpirvType::Array {
                 elem_ty,
@@ -1299,7 +1327,13 @@ impl SpirvModule {
                 let elem_sz = if *stride != 0 {
                     *stride
                 } else {
-                    self.type_byte_size_memo(*elem_ty, depth + 1, size_memo, align_memo)
+                    self.type_byte_size_memo(
+                        *elem_ty,
+                        depth + 1,
+                        size_memo,
+                        align_memo,
+                        &mut sub_trunc,
+                    )
                 };
                 let len = match self.consts.get(len_const_id) {
                     Some(SpirvConst::Scalar { bits, .. }) => *bits as u32,
@@ -1321,12 +1355,19 @@ impl SpirvModule {
                         depth + 1,
                         size_memo,
                         align_memo,
+                        &mut sub_trunc,
                     ));
                     max_end = max_end.max(end);
                 }
                 if !*is_block && !*is_buffer_block {
                     let align = self
-                        .type_alignment_memo(ty_id, depth + 1, size_memo, align_memo)
+                        .type_alignment_memo(
+                            ty_id,
+                            depth + 1,
+                            size_memo,
+                            align_memo,
+                            &mut sub_trunc,
+                        )
                         .max(1);
                     max_end.saturating_add(align - 1) & !(align - 1)
                 } else {
@@ -1335,29 +1376,39 @@ impl SpirvModule {
             }
             _ => 0,
         };
-        if depth < 64 {
+        if sub_trunc {
+            *truncated = true;
+        } else {
             size_memo.insert(ty_id, res);
         }
         res
     }
 
-    fn type_scalar_count_memo(&self, ty_id: u32, depth: u32, memo: &mut HashMap<u32, u64>) -> u64 {
+    fn type_scalar_count_memo(
+        &self,
+        ty_id: u32,
+        depth: u32,
+        memo: &mut HashMap<u32, u64>,
+        truncated: &mut bool,
+    ) -> u64 {
         if depth > 64 {
+            *truncated = true;
             return 0;
         }
         if let Some(&cached) = memo.get(&ty_id) {
             return cached;
         }
+        let mut sub_trunc = false;
         let res = match self.types.get(&ty_id) {
             Some(SpirvType::Int { .. })
             | Some(SpirvType::Float { .. })
             | Some(SpirvType::Bool)
             | Some(SpirvType::Pointer { .. }) => 1,
             Some(SpirvType::Vector { elem_ty, count }) => self
-                .type_scalar_count_memo(*elem_ty, depth + 1, memo)
+                .type_scalar_count_memo(*elem_ty, depth + 1, memo, &mut sub_trunc)
                 .saturating_mul(*count as u64),
             Some(SpirvType::Matrix { col_ty, col_count }) => self
-                .type_scalar_count_memo(*col_ty, depth + 1, memo)
+                .type_scalar_count_memo(*col_ty, depth + 1, memo, &mut sub_trunc)
                 .saturating_mul(*col_count as u64),
             Some(SpirvType::Array {
                 elem_ty,
@@ -1365,17 +1416,17 @@ impl SpirvModule {
                 ..
             }) => {
                 let len = self.const_as_u32(*len_const_id).unwrap_or(0) as u64;
-                self.type_scalar_count_memo(*elem_ty, depth + 1, memo)
+                self.type_scalar_count_memo(*elem_ty, depth + 1, memo, &mut sub_trunc)
                     .saturating_mul(len)
             }
-            Some(SpirvType::Struct { member_tys, .. }) => member_tys
-                .iter()
-                .fold(0u64, |acc, &m| {
-                    acc.saturating_add(self.type_scalar_count_memo(m, depth + 1, memo))
-                }),
+            Some(SpirvType::Struct { member_tys, .. }) => member_tys.iter().fold(0u64, |acc, &m| {
+                acc.saturating_add(self.type_scalar_count_memo(m, depth + 1, memo, &mut sub_trunc))
+            }),
             _ => 0,
         };
-        if depth < 64 {
+        if sub_trunc {
+            *truncated = true;
+        } else {
             memo.insert(ty_id, res);
         }
         res
@@ -1795,94 +1846,135 @@ impl SpirvModule {
             check_id(cid)?;
         }
 
-        // 2. Acyclic type graph & bounded nesting depth (3-color DFS: 0=unvisited, 1=visiting, 2=done).
-        let mut ty_state: HashMap<u32, u8> = HashMap::with_capacity(self.types.len());
+        // 2. Acyclic type graph & exact bounded subtree height (prevents DAG depth bypass
+        //    and `size_memo`/`scalar_memo` zero-poisoning at depth >= 64).
+        #[derive(Copy, Clone)]
+        enum DfsState {
+            Visiting,
+            Done(u32),
+        }
+        let mut ty_state: HashMap<u32, DfsState> = HashMap::with_capacity(self.types.len());
         fn dfs_type(
             types: &HashMap<u32, SpirvType>,
             tid: u32,
             depth: u32,
-            state: &mut HashMap<u32, u8>,
-        ) -> Result<(), SpirvValidationError> {
+            state: &mut HashMap<u32, DfsState>,
+        ) -> Result<u32, SpirvValidationError> {
             if depth > MAX_TYPE_DEPTH {
                 return Err(SpirvValidationError::TypeNestingTooDeep(tid));
             }
-            match state.get(&tid).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(SpirvValidationError::CyclicType(tid)),
-                _ => {}
+            match state.get(&tid).copied() {
+                Some(DfsState::Done(h)) => {
+                    if depth.saturating_add(h) > MAX_TYPE_DEPTH {
+                        return Err(SpirvValidationError::TypeNestingTooDeep(tid));
+                    }
+                    return Ok(h);
+                }
+                Some(DfsState::Visiting) => return Err(SpirvValidationError::CyclicType(tid)),
+                None => {}
             }
-            state.insert(tid, 1);
+            state.insert(tid, DfsState::Visiting);
+            let mut max_h = 0u32;
             if let Some(ty) = types.get(&tid) {
                 match ty {
                     SpirvType::Vector { elem_ty, .. }
                     | SpirvType::Array { elem_ty, .. }
                     | SpirvType::RuntimeArray { elem_ty, .. } => {
-                        dfs_type(types, *elem_ty, depth + 1, state)?;
+                        let ch = dfs_type(types, *elem_ty, depth + 1, state)?;
+                        max_h = max_h.max(ch.saturating_add(1));
                     }
                     SpirvType::Matrix { col_ty, .. } => {
-                        dfs_type(types, *col_ty, depth + 1, state)?;
+                        let ch = dfs_type(types, *col_ty, depth + 1, state)?;
+                        max_h = max_h.max(ch.saturating_add(1));
                     }
                     SpirvType::Struct { member_tys, .. } => {
                         for &mty in member_tys {
-                            dfs_type(types, mty, depth + 1, state)?;
+                            let ch = dfs_type(types, mty, depth + 1, state)?;
+                            max_h = max_h.max(ch.saturating_add(1));
                         }
                     }
                     SpirvType::SampledImage { image_ty } => {
-                        dfs_type(types, *image_ty, depth + 1, state)?;
+                        let ch = dfs_type(types, *image_ty, depth + 1, state)?;
+                        max_h = max_h.max(ch.saturating_add(1));
                     }
                     SpirvType::Image { sampled_ty, .. } => {
-                        dfs_type(types, *sampled_ty, depth + 1, state)?;
+                        let ch = dfs_type(types, *sampled_ty, depth + 1, state)?;
+                        max_h = max_h.max(ch.saturating_add(1));
                     }
                     // Pointer types may legally form self-referential physical storage structs
                     // (e.g. linked lists via BDA), so do not recurse across Pointer edges.
                     _ => {}
                 }
             }
-            state.insert(tid, 2);
-            Ok(())
+            if depth.saturating_add(max_h) > MAX_TYPE_DEPTH {
+                return Err(SpirvValidationError::TypeNestingTooDeep(tid));
+            }
+            state.insert(tid, DfsState::Done(max_h));
+            Ok(max_h)
         }
         for &tid in self.types.keys() {
             dfs_type(&self.types, tid, 0, &mut ty_state)?;
         }
 
-        // 3. Acyclic constant composite graph & bounded depth.
-        let mut c_state: HashMap<u32, u8> = HashMap::with_capacity(self.consts.len());
+        // 3. Acyclic constant composite graph & exact bounded subtree height.
+        let mut c_state: HashMap<u32, DfsState> = HashMap::with_capacity(self.consts.len());
         fn dfs_const(
             consts: &HashMap<u32, SpirvConst>,
             cid: u32,
             depth: u32,
-            state: &mut HashMap<u32, u8>,
-        ) -> Result<(), SpirvValidationError> {
+            state: &mut HashMap<u32, DfsState>,
+        ) -> Result<u32, SpirvValidationError> {
             if depth > MAX_TYPE_DEPTH {
                 return Err(SpirvValidationError::CyclicConstant(cid));
             }
-            match state.get(&cid).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(SpirvValidationError::CyclicConstant(cid)),
-                _ => {}
+            match state.get(&cid).copied() {
+                Some(DfsState::Done(h)) => {
+                    if depth.saturating_add(h) > MAX_TYPE_DEPTH {
+                        return Err(SpirvValidationError::CyclicConstant(cid));
+                    }
+                    return Ok(h);
+                }
+                Some(DfsState::Visiting) => return Err(SpirvValidationError::CyclicConstant(cid)),
+                None => {}
             }
-            state.insert(cid, 1);
+            state.insert(cid, DfsState::Visiting);
+            let mut max_h = 0u32;
             if let Some(SpirvConst::Composite { constituents, .. }) = consts.get(&cid) {
                 for &sub in constituents {
                     if sub != 0 {
-                        dfs_const(consts, sub, depth + 1, state)?;
+                        let ch = dfs_const(consts, sub, depth + 1, state)?;
+                        max_h = max_h.max(ch.saturating_add(1));
                     }
                 }
             }
-            state.insert(cid, 2);
-            Ok(())
+            if depth.saturating_add(max_h) > MAX_TYPE_DEPTH {
+                return Err(SpirvValidationError::CyclicConstant(cid));
+            }
+            state.insert(cid, DfsState::Done(max_h));
+            Ok(max_h)
         }
         for &cid in self.consts.keys() {
             dfs_const(&self.consts, cid, 0, &mut c_state)?;
         }
 
-        // 4. Bounded Workgroup & Private global variable byte/scalar budgets.
+        // 4. Bounded Workgroup, Private, Buffer, and ConstantNull/Undef byte/scalar budgets.
+        const MAX_BUFFER_SCALARS: u64 = 262_144;
         let mut size_memo = HashMap::with_capacity(self.types.len());
         let mut align_memo = HashMap::with_capacity(self.types.len());
         let mut scalar_memo = HashMap::with_capacity(self.types.len());
         let mut total_lds: u64 = 0;
+        let mut total_lds_scalars: u64 = 0;
         let mut total_private: u64 = 0;
         let mut total_private_scalars: u64 = 0;
+        for c in self.consts.values() {
+            if let SpirvConst::Null { ty_id } | SpirvConst::Undef { ty_id } = c {
+                let mut trunc = false;
+                let sc = self.type_scalar_count_memo(*ty_id, 0, &mut scalar_memo, &mut trunc);
+                if trunc || sc > MAX_LOCAL_SCALARS {
+                    return Err(SpirvValidationError::LocalMemoryTooLarge(sc));
+                }
+            }
+        }
         for (&gid, gv) in &self.global_vars {
             check_id(gid)?;
             let pointee = match self.types.get(&gv.ptr_ty) {
@@ -1891,34 +1983,56 @@ impl SpirvModule {
             };
             match gv.storage_class {
                 StorageClass::Workgroup => {
+                    let mut trunc = false;
                     let sz = self.type_byte_size_memo(
                         pointee,
                         0,
                         &mut size_memo,
                         &mut align_memo,
+                        &mut trunc,
                     ) as u64;
                     total_lds = total_lds.saturating_add(sz);
-                    if total_lds > MAX_LDS_BYTES {
+                    if trunc || total_lds > MAX_LDS_BYTES {
                         return Err(SpirvValidationError::WorkgroupMemoryTooLarge(total_lds));
+                    }
+                    let mut sc_trunc = false;
+                    let sc = self.type_scalar_count_memo(pointee, 0, &mut scalar_memo, &mut sc_trunc);
+                    total_lds_scalars = total_lds_scalars.saturating_add(sc);
+                    if sc_trunc || total_lds_scalars > MAX_LDS_BYTES {
+                        return Err(SpirvValidationError::WorkgroupMemoryTooLarge(
+                            total_lds_scalars,
+                        ));
                     }
                 }
                 StorageClass::Private => {
+                    let mut trunc = false;
                     let sz = self.type_byte_size_memo(
                         pointee,
                         0,
                         &mut size_memo,
                         &mut align_memo,
+                        &mut trunc,
                     ) as u64;
                     total_private = total_private.saturating_add(sz);
-                    if total_private > MAX_LOCAL_VAR_BYTES {
+                    if trunc || total_private > MAX_LOCAL_VAR_BYTES {
                         return Err(SpirvValidationError::LocalMemoryTooLarge(total_private));
                     }
-                    let sc = self.type_scalar_count_memo(pointee, 0, &mut scalar_memo);
+                    let mut sc_trunc = false;
+                    let sc =
+                        self.type_scalar_count_memo(pointee, 0, &mut scalar_memo, &mut sc_trunc);
                     total_private_scalars = total_private_scalars.saturating_add(sc);
-                    if total_private_scalars > MAX_LOCAL_SCALARS {
+                    if sc_trunc || total_private_scalars > MAX_LOCAL_SCALARS {
                         return Err(SpirvValidationError::LocalMemoryTooLarge(
                             total_private_scalars,
                         ));
+                    }
+                }
+                StorageClass::StorageBuffer | StorageClass::Uniform | StorageClass::PushConstant => {
+                    let mut sc_trunc = false;
+                    let sc =
+                        self.type_scalar_count_memo(pointee, 0, &mut scalar_memo, &mut sc_trunc);
+                    if sc_trunc || sc > MAX_BUFFER_SCALARS {
+                        return Err(SpirvValidationError::LocalMemoryTooLarge(sc));
                     }
                 }
                 _ => {}
@@ -1936,19 +2050,27 @@ impl SpirvModule {
             for lv in &func.local_vars {
                 check_id(lv.id)?;
                 if let Some(SpirvType::Pointer { pointee_ty, .. }) = self.types.get(&lv.ptr_ty) {
+                    let mut trunc = false;
                     let sz = self.type_byte_size_memo(
                         *pointee_ty,
                         0,
                         &mut size_memo,
                         &mut align_memo,
+                        &mut trunc,
                     ) as u64;
                     total_fn_local = total_fn_local.saturating_add(sz);
-                    if total_fn_local > MAX_LOCAL_VAR_BYTES {
+                    if trunc || total_fn_local > MAX_LOCAL_VAR_BYTES {
                         return Err(SpirvValidationError::LocalMemoryTooLarge(total_fn_local));
                     }
-                    let sc = self.type_scalar_count_memo(*pointee_ty, 0, &mut scalar_memo);
+                    let mut sc_trunc = false;
+                    let sc = self.type_scalar_count_memo(
+                        *pointee_ty,
+                        0,
+                        &mut scalar_memo,
+                        &mut sc_trunc,
+                    );
                     total_fn_scalars = total_fn_scalars.saturating_add(sc);
-                    if total_fn_scalars > MAX_LOCAL_SCALARS {
+                    if sc_trunc || total_fn_scalars > MAX_LOCAL_SCALARS {
                         return Err(SpirvValidationError::LocalMemoryTooLarge(total_fn_scalars));
                     }
                 }
@@ -2196,6 +2318,34 @@ mod tests {
         let m = SpirvModule::from_words(&w).expect("parse");
         assert!(matches!(
             m.validate_for_jit(),
+            Err(SpirvValidationError::LocalMemoryTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_deep_type_dag_exceeding_max_height_regardless_of_visit_order() {
+        // S7 regression: a 70-deep type chain must be rejected even if the mid-chain node is
+        // visited first at depth 0 (which previously poisoned 3-color DFS state=2).
+        let mut w = base_header(120);
+        w.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
+        for i in 2..=72u32 {
+            w.extend(mk_inst(Op::TypeStruct, &[i, i - 1]));
+        }
+        let m = SpirvModule::from_words(&w).expect("parse deep chain");
+        assert!(matches!(
+            m.validate_for_jit(),
+            Err(SpirvValidationError::TypeNestingTooDeep(_))
+        ));
+
+        // S7 regression: OpConstantNull on a huge array/struct must be rejected by scalar budget.
+        let mut w2 = base_header(20);
+        w2.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
+        w2.extend(mk_inst(Op::Constant, &[1, 2, 500_000]));
+        w2.extend(mk_inst(Op::TypeArray, &[3, 1, 2]));
+        w2.extend(mk_inst(Op::ConstantNull, &[3, 4]));
+        let m2 = SpirvModule::from_words(&w2).expect("parse huge null");
+        assert!(matches!(
+            m2.validate_for_jit(),
             Err(SpirvValidationError::LocalMemoryTooLarge(_))
         ));
     }

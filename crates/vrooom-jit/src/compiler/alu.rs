@@ -3027,6 +3027,8 @@ impl<'a> WaveLowerer<'a> {
                     pointee_ty,
                 }) = self.spv.types.get(&rt).cloned()
                 {
+                    self.verify_ptr_storage_class(rt, ops[3], "OpSelect")?;
+                    self.verify_ptr_storage_class(rt, ops[4], "OpSelect")?;
                     if is_first_class_ptr_sc(storage_class) {
                         if let (Ok(pt), Ok(pf)) =
                             (self.resolve_ptr(ops[3]), self.resolve_ptr(ops[4]))
@@ -3496,25 +3498,9 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::CopyObject | Op::CopyLogical => {
                 let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
-                if let Some(SpirvType::Pointer {
-                    storage_class: dst_sc,
-                    ..
-                }) = self.spv.types.get(&rt)
-                {
-                    let dst_sc = *dst_sc;
+                if let Some(SpirvType::Pointer { .. }) = self.spv.types.get(&rt) {
+                    self.verify_ptr_storage_class(rt, ops[2], "OpCopyObject")?;
                     if let Ok(p) = self.resolve_ptr(ops[2]) {
-                        let src_ty = self.value_type_id(ops[2]).unwrap_or(0);
-                        if let Some(SpirvType::Pointer {
-                            storage_class: src_sc,
-                            ..
-                        }) = self.spv.types.get(&src_ty)
-                        {
-                            if *src_sc != dst_sc {
-                                return Err(CompileError::Unsupported(
-                                    "OpCopyObject cannot change pointer StorageClass".into(),
-                                ));
-                            }
-                        }
                         let cloned = self.clone_ptr_fresh(p);
                         if let PtrVal::RawAddr { addrs, .. } = &cloned {
                             let vals: Vec<Value> =

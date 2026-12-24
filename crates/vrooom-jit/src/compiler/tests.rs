@@ -2515,3 +2515,86 @@ void main() {
             .expect("FS with Location >= 36 must compile cleanly");
         assert!(fs_loc40.fast_persp_nodepth_fn.is_none());
     }
+
+    #[test]
+    fn rejects_storage_class_retagging_and_exponential_diamond_cfg() {
+        // S1/S2 regression: OpSelect re-tagging a Workgroup pointer as PhysicalStorageBuffer must fail.
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 30, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::MemoryModel, &[2, 1])); // PhysicalStorageBuffer64, GLSL450
+        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69_616D, 0]));
+        w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 1, 1, 1]));
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+        w.extend(spv_inst(Op::TypeBool, &[4]));
+        w.extend(spv_inst(
+            Op::TypePointer,
+            &[5, StorageClass::Workgroup as u32, 3],
+        ));
+        w.extend(spv_inst(
+            Op::TypePointer,
+            &[6, StorageClass::PhysicalStorageBuffer as u32, 3],
+        ));
+        w.extend(spv_inst(Op::Constant, &[3, 7, 0]));
+        w.extend(spv_inst(Op::Variable, &[5, 8, StorageClass::Workgroup as u32]));
+        w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[11]));
+        w.extend(spv_inst(Op::Load, &[3, 12, 8]));
+        w.extend(spv_inst(Op::IEqual, &[4, 13, 12, 7]));
+        // Attempt to re-tag Workgroup ptr %8 as PhysicalStorageBuffer (%6) via runtime OpSelect!
+        w.extend(spv_inst(Op::Select, &[6, 14, 13, 8, 8]));
+        w.extend(spv_inst(Op::Store, &[14, 7]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(
+            compile_compute_shader(&w, "main").is_err(),
+            "OpSelect storage-class re-tagging must be rejected"
+        );
+
+        // S9 regression: 20-level diamond CFG (2^20 = 1M paths when SelectionMerge targets exit)
+        // with runtime branch condition must hit MAX_EMITTED_BLOCKS quickly and return Err.
+        let mut w_cfg = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 200, 0];
+        w_cfg.extend(spv_inst(Op::Capability, &[1]));
+        w_cfg.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w_cfg.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69_616D, 0]));
+        w_cfg.extend(spv_inst(Op::ExecutionMode, &[10, 17, 1, 1, 1]));
+        w_cfg.extend(spv_inst(Op::TypeVoid, &[1]));
+        w_cfg.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w_cfg.extend(spv_inst(Op::TypeBool, &[3]));
+        w_cfg.extend(spv_inst(Op::TypeInt, &[4, 32, 0]));
+        w_cfg.extend(spv_inst(
+            Op::TypePointer,
+            &[5, StorageClass::Workgroup as u32, 4],
+        ));
+        w_cfg.extend(spv_inst(Op::Constant, &[4, 6, 0]));
+        w_cfg.extend(spv_inst(Op::Variable, &[5, 7, StorageClass::Workgroup as u32]));
+        w_cfg.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        let levels = 20u32;
+        w_cfg.extend(spv_inst(Op::Label, &[19]));
+        w_cfg.extend(spv_inst(Op::Load, &[4, 8, 7]));
+        w_cfg.extend(spv_inst(Op::IEqual, &[3, 9, 8, 6]));
+        w_cfg.extend(spv_inst(Op::Branch, &[20]));
+        for lv in 0..levels {
+            let lbl = 20 + lv * 3;
+            let t_lbl = lbl + 1;
+            let f_lbl = lbl + 2;
+            let next_lbl = lbl + 3;
+            w_cfg.extend(spv_inst(Op::Label, &[lbl]));
+            // Note: SelectionMerge targets the final exit block instead of next_lbl so both arms
+            // re-emit the entire downstream diamond (exponential blowup without block budget!).
+            w_cfg.extend(spv_inst(Op::SelectionMerge, &[20 + levels * 3, 0]));
+            w_cfg.extend(spv_inst(Op::BranchConditional, &[9, t_lbl, f_lbl]));
+            w_cfg.extend(spv_inst(Op::Label, &[t_lbl]));
+            w_cfg.extend(spv_inst(Op::Branch, &[next_lbl]));
+            w_cfg.extend(spv_inst(Op::Label, &[f_lbl]));
+            w_cfg.extend(spv_inst(Op::Branch, &[next_lbl]));
+        }
+        w_cfg.extend(spv_inst(Op::Label, &[20 + levels * 3]));
+        w_cfg.extend(spv_inst(Op::Return, &[]));
+        w_cfg.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(
+            compile_compute_shader(&w_cfg, "main").is_err(),
+            "exponential diamond CFG must hit block emission budget cleanly"
+        );
+    }

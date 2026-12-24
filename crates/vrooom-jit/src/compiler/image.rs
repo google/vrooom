@@ -3606,8 +3606,15 @@ impl<'a> WaveLowerer<'a> {
         };
 
         let elem_ty = match self.spv.types.get(&rt) {
-            Some(SpirvType::Pointer { pointee_ty, .. }) => *pointee_ty,
-            _ => 0,
+            Some(SpirvType::Pointer {
+                storage_class: StorageClass::Image,
+                pointee_ty,
+            }) => *pointee_ty,
+            _ => {
+                return Err(CompileError::Unsupported(
+                    "OpImageTexelPointer result type must be StorageClass::Image pointer".into(),
+                ));
+            }
         };
         // Per Vulkan SPIR-V §16.1, OpImageTexelPointer pointee MUST be a 32-bit or 64-bit
         // scalar integer/float. Rejecting oversized aggregate pointee types prevents forged

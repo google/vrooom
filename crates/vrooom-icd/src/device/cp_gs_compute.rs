@@ -1052,27 +1052,27 @@ impl CpTokenSink<'_> {
         unsafe fn read_index_val(
             ib_ptr: *const u8,
             ib_size: u64,
-            elem_idx: u32,
+            elem_idx: u64,
             is_u16: bool,
             is_u8: bool,
         ) -> u32 {
             if is_u16 {
-                let off = (elem_idx as u64) * 2;
-                if off + 2 <= ib_size {
+                let off = elem_idx.saturating_mul(2);
+                if off.checked_add(2).is_some_and(|end| end <= ib_size) {
                     core::ptr::read_unaligned(ib_ptr.add(off as usize) as *const u16) as u32
                 } else {
                     0
                 }
             } else if is_u8 {
-                let off = elem_idx as u64;
+                let off = elem_idx;
                 if off < ib_size {
                     *ib_ptr.add(off as usize) as u32
                 } else {
                     0
                 }
             } else {
-                let off = (elem_idx as u64) * 4;
-                if off + 4 <= ib_size {
+                let off = elem_idx.saturating_mul(4);
+                if off.checked_add(4).is_some_and(|end| end <= ib_size) {
                     core::ptr::read_unaligned(ib_ptr.add(off as usize) as *const u32)
                 } else {
                     0
@@ -1584,7 +1584,7 @@ impl CpTokenSink<'_> {
                 let mut restart_mask = 0u64;
 
                 for lane in 0..lanes {
-                    let e = first_elem + elem + (lane as u32);
+                    let e = (first_elem as u64) + (elem as u64) + (lane as u64);
                     let vidx = if indexed {
                         let raw_u32 =
                             unsafe { read_index_val(ib_ptr, ib_size, e, ib_is_u16, ib_is_u8) };

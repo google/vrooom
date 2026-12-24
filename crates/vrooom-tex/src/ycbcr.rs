@@ -393,7 +393,7 @@ unsafe fn reconstruct_chroma_explicit(
 
     if !sub_y {
         let c0 = fetch_raw_chroma(img, layer, sub_i, j, cw, ch, addr_u, addr_v);
-        let c1 = fetch_raw_chroma(img, layer, sub_i + 1, j, cw, ch, addr_u, addr_v);
+        let c1 = fetch_raw_chroma(img, layer, sub_i.saturating_add(1), j, cw, ch, addr_u, addr_v);
         return (c0.0 * (1.0 - a) + c1.0 * a, c0.1 * (1.0 - a) + c1.1 * a);
     }
 
@@ -405,10 +405,12 @@ unsafe fn reconstruct_chroma_explicit(
         (j.div_euclid(2), 0.25)
     };
 
+    let sub_i1 = sub_i.saturating_add(1);
+    let sub_j1 = sub_j.saturating_add(1);
     let c00 = fetch_raw_chroma(img, layer, sub_i, sub_j, cw, ch, addr_u, addr_v);
-    let c10 = fetch_raw_chroma(img, layer, sub_i + 1, sub_j, cw, ch, addr_u, addr_v);
-    let c01 = fetch_raw_chroma(img, layer, sub_i, sub_j + 1, cw, ch, addr_u, addr_v);
-    let c11 = fetch_raw_chroma(img, layer, sub_i + 1, sub_j + 1, cw, ch, addr_u, addr_v);
+    let c10 = fetch_raw_chroma(img, layer, sub_i1, sub_j, cw, ch, addr_u, addr_v);
+    let c01 = fetch_raw_chroma(img, layer, sub_i, sub_j1, cw, ch, addr_u, addr_v);
+    let c11 = fetch_raw_chroma(img, layer, sub_i1, sub_j1, cw, ch, addr_u, addr_v);
     let top_r = c00.0 * (1.0 - a) + c10.0 * a;
     let bot_r = c01.0 * (1.0 - a) + c11.0 * a;
     let top_b = c00.1 * (1.0 - a) + c10.1 * a;
