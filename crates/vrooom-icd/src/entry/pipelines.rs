@@ -866,6 +866,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(pipeline_cache);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_PIPELINE_CACHE, h.0);
         if h.matches_kind(HandleKind::PipelineCache) {
             let mut guard = dev.pools.pipeline_caches.lock().unwrap();
             guard.remove(h.slot(), h.generation());
@@ -1843,6 +1845,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(pipeline);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_PIPELINE, h.0);
         if h.matches_kind(HandleKind::Pipeline) {
             dev.pools
                 .pipelines

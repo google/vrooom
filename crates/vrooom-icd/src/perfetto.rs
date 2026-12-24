@@ -845,11 +845,18 @@ mod imp {
             let mut line = [0u8; 128];
             let mut w = &mut line[..];
             use std::io::Write;
-            if write!(w, "B|{}|VROOOM:{}", pid, name).is_ok() {
-                let written = 128 - w.len();
-                unsafe {
-                    let _ = libc::write(fd, line.as_ptr() as *const libc::c_void, written);
-                }
+            if write!(w, "B|{}|VROOOM:", pid).is_err() {
+                return;
+            }
+            let avail = w.len();
+            let mut n = name.len().min(avail);
+            while n > 0 && !name.is_char_boundary(n) {
+                n -= 1;
+            }
+            let _ = w.write_all(&name.as_bytes()[..n]);
+            let written = 128 - w.len();
+            unsafe {
+                let _ = libc::write(fd, line.as_ptr() as *const libc::c_void, written);
             }
         }
 
@@ -1907,6 +1914,10 @@ mod imp {
                         });
                     }
                 }
+                WriterMsg::DynamicEvent(rec) => {
+                    encode_dynamic_event_packet(&mut pkt, &rec, Some(TRUSTED_SEQ_ID));
+                    sink.write(&pkt);
+                }
                 WriterMsg::Sync(ack) => {
                     sink.flush();
                     let _ = ack.send(());
@@ -2341,6 +2352,7 @@ mod imp {
         let mut uuid = 0u64;
         let _ = TLS.try_with(|c| {
             let mut st = c.borrow_mut();
+            st.ensure_registered(None);
             uuid = st.track_uuid;
             // Flush preceding TLS records so the dynamic event stays strictly ordered on this track.
             st.flush();
@@ -2398,7 +2410,12 @@ mod imp {
         if name.is_empty() || !level_enabled(TraceLevel::Frame) {
             return;
         }
-        let label = truncate_label(&format!("VkObj({object_type:#x}:{handle:#x})={name}"));
+        // Cap `name` before formatting so arbitrarily huge `pObjectName` strings never allocate.
+        let mut n = name.len().min(96);
+        while n > 0 && !name.is_char_boundary(n) {
+            n -= 1;
+        }
+        let label = truncate_label(&format!("VkObj({object_type:#x}:{handle:#x})={}", &name[..n]));
         emit_dynamic_event(Category::Api, 3, label);
     }
 

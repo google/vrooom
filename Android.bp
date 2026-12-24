@@ -152,6 +152,7 @@ rust_ffi_static {
 
 cc_library_shared {
     name: "vulkan.vrooom",
+    compile_multilib: "64",
     vendor: true,
     relative_install_path: "hw",
     stl: "none",
@@ -167,6 +168,7 @@ cc_library_shared {
 
 cc_binary {
     name: "vrooom_android_smoke",
+    compile_multilib: "64",
     srcs: ["android/smoke/vrooom_android_smoke.c"],
     stl: "none",
     cflags: [

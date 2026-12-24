@@ -599,6 +599,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(memory);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_DEVICE_MEMORY, h.0);
         if h.matches_kind(HandleKind::DeviceMemory) {
             let removed = dev
                 .pools
@@ -947,6 +949,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(buffer);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_BUFFER, h.0);
         if h.matches_kind(HandleKind::Buffer) {
             #[cfg(feature = "hardened")]
             dev.cp_shared.wait_cp_idle();
@@ -1246,6 +1250,7 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(image);
+        dev.pools.remove_object_name(sys::VK_OBJECT_TYPE_IMAGE, h.0);
         if h.matches_kind(HandleKind::Image) {
             #[cfg(feature = "hardened")]
             dev.cp_shared.wait_cp_idle();
@@ -2214,6 +2219,33 @@ impl VrooomDriver {
         {
             let imgs = dev.pools.images.lock().unwrap();
             if let Some(img) = imgs.get(image_h.slot(), image_h.generation()) {
+                // Vulkan §12.5 format compatibility: ensure view texel/block byte size matches the
+                // image's backing texel/block size so reinterpreted views (e.g. 8B BC1 viewed as
+                // 16B BC7 or RGBA32UI) can never perform an out-of-bounds block read.
+                if info.format != sys::VK_FORMAT_UNDEFINED && info.format != img.format {
+                    let view_bytes = crate::graphics::vk_format_block_bytes(info.format);
+                    let expected_bytes = if img.plane_count > 1 {
+                        ImageState::plane_index_from_aspect(sr.aspectMask)
+                            .filter(|&p| p < img.plane_count as usize)
+                            .map(|p| img.plane_bpps[p].max(1) as u32)
+                            .unwrap_or(img.bpp)
+                    } else {
+                        img.bpp
+                    };
+                    let view_is_compressed =
+                        crate::graphics::vk_format_is_block_compressed(info.format);
+                    let img_is_compressed = matches!(
+                        img.layout_kind,
+                        vrooom_jit::IMG_LAYOUT_BC
+                            | vrooom_jit::IMG_LAYOUT_ETC2_EAC
+                            | vrooom_jit::IMG_LAYOUT_ASTC_LDR
+                    );
+                    if view_bytes != expected_bytes
+                        || (view_is_compressed && !img_is_compressed)
+                    {
+                        return sys::VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                }
                 let is_bound = !img.bound_ptr.is_null()
                     || (img.plane_count > 1 && !img.plane_ptrs[0].is_null());
                 if is_bound {
@@ -2241,6 +2273,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(image_view);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_IMAGE_VIEW, h.0);
         if h.matches_kind(HandleKind::ImageView) {
             #[cfg(feature = "hardened")]
             dev.cp_shared.wait_cp_idle();
@@ -2302,6 +2336,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(buffer_view);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_BUFFER_VIEW, h.0);
         if h.matches_kind(HandleKind::BufferView) {
             #[cfg(feature = "hardened")]
             dev.cp_shared.wait_cp_idle();
@@ -2602,6 +2638,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(render_pass);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_RENDER_PASS, h.0);
         if h.matches_kind(HandleKind::RenderPass) {
             dev.pools
                 .render_passes
@@ -2667,6 +2705,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(framebuffer);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_FRAMEBUFFER, h.0);
         if h.matches_kind(HandleKind::Framebuffer) {
             dev.pools
                 .framebuffers

@@ -240,6 +240,8 @@ const fn format_channel_count(fmt: u32) -> usize {
         | VK_FORMAT_D24_UNORM_S8_UINT
         | VK_FORMAT_D32_SFLOAT_S8_UINT
         | VK_FORMAT_A8_UNORM
+        | 139 // VK_FORMAT_BC4_UNORM_BLOCK
+        | 140 // VK_FORMAT_BC4_SNORM_BLOCK
         | 153 // VK_FORMAT_EAC_R11_UNORM_BLOCK
         | 154 // VK_FORMAT_EAC_R11_SNORM_BLOCK
         => 1,
@@ -256,6 +258,8 @@ const fn format_channel_count(fmt: u32) -> usize {
         | VK_FORMAT_R32G32_UINT
         | VK_FORMAT_R32G32_SINT
         | VK_FORMAT_R32G32_SFLOAT
+        | 141 // VK_FORMAT_BC5_UNORM_BLOCK
+        | 142 // VK_FORMAT_BC5_SNORM_BLOCK
         | 155 // VK_FORMAT_EAC_R11G11_UNORM_BLOCK
         | 156 // VK_FORMAT_EAC_R11G11_SNORM_BLOCK
         => 2,
@@ -263,6 +267,10 @@ const fn format_channel_count(fmt: u32) -> usize {
         | VK_FORMAT_B5G6R5_UNORM_PACK16
         | VK_FORMAT_B10G11R11_UFLOAT_PACK32
         | VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
+        | 131 // VK_FORMAT_BC1_RGB_UNORM_BLOCK
+        | 132 // VK_FORMAT_BC1_RGB_SRGB_BLOCK
+        | 143 // VK_FORMAT_BC6H_UFLOAT_BLOCK
+        | 144 // VK_FORMAT_BC6H_SFLOAT_BLOCK
         | 147 // VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK
         | 148 // VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK
         => 3,
@@ -1567,11 +1575,18 @@ pub(super) unsafe fn read_special_layout_texel(
         ((img.base_layer + layer) as u64).saturating_mul(img.layer_stride)
     };
     let block_bytes = img.bpp as u64;
+    let req_bytes = match img.layout_kind {
+        IMG_LAYOUT_ETC2_EAC => crate::etc2::etc2_eac_block_bytes(img.format) as u64,
+        IMG_LAYOUT_ASTC_LDR => 16u64,
+        IMG_LAYOUT_BC => crate::bc::bc_block_bytes(img.format) as u64,
+        IMG_LAYOUT_YCBCR_PACKED422 => 4u64,
+        _ => block_bytes,
+    };
     let off = slice_off
         .saturating_add(img.mip_offsets[abs_mip])
         .saturating_add((by as u64).saturating_mul(stride))
         .saturating_add((bx as u64).saturating_mul(block_bytes));
-    if off.saturating_add(block_bytes) > img.size {
+    if block_bytes < req_bytes || off.saturating_add(req_bytes) > img.size {
         return [0.0, 0.0, 0.0, 1.0];
     }
     let ptr = img.ptr.add(off as usize);

@@ -1376,4 +1376,122 @@ mod tests {
         assert!((p[2] - 129.0 / 255.0).abs() < 1e-6);
         assert!((p[3] - 1.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn bc_mismatched_block_bytes_does_not_oob_and_border_channels_exact() {
+        use crate::abi::{
+            DescriptorImageBinding, DescriptorSamplerBinding, DescriptorTable, IMG_LAYOUT_BC,
+        };
+        use crate::texture::{vrooom_image_fetch_quad, vrooom_sample_2d_quad};
+
+        // Regression test for NEW-BC-1: 8-byte BC1 buffer reinterpreted as 16-byte BC7
+        // must fail the `block_bytes < req_bytes` check cleanly without an 8-byte OOB read.
+        let mut small_buf = [0xAAu8; 8];
+        let mut img = DescriptorImageBinding {
+            ptr: small_buf.as_mut_ptr(),
+            size: 8,
+            width: 4,
+            height: 4,
+            depth: 1,
+            format: VK_FORMAT_BC7_UNORM_BLOCK,
+            bpp: 8,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+            view_type: 1,
+            block_w: 4,
+            block_h: 4,
+            layout_kind: IMG_LAYOUT_BC,
+            ..Default::default()
+        };
+        img.mip_strides[0] = 8;
+        let samp = DescriptorSamplerBinding {
+            address_u: 3, // CLAMP_TO_BORDER
+            address_v: 3,
+            border_color: 2, // FLOAT_OPAQUE_BLACK
+            ..Default::default()
+        };
+        let mut desc = DescriptorTable::default();
+        desc.images[0][0] = img;
+        desc.samplers[0][0] = samp;
+
+        let u4 = [0.5f32; 4];
+        let v4 = [0.5f32; 4];
+        let zero4 = [0.0f32; 4];
+        let mut out_rgba = [9.0f32; 16];
+        vrooom_sample_2d_quad(
+            &desc,
+            0,
+            0,
+            u4.as_ptr(),
+            v4.as_ptr(),
+            zero4.as_ptr(),
+            0,
+            out_rgba.as_mut_ptr(),
+        );
+        assert_eq!(&out_rgba[0..4], &[0.0; 4]);
+        assert_eq!(&out_rgba[12..16], &[1.0; 4]);
+
+        let coords_x = [0i32; 4];
+        let coords_y = [0i32; 4];
+        let coords_z = [0i32; 4];
+        out_rgba = [9.0f32; 16];
+        vrooom_image_fetch_quad(
+            &desc,
+            0,
+            coords_x.as_ptr(),
+            coords_y.as_ptr(),
+            coords_z.as_ptr(),
+            0,
+            out_rgba.as_mut_ptr(),
+        );
+        assert_eq!(&out_rgba[0..4], &[0.0; 4]);
+        assert_eq!(&out_rgba[12..16], &[1.0; 4]);
+
+        // Also check BC4 (1-ch) and BC1_RGB (3-ch) CLAMP_TO_BORDER opaque white leaves missing
+        // channels at (0, 0, 1) per Vulkan §16.8.1.
+        let mut bc4_buf = [0u8; 8];
+        let mut img_bc4 = DescriptorImageBinding {
+            ptr: bc4_buf.as_mut_ptr(),
+            size: 8,
+            width: 4,
+            height: 4,
+            depth: 1,
+            format: VK_FORMAT_BC4_UNORM_BLOCK,
+            bpp: 8,
+            mip_count: 1,
+            layer_count: 1,
+            view_type: 1,
+            block_w: 4,
+            block_h: 4,
+            layout_kind: IMG_LAYOUT_BC,
+            ..Default::default()
+        };
+        img_bc4.mip_strides[0] = 8;
+        let samp_white = DescriptorSamplerBinding {
+            address_u: 3, // CLAMP_TO_BORDER
+            address_v: 3,
+            border_color: 4, // FLOAT_OPAQUE_WHITE
+            ..Default::default()
+        };
+        desc.images[0][0] = img_bc4;
+        desc.samplers[0][0] = samp_white;
+        let oob = [2.0f32; 4];
+        out_rgba = [9.0f32; 16];
+        vrooom_sample_2d_quad(
+            &desc,
+            0,
+            0,
+            oob.as_ptr(),
+            oob.as_ptr(),
+            zero4.as_ptr(),
+            0,
+            out_rgba.as_mut_ptr(),
+        );
+        assert_eq!(out_rgba[0], 1.0);
+        assert_eq!(out_rgba[4], 0.0, "BC4 border G must be 0.0 (1-channel format)");
+        assert_eq!(out_rgba[8], 0.0, "BC4 border B must be 0.0 (1-channel format)");
+        assert_eq!(out_rgba[12], 1.0);
+    }
 }

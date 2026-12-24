@@ -88,6 +88,35 @@ pub struct ImageState {
 unsafe impl Send for ImageState {}
 unsafe impl Sync for ImageState {}
 
+/// Texel or compressed-block size in bytes for `fmt` (used for both `ImageState` layout and
+/// `vkCreateImageView` format-compatibility validation).
+#[inline]
+pub fn vk_format_block_bytes(fmt: sys::VkFormat) -> u32 {
+    let fmt_u32 = fmt as u32;
+    if etc2::is_etc2_eac_format(fmt_u32) {
+        etc2::etc2_eac_block_bytes(fmt_u32)
+    } else if astc::astc_ldr_info(fmt_u32).is_some() {
+        16
+    } else if bc::is_bc_format(fmt_u32) {
+        bc::bc_block_bytes(fmt_u32)
+    } else if ycbcr::is_supported_ycbcr_format(fmt_u32) {
+        4
+    } else {
+        depth_stencil_bpp(fmt)
+            .or_else(|| format_info(fmt).map(|f| f.block_size.max(1) as u32))
+            .unwrap_or(4)
+    }
+}
+
+/// Returns true if `fmt` is a block-compressed format (BC1–BC7, ETC2/EAC, or ASTC LDR).
+#[inline]
+pub fn vk_format_is_block_compressed(fmt: sys::VkFormat) -> bool {
+    let fmt_u32 = fmt as u32;
+    bc::is_bc_format(fmt_u32)
+        || etc2::is_etc2_eac_format(fmt_u32)
+        || astc::astc_ldr_info(fmt_u32).is_some()
+}
+
 impl ImageState {
     #[inline]
     pub fn mip_dim(base: u32, mip: u32) -> u32 {
@@ -231,9 +260,7 @@ impl ImageState {
                 // Packed 422 (G8B8G8R8 / B8G8R8G8): 4 bytes per 2x1 texel block.
                 (2u8, 1u8, IMG_LAYOUT_YCBCR_PACKED422, 4u32, 2u8, 1u8)
             } else {
-                let bpp = depth_stencil_bpp(info.format)
-                    .or_else(|| format_info(info.format).map(|f| f.block_size.max(1) as u32))
-                    .unwrap_or(4);
+                let bpp = vk_format_block_bytes(info.format);
                 (1u8, 1u8, IMG_LAYOUT_LINEAR, bpp, 1u8, 1u8)
             };
 

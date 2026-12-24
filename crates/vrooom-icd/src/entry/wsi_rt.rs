@@ -1542,6 +1542,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(acceleration_structure);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, h.0);
         if h.matches_kind(HandleKind::AccelerationStructureKHR) {
             #[cfg(feature = "hardened")]
             dev.cp_shared.wait_cp_idle();

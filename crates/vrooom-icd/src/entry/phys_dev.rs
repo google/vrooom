@@ -59,9 +59,9 @@ pub(crate) fn fill_physical_device_properties(
     l.maxImageArrayLayers = 2048;
     l.maxTexelBufferElements = 128 * 1024 * 1024;
     l.maxUniformBufferRange = 65536;
-    l.maxStorageBufferRange = 1 << 30;
+    l.maxStorageBufferRange = host_max_allocation_size().min(u32::MAX as u64) as u32;
     l.maxPushConstantsSize = MAX_PUSH_CONSTANT_BYTES as u32;
-    l.maxMemoryAllocationCount = 4096;
+    l.maxMemoryAllocationCount = crate::device::MAX_MEMORIES as u32;
     l.maxSamplerAllocationCount = 4096;
     l.bufferImageGranularity = 64;
     l.maxBoundDescriptorSets = MAX_DESCRIPTOR_SETS as u32;
@@ -1475,7 +1475,21 @@ pub(crate) fn host_max_allocation_size() -> u64 {
         .min(heap)
 }
 
+fn parse_proc_meminfo_available_bytes() -> Option<u64> {
+    let contents = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
 fn host_available_memory_bytes(heap_size: u64) -> u64 {
+    if let Some(avail) = parse_proc_meminfo_available_bytes() {
+        return avail.min(heap_size);
+    }
     let avail_pages = unsafe { libc::sysconf(libc::_SC_AVPHYS_PAGES) };
     let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if avail_pages > 0 && page_sz > 0 {

@@ -444,6 +444,8 @@ pub struct DevicePools {
     pub accel_structs: Mutex<SlotPool<AccelerationStructureState, MAX_ACCEL_STRUCTS>>,
     /// Bounded `VK_EXT_debug_utils` object names (`(object_type, handle) -> name`, max 4096 entries).
     pub object_names: Mutex<HashMap<(u32, u64), String>>,
+    /// Fast flag so `vkDestroy*` paths skip locking `object_names` when no names were ever set.
+    pub has_object_names: AtomicBool,
     /// Monotonic epoch bumped whenever a buffer's backing memory is bound or a buffer is destroyed
     /// (invalidates the CP thread's cached resolved VB/IB pointers without taking `buffers` lock).
     pub buffer_epoch: AtomicU64,
@@ -466,6 +468,14 @@ impl DevicePools {
             .load(Ordering::Relaxed)
             .wrapping_add(1);
         self.desc_sets_write_epoch.store(next, Ordering::Release);
+    }
+
+    /// Remove a `VK_EXT_debug_utils` object name when the underlying handle is destroyed.
+    #[inline]
+    pub fn remove_object_name(&self, obj_type: sys::VkObjectType, handle: u64) {
+        if handle != 0 && self.has_object_names.load(Ordering::Relaxed) {
+            self.object_names.lock().unwrap().remove(&(obj_type as u32, handle));
+        }
     }
 
     /// Combined descriptor epoch read lock-free by the CP thread.
@@ -935,6 +945,7 @@ impl DevicePools {
             deferred_ops: Mutex::new(SlotPool::new_boxed()),
             accel_structs: Mutex::new(SlotPool::new_boxed()),
             object_names: Mutex::new(HashMap::new()),
+            has_object_names: AtomicBool::new(false),
             buffer_epoch: AtomicU64::new(1),
             descriptor_epoch: AtomicU64::new(1),
             desc_sets_write_epoch: AtomicU64::new(0),

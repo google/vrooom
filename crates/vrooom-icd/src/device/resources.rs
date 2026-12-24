@@ -54,6 +54,7 @@ pub struct DeviceMemoryState {
     pub ahb_format: u32,
     pub ahb_stride_pixels: u32,
     pub memory_object_id: u64,
+    tracked_budget_id: u64,
     pub imported: bool,
     pub is_uncached_external: bool,
 }
@@ -78,6 +79,74 @@ type IoctlRequest = libc::c_int;
 
 /// Live device-memory bytes tracked across all `DeviceMemoryState` instances for `VK_EXT_memory_budget`.
 static TOTAL_ALLOCATED_MEM_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Refcount table deduplicating external/shared `memory_object_id`s (exported + re-imported FDs or
+/// AHBs) so they are not double-counted in `VK_EXT_memory_budget` `heapUsage`.
+static SHARED_MEM_BUDGET_REFS: std::sync::OnceLock<Mutex<HashMap<u64, (usize, u64)>>> =
+    std::sync::OnceLock::new();
+
+#[inline]
+fn add_budget_bytes(bytes: u64) {
+    TOTAL_ALLOCATED_MEM_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
+
+#[inline]
+fn sub_budget_bytes(bytes: u64) {
+    let mut cur = TOTAL_ALLOCATED_MEM_BYTES.load(Ordering::Relaxed);
+    while let Err(next) = TOTAL_ALLOCATED_MEM_BYTES.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(bytes),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = next;
+    }
+}
+
+fn track_budget_alloc(budget_id: u64, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    if budget_id == 0 {
+        add_budget_bytes(bytes);
+        return;
+    }
+    let map = SHARED_MEM_BUDGET_REFS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap();
+    match g.entry(budget_id) {
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            e.get_mut().0 += 1;
+        }
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert((1, bytes));
+            add_budget_bytes(bytes);
+        }
+    }
+}
+
+fn track_budget_free(budget_id: u64, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    if budget_id == 0 {
+        sub_budget_bytes(bytes);
+        return;
+    }
+    if let Some(map) = SHARED_MEM_BUDGET_REFS.get() {
+        let mut g = map.lock().unwrap();
+        if let std::collections::hash_map::Entry::Occupied(mut e) = g.entry(budget_id) {
+            let entry = e.get_mut();
+            if entry.0 <= 1 {
+                let tracked_sz = entry.1;
+                e.remove();
+                sub_budget_bytes(tracked_sz);
+            } else {
+                entry.0 -= 1;
+            }
+            return;
+        }
+    }
+    sub_budget_bytes(bytes);
+}
 
 #[inline]
 pub fn total_allocated_memory_bytes() -> u64 {
@@ -101,7 +170,7 @@ impl DeviceMemoryState {
             return None;
         }
         vrooom_jit::register_device_memory_range(ptr as u64, alloc_size as u64);
-        TOTAL_ALLOCATED_MEM_BYTES.fetch_add(alloc_size as u64, Ordering::Relaxed);
+        track_budget_alloc(0, alloc_size as u64);
         Some(Self {
             ptr: ptr as *mut u8,
             size: alloc_size,
@@ -114,6 +183,7 @@ impl DeviceMemoryState {
             ahb_format: 0,
             ahb_stride_pixels: 0,
             memory_object_id: 0,
+            tracked_budget_id: 0,
             imported: false,
             is_uncached_external: false,
         })
@@ -160,7 +230,7 @@ impl DeviceMemoryState {
             0
         };
         vrooom_jit::register_device_memory_range(ptr as u64, alloc_size as u64);
-        TOTAL_ALLOCATED_MEM_BYTES.fetch_add(alloc_size as u64, Ordering::Relaxed);
+        track_budget_alloc(mem_id, alloc_size as u64);
         Some(Self {
             ptr: ptr as *mut u8,
             size: alloc_size,
@@ -173,6 +243,7 @@ impl DeviceMemoryState {
             ahb_format: 0,
             ahb_stride_pixels: 0,
             memory_object_id: mem_id,
+            tracked_budget_id: mem_id,
             imported: false,
             is_uncached_external: false,
         })
@@ -251,7 +322,7 @@ impl DeviceMemoryState {
             return None;
         }
         vrooom_jit::register_device_memory_range(ptr as u64, map_size as u64);
-        TOTAL_ALLOCATED_MEM_BYTES.fetch_add(map_size as u64, Ordering::Relaxed);
+        track_budget_alloc(mem_id, map_size as u64);
         Some(Self {
             ptr: ptr as *mut u8,
             size: map_size,
@@ -264,6 +335,7 @@ impl DeviceMemoryState {
             ahb_format: 0,
             ahb_stride_pixels: 0,
             memory_object_id: mem_id,
+            tracked_budget_id: mem_id,
             imported: true,
             is_uncached_external: false,
         })
@@ -284,8 +356,9 @@ impl DeviceMemoryState {
         let is_uncached_external = ahb_plane_count <= 1
             && ahb_format != crate::android::AHARDWAREBUFFER_FORMAT_BLOB
             && !crate::android::is_ycbcr_ahb_format(ahb_format);
+        let ahb_id = ahb as u64;
         vrooom_jit::register_device_memory_range(ptr as u64, size as u64);
-        TOTAL_ALLOCATED_MEM_BYTES.fetch_add(size as u64, Ordering::Relaxed);
+        track_budget_alloc(ahb_id, size as u64);
         Self {
             ptr,
             size,
@@ -297,7 +370,8 @@ impl DeviceMemoryState {
             ahb_plane_count,
             ahb_format,
             ahb_stride_pixels,
-            memory_object_id: ahb as u64,
+            memory_object_id: ahb_id,
+            tracked_budget_id: ahb_id,
             imported: true,
             is_uncached_external,
         }
@@ -329,16 +403,7 @@ impl DeviceMemoryState {
 impl Drop for DeviceMemoryState {
     fn drop(&mut self) {
         if self.size > 0 {
-            let sz = self.size as u64;
-            let mut cur = TOTAL_ALLOCATED_MEM_BYTES.load(Ordering::Relaxed);
-            while let Err(next) = TOTAL_ALLOCATED_MEM_BYTES.compare_exchange_weak(
-                cur,
-                cur.saturating_sub(sz),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                cur = next;
-            }
+            track_budget_free(self.tracked_budget_id, self.size as u64);
         }
         if !self.ptr.is_null() && self.size > 0 {
             vrooom_jit::unregister_device_memory_range(self.ptr as u64, self.size as u64);

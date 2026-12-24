@@ -1772,6 +1772,11 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB
     let bh = (img.block_h as u32).max(1);
     let stride = img.mip_strides[abs_mip] as usize;
     let block_bytes = img.bpp as usize;
+    let req_bytes = match CODEC {
+        COMPRESSED_CODEC_ASTC => 16usize,
+        COMPRESSED_CODEC_BC => crate::bc::bc_block_bytes(img.format) as usize,
+        _ => crate::etc2::etc2_eac_block_bytes(img.format) as usize,
+    };
     let blocks_x = (mw as u32).div_ceil(bw) as u64;
     let blocks_y = (mh as u32).div_ceil(bh) as u64;
     let base_off = ((img.base_layer + layer) as u64)
@@ -1784,7 +1789,7 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB
     } else {
         base_off
     };
-    if plane_end > img.size || img.ptr.is_null() {
+    if block_bytes < req_bytes || plane_end > img.size || img.ptr.is_null() {
         return [[0.0; 4], [0.0; 4], [0.0; 4], [1.0; 4]];
     }
     let base_ptr = img.ptr.add(base_off as usize);
@@ -2071,7 +2076,7 @@ pub(super) unsafe fn sample_quad_astc_unorm_soa(
     } else {
         base_off
     };
-    if plane_end > img.size || img.ptr.is_null() {
+    if block_bytes < 16 || plane_end > img.size || img.ptr.is_null() {
         return [[0.0; 4], [0.0; 4], [0.0; 4], [1.0; 4]];
     }
     let base_ptr = img.ptr.add(base_off as usize);

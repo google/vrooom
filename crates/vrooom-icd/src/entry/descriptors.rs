@@ -67,6 +67,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(shader_module);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_SHADER_MODULE, h.0);
         if h.matches_kind(HandleKind::ShaderModule) {
             dev.pools
                 .shader_modules
@@ -170,6 +172,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(sampler);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_SAMPLER, h.0);
         if h.matches_kind(HandleKind::Sampler) {
             #[cfg(feature = "hardened")]
             dev.cp_shared.wait_cp_idle();
@@ -598,6 +602,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(descriptor_set_layout);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, h.0);
         if h.matches_kind(HandleKind::DescriptorSetLayout) {
             dev.pools
                 .desc_set_layouts
@@ -667,6 +673,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(pipeline_layout);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_PIPELINE_LAYOUT, h.0);
         if h.matches_kind(HandleKind::PipelineLayout) {
             dev.pools
                 .pipeline_layouts
@@ -709,6 +717,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(descriptor_pool);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_POOL, h.0);
         if h.matches_kind(HandleKind::DescriptorPool) {
             #[cfg(feature = "hardened")]
             dev.cp_shared.wait_cp_idle();

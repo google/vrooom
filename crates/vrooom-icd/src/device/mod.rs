@@ -460,6 +460,7 @@ impl VrooomDevice {
                     trace_rp_start_ns: 0,
                     trace_rp_draws: 0,
                     trace_rp_handle: 0,
+                    debug_label_depth: 0,
                 };
                 let pkt_waits_ready = |pkt: &SubmitPacket| -> bool {
                     for i in 0..pkt.wait_sem_count {
@@ -577,6 +578,12 @@ impl VrooomDevice {
                                                 count +=
                                                     execute_chunk_threaded(&cb.tokens, &mut sink);
                                             }
+                                            while sink.state.debug_label_depth > 0 {
+                                                sink.state.debug_label_depth -= 1;
+                                                crate::perfetto::end_debug_label(
+                                                    crate::perfetto::Category::Cp,
+                                                );
+                                            }
                                         }
                                     }
                                     for &cb_ptr in &pkt.extra_cmds {
@@ -586,12 +593,23 @@ impl VrooomDevice {
                                                 count +=
                                                     execute_chunk_threaded(&cb.tokens, &mut sink);
                                             }
+                                            while sink.state.debug_label_depth > 0 {
+                                                sink.state.debug_label_depth -= 1;
+                                                crate::perfetto::end_debug_label(
+                                                    crate::perfetto::Category::Cp,
+                                                );
+                                            }
                                         }
                                     }
                                     sink.flush_pending_rast();
                                     count
                                 },
                             ));
+                            // Also unwind any debug labels left open if command replay panicked.
+                            while cp_state.debug_label_depth > 0 {
+                                cp_state.debug_label_depth -= 1;
+                                crate::perfetto::end_debug_label(crate::perfetto::Category::Cp);
+                            }
                             match exec_res {
                                 Ok(n) => executed = n,
                                 Err(payload) => {

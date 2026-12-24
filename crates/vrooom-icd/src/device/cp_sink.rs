@@ -454,6 +454,10 @@ pub(super) struct CpState {
     pub(super) trace_rp_start_ns: u64,
     pub(super) trace_rp_draws: u64,
     pub(super) trace_rp_handle: u64,
+    /// Open `vkCmdBeginDebugUtilsLabelEXT` nesting depth for the active command buffer,
+    /// automatically unwound on command-buffer completion so unclosed labels never leak
+    /// onto `CP::SubmitExec` (and unmatched `End` tokens never pop outer Perfetto slices).
+    pub(super) debug_label_depth: u32,
 }
 
 impl CpState {
@@ -2490,11 +2494,20 @@ impl TokenSink for CpTokenSink<'_> {
             }
             CmdOpcode::BeginDebugUtilsLabelEXT => {
                 if let Some(p) = unsafe { packet.read_pod::<CmdDebugUtilsLabelPayload>() } {
-                    crate::perfetto::begin_debug_label(crate::perfetto::Category::Cp, p.name_str());
+                    if self.state.debug_label_depth < 64 {
+                        self.state.debug_label_depth += 1;
+                        crate::perfetto::begin_debug_label(
+                            crate::perfetto::Category::Cp,
+                            p.name_str(),
+                        );
+                    }
                 }
             }
             CmdOpcode::EndDebugUtilsLabelEXT => {
-                crate::perfetto::end_debug_label(crate::perfetto::Category::Cp);
+                if self.state.debug_label_depth > 0 {
+                    self.state.debug_label_depth -= 1;
+                    crate::perfetto::end_debug_label(crate::perfetto::Category::Cp);
+                }
             }
             CmdOpcode::InsertDebugUtilsLabelEXT => {
                 if let Some(p) = unsafe { packet.read_pod::<CmdDebugUtilsLabelPayload>() } {

@@ -358,6 +358,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(semaphore);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_SEMAPHORE, h.0);
         if h.matches_kind(HandleKind::Semaphore) {
             dev.pools
                 .semaphores
@@ -474,6 +476,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(fence);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_FENCE, h.0);
         if h.matches_kind(HandleKind::Fence) {
             dev.pools
                 .fences
@@ -1216,13 +1220,16 @@ impl VrooomDriver {
         let key = (info.objectType as u32, info.objectHandle);
         const MAX_DEBUG_OBJECT_NAMES: usize = 4096;
         if info.pObjectName.is_null() {
-            dev.pools.object_names.lock().unwrap().remove(&key);
+            dev.pools
+                .remove_object_name(info.objectType, info.objectHandle);
         } else {
             let name = CStr::from_ptr(info.pObjectName).to_string_lossy();
             if name.is_empty() {
-                dev.pools.object_names.lock().unwrap().remove(&key);
+                dev.pools
+                    .remove_object_name(info.objectType, info.objectHandle);
             } else {
                 crate::perfetto::record_object_name(key.0, key.1, &name);
+                dev.pools.has_object_names.store(true, Ordering::Relaxed);
                 let mut map = dev.pools.object_names.lock().unwrap();
                 if map.len() < MAX_DEBUG_OBJECT_NAMES || map.contains_key(&key) {
                     let mut n = name.len().min(128);
