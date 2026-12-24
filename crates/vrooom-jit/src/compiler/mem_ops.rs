@@ -1883,6 +1883,9 @@ impl<'a> WaveLowerer<'a> {
                             let d = self.splat_i32(elem_delta as i32);
                             self.fb.ins().iadd(byte_offset, d)
                         };
+                        if cursor.saturating_add(step) > comps.len() {
+                            return;
+                        }
                         self.emit_masked_store_elem(
                             base_ptr,
                             size_u64,
@@ -1940,6 +1943,9 @@ impl<'a> WaveLowerer<'a> {
                         let d = self.splat_i32((i * elem_step) as i32);
                         self.fb.ins().iadd(byte_offset, d)
                     };
+                    if cursor.saturating_add(step) > comps.len() {
+                        return;
+                    }
                     self.emit_masked_store_elem(
                         base_ptr,
                         size_u64,
@@ -1954,6 +1960,9 @@ impl<'a> WaveLowerer<'a> {
             _ => {
                 let (kind, esz) = self.mem_elem_kind(ty_id);
                 let step = if kind == MemElemKind::I64 { 4 } else { 1 };
+                if cursor.saturating_add(step) > comps.len() {
+                    return;
+                }
                 self.emit_masked_store_elem(
                     base_ptr,
                     size_u64,

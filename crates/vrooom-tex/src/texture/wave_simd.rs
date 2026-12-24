@@ -3151,20 +3151,17 @@ unsafe fn sample_2d_single_mip_fast_quad_impl<
     let base_off = (img.base_layer as u64)
         .saturating_mul(img.layer_stride)
         .saturating_add(img.mip_offsets[abs_mip as usize]) as usize;
-    #[cfg(feature = "hardened")]
-    {
-        let min_bytes = (mh.saturating_sub(1) as u64)
-            .saturating_mul(stride as u64)
-            .saturating_add((mw as u64).saturating_mul(4));
-        if mw <= 0 || mh <= 0 || (base_off as u64).saturating_add(min_bytes) > img.size {
-            for c in 0..4 {
-                let fill = if c == 3 { 1.0 } else { 0.0 };
-                for l in 0..4 {
-                    *out_rgba4.add(c * 4 + l) = fill;
-                }
+    let min_bytes = (mh.saturating_sub(1) as u64)
+        .saturating_mul(stride as u64)
+        .saturating_add((mw as u64).saturating_mul(4));
+    if mw <= 0 || mh <= 0 || (base_off as u64).saturating_add(min_bytes) > img.size {
+        for c in 0..4 {
+            let fill = if c == 3 { 1.0 } else { 0.0 };
+            for l in 0..4 {
+                *out_rgba4.add(c * 4 + l) = fill;
             }
-            return;
         }
+        return;
     }
     let base_ptr = img.ptr.add(base_off);
     let u = &*(u4 as *const [f32; 4]);

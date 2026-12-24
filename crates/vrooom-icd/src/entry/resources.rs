@@ -669,6 +669,77 @@ impl VrooomDriver {
                             }
                         }
                     });
+                    dev.pools.accel_structs.lock().unwrap().for_each_live_mut(|a| {
+                        if in_mem(a.ptr) {
+                            vrooom_jit::unregister_as_range(a.ptr as u64);
+                            a.ptr = core::ptr::null_mut();
+                            a.size = 0;
+                        }
+                    });
+                    {
+                        let mut ds_slab = dev.pools.desc_sets.lock().unwrap();
+                        ds_slab.for_each_live_mut(|slot| {
+                            let mut ds = slot.inner.write().unwrap();
+                            let mut mutated = false;
+                            for b in &mut ds.buffers {
+                                if in_mem(b.ptr) {
+                                    b.ptr = core::ptr::null_mut();
+                                    b.size = 0;
+                                    mutated = true;
+                                }
+                            }
+                            for im in &mut ds.images {
+                                if in_mem(im.ptr) {
+                                    im.ptr = core::ptr::null_mut();
+                                    im.size = 0;
+                                    mutated = true;
+                                }
+                                for p in 0..2 {
+                                    if in_mem(im.plane_ptrs[p]) {
+                                        im.plane_ptrs[p] = core::ptr::null_mut();
+                                        im.plane_sizes[p] = 0;
+                                        mutated = true;
+                                    }
+                                }
+                            }
+                            let ext_hits = ds.ext.as_ref().is_some_and(|e| {
+                                e.buffers.iter().any(|b| in_mem(b.ptr))
+                                    || e.images.iter().any(|im| {
+                                        in_mem(im.ptr)
+                                            || in_mem(im.plane_ptrs[0])
+                                            || in_mem(im.plane_ptrs[1])
+                                    })
+                            });
+                            if ext_hits {
+                                if let Some(ref mut ext_arc) = ds.ext {
+                                    let ext = Arc::make_mut(ext_arc);
+                                    for b in &mut ext.buffers {
+                                        if in_mem(b.ptr) {
+                                            b.ptr = core::ptr::null_mut();
+                                            b.size = 0;
+                                        }
+                                    }
+                                    for im in &mut ext.images {
+                                        if in_mem(im.ptr) {
+                                            im.ptr = core::ptr::null_mut();
+                                            im.size = 0;
+                                        }
+                                        for p in 0..2 {
+                                            if in_mem(im.plane_ptrs[p]) {
+                                                im.plane_ptrs[p] = core::ptr::null_mut();
+                                                im.plane_sizes[p] = 0;
+                                            }
+                                        }
+                                    }
+                                    mutated = true;
+                                }
+                            }
+                            if mutated {
+                                slot.update_version.fetch_add(1, Ordering::Release);
+                                ds.update_version.fetch_add(1, Ordering::Release);
+                            }
+                        });
+                    }
                     dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);
                     dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
                 }
@@ -1067,6 +1138,8 @@ impl VrooomDriver {
             (m.ptr, m.size as u64)
         };
         let buf_h = GenHandle::from_raw_handle(buffer);
+        #[cfg(feature = "hardened")]
+        dev.cp_shared.wait_cp_idle();
         let mut bufs = dev.pools.buffers.lock().unwrap();
         let Some(buf) = bufs.get_mut(buf_h.slot(), buf_h.generation()) else {
             return sys::VK_ERROR_INITIALIZATION_FAILED;

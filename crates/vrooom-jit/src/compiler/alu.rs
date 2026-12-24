@@ -1076,6 +1076,9 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::Length => {
                 let a = self.eval_val(args[0])?.as_components();
+                if a.is_empty() {
+                    return Err(CompileError::Unsupported("GLSL Length requires >=1 component".into()));
+                }
                 let mut sum = self.fb.ins().fmul(a[0], a[0]);
                 for &v in &a[1..] {
                     sum = self.fb.ins().fma(v, v, sum);
@@ -1085,6 +1088,9 @@ impl<'a> WaveLowerer<'a> {
             GlslStd450Op::Distance => {
                 let a = self.eval_val(args[0])?.as_components();
                 let b = self.eval_val(args[1])?.as_components();
+                if a.is_empty() || a.len() != b.len() {
+                    return Err(CompileError::Unsupported("GLSL Distance component mismatch".into()));
+                }
                 let d0 = self.fb.ins().fsub(a[0], b[0]);
                 let mut sum = self.fb.ins().fmul(d0, d0);
                 for i in 1..a.len() {
@@ -1096,6 +1102,9 @@ impl<'a> WaveLowerer<'a> {
             GlslStd450Op::Cross => {
                 let a = self.eval_val(args[0])?.as_components();
                 let b = self.eval_val(args[1])?.as_components();
+                if a.len() < 3 || b.len() < 3 {
+                    return Err(CompileError::Unsupported("GLSL Cross requires vec3 operands".into()));
+                }
                 let cx0 = self.fb.ins().fmul(a[1], b[2]);
                 let cx1 = self.fb.ins().fmul(a[2], b[1]);
                 let cx = self.fb.ins().fsub(cx0, cx1);
@@ -1109,6 +1118,9 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::Normalize => {
                 let a = self.eval_val(args[0])?.as_components();
+                if a.is_empty() {
+                    return Err(CompileError::Unsupported("GLSL Normalize requires >=1 component".into()));
+                }
                 let mut sum = self.fb.ins().fmul(a[0], a[0]);
                 for &v in &a[1..] {
                     sum = self.fb.ins().fma(v, v, sum);

@@ -760,6 +760,11 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::GroupNonUniformInverseBallot => {
                 let bv = self.eval_val(ops[3])?.as_components();
+                if bv.is_empty() {
+                    return Err(CompileError::Unsupported(
+                        "GroupNonUniformInverseBallot requires non-empty ballot vector".into(),
+                    ));
+                }
                 let neg1 = self.fb.ins().iconst(types::I32, -1);
                 let zero = self.fb.ins().iconst(types::I32, 0);
                 let mut v = self.splat_i32(0);
@@ -774,6 +779,11 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::GroupNonUniformBallotBitExtract => {
                 let bv = self.eval_val(ops[3])?.as_components();
+                if bv.len() < 4 {
+                    return Err(CompileError::Unsupported(
+                        "GroupNonUniformBallotBitExtract requires uvec4 ballot".into(),
+                    ));
+                }
                 let idx_v = self.eval_val(ops[4])?.as_scalar()?;
                 let neg1 = self.fb.ins().iconst(types::I32, -1);
                 let zero = self.fb.ins().iconst(types::I32, 0);
@@ -798,6 +808,11 @@ impl<'a> WaveLowerer<'a> {
             Op::GroupNonUniformBallotBitCount => {
                 let group_op = ops[3];
                 let bv = self.eval_val(ops[4])?.as_components();
+                if bv.is_empty() {
+                    return Err(CompileError::Unsupported(
+                        "GroupNonUniformBallotBitCount requires non-empty ballot vector".into(),
+                    ));
+                }
                 let le_masks = [1i64, 3, 7, 15];
                 let lt_masks = [0i64, 1, 3, 7];
                 let mut v = self.splat_i32(0);
@@ -1084,8 +1099,27 @@ impl<'a> WaveLowerer<'a> {
         }
         let ac = a.as_components();
         let bc = b.as_components();
-        let r = if !ac.is_empty() && self.fb.func.dfg.value_type(ac[0]) == types::I64 {
+        if ac.is_empty() || ac.len() != bc.len() {
+            return Err(CompileError::Unsupported(format!(
+                "emit_icmp operand component mismatch ({} vs {})",
+                ac.len(),
+                bc.len()
+            )));
+        }
+        let a_ty = self.fb.func.dfg.value_type(ac[0]);
+        let b_ty = self.fb.func.dfg.value_type(bc[0]);
+        if a_ty != b_ty {
+            return Err(CompileError::Unsupported(format!(
+                "emit_icmp operand type mismatch ({a_ty} vs {b_ty})"
+            )));
+        }
+        let r = if a_ty == types::I64 {
             let n_logical = ac.len() / 4;
+            if n_logical == 0 {
+                return Err(CompileError::Unsupported(
+                    "emit_icmp I64 requires 4 lanes per logical component".into(),
+                ));
+            }
             let neg1 = self.fb.ins().iconst(types::I32, -1);
             let zero = self.fb.ins().iconst(types::I32, 0);
             let mut out = Vec::with_capacity(n_logical);

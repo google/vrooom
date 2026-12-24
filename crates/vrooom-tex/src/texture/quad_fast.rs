@@ -48,14 +48,11 @@ pub(super) unsafe fn sample_quad_rgba8_level_soa<const BGRA: bool, const SRGB: b
     let base_off = ((img.base_layer + layer) as u64)
         .saturating_mul(img.layer_stride)
         .saturating_add(img.mip_offsets[abs_mip as usize]) as usize;
-    #[cfg(feature = "hardened")]
-    {
-        let min_bytes = (mh.saturating_sub(1) as u64)
-            .saturating_mul(stride as u64)
-            .saturating_add((mw as u64).saturating_mul(4));
-        if mw <= 0 || mh <= 0 || (base_off as u64).saturating_add(min_bytes) > img.size {
-            return [[0.0; 4], [0.0; 4], [0.0; 4], [1.0; 4]];
-        }
+    let min_bytes = (mh.saturating_sub(1) as u64)
+        .saturating_mul(stride as u64)
+        .saturating_add((mw as u64).saturating_mul(4));
+    if mw <= 0 || mh <= 0 || (base_off as u64).saturating_add(min_bytes) > img.size {
+        return [[0.0; 4], [0.0; 4], [0.0; 4], [1.0; 4]];
     }
     let base_ptr = img.ptr.add(base_off);
     let au = samp.address_u;

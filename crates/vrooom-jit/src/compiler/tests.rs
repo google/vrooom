@@ -1725,6 +1725,7 @@ use super::*;
         let mut blas_buf = vec![0u8; blas_sz as usize + 64];
         let blas_off = (64 - (blas_buf.as_ptr() as usize % 64)) % 64;
         let blas_ptr = unsafe { blas_buf.as_mut_ptr().add(blas_off) };
+        crate::runtime::register_as_range(blas_ptr as u64, blas_sz);
         unsafe {
             build_blas(blas_ptr, blas_sz, 0, &geoms);
             finalize_as_aabb_flag(blas_ptr);
@@ -1750,12 +1751,12 @@ use super::*;
         let mut tlas_buf = vec![0u8; tlas_sz as usize + 64];
         let tlas_off = (64 - (tlas_buf.as_ptr() as usize % 64)) % 64;
         let tlas_ptr = unsafe { tlas_buf.as_mut_ptr().add(tlas_off) };
+        crate::runtime::register_as_range(tlas_ptr as u64, tlas_sz);
+        crate::runtime::register_device_memory_range(tlas_ptr as u64, tlas_sz);
         unsafe {
             build_tlas(tlas_ptr, tlas_sz, 0, &tlas_in);
             finalize_as_aabb_flag(tlas_ptr);
         }
-        crate::runtime::register_as_range(blas_ptr as u64, blas_sz);
-        crate::runtime::register_as_range(tlas_ptr as u64, tlas_sz);
 
         // Shader exercises:
         // - rayQueryEXT + barrier() (coroutine spill path!)
@@ -1875,6 +1876,7 @@ use super::*;
         }
         crate::runtime::unregister_as_range(blas_ptr as u64);
         crate::runtime::unregister_as_range(tlas_ptr as u64);
+        crate::runtime::unregister_device_memory_range(tlas_ptr as u64, tlas_sz);
         // Lane 0: ForceOpaque hits z=1 at t=1.0!
         assert_eq!(out.hit_type[0], 1, "lane 0 should commit triangle hit: {out:?}");
         assert!((out.hit_t[0] - 1.0).abs() < 1e-4, "lane 0 t={}", out.hit_t[0]);
