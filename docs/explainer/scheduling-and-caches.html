@@ -121,8 +121,8 @@
         </p>
         <ul>
           <li><strong>L1 <code>SuperTileCache</code>:</strong> Per-worker quad-linear <code>8&times;8</code> blocks (256 B each = 4 cache lines) so every 2&times;2 quad is 16 contiguous bytes.</li>
-          <li><strong><code>ScreenTileQuarterPool</code> (16 MiB):</strong> A unified 4-quarter planner persists hot Super-Tiles across multiple draw calls (supporting up to 8 MRTs + Depth/Stencil).</li>
-          <li><strong><code>SharedCachePool</code> (16 MiB, 64 KiB chunks):</strong> Handles overflow render targets <em>and</em> caches uncached read-only textures (like Android DMA-BUF gralloc buffers) with <strong>zero-atomic hit fast paths</strong> and <code>MADV_DONTNEED</code> reclamation.</li>
+          <li><strong><code>ScreenTileQuarterPool</code> (64 MiB default):</strong> A unified 4-quarter planner persists hot Super-Tiles across multiple draw calls (supporting up to 8 MRTs + Depth/Stencil).</li>
+          <li><strong><code>SharedCachePool</code> (64 MiB default, 64 KiB chunks):</strong> Handles overflow render targets <em>and</em> caches uncached read-only textures (like Android DMA-BUF gralloc buffers) with <strong>zero-atomic hit fast paths</strong> and <code>MADV_DONTNEED</code> reclamation.</li>
         </ul>
       </article>
 

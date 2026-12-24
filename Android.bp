@@ -185,6 +185,37 @@ cc_binary {
 }
 
 rust_test {
+    name: "vrooom_vk_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_vk",
+    srcs: ["crates/vrooom-vk/src/lib.rs"],
+}
+
+rust_test {
+    name: "vrooom_spirv_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_spirv",
+    srcs: ["crates/vrooom-spirv/src/lib.rs"],
+}
+
+rust_test {
+    name: "vrooom_sched_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_sched",
+    srcs: ["crates/vrooom-sched/src/lib.rs"],
+}
+
+rust_test {
+    name: "vrooom_cmd_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_cmd",
+    srcs: ["crates/vrooom-cmd/src/lib.rs"],
+    rustlibs: [
+        "libvrooom_vk",
+    ],
+}
+
+rust_test {
     name: "vrooom_rast_test",
     defaults: ["vrooom_rust_defaults"],
     crate_name: "vrooom_rast",
