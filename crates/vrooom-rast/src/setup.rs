@@ -306,121 +306,19 @@ pub fn precheck_triangle(
 
     let fx0 = Fixed28_4::from_f32(cx + p0[0] * q0 * half_w);
     let fy0 = Fixed28_4::from_f32(cy + p0[1] * q0 * half_h);
-    let mut fx1 = Fixed28_4::from_f32(cx + p1[0] * q1 * half_w);
-    let mut fy1 = Fixed28_4::from_f32(cy + p1[1] * q1 * half_h);
-    let mut fx2 = Fixed28_4::from_f32(cx + p2[0] * q2 * half_w);
-    let mut fy2 = Fixed28_4::from_f32(cy + p2[1] * q2 * half_h);
-
-    let dx1 = (fx1.0 as i64) - (fx0.0 as i64);
-    let dy2 = (fy2.0 as i64) - (fy0.0 as i64);
-    let dy1 = (fy1.0 as i64) - (fy0.0 as i64);
-    let dx2 = (fx2.0 as i64) - (fx0.0 as i64);
-    const HALF: i64 = 1i64 << 30;
-    let fits_i64 = ((dx1.wrapping_add(HALF) as u64)
-        | (dy2.wrapping_add(HALF) as u64)
-        | (dy1.wrapping_add(HALF) as u64)
-        | (dx2.wrapping_add(HALF) as u64))
-        < (1u64 << 31);
-    let (det_i64, det_neg, det_pos) = if fits_i64 {
-        let d = dx1 * dy2 - dy1 * dx2;
-        if d == 0 {
-            return None;
-        }
-        (d, d < 0, d > 0)
-    } else {
-        let (sign, _) = det_i128_slow(dx1, dy2, dy1, dx2);
-        if sign == 0 {
-            return None;
-        }
-        (0, sign < 0, sign > 0)
-    };
-
-    let is_front = match front_face {
-        FrontFace::CounterClockwise => det_neg,
-        FrontFace::Clockwise => det_pos,
-    };
-    let culled = match cull_mode {
-        CullMode::None => false,
-        CullMode::Front => is_front,
-        CullMode::Back => !is_front,
-        CullMode::FrontAndBack => true,
-    };
-    if culled {
-        return None;
-    }
-
-    let min_fx = fx0.0.min(fx1.0).min(fx2.0);
-    let max_fx = fx0.0.max(fx1.0).max(fx2.0);
-    let min_fy = fy0.0.min(fy1.0).min(fy2.0);
-    let max_fy = fy0.0.max(fy1.0).max(fy2.0);
-    let raw_bbox = PixelRect {
-        min_x: min_fx >> Fixed24_8::SUBPIXEL_BITS,
-        min_y: min_fy >> Fixed24_8::SUBPIXEL_BITS,
-        max_x: max_fx.saturating_add(Fixed24_8::SUBPIXEL_SCALE - 1) >> Fixed24_8::SUBPIXEL_BITS,
-        max_y: max_fy.saturating_add(Fixed24_8::SUBPIXEL_SCALE - 1) >> Fixed24_8::SUBPIXEL_BITS,
-    };
-    let bbox = raw_bbox.intersect(clip_rect);
-    if bbox.is_empty() {
-        return None;
-    }
-
-    let det_f64 = if fits_i64 {
-        det_i64 as f64
-    } else {
-        det_i128_slow(dx1, dy2, dy1, dx2).1
-    };
-    let mut det = (det_f64
-        * (1.0 / ((Fixed24_8::SUBPIXEL_SCALE as f64) * (Fixed24_8::SUBPIXEL_SCALE as f64))))
-        as f32;
-    if !det.is_finite() || det == 0.0 {
-        return None;
-    }
+    let fx1 = Fixed28_4::from_f32(cx + p1[0] * q1 * half_w);
+    let fy1 = Fixed28_4::from_f32(cy + p1[1] * q1 * half_h);
+    let fx2 = Fixed28_4::from_f32(cx + p2[0] * q2 * half_w);
+    let fy2 = Fixed28_4::from_f32(cy + p2[1] * q2 * half_h);
 
     let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
     let z0 = z_bias + (p0[2] * q0) * z_scale;
-    let mut z1 = z_bias + (p1[2] * q1) * z_scale;
-    let mut z2 = z_bias + (p2[2] * q2) * z_scale;
-    let mut rq1 = q1;
-    let mut rq2 = q2;
-    let swapped_12 = det > 0.0;
-    if swapped_12 {
-        core::mem::swap(&mut fx1, &mut fx2);
-        core::mem::swap(&mut fy1, &mut fy2);
-        core::mem::swap(&mut z1, &mut z2);
-        core::mem::swap(&mut rq1, &mut rq2);
-        det = -det;
-    }
-    let x0 = fx0.to_f32();
-    let y0 = fy0.to_f32();
-    let x1 = fx1.to_f32();
-    let y1 = fy1.to_f32();
-    let x2 = fx2.to_f32();
-    let y2 = fy2.to_f32();
+    let z1 = z_bias + (p1[2] * q1) * z_scale;
+    let z2 = z_bias + (p2[2] * q2) * z_scale;
 
-    Some(PrecheckedTri {
-        fx0,
-        fy0,
-        fx1,
-        fy1,
-        fx2,
-        fy2,
-        x0,
-        y0,
-        z0,
-        x1,
-        y1,
-        z1,
-        x2,
-        y2,
-        z2,
-        q0,
-        q1: rq1,
-        q2: rq2,
-        det,
-        bbox,
-        is_front,
-        swapped_12,
-    })
+    precheck_triangle_pretransformed(
+        fx0, fy0, z0, q0, fx1, fy1, z1, q1, fx2, fy2, z2, q2, clip_rect, cull_mode, front_face,
+    )
 }
 
 /// Per-wave pre-transformed vertex screen geometry (1,088 bytes, 64-byte aligned),

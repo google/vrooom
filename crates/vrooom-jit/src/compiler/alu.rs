@@ -14,6 +14,14 @@
 
 //! Quad derivatives, SIMD transcendentals, lane math helpers, GLSL.std.450 (`emit_ext_inst`),
 //! and primary SPIR-V instruction dispatch (`emit_inst`).
+//!
+//! ## Sections
+//! - `emit_quad_deriv` / `try_const_uniform_f32`: 2×2 quad finite differences and uniform constant extraction.
+//! - `emit_simd_sin_cos` / `emit_simd_exp2` / `emit_simd_log2` / `emit_simd_pow`: Inline 4-lane SIMD transcendentals.
+//! - `emit_lane_*` / `emit_det3` / `emit_cof4` / `emit_safe_idiv` / `emit_shift`: Scalar lane fallbacks, matrix helpers, integer width normalization.
+//! - `map_unary` / `map_binary`: Component-wise vector/scalar lifting helpers.
+//! - `emit_ext_inst`: GLSL.std.450 extended instruction lowering.
+//! - `emit_inst`: Primary SPIR-V ALU, conversion, composite, bitfield, and control-flow dispatch.
 
 use super::*;
 

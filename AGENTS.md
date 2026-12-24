@@ -42,6 +42,7 @@ cargo build --release -p vrooom-icd
 1. **SIMD Portability (`fearless_simd`)**:
    - Prefer portable `fearless_simd 1.4` kernels over hand-written `core::arch` intrinsics.
    - **NEON NaN Parity**: Always use `.max_precise()` / `.min_precise()` (emits `vmaxnmq_f32` / `vminnmq_f32` on AArch64) instead of `.max()` / `.min()` when clamping floats against non-NaN bounds.
+   - **No SIMD Closures Across `#[target_feature]`**: Never pass a closure taking or returning `S::f32s`/`S::i32s` vectors into a helper inside a `#[target_feature]` kernel (Rust closures cannot carry `#[inline(always)]` and cause vector ABI spills); use a struct + trait method marked `#[inline(always)]` instead.
    - **Unaligned Pointer Safety**: Never call `core::slice::from_raw_parts(_mut)` on `*const/*mut u32` or `*mut u64` derived from external framebuffer/attachment pointers; load/store through `&[u8]` / `&mut [u8]` and `.bitcast::<...>()` instead.
 2. **Security Posture (Two Modes)**:
    - **Default**: Optimized for trusted local workloads (games, benchmarks, CI) while keeping structural SPIR-V validation, `tex_scratch_slot` bounds, `OpImageTexelPointer` pointee/bpp checks, and secondary-CB snapshot safety always on.

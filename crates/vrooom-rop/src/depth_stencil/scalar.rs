@@ -771,6 +771,30 @@ pub struct DepthTileSummary {
     pub written_depth_count: u32,
 }
 
+impl DepthTileSummary {
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            surviving_mask: 0,
+            wrote_any_depth: false,
+            written_z_min: f32::INFINITY,
+            written_z_max: f32::NEG_INFINITY,
+            written_depth_count: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn pass_only(surviving_mask: u64) -> Self {
+        Self {
+            surviving_mask,
+            wrote_any_depth: false,
+            written_z_min: f32::INFINITY,
+            written_z_max: f32::NEG_INFINITY,
+            written_depth_count: 0,
+        }
+    }
+}
+
 /// Pre-resolved wave-level Early-Z pre-rejection function (`FMT × VkCompareOp`).
 pub type EarlyZWaveFn = unsafe fn(
     att: &ActiveAttachment,

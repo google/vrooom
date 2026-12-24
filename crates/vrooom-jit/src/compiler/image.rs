@@ -14,6 +14,12 @@
 
 //! Image sampling, gather, fetch, read, write, query, inline 2D fast paths,
 //! `OpArrayLength`, and `OpImageTexelPointer` lowering.
+//!
+//! ## Sections
+//! - Resource Metadata & Offset Decoders: `resolve_resource`, `is_image_*`, `register_sample_site`, `decode_const_ivec2*`.
+//! - General Sampling & Storage Ops: `emit_image_sample`, `emit_image_gather`, `emit_image_query_lod`, `emit_image_fetch_or_read`, `emit_image_write`.
+//! - Inline 2D Fast Paths: `emit_static_img_ptr`, `emit_img_linear_2d_header`, `emit_inline_image_{gather,fetch,write}_2d`, `emit_inline_sample_lod_rg16f_2d`.
+//! - Queries & Buffer/Texel Pointers: `emit_image_query_samples`, `emit_image_query_size`, `emit_array_length`, `emit_image_texel_pointer`.
 
 use super::*;
 

@@ -14,6 +14,13 @@
 
 //! SPIR-V pre-passes: stage I/O slot mapping, constant folding, CFG simplification,
 //! helper inlining, small loop unrolling, wave-tex batching, and fragment shader static analysis.
+//!
+//! ## Sections
+//! - Stage I/O Slot Layout: `stage_io_*`, `collect_fs_input_slots`, `uses_pixel_xy`.
+//! - Operand & Opcode Classification: `is_image_sample_op`, `is_pure_wave_tex_op`, `spirv_inst_*`, `spirv_terminator_targets`.
+//! - Constant Folding & CFG Simplification: `try_fold_spirv_const`, `coalesce_straight_line_blocks`, `simplify_const_cfg`.
+//! - Helper Inlining & Small Const Loop Unrolling: `callee_can_inline_ir`, `inline_single_exit_helpers`, `unroll_small_const_loops`.
+//! - Wave-Tex Batch Planning & FS Static Analysis: `plan_wave_tex_batches`, `analyze_fragment_shader`.
 
 use super::*;
 

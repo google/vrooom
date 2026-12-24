@@ -14,6 +14,14 @@
 
 //! Wide-wave function emission (prologues/epilogues, barrier coroutines, wave-tex prepasses),
 //! PHI updates, structured control flow (`emit_region*`), and function calls.
+//!
+//! ## Sections
+//! - `emit_wave_function`: Stage prologues/epilogues, pull-model FS barycentrics, strip loop, barrier coroutine.
+//! - `emit_fs_prepass_quad_coords` / `emit_fs_tile_frag_z`: Shared FS quad coordinates & tile-local depth plane.
+//! - `emit_wave_tex_store_coords` / `emit_fast_persp_preeval_call` / `try_direct_wave_tex_level0` / `emit_wave_tex_prepasses`: Batched wave-tex prepasses.
+//! - `update_target_phis` / `masked_select*` / `find_switch_fallthrough`: PHI lowering and lane-mask helpers.
+//! - `emit_branch_arm` / `emit_region*` / `emit_loop_branch`: Structured CFG lowering (selections, loops, switches).
+//! - `emit_function_call`: Inlined/divergent function calls with pointer/resource parameter binding.
 
 use super::*;
 

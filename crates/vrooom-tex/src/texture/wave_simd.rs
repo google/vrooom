@@ -20,6 +20,14 @@
 //! - 64 KiB `SharedCachePool` tile-cached read-only RGBA8/BGRA8 (UNORM & sRGB) wave sampling.
 //! - Direct `#[target_feature]` `WaveSampleFn` / `SpecializedSampleFn` selection across
 //!   AVX2+FMA (8-wide), SSE2 (4-wide), NEON (4-wide), and portable fallback.
+//!
+//! ## Sections
+//! - Portable SIMD Primitives: `srgb_ch*`, `bilerp_*`, `wrap_vec*`, `resolve_border_axis`, `gather_bilinear_u32`.
+//! - `WaveTexelFormat` Trait & Impls: Unpack/nearest/bilinear/quad4 kernels for all 14 fast formats.
+//! - 2D & Mipmapped Wave Loops: `sample_level_vec`, `run_single_level_wave`, `run_mipmapped_wave`, `resolve_nearest_mip_fast_simd`, `sample_generic_fmt_wave_impl`.
+//! - Cubemap Wave Sampling: `project_cube_wave_uniform_face`, `sample_cube_wave_impl`.
+//! - Tile-Cached RO Wave Sampler: `sample_wave_cached_rgba8_inner` / `_impl`.
+//! - 4-Lane Quad RGBA8 SoA Sampler & `#[target_feature]` Selectors: `sample_quad_rgba8_soa_*`, `select_wave_*`.
 
 use fearless_simd::{f32x4, i32x4, prelude::*, u32x4};
 use vrooom_vk::f16_to_f32_bits;

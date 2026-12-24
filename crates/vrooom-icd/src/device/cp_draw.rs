@@ -13,6 +13,13 @@
 // limitations under the License.
 
 //! Command Processor draw execution (`execute_draw` and `execute_draw_one_view`).
+//!
+//! ## Sections
+//! - `execute_draw`: Multiview loop, dynamic rendering setup, and per-view dispatch.
+//! - `execute_draw_one_view`: Pipeline/descriptor snapshot, VS/GS dispatch, fast & general vertex fetch,
+//!   parallel geometry sharding (`PostTransformCache` + `geom_shard`), primitive assembly/clipping,
+//!   transform feedback, super-tile binning, and tile rasterization flush.
+//! - `read_index_val` / `copy_cv_compact`: Index buffer decoding and compact clip-vertex copying.
 
 use super::*;
 
