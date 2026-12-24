@@ -17,6 +17,32 @@
 
 use super::*;
 
+/// Resolved array of up to `MAX_VIEWPORTS` (16) viewports and intersected scissor/render-area
+/// clip rects for one draw call.
+#[derive(Copy, Clone)]
+pub(super) struct ActiveViewports {
+    pub(super) viewports: [Viewport; MAX_VIEWPORTS],
+    pub(super) clip_rects: [PixelRect; MAX_VIEWPORTS],
+    pub(super) count: usize,
+}
+
+impl ActiveViewports {
+    #[inline(always)]
+    pub(super) fn get(&self, vp_idx: u32) -> (&Viewport, PixelRect) {
+        let i = if (vp_idx as usize) < self.count {
+            vp_idx as usize
+        } else {
+            0
+        };
+        (&self.viewports[i], self.clip_rects[i])
+    }
+
+    #[inline(always)]
+    pub(super) fn all_empty(&self) -> bool {
+        !(0..self.count).any(|i| !self.clip_rects[i].is_empty())
+    }
+}
+
 impl CpTokenSink<'_> {
     /// Populate a `GraphicsDrawState` ring slot in-place for a specific framebuffer `layer`
     /// (`layer == 0` uses the base attachment pointers; `layer > 0` offsets every color/depth
@@ -35,7 +61,7 @@ impl CpTokenSink<'_> {
         eff_stencil_test: bool,
         eff_stencil_front: StencilFaceState,
         eff_stencil_back: StencilFaceState,
-        clip_rect: PixelRect,
+        active_vps: &ActiveViewports,
         wave_width: u32,
     ) -> usize {
         if (layer as usize) < layer_slots.len() {
@@ -228,7 +254,9 @@ impl CpTokenSink<'_> {
                 eff_sample_locs = SampleLocations::from_f32(4, &[(0.5, 0.5); 4]);
                 sample_locs_custom = true;
             }
-            dst_state.clip_rect = clip_rect;
+            dst_state.clip_rect = active_vps.clip_rects[0];
+            dst_state.clip_rects = active_vps.clip_rects;
+            dst_state.viewport_count = active_vps.count as u8;
             dst_state.wave_width = wave_width;
             dst_state.disable_hiz = self.state.active_fb_layers > 1;
             dst_state.rasterization_samples = pipe.rasterization_samples;
@@ -604,8 +632,7 @@ impl CpTokenSink<'_> {
         eff_stencil_test: bool,
         eff_stencil_front: StencilFaceState,
         eff_stencil_back: StencilFaceState,
-        viewport: &Viewport,
-        clip_rect: PixelRect,
+        active_vps: &ActiveViewports,
         cull_mode: CullMode,
         front_face: FrontFace,
         depth_res_r: f32,
@@ -670,7 +697,7 @@ impl CpTokenSink<'_> {
 
             let xfb_or_query_active =
                 self.state.xfb_active || self.state.has_xfb_or_pgq_queries();
-            let skip_rast = eff_rasterizer_discard || clip_rect.is_empty();
+            let skip_rast = eff_rasterizer_discard || active_vps.all_empty();
             let rast_stream = pipe.rasterization_stream as usize;
             if gs_ctx.out_len == 0
                 || (skip_rast && !xfb_or_query_active && self.state.active_pipe_stats_query.is_none())
@@ -693,7 +720,8 @@ impl CpTokenSink<'_> {
                         }
                         if s == rast_stream && !skip_rast {
                             rast_stream_prims += 1;
-                            if v.layer < fb_layers {
+                            let (vp, cr) = active_vps.get(v.viewport_index);
+                            if v.layer < fb_layers && !cr.is_empty() {
                                 let target_slot = self.acquire_layer_state_slot(
                                     v.layer,
                                     layer_slots,
@@ -706,7 +734,7 @@ impl CpTokenSink<'_> {
                                     eff_stencil_test,
                                     eff_stencil_front,
                                     eff_stencil_back,
-                                    clip_rect,
+                                    active_vps,
                                     wave_width,
                                 );
                                 let cv = Self::gs_out_to_clip_vertex(
@@ -728,15 +756,15 @@ impl CpTokenSink<'_> {
                                 };
                                 if let Some(q) = expand_point_vulkan(
                                     &cv,
-                                    viewport,
+                                    vp,
                                     pipe.depth_clamp_enable,
                                     clip_dist_count,
                                     cull_dist_count,
                                 ) {
                                     self.submit_expanded_quad(
                                         &q,
-                                        viewport,
-                                        clip_rect,
+                                        vp,
+                                        cr,
                                         active_varyings,
                                         &rast_opts,
                                         target_slot,
@@ -770,7 +798,8 @@ impl CpTokenSink<'_> {
                                 } else {
                                     (p0, v)
                                 };
-                                if prov.layer < fb_layers {
+                                let (vp, cr) = active_vps.get(prov.viewport_index);
+                                if prov.layer < fb_layers && !cr.is_empty() {
                                     let target_slot = self.acquire_layer_state_slot(
                                         prov.layer,
                                         layer_slots,
@@ -783,7 +812,7 @@ impl CpTokenSink<'_> {
                                         eff_stencil_test,
                                         eff_stencil_front,
                                         eff_stencil_back,
-                                        clip_rect,
+                                        active_vps,
                                         wave_width,
                                     );
                                     let la = Self::gs_out_to_clip_vertex(
@@ -813,7 +842,7 @@ impl CpTokenSink<'_> {
                                         &la,
                                         &lb,
                                         active_varyings,
-                                        viewport,
+                                        vp,
                                         eff_line_width,
                                         pipe.depth_clamp_enable,
                                         clip_dist_count,
@@ -824,8 +853,8 @@ impl CpTokenSink<'_> {
                                         gs_stipple = next_stip;
                                         self.submit_expanded_quad(
                                             &q,
-                                            viewport,
-                                            clip_rect,
+                                            vp,
+                                            cr,
                                             active_varyings,
                                             &rast_opts,
                                             target_slot,
@@ -876,7 +905,8 @@ impl CpTokenSink<'_> {
                             }
                             if s == rast_stream && !skip_rast {
                                 rast_stream_prims += 1;
-                                if a.layer < fb_layers {
+                                let (vp, cr) = active_vps.get(a.viewport_index);
+                                if a.layer < fb_layers && !cr.is_empty() {
                                     let target_slot = self.acquire_layer_state_slot(
                                         a.layer,
                                         layer_slots,
@@ -889,7 +919,7 @@ impl CpTokenSink<'_> {
                                         eff_stencil_test,
                                         eff_stencil_front,
                                         eff_stencil_back,
-                                        clip_rect,
+                                        active_vps,
                                         wave_width,
                                     );
                                     let tv0 = Self::gs_out_to_clip_vertex(
@@ -926,8 +956,8 @@ impl CpTokenSink<'_> {
                                         &tv1,
                                         &tv2,
                                         pipe,
-                                        viewport,
-                                        clip_rect,
+                                        vp,
+                                        cr,
                                         cull_mode,
                                         front_face,
                                         eff_line_width,
@@ -1007,8 +1037,7 @@ impl CpTokenSink<'_> {
         eff_stencil_test: bool,
         eff_stencil_front: StencilFaceState,
         eff_stencil_back: StencilFaceState,
-        viewport: &Viewport,
-        clip_rect: PixelRect,
+        active_vps: &ActiveViewports,
         cull_mode: CullMode,
         front_face: FrontFace,
         depth_res_r: f32,
@@ -1107,8 +1136,7 @@ impl CpTokenSink<'_> {
                                     eff_stencil_test,
                                     eff_stencil_front,
                                     eff_stencil_back,
-                                    viewport,
-                                    clip_rect,
+                                    active_vps,
                                     cull_mode,
                                     front_face,
                                     depth_res_r,
@@ -1148,8 +1176,7 @@ impl CpTokenSink<'_> {
                                     eff_stencil_test,
                                     eff_stencil_front,
                                     eff_stencil_back,
-                                    viewport,
-                                    clip_rect,
+                                    active_vps,
                                     cull_mode,
                                     front_face,
                                     depth_res_r,
@@ -1189,8 +1216,7 @@ impl CpTokenSink<'_> {
                                     eff_stencil_test,
                                     eff_stencil_front,
                                     eff_stencil_back,
-                                    viewport,
-                                    clip_rect,
+                                    active_vps,
                                     cull_mode,
                                     front_face,
                                     depth_res_r,
@@ -1235,8 +1261,7 @@ impl CpTokenSink<'_> {
                                     eff_stencil_test,
                                     eff_stencil_front,
                                     eff_stencil_back,
-                                    viewport,
-                                    clip_rect,
+                                    active_vps,
                                     cull_mode,
                                     front_face,
                                     depth_res_r,
@@ -1281,8 +1306,7 @@ impl CpTokenSink<'_> {
                                     eff_stencil_test,
                                     eff_stencil_front,
                                     eff_stencil_back,
-                                    viewport,
-                                    clip_rect,
+                                    active_vps,
                                     cull_mode,
                                     front_face,
                                     depth_res_r,
@@ -1322,8 +1346,7 @@ impl CpTokenSink<'_> {
                                     eff_stencil_test,
                                     eff_stencil_front,
                                     eff_stencil_back,
-                                    viewport,
-                                    clip_rect,
+                                    active_vps,
                                     cull_mode,
                                     front_face,
                                     depth_res_r,
@@ -1368,8 +1391,7 @@ impl CpTokenSink<'_> {
                                     eff_stencil_test,
                                     eff_stencil_front,
                                     eff_stencil_back,
-                                    viewport,
-                                    clip_rect,
+                                    active_vps,
                                     cull_mode,
                                     front_face,
                                     depth_res_r,
@@ -1409,8 +1431,7 @@ impl CpTokenSink<'_> {
                                     eff_stencil_test,
                                     eff_stencil_front,
                                     eff_stencil_back,
-                                    viewport,
-                                    clip_rect,
+                                    active_vps,
                                     cull_mode,
                                     front_face,
                                     depth_res_r,
@@ -1457,8 +1478,7 @@ impl CpTokenSink<'_> {
                                     eff_stencil_test,
                                     eff_stencil_front,
                                     eff_stencil_back,
-                                    viewport,
-                                    clip_rect,
+                                    active_vps,
                                     cull_mode,
                                     front_face,
                                     depth_res_r,
@@ -1526,8 +1546,7 @@ impl CpTokenSink<'_> {
                                         eff_stencil_test,
                                         eff_stencil_front,
                                         eff_stencil_back,
-                                        viewport,
-                                        clip_rect,
+                                        active_vps,
                                         cull_mode,
                                         front_face,
                                         depth_res_r,
@@ -1625,6 +1644,7 @@ impl CpTokenSink<'_> {
                         out_point_size: self.state.vs_scratch.out_point_size.0.as_mut_ptr(),
                         out_clip_dist: self.state.vs_scratch.out_clip_dist.0.as_mut_ptr(),
                         out_cull_dist: self.state.vs_scratch.out_cull_dist.0.as_mut_ptr(),
+                        out_viewport_index: core::ptr::null_mut(),
                         view_index: if pipe.pre_raster_view_index_from_device_index {
                             0
                         } else {
@@ -1844,7 +1864,7 @@ impl CpTokenSink<'_> {
                 XfbSource::CullDistance(c) => v.cull_dist[c as usize].to_bits(),
                 XfbSource::PrimitiveId => prim_id,
                 XfbSource::Layer => view_idx,
-                XfbSource::ViewportIndex => 0,
+                XfbSource::ViewportIndex => v.viewport_index,
             }
         });
     }

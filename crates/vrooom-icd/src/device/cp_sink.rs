@@ -252,6 +252,7 @@ pub(super) struct VsScratch {
     pub(super) out_point_size: AlignedF32<64>,
     pub(super) out_clip_dist: AlignedF32<{ 8 * 64 }>,
     pub(super) out_cull_dist: AlignedF32<{ 8 * 64 }>,
+    pub(super) out_viewport_index: AlignedU32<64>,
     /// Dedicated heap-allocated descriptor table when VS itself performs texture fetches.
     pub(super) vs_descriptors: Box<DescriptorTable>,
     /// Dedicated heap-allocated descriptor table for Geometry Shader invocations.
@@ -276,6 +277,7 @@ impl VsScratch {
             out_point_size: AlignedF32([1.0; 64]),
             out_clip_dist: AlignedF32([0.0; 8 * 64]),
             out_cull_dist: AlignedF32([0.0; 8 * 64]),
+            out_viewport_index: AlignedU32([0; 64]),
             vs_descriptors: Box::new(DescriptorTable::default()),
             gs_descriptors: Box::new(DescriptorTable::default()),
             gs_run_verts: Vec::new(),
@@ -357,8 +359,10 @@ pub(super) struct CpState {
     pub(super) cached_buf_epoch: u64,
     pub(super) vb_dirty_mask: u16,
     pub(super) ib_dirty: bool,
-    pub(super) dynamic_viewport: Option<Viewport>,
-    pub(super) dynamic_scissor: Option<PixelRect>,
+    pub(super) dynamic_viewports: [Option<Viewport>; MAX_VIEWPORTS],
+    pub(super) dynamic_viewport_count: usize,
+    pub(super) dynamic_scissors: [Option<PixelRect>; MAX_VIEWPORTS],
+    pub(super) dynamic_scissor_count: usize,
     pub(super) dynamic_cull_mode: Option<CullMode>,
     pub(super) dynamic_front_face: Option<FrontFace>,
     pub(super) dynamic_blend_constants: Option<[f32; 4]>,
@@ -701,6 +705,17 @@ impl CpTokenSink<'_> {
 
     #[inline]
     pub(super) fn exec_set_viewport(&mut self, p: CmdSetViewportPayload) {
+        if p.with_count > 0 {
+            let cnt = (p.with_count as usize).min(MAX_VIEWPORTS);
+            if self.state.dynamic_viewport_count != cnt {
+                self.state.dynamic_viewport_count = cnt;
+                self.state.gfx_state_dirty = true;
+            }
+        }
+        let idx = p.index as usize;
+        if idx >= MAX_VIEWPORTS {
+            return;
+        }
         let nv = Viewport {
             x: p.x,
             y: p.y,
@@ -710,7 +725,7 @@ impl CpTokenSink<'_> {
             max_depth: p.max_depth,
             negative_one_to_one: false,
         };
-        let same = self.state.dynamic_viewport.is_some_and(|cur| {
+        let same = self.state.dynamic_viewports[idx].is_some_and(|cur| {
             cur.x.to_bits() == nv.x.to_bits()
                 && cur.y.to_bits() == nv.y.to_bits()
                 && cur.width.to_bits() == nv.width.to_bits()
@@ -719,21 +734,32 @@ impl CpTokenSink<'_> {
                 && cur.max_depth.to_bits() == nv.max_depth.to_bits()
         });
         if !same {
-            self.state.dynamic_viewport = Some(nv);
+            self.state.dynamic_viewports[idx] = Some(nv);
             self.state.gfx_state_dirty = true;
         }
     }
 
     #[inline]
     pub(super) fn exec_set_scissor(&mut self, p: CmdSetScissorPayload) {
+        if p.with_count > 0 {
+            let cnt = (p.with_count as usize).min(MAX_VIEWPORTS);
+            if self.state.dynamic_scissor_count != cnt {
+                self.state.dynamic_scissor_count = cnt;
+                self.state.gfx_state_dirty = true;
+            }
+        }
+        let idx = p.index as usize;
+        if idx >= MAX_VIEWPORTS {
+            return;
+        }
         let nr = PixelRect {
             min_x: p.x,
             min_y: p.y,
             max_x: (p.x as i64 + p.width as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
             max_y: (p.y as i64 + p.height as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
         };
-        if self.state.dynamic_scissor != Some(nr) {
-            self.state.dynamic_scissor = Some(nr);
+        if self.state.dynamic_scissors[idx] != Some(nr) {
+            self.state.dynamic_scissors[idx] = Some(nr);
             self.state.gfx_state_dirty = true;
         }
     }

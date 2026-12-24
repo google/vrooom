@@ -25,6 +25,13 @@ pub struct AlignedF32<const N: usize>(pub [f32; N]);
 #[repr(C, align(64))]
 pub struct AlignedI32<const N: usize>(pub [i32; N]);
 
+/// 64-byte aligned fixed-size u32 scratch array (zero heap alloc).
+#[repr(C, align(64))]
+pub struct AlignedU32<const N: usize>(pub [u32; N]);
+
+/// Maximum simultaneous viewports / scissors (`limits.maxViewports`).
+pub const MAX_VIEWPORTS: usize = 16;
+
 // ============================================================================
 // Vulkan Graphics Object States
 // ============================================================================
@@ -814,6 +821,8 @@ pub const DYN_PATCH_CONTROL_POINTS_EXT: u32 = 1 << 24;
 pub const DYN_VERTEX_INPUT_EXT: u32 = 1 << 25;
 pub const DYN_LINE_STIPPLE: u32 = 1 << 26;
 pub const DYN_LINE_STIPPLE_ENABLE_EXT: u32 = 1 << 27;
+pub const DYN_VIEWPORT_WITH_COUNT: u32 = 1 << 28;
+pub const DYN_SCISSOR_WITH_COUNT: u32 = 1 << 29;
 
 #[derive(Clone)]
 pub struct RawStageDesc {
@@ -852,8 +861,10 @@ pub struct GraphicsPipelineLibraryPart {
     pub provoking_vertex_last: bool,
     pub rasterization_stream: u32,
     pub pre_raster_view_index_from_device_index: bool,
-    pub static_viewport: Option<Viewport>,
-    pub static_scissor: Option<PixelRect>,
+    pub static_viewports: [Option<Viewport>; MAX_VIEWPORTS],
+    pub static_viewport_count: u8,
+    pub static_scissors: [Option<PixelRect>; MAX_VIEWPORTS],
+    pub static_scissor_count: u8,
     // Vertex input interface subset
     pub vertex_bindings: [Option<VertexBindingDesc>; 16],
     pub vertex_attrs: [Option<VertexAttrDesc>; 16],
@@ -923,8 +934,10 @@ impl Default for GraphicsPipelineLibraryPart {
             provoking_vertex_last: false,
             rasterization_stream: 0,
             pre_raster_view_index_from_device_index: false,
-            static_viewport: None,
-            static_scissor: None,
+            static_viewports: [None; MAX_VIEWPORTS],
+            static_viewport_count: 1,
+            static_scissors: [None; MAX_VIEWPORTS],
+            static_scissor_count: 1,
             vertex_bindings: [None; 16],
             vertex_attrs: [None; 16],
             vertex_attr_count: 0,
@@ -1014,8 +1027,10 @@ impl GraphicsPipelineLibraryPart {
             self.rasterization_stream = other.rasterization_stream;
             self.pre_raster_view_index_from_device_index =
                 other.pre_raster_view_index_from_device_index;
-            self.static_viewport = other.static_viewport;
-            self.static_scissor = other.static_scissor;
+            self.static_viewports = other.static_viewports;
+            self.static_viewport_count = other.static_viewport_count;
+            self.static_scissors = other.static_scissors;
+            self.static_scissor_count = other.static_scissor_count;
         }
         if (other.flags & sys::VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) != 0 {
             if other.fs.is_some() {
@@ -1091,8 +1106,10 @@ pub struct GraphicsPipelineState {
     pub pre_raster_view_index_from_device_index: bool,
     pub frag_view_index_from_device_index: bool,
     pub dynamic_state_mask: u32,
-    pub static_viewport: Option<Viewport>,
-    pub static_scissor: Option<PixelRect>,
+    pub static_viewports: [Option<Viewport>; MAX_VIEWPORTS],
+    pub static_viewport_count: u8,
+    pub static_scissors: [Option<PixelRect>; MAX_VIEWPORTS],
+    pub static_scissor_count: u8,
     pub depth_test_enable: bool,
     pub depth_write_enable: bool,
     pub depth_compare_op: sys::VkCompareOp,
@@ -1173,6 +1190,8 @@ pub struct GraphicsDrawState {
     pub color_cache_plans: [ColorCachePlan; MAX_COLOR_ATTACHMENTS],
     pub depth_cache_disabled: bool,
     pub clip_rect: PixelRect,
+    pub clip_rects: [PixelRect; MAX_VIEWPORTS],
+    pub viewport_count: u8,
     pub wave_width: u32,
     /// Disables the 2D Hi-Z table for layered framebuffers (`layers > 1`).
     pub disable_hiz: bool,
@@ -1242,6 +1261,8 @@ impl Default for GraphicsDrawState {
             color_cache_plans: [ColorCachePlan::UNCACHED; MAX_COLOR_ATTACHMENTS],
             depth_cache_disabled: false,
             clip_rect: PixelRect::default(),
+            clip_rects: [PixelRect::default(); MAX_VIEWPORTS],
+            viewport_count: 1,
             wave_width: 16,
             disable_hiz: false,
             rasterization_samples: 1,

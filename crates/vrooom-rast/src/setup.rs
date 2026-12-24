@@ -52,6 +52,7 @@ pub struct ClipVertex {
     pub point_size: f32,
     pub clip_dist: [f32; MAX_CLIP_DISTANCES],
     pub cull_dist: [f32; MAX_CULL_DISTANCES],
+    pub viewport_index: u32,
 }
 
 impl Default for ClipVertex {
@@ -62,6 +63,7 @@ impl Default for ClipVertex {
             point_size: 1.0,
             clip_dist: [0.0; MAX_CLIP_DISTANCES],
             cull_dist: [0.0; MAX_CULL_DISTANCES],
+            viewport_index: 0,
         }
     }
 }

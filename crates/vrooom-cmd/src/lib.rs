@@ -577,6 +577,9 @@ pub struct CmdBeginRenderingPayload {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CmdSetViewportPayload {
+    pub index: u32,
+    /// Non-zero when issued by `vkCmdSetViewportWithCount`: sets dynamic viewport count.
+    pub with_count: u32,
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -588,6 +591,9 @@ pub struct CmdSetViewportPayload {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CmdSetScissorPayload {
+    pub index: u32,
+    /// Non-zero when issued by `vkCmdSetScissorWithCount`: sets dynamic scissor count.
+    pub with_count: u32,
     pub x: i32,
     pub y: i32,
     pub width: u32,

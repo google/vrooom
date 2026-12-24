@@ -210,6 +210,8 @@ pub struct CompiledVertexShader {
     pub cull_distance_count: usize,
     /// True if this vertex shader references `BuiltIn::InstanceIndex` (`gl_InstanceIndex`).
     pub uses_instance_index: bool,
+    /// True if this vertex shader writes `BuiltIn::ViewportIndex` (`gl_ViewportIndex`).
+    pub writes_viewport_index: bool,
     /// Bitmask of declared vertex input attribute locations (`0..32`).
     pub input_loc_mask: u32,
     /// Subset of `input_loc_mask` whose scalar element type is integer (default W = `1u32`, not `1.0f32`).
@@ -1802,6 +1804,7 @@ fn compile_vertex_shader_uncached(
         clip_distance_count: out.clip_distance_count,
         cull_distance_count: out.cull_distance_count,
         uses_instance_index: out.vs_uses_instance_index,
+        writes_viewport_index: out.gs_writes_viewport_index,
         input_loc_mask: out.vs_input_loc_mask,
         input_int_loc_mask: out.vs_input_int_loc_mask,
         xfb: out.xfb,

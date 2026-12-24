@@ -111,6 +111,8 @@ pub struct VertexWaveContext {
     pub out_clip_dist: *mut f32,
     /// Optional output `gl_CullDistance` SOA (`[8 * 64]`, null-safe).
     pub out_cull_dist: *mut f32,
+    /// Optional output `gl_ViewportIndex` SOA (`[64]`, null-safe; `shaderOutputViewportIndex`).
+    pub out_viewport_index: *mut u32,
     /// Active multiview `ViewIndex` (`0` when non-multiview).
     pub view_index: u32,
 }

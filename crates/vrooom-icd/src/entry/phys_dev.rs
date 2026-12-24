@@ -105,7 +105,7 @@ pub(crate) fn fill_physical_device_properties(
     l.maxDrawIndirectCount = 1 << 20;
     l.maxSamplerLodBias = 16.0;
     l.maxSamplerAnisotropy = 16.0;
-    l.maxViewports = 1;
+    l.maxViewports = crate::graphics::MAX_VIEWPORTS as u32;
     l.maxViewportDimensions = [MAX_FB_DIM, MAX_FB_DIM];
     l.viewportBoundsRange = [-32768.0, 32767.0];
     l.viewportSubPixelBits = 8;
@@ -159,6 +159,7 @@ pub(crate) fn fill_physical_device_features(features: &mut sys::VkPhysicalDevice
     features.imageCubeArray = sys::VK_TRUE;
     features.independentBlend = sys::VK_TRUE;
     features.geometryShader = sys::VK_TRUE;
+    features.multiViewport = sys::VK_TRUE;
     features.sampleRateShading = sys::VK_TRUE;
     features.dualSrcBlend = sys::VK_TRUE;
     features.logicOp = sys::VK_TRUE;
@@ -909,6 +910,7 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             f.hostQueryReset = sys::VK_TRUE;
             f.timelineSemaphore = sys::VK_TRUE;
             f.bufferDeviceAddress = sys::VK_TRUE;
+            f.shaderOutputViewportIndex = sys::VK_TRUE;
             f.vulkanMemoryModel = sys::VK_TRUE;
             f.vulkanMemoryModelDeviceScope = sys::VK_TRUE;
             f.vulkanMemoryModelAvailabilityVisibilityChains = sys::VK_TRUE;

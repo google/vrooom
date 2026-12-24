@@ -651,6 +651,7 @@ impl GraphicsArena {
                             out_point_size: scratch.out_point_size.0.as_mut_ptr(),
                             out_clip_dist: scratch.out_clip_dist.0.as_mut_ptr(),
                             out_cull_dist: scratch.out_cull_dist.0.as_mut_ptr(),
+                            out_viewport_index: core::ptr::null_mut(),
                             view_index: if pipe.pre_raster_view_index_from_device_index {
                                 0
                             } else {
@@ -890,6 +891,7 @@ impl GraphicsArena {
                             out_point_size: scratch.out_point_size.0.as_mut_ptr(),
                             out_clip_dist: scratch.out_clip_dist.0.as_mut_ptr(),
                             out_cull_dist: scratch.out_cull_dist.0.as_mut_ptr(),
+                            out_viewport_index: core::ptr::null_mut(),
                             view_index: if pipe.pre_raster_view_index_from_device_index {
                                 0
                             } else {
@@ -1192,6 +1194,7 @@ impl GraphicsArena {
                                 out_point_size: scratch.out_point_size.0.as_mut_ptr(),
                                 out_clip_dist: scratch.out_clip_dist.0.as_mut_ptr(),
                                 out_cull_dist: scratch.out_cull_dist.0.as_mut_ptr(),
+                                out_viewport_index: core::ptr::null_mut(),
                                 view_index: if pipe.pre_raster_view_index_from_device_index {
                                 0
                             } else {
@@ -1362,6 +1365,7 @@ impl GraphicsArena {
                             out_point_size: scratch.out_point_size.0.as_mut_ptr(),
                             out_clip_dist: scratch.out_clip_dist.0.as_mut_ptr(),
                             out_cull_dist: scratch.out_cull_dist.0.as_mut_ptr(),
+                            out_viewport_index: core::ptr::null_mut(),
                             view_index: if pipe.pre_raster_view_index_from_device_index {
                                 0
                             } else {
@@ -1600,6 +1604,7 @@ impl GraphicsArena {
                         out_point_size: scratch.out_point_size.0.as_mut_ptr(),
                         out_clip_dist: scratch.out_clip_dist.0.as_mut_ptr(),
                         out_cull_dist: scratch.out_cull_dist.0.as_mut_ptr(),
+                        out_viewport_index: core::ptr::null_mut(),
                         view_index: state.view_index,
                     };
                     unsafe { (pipe.vs.entry_fn)(&mut vs_ctx) };
@@ -1819,6 +1824,7 @@ impl GraphicsArena {
                         out_point_size: scratch.out_point_size.0.as_mut_ptr(),
                         out_clip_dist: scratch.out_clip_dist.0.as_mut_ptr(),
                         out_cull_dist: scratch.out_cull_dist.0.as_mut_ptr(),
+                        out_viewport_index: core::ptr::null_mut(),
                         view_index: state.view_index,
                     };
                     unsafe { (pipe.vs.entry_fn)(&mut vs_ctx) };

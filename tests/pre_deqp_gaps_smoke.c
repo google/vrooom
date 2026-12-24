@@ -298,7 +298,7 @@ static int test_physical_device_queries(const Ctx* c) {
         .pNext = &f11,
     };
     vkGetPhysicalDeviceFeatures2(c->phys, &f2);
-    CHECK_EQ(f2.features.multiViewport, VK_FALSE, "honest multiViewport=FALSE");
+    CHECK_EQ(f2.features.multiViewport, VK_TRUE, "multiViewport=TRUE");
     CHECK_EQ(f2.features.samplerAnisotropy, VK_TRUE, "samplerAnisotropy=TRUE");
     CHECK_EQ(f2.features.textureCompressionETC2, VK_TRUE, "textureCompressionETC2=TRUE");
     CHECK_EQ(f2.features.textureCompressionASTC_LDR, VK_TRUE, "textureCompressionASTC_LDR=TRUE");
@@ -355,7 +355,7 @@ static int test_physical_device_queries(const Ctx* c) {
     CHECK_EQ(p2.properties.limits.maxVertexInputBindings, 16, "maxVertexInputBindings");
     CHECK_EQ(p2.properties.limits.maxDrawIndexedIndexValue, 0xFFFFFFFFu, "maxDrawIndexedIndexValue");
     CHECK_EQ(p2.properties.limits.strictLines, VK_FALSE, "strictLines=FALSE");
-    CHECK_EQ(p2.properties.limits.maxViewports, 1, "maxViewports");
+    CHECK_EQ(p2.properties.limits.maxViewports, 16, "maxViewports");
     CHECK_NEAR_F(p2.properties.limits.maxSamplerAnisotropy, 16.0f, 1e-6f, "maxSamplerAnisotropy");
     CHECK_NEAR_F(p2.properties.limits.timestampPeriod, 1.0f, 1e-6f, "timestampPeriod");
     CHECK_TRUE(m3p.maxPerSetDescriptors >= 16, "maintenance3 maxPerSetDescriptors");

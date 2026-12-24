@@ -429,6 +429,7 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) vs_out_point_size_ptr: Value,
     pub(super) vs_out_clip_dist_ptr: Value,
     pub(super) vs_out_cull_dist_ptr: Value,
+    pub(super) vs_out_viewport_index_ptr: Value,
     pub(super) vs_clip_dist_count: usize,
     pub(super) vs_cull_dist_count: usize,
 
@@ -713,6 +714,7 @@ impl<'a> WaveLowerer<'a> {
             vs_out_point_size_ptr: dummy,
             vs_out_clip_dist_ptr: dummy,
             vs_out_cull_dist_ptr: dummy,
+            vs_out_viewport_index_ptr: dummy,
             vs_clip_dist_count: 0,
             vs_cull_dist_count: 0,
             gs_in_verts_ptr: dummy,

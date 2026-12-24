@@ -916,7 +916,40 @@ impl<'a> WaveLowerer<'a> {
                     BuiltIn::FrontFacing => vec![self.fs_front_facing_v],
                     BuiltIn::PrimitiveId => vec![self.fs_prim_id_v],
                     BuiltIn::Layer => vec![self.fs_layer_v],
-                    BuiltIn::ViewportIndex => vec![self.fs_viewport_index_v],
+                    BuiltIn::ViewportIndex => {
+                        if self.stage == CompileStage::Vertex {
+                            let non_null = self.fb.ins().icmp_imm_u(
+                                IntCC::NotEqual,
+                                self.vs_out_viewport_index_ptr,
+                                0,
+                            );
+                            let load_blk = self.fb.create_block();
+                            let def_blk = self.fb.create_block();
+                            let join_blk = self.fb.create_block();
+                            self.fb.append_block_param(join_blk, types::I32X4);
+                            self.fb.ins().brif(non_null, load_blk, &[], def_blk, &[]);
+                            self.fb.switch_to_block(load_blk);
+                            self.fb.seal_block(load_blk);
+                            let addr = self
+                                .fb
+                                .ins()
+                                .iadd(self.vs_out_viewport_index_ptr, self.strip_byte_off);
+                            let vi = self
+                                .fb
+                                .ins()
+                                .load(types::I32X4, MemFlagsData::new(), addr, 0);
+                            self.fb.ins().jump(join_blk, &[vi.into()]);
+                            self.fb.switch_to_block(def_blk);
+                            self.fb.seal_block(def_blk);
+                            let zero = self.zero_vec(types::I32X4);
+                            self.fb.ins().jump(join_blk, &[zero.into()]);
+                            self.fb.switch_to_block(join_blk);
+                            self.fb.seal_block(join_blk);
+                            vec![self.fb.block_params(join_blk)[0]]
+                        } else {
+                            vec![self.fs_viewport_index_v]
+                        }
+                    }
                     BuiltIn::HelperInvocation => {
                         let live = self.fb.use_var(self.fs_live_mask_var);
                         vec![self.fb.ins().bnot(live)]
@@ -2689,6 +2722,32 @@ impl<'a> WaveLowerer<'a> {
                     .ins()
                     .iadd(self.vs_out_point_size_ptr, self.strip_byte_off);
                 let old = self.fb.ins().load(types::F32X4, MemFlagsData::new(), addr, 0);
+                let blended = self.masked_select(mask, comps[0], old);
+                self.fb.ins().store(MemFlagsData::new(), blended, addr, 0);
+                self.fb.ins().jump(join_blk, &[]);
+                self.fb.switch_to_block(join_blk);
+                self.fb.seal_block(join_blk);
+            }
+            PtrVal::Builtin {
+                builtin: BuiltIn::ViewportIndex,
+                ..
+            } => {
+                self.gs_writes_viewport_index = true;
+                let non_null = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::NotEqual, self.vs_out_viewport_index_ptr, 0);
+                let mask = self.fb.use_var(self.exec_mask_var);
+                let store_blk = self.fb.create_block();
+                let join_blk = self.fb.create_block();
+                self.fb.ins().brif(non_null, store_blk, &[], join_blk, &[]);
+                self.fb.switch_to_block(store_blk);
+                self.fb.seal_block(store_blk);
+                let addr = self
+                    .fb
+                    .ins()
+                    .iadd(self.vs_out_viewport_index_ptr, self.strip_byte_off);
+                let old = self.fb.ins().load(types::I32X4, MemFlagsData::new(), addr, 0);
                 let blended = self.masked_select(mask, comps[0], old);
                 self.fb.ins().store(MemFlagsData::new(), blended, addr, 0);
                 self.fb.ins().jump(join_blk, &[]);

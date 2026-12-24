@@ -190,11 +190,13 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         if !ds.pDynamicStates.is_null() {
             for k in 0..ds.dynamicStateCount as usize {
                 match *ds.pDynamicStates.add(k) {
-                    sys::VK_DYNAMIC_STATE_VIEWPORT | sys::VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT => {
-                        part.dynamic_state_mask |= DYN_VIEWPORT
+                    sys::VK_DYNAMIC_STATE_VIEWPORT => part.dynamic_state_mask |= DYN_VIEWPORT,
+                    sys::VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT => {
+                        part.dynamic_state_mask |= DYN_VIEWPORT | DYN_VIEWPORT_WITH_COUNT
                     }
-                    sys::VK_DYNAMIC_STATE_SCISSOR | sys::VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT => {
-                        part.dynamic_state_mask |= DYN_SCISSOR
+                    sys::VK_DYNAMIC_STATE_SCISSOR => part.dynamic_state_mask |= DYN_SCISSOR,
+                    sys::VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT => {
+                        part.dynamic_state_mask |= DYN_SCISSOR | DYN_SCISSOR_WITH_COUNT
                     }
                     sys::VK_DYNAMIC_STATE_LINE_WIDTH => part.dynamic_state_mask |= DYN_LINE_WIDTH,
                     sys::VK_DYNAMIC_STATE_DEPTH_BIAS => part.dynamic_state_mask |= DYN_DEPTH_BIAS,
@@ -453,26 +455,44 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
                 }
             });
             part.negative_one_to_one = neg_one;
+            let dyn_vp_cnt = (part.dynamic_state_mask & DYN_VIEWPORT_WITH_COUNT) != 0;
+            let dyn_sc_cnt = (part.dynamic_state_mask & DYN_SCISSOR_WITH_COUNT) != 0;
+            if !dyn_vp_cnt && vps.viewportCount > 0 {
+                part.static_viewport_count = (vps.viewportCount as usize).min(MAX_VIEWPORTS) as u8;
+            }
+            if !dyn_sc_cnt && vps.scissorCount > 0 {
+                part.static_scissor_count = (vps.scissorCount as usize).min(MAX_VIEWPORTS) as u8;
+            }
             if !dyn_viewport && vps.viewportCount > 0 && !vps.pViewports.is_null() {
-                let vp = &*vps.pViewports;
-                part.static_viewport = Some(Viewport {
-                    x: vp.x,
-                    y: vp.y,
-                    width: vp.width,
-                    height: vp.height,
-                    min_depth: vp.minDepth,
-                    max_depth: vp.maxDepth,
-                    negative_one_to_one: neg_one,
-                });
+                let n = (vps.viewportCount as usize).min(MAX_VIEWPORTS);
+                for k in 0..n {
+                    let vp = &*vps.pViewports.add(k);
+                    part.static_viewports[k] = Some(Viewport {
+                        x: vp.x,
+                        y: vp.y,
+                        width: vp.width,
+                        height: vp.height,
+                        min_depth: vp.minDepth,
+                        max_depth: vp.maxDepth,
+                        negative_one_to_one: neg_one,
+                    });
+                }
             }
             if !dyn_scissor && vps.scissorCount > 0 && !vps.pScissors.is_null() {
-                let sc = &*vps.pScissors;
-                part.static_scissor = Some(PixelRect {
-                    min_x: sc.offset.x,
-                    min_y: sc.offset.y,
-                    max_x: sc.offset.x.saturating_add(sc.extent.width as i32),
-                    max_y: sc.offset.y.saturating_add(sc.extent.height as i32),
-                });
+                let n = (vps.scissorCount as usize).min(MAX_VIEWPORTS);
+                for k in 0..n {
+                    let sc = &*vps.pScissors.add(k);
+                    part.static_scissors[k] = Some(PixelRect {
+                        min_x: sc.offset.x,
+                        min_y: sc.offset.y,
+                        max_x: (sc.offset.x as i64 + sc.extent.width as i64)
+                            .clamp(i32::MIN as i64, i32::MAX as i64)
+                            as i32,
+                        max_y: (sc.offset.y as i64 + sc.extent.height as i64)
+                            .clamp(i32::MIN as i64, i32::MAX as i64)
+                            as i32,
+                    });
+                }
             }
         }
     }
@@ -1509,8 +1529,10 @@ impl VrooomDriver {
                         .pre_raster_view_index_from_device_index,
                     frag_view_index_from_device_index: part.frag_view_index_from_device_index,
                     dynamic_state_mask: part.dynamic_state_mask,
-                    static_viewport: part.static_viewport,
-                    static_scissor: part.static_scissor,
+                    static_viewports: part.static_viewports,
+                    static_viewport_count: part.static_viewport_count,
+                    static_scissors: part.static_scissors,
+                    static_scissor_count: part.static_scissor_count,
                     depth_test_enable: part.depth_test_enable,
                     depth_write_enable: part.depth_write_enable,
                     depth_compare_op: part.depth_compare_op,

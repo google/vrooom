@@ -217,6 +217,7 @@ use super::*;
             out_point_size: core::ptr::null_mut(),
             out_clip_dist: core::ptr::null_mut(),
             out_cull_dist: core::ptr::null_mut(),
+            out_viewport_index: core::ptr::null_mut(),
             view_index: 0,
         };
         unsafe { (vs.entry_fn)(&mut vs_ctx) };
@@ -427,6 +428,7 @@ use super::*;
             out_point_size: core::ptr::null_mut(),
             out_clip_dist: core::ptr::null_mut(),
             out_cull_dist: core::ptr::null_mut(),
+            out_viewport_index: core::ptr::null_mut(),
             view_index: 0,
         };
         unsafe { (vs.entry_fn)(&mut ctx) };

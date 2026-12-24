@@ -1442,50 +1442,94 @@ impl VrooomDriver {
 
     pub(crate) unsafe fn cmd_set_viewport(
         command_buffer: sys::VkCommandBuffer,
-        _first_viewport: u32,
+        first_viewport: u32,
         viewport_count: u32,
         p_viewports: *const sys::VkViewport,
+    ) {
+        Self::push_viewports(command_buffer, first_viewport, viewport_count, p_viewports, false);
+    }
+
+    unsafe fn push_viewports(
+        command_buffer: sys::VkCommandBuffer,
+        first_viewport: u32,
+        viewport_count: u32,
+        p_viewports: *const sys::VkViewport,
+        with_count: bool,
     ) {
         if command_buffer.is_null() || p_viewports.is_null() || viewport_count == 0 {
             return;
         }
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
-        let vp = &*p_viewports;
-        let _ = cb.tokens.push_pod(
-            CmdOpcode::SetViewport,
-            0,
-            &CmdSetViewportPayload {
-                x: vp.x,
-                y: vp.y,
-                width: vp.width,
-                height: vp.height,
-                min_depth: vp.minDepth,
-                max_depth: vp.maxDepth,
-            },
-        );
+        let first = first_viewport as usize;
+        let max_n = MAX_VIEWPORTS.saturating_sub(first);
+        let n = (viewport_count as usize).min(max_n);
+        let wc = if with_count {
+            (viewport_count as usize).min(MAX_VIEWPORTS) as u32
+        } else {
+            0
+        };
+        for i in 0..n {
+            let vp = &*p_viewports.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::SetViewport,
+                0,
+                &CmdSetViewportPayload {
+                    index: (first + i) as u32,
+                    with_count: if i == 0 { wc } else { 0 },
+                    x: vp.x,
+                    y: vp.y,
+                    width: vp.width,
+                    height: vp.height,
+                    min_depth: vp.minDepth,
+                    max_depth: vp.maxDepth,
+                },
+            );
+        }
     }
 
     pub(crate) unsafe fn cmd_set_scissor(
         command_buffer: sys::VkCommandBuffer,
-        _first_scissor: u32,
+        first_scissor: u32,
         scissor_count: u32,
         p_scissors: *const sys::VkRect2D,
+    ) {
+        Self::push_scissors(command_buffer, first_scissor, scissor_count, p_scissors, false);
+    }
+
+    unsafe fn push_scissors(
+        command_buffer: sys::VkCommandBuffer,
+        first_scissor: u32,
+        scissor_count: u32,
+        p_scissors: *const sys::VkRect2D,
+        with_count: bool,
     ) {
         if command_buffer.is_null() || p_scissors.is_null() || scissor_count == 0 {
             return;
         }
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
-        let sc = &*p_scissors;
-        let _ = cb.tokens.push_pod(
-            CmdOpcode::SetScissor,
-            0,
-            &CmdSetScissorPayload {
-                x: sc.offset.x,
-                y: sc.offset.y,
-                width: sc.extent.width,
-                height: sc.extent.height,
-            },
-        );
+        let first = first_scissor as usize;
+        let max_n = MAX_VIEWPORTS.saturating_sub(first);
+        let n = (scissor_count as usize).min(max_n);
+        let wc = if with_count {
+            (scissor_count as usize).min(MAX_VIEWPORTS) as u32
+        } else {
+            0
+        };
+        for i in 0..n {
+            let sc = &*p_scissors.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::SetScissor,
+                0,
+                &CmdSetScissorPayload {
+                    index: (first + i) as u32,
+                    with_count: if i == 0 { wc } else { 0 },
+                    x: sc.offset.x,
+                    y: sc.offset.y,
+                    width: sc.extent.width,
+                    height: sc.extent.height,
+                },
+            );
+        }
     }
 
     pub(crate) unsafe fn cmd_set_cull_mode(
@@ -1706,7 +1750,7 @@ impl VrooomDriver {
         viewport_count: u32,
         p_viewports: *const sys::VkViewport,
     ) {
-        Self::cmd_set_viewport(command_buffer, 0, viewport_count, p_viewports);
+        Self::push_viewports(command_buffer, 0, viewport_count, p_viewports, true);
     }
 
     pub(crate) unsafe fn cmd_set_scissor_with_count(
@@ -1714,7 +1758,7 @@ impl VrooomDriver {
         scissor_count: u32,
         p_scissors: *const sys::VkRect2D,
     ) {
-        Self::cmd_set_scissor(command_buffer, 0, scissor_count, p_scissors);
+        Self::push_scissors(command_buffer, 0, scissor_count, p_scissors, true);
     }
 
     pub(crate) unsafe fn cmd_set_depth_test_enable(

@@ -1251,7 +1251,17 @@ impl GraphicsArena {
             return;
         }
 
-        let clip_rect = state.clip_rect;
+        let clip_rect = if state.viewport_count > 1 {
+            let vi = tri.viewport_index as usize;
+            let idx = if vi < state.viewport_count as usize {
+                vi
+            } else {
+                0
+            };
+            state.clip_rects[idx]
+        } else {
+            state.clip_rect
+        };
         let (tb_x0, tb_y0, tb_x1, tb_y1) = tri.bbox.tile_bounds();
         let tx0 = tb_x0.max(st_tx0);
         let ty0 = tb_y0.max(st_ty0);
