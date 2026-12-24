@@ -17,7 +17,7 @@
 //!   `FramebufferState`, `GraphicsPipelineState`)
 //! - Fixed-size zero-alloc `GraphicsArena` hosting `TileRunScheduler<8192>` and
 //!   `TriangleSetupPool<4096>`
-//! - Single-threaded & super-tile-sharded parallel rasterizer (`VROOOM_RAST_THREADS`)
+//! - Super-tile-sharded parallel geometry, binning, and tile rasterizer
 //! - Pull-model Cranelift Fragment Shader execution + ROP (depth test, alpha blend, format pack)
 //! - Vertex input SOA gatherer + `vkCmdCopyImageToBuffer` + attachment clears.
 //!

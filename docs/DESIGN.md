@@ -95,8 +95,8 @@ vkCmd* → TokenChunk (64B-aligned slabs, direct-threaded CmdFnPtr) → vkQueueS
 ### 5.1 Configurable Wide-Wave SIMD (`W ∈ {4, 16, 64}`) & Cranelift Compiler (`vrooom-jit`)
 - Logical wave width `W` (`VROOOM_WAVE_WIDTH`, default `64`) lowers to `W/4` 128-bit Cranelift `F32X4`/`I32X4` strips so every 4-lane strip is a 2×2 pixel quad and a Vulkan subgroup (`subgroupSize = 4`).
 - **SPIR-V Correctness**: Full 64-bit `OpSwitch` decoding, safe integer division (`INT_MIN / -1` and div-by-zero guarded against `SIGFPE`), true floor-modulus `OpSMod`, two-phase snapshot/commit `OpPhi` edge copies (handling cyclic swaps), `fs_killed_mask_var` preserving helper & demoted lanes across `OpFunctionCall`, `OpVectorShuffle` `undef` (`0xFFFF_FFFF`) handling, `OpControlBarrier` workgroup-only coroutine lowering (`subgroupBarrier()` stays inline without yielding), heterogeneous `OpCompositeInsert`, and `EarlyFragmentTests` execution mode tracking.
-- **Pull-Model Fragment Interpolation & Clipping**: `vrooom-rast` uses `i128` edge/determinant math (overflow-free up to ±32,000 px), safe 18-vertex clipping (`MAX_CLIP_POLY_VERTS = 18` for 6 frustum + 8 `ClipDistance` planes) preserving `Flat` provoking-vertex attributes and `NoPerspective` screen-space interpolation (`s = t * nxt.w / dst.w`), plus `TriangleSetup::is_line` gating line stipple strictly to lines.
-- **Geometry Shaders & Transform Feedback**: Full GS invocations, adjacency topologies, layered/multiview rendering, multi-stream rasterization (`rasterization_stream`), and `VK_EXT_transform_feedback`.
+- **Pull-Model Fragment Interpolation & Clipping**: `vrooom-rast` uses `i128` edge/determinant math (overflow-free up to ±32,000 px), safe 18-vertex clipping (`MAX_CLIP_POLY_VERTS = 18` for 6 frustum + 8 `ClipDistance` planes) preserving `Flat` provoking-vertex attributes and `NoPerspective` screen-space interpolation (`s = t * nxt.w / dst.w`), `PostTransformCache` + SOA vertex pretransform (`pretransform_wave_soa`), portable `fearless_simd` perspective varying pre-evaluation (`wave_interp.rs`, backing `FastPerspNoDepth`), and `TriangleSetup::is_line` gating line stipple strictly to lines.
+- **Geometry Shaders, Multi-Viewport & Transform Feedback**: Full GS invocations, adjacency topologies, layered/multiview rendering, **`multiViewport`** (up to 16 viewports/scissors + `shaderOutputViewportIndex`), multi-stream rasterization (`rasterization_stream`), and `VK_EXT_transform_feedback`.
 
 ### 5.2 4× MSAA, ROP, Depth/Stencil & Hi-Z (`crates/vrooom-rop`)
 - **4× MSAA**: Monomorphized `MSAA = false | true` rasterizer (`crates/vrooom-rast/src/edges.rs`, spill-free `fearless_simd` edge stepping + SWAR Morton coverage packing), 8-bit subpixel precision, programmable sample locations (`VK_EXT_sample_locations`), sample-rate shading (per-sample edge repetition + interior coalescing when safe), and `alphaToCoverage` / `alphaToOne` (strictly disabled on integer color attachments per Vulkan §27.6).
@@ -104,7 +104,7 @@ vkCmd* → TokenChunk (64B-aligned slabs, direct-threaded CmdFnPtr) → vkQueueS
 - **Depth/Stencil & Conservative Hi-Z**: `f64` `D16`/`D24` quantization applied consistently across clears, fast-clear arming, depth comparisons, and Hi-Z updates; unclamped center depth + per-sample `dz_s[s]` clamped *after* offset; zero-paged `HiZTile` XOR-encoded so all-zero memory decodes to `(-inf, +inf)`; partial border 8×8 tiles and `NaN` depth writes poison Hi-Z conservatively; Hi-Z and Early-Z are gated off when `fs.has_mem_writes && !fs.early_fragment_tests`.
 
 ### 5.3 Texture Sampling, Compression & Ray Tracing (`crates/vrooom-tex`, `sampler_jit.rs`, `rt.rs`)
-- **Specialized Sampler JIT & Portable Wave Samplers**: Unlocked compilation into `JitArenaPool` with entry bounds checks, 64-bit wrap math, per-shader cap (64 entries with epoch retirement), portable `fearless_simd` wave/quad samplers (`Avx512`/`Avx2`/`Sse4_2`/`Sse2`/`Neon`), and full fallback supporting `1D`/`2D`/`3D`/`Cube`/array, mipmaps (`mipLodBias` on both implicit and explicit LOD per Vulkan §16.9.1), anisotropy, gather, `QueryLod`, `ASTC` LDR, `ETC2`/`EAC` (heap-allocated thread-local block caches), and multi-plane `YCbCr` (`BT.601`/`BT.709`/`BT.2020`).
+- **Specialized Sampler JIT & Portable Wave Samplers**: Unlocked compilation into `JitArenaPool` with entry bounds checks, 64-bit wrap math, per-shader cap (64 entries with epoch retirement), portable `fearless_simd` wave/quad samplers (`Avx512`/`Avx2`/`Sse4_2`/`Sse2`/`Neon`), and full fallback supporting `1D`/`2D`/`3D`/`Cube`/array, mipmaps (`mipLodBias` on both implicit and explicit LOD per Vulkan §16.9.1), anisotropy, gather, `QueryLod`, **`BC1–BC7`** (`textureCompressionBC`, `bc.rs`), `ASTC` LDR, `ETC2`/`EAC` (heap-allocated thread-local block caches), and multi-plane `YCbCr` (`BT.601`/`BT.709`/`BT.2020`).
 - **Ray Tracing (`VK_KHR_acceleration_structure`, `VK_KHR_ray_query`)**: 2-wide SAH BVH (`BVH2`), fixed-stack iterative DFS construction, singular TLAS transform rejection, validated AS serialization/deserialization, watertight IEEE slab `intersect_aabb` (Ize 2013 `tmax` ULP guard + exact `±0.0` axis containment), and object-space Woop–Benthin–Wald watertight triangle intersection (Vulkan §38.4.2).
 
 ### 5.4 Security Posture, Untrusted Inputs & Optional Perfetto Tracing
@@ -113,7 +113,7 @@ vkCmd* → TokenChunk (64B-aligned slabs, direct-threaded CmdFnPtr) → vkQueueS
   - **`--features hardened`**: Enables runtime BDA & acceleration-structure range validation (`validate_device_addr_range` / `validate_as_ptr`) across host commands, shader loads/stores/atomics, and BVH/AS builds; loop fuel (spilled across `OpControlBarrier`); pointer-leak prevention (`OpConvertPtrToU`/`OpBitcast`/`OpPtrDiff`); texture plane bounds checks (`wave_level_info` & fast paths); CP quiescence before slab removal; and `vkFreeMemory` binding invalidation.
 - **`VK_KHR_pipeline_binary` (`pipeline_bin.rs`)**: Keys include SHA-256 + target arch/ABI version; decoder validates remaining byte length before every `Vec::with_capacity`, validates strict booleans/UTF-8, rejects trailing bytes, and preserves `rasterization_stream`.
 - **External Memory / Sync FDs**: `fstat` validates shared-memory fence/timeline sizes before `mmap`; `import_fd` rejects 0-byte regular files and closes duplicated FDs on failure; `sync_file` handles `EINTR` and Android `-1` merge semantics safely.
-- **Optional Perfetto Tracing (`--features perfetto`)**: Compiled out completely by default. When enabled, provides lock-free 40B POD tracing, standalone `.pftrace` recording, pure-Rust `traced` ProducerPort + SharedMemoryABI v1 IPC (with `F_SEAL_SHRINK` verification on received `memfd`s, `MSG_NOSIGNAL` datagram wakeups, ELF `.fini_array` clean teardown safe under `dlclose`), native `GpuRenderStageEvent`, and Android ATrace bridge.
+- **Optional Perfetto Tracing (`--features perfetto`)**: Compiled out completely by default. When enabled, provides lock-free 40B POD tracing, standalone `.pftrace` recording, pure-Rust `traced` ProducerPort + SharedMemoryABI v1 IPC (with `F_SEAL_SHRINK` verification on received `memfd`s, `MSG_NOSIGNAL` datagram wakeups, ELF `.fini_array` clean teardown safe under `dlclose`), native `GpuRenderStageEvent`, **`VK_EXT_debug_utils`** label/marker/object-name forwarding to Perfetto & ATrace, and Android ATrace bridge.
 
 ---
 
@@ -129,7 +129,7 @@ All hot runtime SIMD kernels across `vrooom-rop`, `vrooom-tex`, `vrooom-rast`, a
 
 | Variable | Purpose |
 |---|---|
-| `VROOOM_THREADS` | Worker thread count (`1..=254`; default `(cores - 1).clamp(1, 32)`). |
+| `VROOOM_THREADS` | Worker thread count (`1..=255`; default `(cores - 1).clamp(1, 32)`). |
 | `VROOOM_WAVE_WIDTH` | Logical wave width: `4`, `16`, or `64` (default `64`). |
 | `VROOOM_SUPER_TILE` | Super-tile dimension in pixels: `32` or `64` (default `32`). |
 | `VROOOM_SPIN_ITERS` | Adaptive worker spin iterations before Condvar sleep (default `32768`). |
@@ -145,7 +145,7 @@ All hot runtime SIMD kernels across `vrooom-rop`, `vrooom-tex`, `vrooom-rast`, a
 | `VROOOM_WSI_SHM` | `1` to force `wl_shm`/SHM WSI path instead of DMA-BUF. |
 | `VROOOM_DEBUG_WSI` / `VROOOM_TRACE_UNIMPL` | Enable WSI debug logs or unimplemented Vulkan entrypoint tracing whenever set (any value, including `=0`, enables). |
 | `VROOOM_TRACE_FILE` | Standalone `.pftrace` output path (requires `--features perfetto`). |
-| `VROOOM_TRACE_LEVEL` | Perfetto verbosity (`0..=3` or `off\|minimal\|default\|verbose`; requires `--features perfetto`). |
+| `VROOOM_TRACE_LEVEL` | Perfetto verbosity (`off\|0`, `frame\|coarse`, `tile` [default], or `all\|verbose`; requires `--features perfetto`). |
 | `VROOOM_TRACE_MAX_MB` | Ring/file size cap in MiB for standalone `.pftrace` capture (`--features perfetto`). |
 | `VROOOM_PERFETTO_SYSTEM` | Connect to system `traced` producer socket (`1` default; `0` disables; `--features perfetto`). |
 | `PERFETTO_PRODUCER_SOCK_NAME` | Override Perfetto `traced` UNIX socket path (`--features perfetto`). |

@@ -66,8 +66,8 @@
           (<code>8192&times;8192</code>) render target into a neat two-level grid:
         </p>
         <ul>
-          <li><strong>Level 1 — Super-Tiles:</strong> Tunable <code>64&times;64</code> or <code>32&times;32</code> pixel squares (<code>VROOOM_SUPER_TILE</code>) indexed in cache-friendly <strong>Morton Z-order</strong>.</li>
-          <li><strong>Level 2 — 8&times;8 Tiles:</strong> Inside each <code>64&times;64</code> Super-Tile sit 64 classic <code>8&times;8</code> pixel tiles—each one matching a single <code>W = 64</code> fragment wave!</li>
+          <li><strong>Level 1 — Super-Tiles:</strong> Tunable <code>32&times;32</code> (default) or <code>64&times;64</code> pixel squares (<code>VROOOM_SUPER_TILE</code>) indexed in cache-friendly <strong>Morton Z-order</strong>.</li>
+          <li><strong>Level 2 — 8&times;8 Tiles:</strong> Inside each Super-Tile sit 16 (at <code>S32</code>) or 64 (at <code>S64</code>) classic <code>8&times;8</code> pixel tiles—each one matching a single <code>W = 64</code> fragment wave!</li>
         </ul>
         <p>
           How does a hungry worker find a Super-Tile that has triangles waiting without scanning

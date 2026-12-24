@@ -131,8 +131,9 @@
             prologue. Then the compiled function loops over <code>W / 4</code> strips of 128-bit
             <code>F32X4</code>/<code>I32X4</code> vectors—instantly skipping empty strips where
             <code>(exec_mask &gt;&gt; (strip * 4)) &amp; 0xF == 0</code>. For fully-covered interior
-            <code>8&times;8</code> tiles, VROOOM even emits a specialized
-            <strong><code>entry_fn_fast</code></strong> with zero mask checks!
+            <code>8&times;8</code> tiles, VROOOM even emits specialized
+            <strong><code>fast_affine_nodepth_fn</code></strong> /
+            <strong><code>fast_persp_nodepth_fn</code></strong> entrypoints with zero mask checks!
           </li>
           <li>
             <strong>3. Structured CFG, Masks &amp; Two-Phase <code>OpPhi</code>:</strong> Divergent
@@ -154,7 +155,7 @@
         <div class="callout gpu">
           <strong class="callout-label">Try the Mode Toggle!</strong>
           Switch between <strong>Sparse Mask (Edge Tile)</strong>—where empty 2&times;2 strips get
-          skipped—and <strong>Full 8&times;8 Fast Entry</strong> (<code>entry_fn_fast</code>) on the
+          skipped—and <strong>Full 8&times;8 Fast Entry</strong> (<code>fast_affine_nodepth_fn</code> / <code>fast_persp_nodepth_fn</code>) on the
           3D stage!
         </div>
       </article>
@@ -206,7 +207,7 @@
             <strong>Specialized Sampler JIT &amp; Rich Formats:</strong> Alongside monomorphized
             wave fetchers, Cranelift compiles per-site specialized sampler helpers straight into
             <code>JitArenaPool</code>, paired with <code>SharedCachePool</code> tile-cached hits,
-            seamless 3D cross-face cubemaps, ASTC, ETC2/EAC, and multi-plane YCbCr.
+            seamless 3D cross-face cubemaps, BC1&ndash;BC7, ASTC, ETC2/EAC, and multi-plane YCbCr.
           </li>
           <li>
             <strong>Portable <code>fearless_simd</code> Backend Parity (AVX-512 / AVX2 / SSE / NEON):</strong>

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Unit tests for `vrooom-rast`: Morton tile layout, clipping, triangle setup,
+//! SOA vertex pretransform, and bit-exact portable SIMD 1×/4× MSAA edge evaluation.
+
 use crate::edges::{
     apply_clip_rows, evaluate_tile_8x8_i64_scalar, evaluate_tile_8x8_msaa4_i64_scalar,
     rows_to_zorder_masks,

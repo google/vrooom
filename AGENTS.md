@@ -10,11 +10,11 @@ VROOOM (**Vulkan Rust Out-of-Order Machine**) is a pure-Rust software Vulkan 1.4
 | `vrooom-spirv` | `crates/vrooom-spirv` | Zero-dep SPIR-V decoder, specialization constant evaluator, memoized type layout/size/alignment, and pre-JIT structural validator (`validate_for_jit`). |
 | `vrooom-sched` | `crates/vrooom-sched` | Lock-free `BoundedRing`, `SlotPool`, `ConcurrentSlab`, magazine index pools, Morton tile/super-tile math, and adaptive `WorkerPool` / `SuperTileScheduler`. |
 | `vrooom-cmd` | `crates/vrooom-cmd` | 64B-aligned 128 KiB `TokenChunk` command streams, POD command payloads, and direct-threaded limited-tail-call command buffer execution. |
-| `vrooom-rast` | `crates/vrooom-rast` | Guard-band / plane clipping (`clip.rs`), triangle setup & SOA vertex pretransform (`setup.rs`), portable `fearless_simd` half-space edge evaluation (`edges.rs`: 1×, spill-free 4× MSAA, subpixel, conservative super-tile). |
+| `vrooom-rast` | `crates/vrooom-rast` | Guard-band / plane clipping (`clip.rs`), triangle setup & SOA vertex pretransform (`setup.rs`), portable `fearless_simd` half-space edge evaluation (`edges.rs`: 1×, spill-free 4× MSAA, subpixel, conservative super-tile), and SIMD perspective varying pre-evaluation (`wave_interp.rs`). |
 | `vrooom-rop` | `crates/vrooom-rop` | Zero-WSI, zero-Cranelift color ROP, quad-linear tile caches (`TileU32`/`TileMsaa4`), 16 logic ops, Vulkan blending, depth/stencil (`D16`/`D24S8`/`D32F`/`D32S8`/`S8`), Hi-Z, fast clears, MSAA4 resolves, and image blit row helpers (`blit.rs`, `fearless_simd`). |
-| `vrooom-tex` | `crates/vrooom-tex` | Zero-Cranelift texture/image sampling ABI (`DescriptorTable`), portable `fearless_simd` wave & quad samplers, shared 64 KiB 2D RO texture tile cache, ETC2/ASTC/YCbCr decoders, and workload histograms. |
+| `vrooom-tex` | `crates/vrooom-tex` | Zero-Cranelift texture/image sampling ABI (`DescriptorTable`), portable `fearless_simd` wave & quad samplers, shared 64 KiB 2D RO texture tile cache, BC1–BC7 (`bc.rs`), ETC2/ASTC/YCbCr decoders, and workload histograms. |
 | `vrooom-jit` | `crates/vrooom-jit` | Cranelift SIMD4-strip shader compiler (`compiler/{mod,prepass,helpers,lower_core,wave_cf,ptr,mem_ops,alu,image,atomic_subgroup,tests}.rs`), barrier coroutines, double-buffered `JitArenaPool`, `SamplerHelperCache`, BVH2 BLAS/TLAS & RayQuery (`rt.rs`), and hardened BDA/AS registries (`runtime.rs`). |
-| `vrooom-icd` | `crates/vrooom-icd` | Vulkan ICD v7 entrypoints (`lib.rs` + `entry/{phys_dev,resources,descriptors,pipelines,cmd_record,cmd_misc,sync_debug,wsi_rt}.rs`), per-device CP & pools (`device/`), tile-based graphics engine (`graphics/`), WSI (Wayland/X11/Headless/Android HAL+AHB), optional Perfetto tracing & `traced` IPC. |
+| `vrooom-icd` | `crates/vrooom-icd` | Vulkan ICD v7 entrypoints (`lib.rs` + `entry/{phys_dev,resources,descriptors,pipelines,cmd_record,cmd_misc,sync_debug,wsi_rt}.rs`), `multiViewport` (16), `VK_EXT_memory_budget`, `VK_EXT_debug_utils`→Perfetto, per-device CP & pools (`device/`), tile-based graphics engine (`graphics/`), WSI (Wayland/X11/Headless/Android HAL+AHB), optional Perfetto tracing & `traced` IPC. |
 
 ## Build & Test Commands
 
@@ -27,7 +27,7 @@ RUSTFLAGS="-D warnings" cargo test --release --workspace
 RUSTFLAGS="-D warnings" cargo test --release --workspace --all-features
 
 # Debug unit tests (catches alignment/overflow assertions, e.g. from_raw_parts)
-cargo test -p vrooom-rop -p vrooom-spirv -p vrooom-vk
+cargo test -p vrooom-vk -p vrooom-spirv -p vrooom-sched -p vrooom-cmd -p vrooom-rast -p vrooom-rop -p vrooom-tex
 
 # Build release ICD & run 11 local C E2E smoke tests
 cargo build --release -p vrooom-icd

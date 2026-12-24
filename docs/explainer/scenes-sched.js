@@ -26,15 +26,15 @@
     "two-level-tiles": {
       kicker: "SCENE 2.1 · SUPER-TILE SCHEDULER",
       title: "2-Level Bitmask Tree & Exclusive Super-Tiles",
-      subtitle: "L2 → L1 → Super-Tile (64×64) → 8×8 sub-tiles, one worker per super-tile",
+      subtitle: "L2 → L1 → Super-Tile (32×32 default / 64×64) → 8×8 sub-tiles, one worker per super-tile",
       camera: { theta: 0.78, phi: 0.96, radius: 14.2, target: [0, 1.8, 0] },
       controls: [
         {
           id: "stSize",
           type: "segment",
           options: [
-            { label: "S64 (64×64 = 8×8 tiles)", value: 64, active: true },
-            { label: "S32 (32×32 = 4×4 tiles)", value: 32 },
+            { label: "S32 (32×32 = 4×4 tiles)", value: 32, active: true },
+            { label: "S64 (64×64 = 8×8 tiles)", value: 64 },
           ],
         },
       ],
@@ -143,7 +143,7 @@
           drones.push({ group: d, ring, tileIdx: w * 5 });
         }
 
-        let mode = 64;
+        let mode = 32;
         let modeLbl = null;
         function setModeLabel(m) {
           if (modeLbl) root.remove(modeLbl);
@@ -156,7 +156,7 @@
           modeLbl.position.set(0, 0.55, 4.2);
           root.add(modeLbl);
         }
-        setModeLabel(64);
+        setModeLabel(32);
 
         return {
           onControl(id, val) {

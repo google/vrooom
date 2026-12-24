@@ -263,13 +263,13 @@ static void clamp_features_pnext(void* pNext) {
         switch (s->sType) {
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: {
                 VkPhysicalDeviceVulkan11Features* f = (VkPhysicalDeviceVulkan11Features*)s;
-                f->storageInputOutput16 = VK_FALSE;
                 f->multiviewTessellationShader = VK_FALSE;
-                f->protectedMemory = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
                 VkPhysicalDeviceVulkan12Features* f = (VkPhysicalDeviceVulkan12Features*)s;
+                f->samplerFilterMinmax = VK_FALSE;
+                f->shaderOutputLayer = VK_FALSE;
                 f->bufferDeviceAddressCaptureReplay = VK_FALSE;
                 f->bufferDeviceAddressMultiDevice = VK_FALSE;
                 break;
@@ -279,8 +279,41 @@ static void clamp_features_pnext(void* pNext) {
                 f->textureCompressionASTC_HDR = VK_FALSE;
                 break;
             }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES: {
-                ((VkPhysicalDeviceProtectedMemoryFeatures*)s)->protectedMemory = VK_FALSE;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES: {
+                VkPhysicalDeviceVulkan14Features* f = (VkPhysicalDeviceVulkan14Features*)s;
+                f->smoothLines = VK_FALSE;
+                f->stippledSmoothLines = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES: {
+                VkPhysicalDeviceLineRasterizationFeatures* f =
+                    (VkPhysicalDeviceLineRasterizationFeatures*)s;
+                f->smoothLines = VK_FALSE;
+                f->stippledSmoothLines = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: {
+                VkPhysicalDeviceAccelerationStructureFeaturesKHR* f =
+                    (VkPhysicalDeviceAccelerationStructureFeaturesKHR*)s;
+                f->accelerationStructureCaptureReplay = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT: {
+                VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT* f =
+                    (VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT*)s;
+                f->primitiveTopologyPatchListRestart = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT: {
+                VkPhysicalDeviceExtendedDynamicState2FeaturesEXT* f =
+                    (VkPhysicalDeviceExtendedDynamicState2FeaturesEXT*)s;
+                f->extendedDynamicState2PatchControlPoints = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT: {
+                VkPhysicalDeviceFaultFeaturesEXT* f =
+                    (VkPhysicalDeviceFaultFeaturesEXT*)s;
+                f->deviceFaultVendorBinary = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {
@@ -312,6 +345,8 @@ static void clamp_properties_10(VkPhysicalDeviceProperties* p) {
 
     if (l->maxSamplerAnisotropy > 16.0f) l->maxSamplerAnisotropy = 16.0f;
     if (l->maxViewports > 16) l->maxViewports = 16;
+    if (l->maxFramebufferWidth > 8192) l->maxFramebufferWidth = 8192;
+    if (l->maxFramebufferHeight > 8192) l->maxFramebufferHeight = 8192;
     l->maxTessellationGenerationLevel = 0;
     l->maxTessellationPatchSize = 0;
     if (l->maxVertexInputAttributes > 16) l->maxVertexInputAttributes = 16;
@@ -330,7 +365,13 @@ static void clamp_properties_pnext(void* pNext) {
     VkBaseOutStructure* s = (VkBaseOutStructure*)pNext;
     const VkSampleCountFlags kSupportedSamples = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
     while (s) {
-        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) {
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) {
+            VkPhysicalDeviceVulkan11Properties* p11 = (VkPhysicalDeviceVulkan11Properties*)s;
+            p11->subgroupSize = 4;
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES) {
+            VkPhysicalDeviceSubgroupProperties* sp = (VkPhysicalDeviceSubgroupProperties*)s;
+            sp->subgroupSize = 4;
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) {
             VkPhysicalDeviceVulkan12Properties* p12 = (VkPhysicalDeviceVulkan12Properties*)s;
             p12->framebufferIntegerColorSampleCounts &= kSupportedSamples;
         }
