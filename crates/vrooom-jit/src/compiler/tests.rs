@@ -2286,3 +2286,232 @@ void main() {
         w2.extend(spv_inst(Op::FunctionEnd, &[]));
         assert!(compile_compute_shader(&w2, "main").is_err());
     }
+
+    #[test]
+    fn perf1_jit_fs_depth_matches_tile_z_plane_bit_exact() {
+        // Verify JIT FS `out_depth` is 100% bit-exact (0 ULP) against `TriangleSetup::tile_z_plane`
+        // + `eval_tile_depth_unclamped` (used by Early-DS), guaranteeing multi-pass `EQUAL` invariance.
+        let fs_spv = compile_glsl(
+            "frag",
+            r#"
+            #version 450
+            layout(location = 0) out vec4 outColor;
+            void main() {
+                outColor = vec4(1.0);
+            }
+            "#,
+        );
+        let fs = compile_fragment_shader(&fs_spv, "main").expect("compile FS");
+        let vp = Viewport::new(1024, 768);
+        let mut seed: u64 = 0xCAFE_BABE_1234_5678;
+        let mut next_f = || -> f32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed & 0x00FF_FFFF) as f32) / (0x0100_0000 as f32)
+        };
+        let desc = DescriptorTable::default();
+        let mut checked = 0usize;
+        for _ in 0..40 {
+            let mut verts = [ClipVertex::default(); 3];
+            for v in &mut verts {
+                let x = next_f() * 2.0 - 1.0;
+                let y = next_f() * 2.0 - 1.0;
+                let z = next_f();
+                let w = 0.5 + next_f() * 5.0;
+                v.pos = [x * w, y * w, z * w, w];
+            }
+            let mut setup = TriangleSetup::default();
+            if !setup.build(
+                &verts[0],
+                &verts[1],
+                &verts[2],
+                &vp,
+                vp.pixel_rect(),
+                CullMode::None,
+                FrontFace::CounterClockwise,
+                0,
+            ) {
+                continue;
+            }
+            checked += 1;
+            let tx = (setup.bbox.min_x / 8) * 8;
+            let ty = (setup.bbox.min_y / 8) * 8;
+            let mut out_color = [0.0f32; 4 * 64];
+            let mut out_depth = [0.0f32; 64];
+            let mut ctx = FragmentWaveContext {
+                wave_width: 64,
+                quad_base: 0,
+                tile_px_x: tx,
+                tile_px_y: ty,
+                exec_mask: u64::MAX,
+                live_mask: u64::MAX,
+                tri: &setup,
+                z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
+                out_color: out_color.as_mut_ptr(),
+                out_depth: out_depth.as_mut_ptr(),
+                descriptors: &desc,
+                push_constants: core::ptr::null(),
+                push_constants_size: 0,
+                flags: 0,
+                ..Default::default()
+            };
+            unsafe { (fs.entry_fn)(&mut ctx) };
+            let (z_org, dz_dx, dz_dy) = setup.tile_z_plane(tx, ty);
+            for lane in 0..64usize {
+                let q = lane >> 2;
+                let cx = Z_QUAD_F32_LUT.0[q * 2] + ((lane & 1) as f32) + 0.5;
+                let cy = Z_QUAD_F32_LUT.0[q * 2 + 1] + (((lane >> 1) & 1) as f32) + 0.5;
+                let exp = TriangleSetup::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy);
+                assert_eq!(
+                    out_depth[lane].to_bits(),
+                    exp.to_bits(),
+                    "JIT FS depth != tile_z_plane at tx={tx} ty={ty} lane={lane}: got={} exp={}",
+                    out_depth[lane],
+                    exp
+                );
+            }
+        }
+        assert!(checked >= 15);
+    }
+
+    #[test]
+    fn perf3_perf4_new_jit1_struct_input_tex_helper_invoc_and_loc32_fs() {
+        // 1. PERF-3: Input struct block with `vec3 a; float u; float v;` loaded whole or via
+        //    AccessChain and used in texture() must read (u, v), not (a.y, a.z).
+        let fs_struct_spv = compile_glsl(
+            "frag",
+            r#"
+            #version 450
+            layout(set = 0, binding = 0) uniform sampler2D tex;
+            struct VSOut {
+                vec3 a;
+                float u;
+                float v;
+            };
+            layout(location = 0) in VSOut v_in;
+            layout(location = 0) out vec4 outColor;
+            void main() {
+                VSOut copy = v_in;
+                outColor = texture(tex, vec2(copy.u, copy.v));
+            }
+            "#,
+        );
+        let fs_struct = compile_fragment_shader(&fs_struct_spv, "main").expect("compile struct FS");
+        // Build a 2x2 RGBA8 texture: (0,0)=Red, (1,0)=Green, (0,1)=Blue, (1,1)=White.
+        let mut tex_px: [u8; 16] = [
+            255, 0, 0, 255, 0, 255, 0, 255,
+            0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let mut desc = DescriptorTable::default();
+        let mut img = DescriptorImageBinding {
+            ptr: tex_px.as_mut_ptr(),
+            size: tex_px.len() as u64,
+            width: 2,
+            height: 2,
+            depth: 1,
+            bpp: 4,
+            format: 37, // VK_FORMAT_R8G8B8A8_UNORM
+            view_type: 1, // 2D
+            ..Default::default()
+        };
+        img.mip_strides[0] = 8;
+        desc.images[0][0] = img;
+        let samp = DescriptorSamplerBinding {
+            mag_filter: 0, // NEAREST
+            min_filter: 0,
+            mipmap_mode: 0,
+            address_u: 2, // CLAMP_TO_EDGE
+            address_v: 2,
+            ..Default::default()
+        };
+        desc.samplers[0][0] = samp;
+
+        let vp = Viewport::new(64, 64);
+        let mut verts = [ClipVertex::default(); 3];
+        let coords = [(-1.0f32, -1.0f32), (3.0, -1.0), (-1.0, 3.0)];
+        for (i, &(x, y)) in coords.iter().enumerate() {
+            verts[i].pos = [x, y, 0.5, 1.0];
+            // a = (0.1, 0.1, 0.1) at slots 0..3 -> would sample Red (0,0) if miscompiled!
+            verts[i].varyings[0] = 0.1;
+            verts[i].varyings[1] = 0.1;
+            verts[i].varyings[2] = 0.1;
+            // u = 0.75 (loc 1 -> slot 4), v = 0.75 (loc 2 -> slot 8) -> samples White (1,1)!
+            verts[i].varyings[4] = 0.75;
+            verts[i].varyings[8] = 0.75;
+        }
+        let mut setup = TriangleSetup::default();
+        assert!(setup.build(
+            &verts[0],
+            &verts[1],
+            &verts[2],
+            &vp,
+            vp.pixel_rect(),
+            CullMode::None,
+            FrontFace::CounterClockwise,
+            12,
+        ));
+        let mut out_color = [0.0f32; 4 * 64];
+        let mut out_depth = [0.0f32; 64];
+        let mut ctx = FragmentWaveContext {
+            wave_width: 64,
+            quad_base: 0,
+            tile_px_x: 0,
+            tile_px_y: 0,
+            exec_mask: u64::MAX,
+            live_mask: u64::MAX,
+            tri: &setup,
+            z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
+            out_color: out_color.as_mut_ptr(),
+            out_depth: out_depth.as_mut_ptr(),
+            descriptors: &desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            flags: 0,
+            ..Default::default()
+        };
+        let fn_ptr = fs_struct.fast_persp_nodepth_fn.unwrap_or(fs_struct.entry_fn);
+        unsafe { fn_ptr(&mut ctx) };
+        assert!(
+            (out_color[0] - 1.0).abs() < 1e-2
+                && (out_color[64] - 1.0).abs() < 1e-2
+                && (out_color[128] - 1.0).abs() < 1e-2,
+            "struct input texture() sampled wrong texel: rgba=({}, {}, {}, {})",
+            out_color[0],
+            out_color[64],
+            out_color[128],
+            out_color[192]
+        );
+
+        // 2. PERF-4: FS reading gl_HelperInvocation sets reads_helper_invocation == true.
+        let fs_helper_spv = compile_glsl(
+            "frag",
+            r#"
+            #version 450
+            layout(location = 0) out vec4 outColor;
+            void main() {
+                outColor = gl_HelperInvocation ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(0.0, 1.0, 0.0, 1.0);
+            }
+            "#,
+        );
+        let fs_helper = compile_fragment_shader(&fs_helper_spv, "main").expect("compile helper FS");
+        assert!(fs_helper.reads_helper_invocation);
+        assert!(!fs_struct.reads_helper_invocation);
+
+        // 3. NEW-JIT-1: FS with input Location >= 36 (slot >= MAX_VARYING_SCALARS = 144) must
+        //    compile cleanly without Cranelift ICE (disabling FastPerspNoDepth).
+        let fs_loc40_spv = compile_glsl(
+            "frag",
+            r#"
+            #version 450
+            layout(location = 40) in vec4 hi;
+            layout(location = 0) out vec4 outColor;
+            void main() {
+                outColor = hi;
+            }
+            "#,
+        );
+        let fs_loc40 = compile_fragment_shader(&fs_loc40_spv, "main")
+            .expect("FS with Location >= 36 must compile cleanly");
+        assert!(fs_loc40.fast_persp_nodepth_fn.is_none());
+    }

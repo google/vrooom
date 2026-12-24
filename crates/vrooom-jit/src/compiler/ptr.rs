@@ -2389,23 +2389,32 @@ impl<'a> WaveLowerer<'a> {
                 if flat {
                     p0_v
                 } else {
-                    let p10 = self
-                        .fb
-                        .ins()
-                        .load(types::F32, flags, self.fs_tri_ptr, base_off + 4);
-                    let p20 = self
-                        .fb
-                        .ins()
-                        .load(types::F32, flags, self.fs_tri_ptr, base_off + 8);
-                    let p10_v = self.fb.ins().splat(types::F32X4, p10);
-                    let p20_v = self.fb.ins().splat(types::F32X4, p20);
                     let (w1, w2) = if no_perspective {
                         (self.fs_b1_v, self.fs_b2_v)
                     } else {
                         (self.fs_persp_i_v, self.fs_persp_j_v)
                     };
-                    let t = self.fb.ins().fma(w1, p10_v, p0_v);
-                    self.fb.ins().fma(w2, p20_v, t)
+                    // Defensive guard: if SIMD pre-eval skipped initializing `fs_persp_i_v`
+                    // (e.g. an out-of-bounds constant AccessChain into an FS input), avoid
+                    // feeding the dummy I64 placeholder into `fma` (which would ICE Cranelift).
+                    if self.fb.func.dfg.value_type(w1) != types::F32X4
+                        || self.fb.func.dfg.value_type(w2) != types::F32X4
+                    {
+                        p0_v
+                    } else {
+                        let p10 = self
+                            .fb
+                            .ins()
+                            .load(types::F32, flags, self.fs_tri_ptr, base_off + 4);
+                        let p20 = self
+                            .fb
+                            .ins()
+                            .load(types::F32, flags, self.fs_tri_ptr, base_off + 8);
+                        let p10_v = self.fb.ins().splat(types::F32X4, p10);
+                        let p20_v = self.fb.ins().splat(types::F32X4, p20);
+                        let t = self.fb.ins().fma(w1, p10_v, p0_v);
+                        self.fb.ins().fma(w2, p20_v, t)
+                    }
                 }
             }
         };

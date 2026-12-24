@@ -40,6 +40,7 @@ pub(super) enum HoistedVarying {
 #[derive(Clone, Debug, Default)]
 pub(super) struct FsStaticInfo {
     pub(super) needs_live_mask: bool,
+    pub(super) reads_helper_invocation: bool,
     pub(super) has_mem_writes: bool,
     pub(super) uses_frag_coord: bool,
     pub(super) uses_point_coord: bool,
@@ -62,6 +63,7 @@ pub(super) struct FsStaticInfo {
     pub(super) uses_smooth_varyings: bool,
     pub(super) uses_nopersp_varyings: bool,
     pub(super) uses_dynamic_fs_input: bool,
+    pub(super) has_oob_input_slot: bool,
     /// Deduplicated `(scalar_slot, flat, no_perspective)` for actually-referenced `StorageClass::Input` globals.
     pub(super) pulled_input_slots: Vec<(usize, bool, bool)>,
     pub(super) can_compile_fast_variant: bool,
@@ -263,7 +265,10 @@ pub(super) fn collect_fs_input_slots(
                     BuiltIn::PrimitiveId => info.uses_prim_id = true,
                     BuiltIn::Layer => info.uses_layer = true,
                     BuiltIn::ViewportIndex => info.uses_viewport_index = true,
-                    BuiltIn::HelperInvocation => info.needs_live_mask = true,
+                    BuiltIn::HelperInvocation => {
+                        info.needs_live_mask = true;
+                        info.reads_helper_invocation = true;
+                    }
                     BuiltIn::SampleId => info.uses_sample_id = true,
                     BuiltIn::SamplePosition => info.uses_sample_pos = true,
                     BuiltIn::SampleMask => info.uses_sample_mask_in = true,
@@ -318,6 +323,8 @@ pub(super) fn collect_fs_input_slots(
     for (slot, _) in leaves {
         if slot < MAX_VARYING_SCALARS {
             slot_map.entry(slot).or_insert((flat, no_persp));
+        } else {
+            info.has_oob_input_slot = true;
         }
     }
 }
@@ -3170,8 +3177,12 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                     referenced_ids.insert(op);
                 }
                 match inst.op {
-                    Op::DemoteToHelperInvocation | Op::IsHelperInvocationEXT => {
+                    Op::DemoteToHelperInvocation => {
                         info.needs_live_mask = true;
+                    }
+                    Op::IsHelperInvocationEXT => {
+                        info.needs_live_mask = true;
+                        info.reads_helper_invocation = true;
                     }
                     Op::ImageWrite
                     | Op::AtomicLoad
@@ -3389,7 +3400,10 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                 BuiltIn::ViewportIndex => info.uses_viewport_index = true,
                 BuiltIn::FragDepth => info.writes_frag_depth = true,
                 BuiltIn::FragStencilRefEXT => info.writes_stencil_ref = true,
-                BuiltIn::HelperInvocation => info.needs_live_mask = true,
+                BuiltIn::HelperInvocation => {
+                    info.needs_live_mask = true;
+                    info.reads_helper_invocation = true;
+                }
                 BuiltIn::SampleId => info.uses_sample_id = true,
                 BuiltIn::SamplePosition => info.uses_sample_pos = true,
                 BuiltIn::SampleMask => {
@@ -3470,7 +3484,8 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
         && !info.writes_sample_mask
         && !info.writes_stencil_ref
         && !info.uses_sample_interp
-        && !info.uses_interp_at;
+        && !info.uses_interp_at
+        && !info.has_oob_input_slot;
 
     // Verify if `gl_SampleID` is consumed EXCLUSIVELY as the `Sample` operand of `OpImageRead`
     // on `Dim::SubpassData` images (e.g. `wboit_resolve_msaa` / `mboit_resolve_msaa`).

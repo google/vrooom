@@ -1012,3 +1012,106 @@ fn simd_d16_and_d24_depth_and_early_z_match_scalar() {
         }
     }
 }
+
+#[test]
+fn multipass_equal_depth_invariance_early_ds_vs_eval_depth_at() {
+    // Regression test for PERF-1: Z-prepass (`early_ds_tile_1x`) followed by a
+    // `VK_COMPARE_OP_EQUAL` pass evaluated via `eval_depth_at` + `ds_wave_tile_1x`
+    // must achieve 100% (0 dropped pixels) invariance on both D32_SFLOAT and D24_UNORM_S8_UINT.
+    let vp = vrooom_rast::Viewport::new(1024, 768);
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_f = || -> f32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed & 0x00FF_FFFF) as f32) / (0x0100_0000 as f32)
+    };
+    let stencil_off = StencilFaceState::default();
+    let mut tested_tris = 0usize;
+    for _ in 0..120 {
+        let mut verts = [vrooom_rast::ClipVertex::default(); 3];
+        for v in &mut verts {
+            let x = next_f() * 2.0 - 1.0;
+            let y = next_f() * 2.0 - 1.0;
+            let z = next_f();
+            let w = 0.25 + next_f() * 8.0;
+            v.pos = [x * w, y * w, z * w, w];
+        }
+        let mut tri = TriangleSetup::default();
+        if !tri.build(
+            &verts[0],
+            &verts[1],
+            &verts[2],
+            &vp,
+            vp.pixel_rect(),
+            vrooom_rast::CullMode::None,
+            vrooom_rast::FrontFace::CounterClockwise,
+            0,
+        ) {
+            continue;
+        }
+        tested_tris += 1;
+        let tx = (tri.bbox.min_x / 8) * 8;
+        let ty = (tri.bbox.min_y / 8) * 8;
+        let mut out_depth = [0.0f32; 64];
+        for lane in 0..64usize {
+            let (qx, qy) = Z_ORDER_QUAD_OFFSETS[lane >> 2];
+            let px = tx + (qx as i32) + ((lane & 1) as i32);
+            let py = ty + (qy as i32) + (((lane >> 1) & 1) as i32);
+            out_depth[lane] = tri.eval_depth_at(px as f32 + 0.5, py as f32 + 0.5);
+        }
+        for &fmt in &[sys::VK_FORMAT_D32_SFLOAT, sys::VK_FORMAT_D24_UNORM_S8_UINT] {
+            let mut tile = TileU32([if fmt == sys::VK_FORMAT_D32_SFLOAT {
+                1.0f32.to_bits()
+            } else {
+                0x00FF_FFFF
+            }; 64]);
+            let (pass1, _) = unsafe {
+                early_ds_tile_1x(
+                    tile.0.as_mut_ptr() as *mut u8,
+                    fmt,
+                    &tri,
+                    tx,
+                    ty,
+                    u64::MAX,
+                    false,
+                    true,
+                    sys::VK_COMPARE_OP_ALWAYS,
+                )
+            }
+            .expect("early_ds_tile_1x supports D32F and D24S8");
+            assert_eq!(
+                pass1.surviving_mask, u64::MAX,
+                "prepass should accept all lanes fmt={fmt}"
+            );
+            let (pass2, _) = unsafe {
+                ds_wave_tile_1x(
+                    tile.0.as_mut_ptr() as *mut u8,
+                    fmt,
+                    tx,
+                    ty,
+                    1024,
+                    768,
+                    true,
+                    0,
+                    u64::MAX,
+                    &out_depth,
+                    None,
+                    false,
+                    false,
+                    true,
+                    false,
+                    sys::VK_COMPARE_OP_EQUAL,
+                    false,
+                    &stencil_off,
+                )
+            };
+            assert_eq!(
+                pass2.surviving_mask, u64::MAX,
+                "VK_COMPARE_OP_EQUAL second pass dropped pixels! fmt={fmt} tx={tx} ty={ty} pass2={:#018x}",
+                pass2.surviving_mask
+            );
+        }
+    }
+    assert!(tested_tris >= 40);
+}

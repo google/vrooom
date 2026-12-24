@@ -222,7 +222,12 @@ pub fn clip_outcode(pos: [f32; 4], depth_clamp: bool) -> u8 {
 #[inline(always)]
 pub fn clip_outcode_opts(pos: [f32; 4], depth_clamp: bool, negative_one_to_one: bool) -> u8 {
     let w = pos[3];
-    if !(w > 0.0) || !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() || !w.is_finite() {
+    if !(w >= f32::MIN_POSITIVE)
+        || !pos[0].is_finite()
+        || !pos[1].is_finite()
+        || !pos[2].is_finite()
+        || !w.is_finite()
+    {
         return 0x40;
     }
     let mut oc = 0u8;
@@ -488,7 +493,8 @@ unsafe fn pretransform_wave_soa_simd<S: Simd>(
         let z = S::f32s::from_slice(simd, &out_pos[128 + i..128 + i + w_lanes]);
         let w = S::f32s::from_slice(simd, &out_pos[192 + i..192 + i + w_lanes]);
 
-        let all_valid = w.simd_gt(zero)
+        let min_pos = S::f32s::splat(simd, f32::MIN_POSITIVE);
+        let all_valid = w.simd_ge(min_pos)
             & w.simd_lt(inf)
             & x.abs().simd_lt(inf)
             & y.abs().simd_lt(inf)
@@ -642,6 +648,9 @@ pub fn precheck_triangle_pretransformed(
     cull_mode: CullMode,
     front_face: FrontFace,
 ) -> Option<PrecheckedTri> {
+    if !(q0 > 0.0 && rq1 > 0.0 && rq2 > 0.0 && (q0 + rq1 + rq2).is_finite()) {
+        return None;
+    }
     let dx1 = (fx1.0 as i64) - (fx0.0 as i64);
     let dy2 = (fy2.0 as i64) - (fy0.0 as i64);
     let dy1 = (fy1.0 as i64) - (fy0.0 as i64);
@@ -1336,14 +1345,59 @@ impl TriangleSetup {
         )
     }
 
+    /// Compute tile-local linear screen-space depth plane `(z_org, dz_dx, dz_dy)` at
+    /// `(tile_px_x, tile_px_y)` in `f64` -> `f32`. Shared as the single source of truth across
+    /// Early-Z, Early-DS, JIT FS depth interpolation, and scalar fallbacks so multi-pass
+    /// `VK_COMPARE_OP_EQUAL` is bit-exact invariant across all paths.
+    #[inline(always)]
+    pub fn tile_z_plane(&self, tile_px_x: i32, tile_px_y: i32) -> (f32, f32, f32) {
+        let dx0 = tile_px_x as f64 - self.x0 as f64;
+        let dy0 = tile_px_y as f64 - self.y0 as f64;
+        let db1_dx = self.db1_dx as f64;
+        let db1_dy = self.db1_dy as f64;
+        let db2_dx = self.db2_dx as f64;
+        let db2_dy = self.db2_dy as f64;
+        let dz10 = self.dz10 as f64;
+        let dz20 = self.dz20 as f64;
+        let dz_dx = (db1_dx * dz10 + db2_dx * dz20) as f32;
+        let dz_dy = (db1_dy * dz10 + db2_dy * dz20) as f32;
+        let b1_0 = dx0 * db1_dx + dy0 * db1_dy;
+        let b2_0 = dx0 * db2_dx + dy0 * db2_dy;
+        let z_org = (self.z0 as f64 + b1_0 * dz10 + b2_0 * dz20) as f32;
+        (z_org, dz_dx, dz_dy)
+    }
+
+    /// Evaluate tile-local linear depth at tile-relative `(cx, cy)` (`0.5..=7.5` for pixel
+    /// centers) using the exact 2-FMA order shared with SIMD Early-Z/Early-DS and JIT FS.
+    #[inline(always)]
+    pub fn eval_tile_depth_unclamped(
+        z_org: f32,
+        dz_dx: f32,
+        dz_dy: f32,
+        cx: f32,
+        cy: f32,
+    ) -> f32 {
+        cy.mul_add(dz_dy, cx.mul_add(dz_dx, z_org))
+    }
+
     /// Evaluate linear interpolated screen-space depth at arbitrary `(px, py)` WITHOUT clamping.
     #[inline]
     pub fn eval_depth_unclamped(&self, px: f32, py: f32) -> f32 {
-        let dx = px - self.x0;
-        let dy = py - self.y0;
-        let b1 = dx * self.db1_dx + dy * self.db1_dy;
-        let b2 = dx * self.db2_dx + dy * self.db2_dy;
-        self.z0 + b1 * self.dz10 + b2 * self.dz20
+        if (-8_388_608.0..=8_388_608.0).contains(&px)
+            && (-8_388_608.0..=8_388_608.0).contains(&py)
+        {
+            let tile_px_x = (px.floor() as i32) & !7;
+            let tile_px_y = (py.floor() as i32) & !7;
+            let (z_org, dz_dx, dz_dy) = self.tile_z_plane(tile_px_x, tile_px_y);
+            let cx = px - tile_px_x as f32;
+            let cy = py - tile_px_y as f32;
+            return Self::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy);
+        }
+        let dx = px as f64 - self.x0 as f64;
+        let dy = py as f64 - self.y0 as f64;
+        let b1 = dx * self.db1_dx as f64 + dy * self.db1_dy as f64;
+        let b2 = dx * self.db2_dx as f64 + dy * self.db2_dy as f64;
+        (self.z0 as f64 + b1 * self.dz10 as f64 + b2 * self.dz20 as f64) as f32
     }
 
     /// Evaluate linear interpolated screen-space depth at arbitrary `(px, py)`.

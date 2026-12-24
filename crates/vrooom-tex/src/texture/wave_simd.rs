@@ -430,8 +430,18 @@ unsafe fn gather_bilinear_u32<S: Simd>(
         let mut q1 = [0u64; 16];
         let mut off0 = [0i32; 16];
         let mut off1 = [0i32; 16];
-        (y0_v * stride_v + xo_v).store_slice(&mut off0[..w]);
-        (y1_v * stride_v + xo_v).store_slice(&mut off1[..w]);
+        let off0_v = if is_pow2_stride {
+            (y0_v << stride_sh) + xo_v
+        } else {
+            y0_v * stride_v + xo_v
+        };
+        let off1_v = if is_pow2_stride {
+            (y1_v << stride_sh) + xo_v
+        } else {
+            y1_v * stride_v + xo_v
+        };
+        off0_v.store_slice(&mut off0[..w]);
+        off1_v.store_slice(&mut off1[..w]);
         for l in 0..w {
             q0[l] = core::ptr::read_unaligned(base_ptr.add(off0[l] as usize) as *const u64);
             q1[l] = core::ptr::read_unaligned(base_ptr.add(off1[l] as usize) as *const u64);
@@ -2022,9 +2032,6 @@ unsafe fn resolve_nearest_mip_fast_simd<S: Simd>(
             let dvdy = (v_bl - v_tl) * base_h_v;
             let rho2_x = dudx.mul_add(dudx, dvdx * dvdx);
             let rho2_y = dudy.mul_add(dudy, dvdy * dvdy);
-            #[cfg(target_arch = "x86_64")]
-            let rho2 = rho2_x.max(rho2_y).max(one_f);
-            #[cfg(not(target_arch = "x86_64"))]
             let rho2 = rho2_x.max_precise(rho2_y).max_precise(one_f);
             let bits = rho2.bitcast::<S::u32s>() - one_u;
             let exp = (bits >> 23) - c126_u;

@@ -437,6 +437,8 @@ impl<'a> WaveLowerer<'a> {
                         let ty_v = self.fb.ins().splat(types::F32X4, ty_s);
                         let off_x = self.const_f32x4([0.0, 1.0, 0.0, 1.0]);
                         let off_y = self.const_f32x4([0.0, 0.0, 1.0, 1.0]);
+                        self.fs_cx_quad0_v = self.fb.ins().fadd(self.fs_sample_pos_x_v, off_x);
+                        self.fs_cy_quad0_v = self.fb.ins().fadd(self.fs_sample_pos_y_v, off_y);
                         (
                             self.fb.ins().fadd(tx_v, off_x),
                             self.fb.ins().fadd(ty_v, off_y),
@@ -525,6 +527,64 @@ impl<'a> WaveLowerer<'a> {
                         self.fs_is_affine = self.fb.ins().band(eq12, q_ok);
 
                         if !is_fast_nodepth {
+                            // Compute tile-local linear screen-space Z plane `(z_org, dz_dx, dz_dy)`
+                            // in f64 -> f32 ONCE per wave, matching `TriangleSetup::tile_z_plane`
+                            // bit-for-bit so multi-pass `VK_COMPARE_OP_EQUAL` is invariant across
+                            // Early-Z, fused Early-DS, and JIT FS depth evaluation.
+                            let tx64 = self.fb.ins().fcvt_from_sint(types::F64, tile_px_x);
+                            let ty64 = self.fb.ins().fcvt_from_sint(types::F64, tile_px_y);
+                            let x0_64 = self.fb.ins().fpromote(types::F64, x0_s);
+                            let y0_64 = self.fb.ins().fpromote(types::F64, y0_s);
+                            let dx0_64 = self.fb.ins().fsub(tx64, x0_64);
+                            let dy0_64 = self.fb.ins().fsub(ty64, y0_64);
+                            let db1_dx64 = self.fb.ins().fpromote(types::F64, db1_dx_s);
+                            let db1_dy64 = self.fb.ins().fpromote(types::F64, db1_dy_s);
+                            let db2_dx64 = self.fb.ins().fpromote(types::F64, db2_dx_s);
+                            let db2_dy64 = self.fb.ins().fpromote(types::F64, db2_dy_s);
+                            let z0_s = self.fb.ins().load(
+                                types::F32,
+                                pflags,
+                                self.fs_tri_ptr,
+                                offset_of!(TriangleSetup, z0) as i32,
+                            );
+                            let dz10_s = self.fb.ins().load(
+                                types::F32,
+                                pflags,
+                                self.fs_tri_ptr,
+                                offset_of!(TriangleSetup, dz10) as i32,
+                            );
+                            let dz20_s = self.fb.ins().load(
+                                types::F32,
+                                pflags,
+                                self.fs_tri_ptr,
+                                offset_of!(TriangleSetup, dz20) as i32,
+                            );
+                            let z0_64 = self.fb.ins().fpromote(types::F64, z0_s);
+                            let dz10_64 = self.fb.ins().fpromote(types::F64, dz10_s);
+                            let dz20_64 = self.fb.ins().fpromote(types::F64, dz20_s);
+                            let t_dx1 = self.fb.ins().fmul(db1_dx64, dz10_64);
+                            let t_dx2 = self.fb.ins().fmul(db2_dx64, dz20_64);
+                            let dz_dx64 = self.fb.ins().fadd(t_dx1, t_dx2);
+                            let t_dy1 = self.fb.ins().fmul(db1_dy64, dz10_64);
+                            let t_dy2 = self.fb.ins().fmul(db2_dy64, dz20_64);
+                            let dz_dy64 = self.fb.ins().fadd(t_dy1, t_dy2);
+                            let b1_0_a = self.fb.ins().fmul(dx0_64, db1_dx64);
+                            let b1_0_b = self.fb.ins().fmul(dy0_64, db1_dy64);
+                            let b1_0 = self.fb.ins().fadd(b1_0_a, b1_0_b);
+                            let b2_0_a = self.fb.ins().fmul(dx0_64, db2_dx64);
+                            let b2_0_b = self.fb.ins().fmul(dy0_64, db2_dy64);
+                            let b2_0 = self.fb.ins().fadd(b2_0_a, b2_0_b);
+                            let z_t1 = self.fb.ins().fmul(b1_0, dz10_64);
+                            let z_t2 = self.fb.ins().fmul(b2_0, dz20_64);
+                            let z_t3 = self.fb.ins().fadd(z0_64, z_t1);
+                            let z_org64 = self.fb.ins().fadd(z_t3, z_t2);
+                            let z_org_s = self.fb.ins().fdemote(types::F32, z_org64);
+                            let dz_dx_s = self.fb.ins().fdemote(types::F32, dz_dx64);
+                            let dz_dy_s = self.fb.ins().fdemote(types::F32, dz_dy64);
+                            self.fs_z_org_v = self.fb.ins().splat(types::F32X4, z_org_s);
+                            self.fs_dz_dx_v = self.fb.ins().splat(types::F32X4, dz_dx_s);
+                            self.fs_dz_dy_v = self.fb.ins().splat(types::F32X4, dz_dy_s);
+
                             let ctx_flags = self.fb.ins().load(
                                 types::I32,
                                 pflags,
@@ -1103,77 +1163,7 @@ impl<'a> WaveLowerer<'a> {
                         let oy_s = self.fb.ins().load(types::F32, ro_flags, lut_addr, 4);
                         let ox_v = self.fb.ins().splat(types::F32X4, ox_s);
                         let oy_v = self.fb.ins().splat(types::F32X4, oy_s);
-                        let db1_dx_s = self.fb.ins().load(
-                            types::F32,
-                            ro_flags,
-                            self.fs_tri_ptr,
-                            offset_of!(TriangleSetup, db1_dx) as i32,
-                        );
-                        let db1_dy_s = self.fb.ins().load(
-                            types::F32,
-                            ro_flags,
-                            self.fs_tri_ptr,
-                            offset_of!(TriangleSetup, db1_dy) as i32,
-                        );
-                        let db2_dx_s = self.fb.ins().load(
-                            types::F32,
-                            ro_flags,
-                            self.fs_tri_ptr,
-                            offset_of!(TriangleSetup, db2_dx) as i32,
-                        );
-                        let db2_dy_s = self.fb.ins().load(
-                            types::F32,
-                            ro_flags,
-                            self.fs_tri_ptr,
-                            offset_of!(TriangleSetup, db2_dy) as i32,
-                        );
-                        let db1_dx_v = self.fb.ins().splat(types::F32X4, db1_dx_s);
-                        let db1_dy_v = self.fb.ins().splat(types::F32X4, db1_dy_s);
-                        let db2_dx_v = self.fb.ins().splat(types::F32X4, db2_dx_s);
-                        let db2_dy_v = self.fb.ins().splat(types::F32X4, db2_dy_s);
-                        let b1_t = self.fb.ins().fma(ox_v, db1_dx_v, self.fs_b1_quad0_v);
-                        let b1 = self.fb.ins().fma(oy_v, db1_dy_v, b1_t);
-                        let b2_t = self.fb.ins().fma(ox_v, db2_dx_v, self.fs_b2_quad0_v);
-                        let b2 = self.fb.ins().fma(oy_v, db2_dy_v, b2_t);
-                        let z0_s = self.fb.ins().load(
-                            types::F32,
-                            ro_flags,
-                            self.fs_tri_ptr,
-                            offset_of!(TriangleSetup, z0) as i32,
-                        );
-                        let dz10_s = self.fb.ins().load(
-                            types::F32,
-                            ro_flags,
-                            self.fs_tri_ptr,
-                            offset_of!(TriangleSetup, dz10) as i32,
-                        );
-                        let dz20_s = self.fb.ins().load(
-                            types::F32,
-                            ro_flags,
-                            self.fs_tri_ptr,
-                            offset_of!(TriangleSetup, dz20) as i32,
-                        );
-                        let zmin_s = self.fb.ins().load(
-                            types::F32,
-                            ro_flags,
-                            self.fs_tri_ptr,
-                            offset_of!(TriangleSetup, z_clamp_min) as i32,
-                        );
-                        let zmax_s = self.fb.ins().load(
-                            types::F32,
-                            ro_flags,
-                            self.fs_tri_ptr,
-                            offset_of!(TriangleSetup, z_clamp_max) as i32,
-                        );
-                        let z0_v = self.fb.ins().splat(types::F32X4, z0_s);
-                        let dz10_v = self.fb.ins().splat(types::F32X4, dz10_s);
-                        let dz20_v = self.fb.ins().splat(types::F32X4, dz20_s);
-                        let zmin_v = self.fb.ins().splat(types::F32X4, zmin_s);
-                        let zmax_v = self.fb.ins().splat(types::F32X4, zmax_s);
-                        let z_tmp = self.fb.ins().fma(b1, dz10_v, z0_v);
-                        let frag_z_raw = self.fb.ins().fma(b2, dz20_v, z_tmp);
-                        let frag_z_lo = self.fb.ins().fmax(frag_z_raw, zmin_v);
-                        let frag_z = self.fb.ins().fmin(frag_z_lo, zmax_v);
+                        let frag_z = self.emit_fs_tile_frag_z(ox_v, oy_v);
                         let d_addr =
                             self.fb.ins().iadd(self.fs_out_depth_ptr, self.strip_byte_off);
                         self.fb
@@ -1338,45 +1328,7 @@ impl<'a> WaveLowerer<'a> {
                         if is_fast_nodepth {
                             // Guaranteed no-depth variant: never write out_depth.
                         } else if self.fs_static.uses_frag_coord {
-                            let z0_s = self.fb.ins().load(
-                                types::F32,
-                                ro_flags,
-                                self.fs_tri_ptr,
-                                offset_of!(TriangleSetup, z0) as i32,
-                            );
-                            let dz10_s = self.fb.ins().load(
-                                types::F32,
-                                ro_flags,
-                                self.fs_tri_ptr,
-                                offset_of!(TriangleSetup, dz10) as i32,
-                            );
-                            let dz20_s = self.fb.ins().load(
-                                types::F32,
-                                ro_flags,
-                                self.fs_tri_ptr,
-                                offset_of!(TriangleSetup, dz20) as i32,
-                            );
-                            let zmin_s = self.fb.ins().load(
-                                types::F32,
-                                ro_flags,
-                                self.fs_tri_ptr,
-                                offset_of!(TriangleSetup, z_clamp_min) as i32,
-                            );
-                            let zmax_s = self.fb.ins().load(
-                                types::F32,
-                                ro_flags,
-                                self.fs_tri_ptr,
-                                offset_of!(TriangleSetup, z_clamp_max) as i32,
-                            );
-                            let z0_v = self.fb.ins().splat(types::F32X4, z0_s);
-                            let dz10_v = self.fb.ins().splat(types::F32X4, dz10_s);
-                            let dz20_v = self.fb.ins().splat(types::F32X4, dz20_s);
-                            let zmin_v = self.fb.ins().splat(types::F32X4, zmin_s);
-                            let zmax_v = self.fb.ins().splat(types::F32X4, zmax_s);
-                            let z_tmp = self.fb.ins().fma(b1, dz10_v, z0_v);
-                            let frag_z_raw = self.fb.ins().fma(b2, dz20_v, z_tmp);
-                            let frag_z_lo = self.fb.ins().fmax(frag_z_raw, zmin_v);
-                            let frag_z = self.fb.ins().fmin(frag_z_lo, zmax_v);
+                            let frag_z = self.emit_fs_tile_frag_z(ox_v, oy_v);
                             self.fs_frag_z_v = frag_z;
 
                             let d_store_blk = self.fb.create_block();
@@ -1410,45 +1362,7 @@ impl<'a> WaveLowerer<'a> {
                             );
                             self.fb.switch_to_block(d_compute_blk);
                             self.maybe_seal(d_compute_blk);
-                            let z0_s = self.fb.ins().load(
-                                types::F32,
-                                ro_flags,
-                                self.fs_tri_ptr,
-                                offset_of!(TriangleSetup, z0) as i32,
-                            );
-                            let dz10_s = self.fb.ins().load(
-                                types::F32,
-                                ro_flags,
-                                self.fs_tri_ptr,
-                                offset_of!(TriangleSetup, dz10) as i32,
-                            );
-                            let dz20_s = self.fb.ins().load(
-                                types::F32,
-                                ro_flags,
-                                self.fs_tri_ptr,
-                                offset_of!(TriangleSetup, dz20) as i32,
-                            );
-                            let zmin_s = self.fb.ins().load(
-                                types::F32,
-                                ro_flags,
-                                self.fs_tri_ptr,
-                                offset_of!(TriangleSetup, z_clamp_min) as i32,
-                            );
-                            let zmax_s = self.fb.ins().load(
-                                types::F32,
-                                ro_flags,
-                                self.fs_tri_ptr,
-                                offset_of!(TriangleSetup, z_clamp_max) as i32,
-                            );
-                            let z0_v = self.fb.ins().splat(types::F32X4, z0_s);
-                            let dz10_v = self.fb.ins().splat(types::F32X4, dz10_s);
-                            let dz20_v = self.fb.ins().splat(types::F32X4, dz20_s);
-                            let zmin_v = self.fb.ins().splat(types::F32X4, zmin_s);
-                            let zmax_v = self.fb.ins().splat(types::F32X4, zmax_s);
-                            let z_tmp = self.fb.ins().fma(b1, dz10_v, z0_v);
-                            let frag_z_raw = self.fb.ins().fma(b2, dz20_v, z_tmp);
-                            let frag_z_lo = self.fb.ins().fmax(frag_z_raw, zmin_v);
-                            let frag_z = self.fb.ins().fmin(frag_z_lo, zmax_v);
+                            let frag_z = self.emit_fs_tile_frag_z(ox_v, oy_v);
                             let d_addr =
                                 self.fb.ins().iadd(self.fs_out_depth_ptr, self.strip_byte_off);
                             self.fb
@@ -1985,23 +1899,37 @@ impl<'a> WaveLowerer<'a> {
                     }
                 }
                 if self.fs_static.uses_frag_coord {
-                    let z0_s = self.fb.ins().load(types::F32, ro_flags, self.fs_tri_ptr, offset_of!(TriangleSetup, z0) as i32);
-                    let dz10_s = self.fb.ins().load(types::F32, ro_flags, self.fs_tri_ptr, offset_of!(TriangleSetup, dz10) as i32);
-                    let dz20_s = self.fb.ins().load(types::F32, ro_flags, self.fs_tri_ptr, offset_of!(TriangleSetup, dz20) as i32);
-                    let zmin_s = self.fb.ins().load(types::F32, ro_flags, self.fs_tri_ptr, offset_of!(TriangleSetup, z_clamp_min) as i32);
-                    let zmax_s = self.fb.ins().load(types::F32, ro_flags, self.fs_tri_ptr, offset_of!(TriangleSetup, z_clamp_max) as i32);
-                    let z0_v = self.fb.ins().splat(types::F32X4, z0_s);
-                    let dz10_v = self.fb.ins().splat(types::F32X4, dz10_s);
-                    let dz20_v = self.fb.ins().splat(types::F32X4, dz20_s);
-                    let zmin_v = self.fb.ins().splat(types::F32X4, zmin_s);
-                    let zmax_v = self.fb.ins().splat(types::F32X4, zmax_s);
-                    let z_tmp = self.fb.ins().fma(b1, dz10_v, z0_v);
-                    let fz = self.fb.ins().fma(b2, dz20_v, z_tmp);
-                    let fz_lo = self.fb.ins().fmax(fz, zmin_v);
-                    self.fs_frag_z_v = self.fb.ins().fmin(fz_lo, zmax_v);
+                    self.fs_frag_z_v = self.emit_fs_tile_frag_z(ox_v, oy_v);
                 }
             }
         }
+    }
+
+    /// Evaluate per-quad `frag_z` from the wave-prologue tile-local linear Z plane
+    /// `(fs_z_org_v, fs_dz_dx_v, fs_dz_dy_v)` using the exact 2-FMA order shared with
+    /// `early_z_tile_*` / `early_ds_tile_*` and `TriangleSetup::eval_tile_depth_unclamped`.
+    fn emit_fs_tile_frag_z(&mut self, ox_v: Value, oy_v: Value) -> Value {
+        let ro_flags = MemFlagsData::trusted().with_readonly().with_can_move();
+        let cx_v = self.fb.ins().fadd(self.fs_cx_quad0_v, ox_v);
+        let cy_v = self.fb.ins().fadd(self.fs_cy_quad0_v, oy_v);
+        let z_tmp = self.fb.ins().fma(cx_v, self.fs_dz_dx_v, self.fs_z_org_v);
+        let frag_z_raw = self.fb.ins().fma(cy_v, self.fs_dz_dy_v, z_tmp);
+        let zmin_s = self.fb.ins().load(
+            types::F32,
+            ro_flags,
+            self.fs_tri_ptr,
+            offset_of!(TriangleSetup, z_clamp_min) as i32,
+        );
+        let zmax_s = self.fb.ins().load(
+            types::F32,
+            ro_flags,
+            self.fs_tri_ptr,
+            offset_of!(TriangleSetup, z_clamp_max) as i32,
+        );
+        let zmin_v = self.fb.ins().splat(types::F32X4, zmin_s);
+        let zmax_v = self.fb.ins().splat(types::F32X4, zmax_s);
+        let frag_z_lo = self.fb.ins().fmax(frag_z_raw, zmin_v);
+        self.fb.ins().fmin(frag_z_lo, zmax_v)
     }
 
     pub(super) fn emit_wave_tex_store_coords(
@@ -2273,6 +2201,20 @@ impl<'a> WaveLowerer<'a> {
                         .is_some_and(|g| g.storage_class == StorageClass::UniformConstant)
                     {
                         continue;
+                    }
+                    // Restrict direct Op::Load to f32 scalar / f32 vector only: aggregates
+                    // (Struct / Array / Matrix) flatten differently from Op::CompositeExtract
+                    // member indices and carry per-member interpolation qualifiers; let
+                    // Op::AccessChain handle aggregate members instead.
+                    let is_f32_scalar_or_vec = match spv.types.get(&rty) {
+                        Some(SpirvType::Float { width: 32 }) => true,
+                        Some(SpirvType::Vector { elem_ty, .. }) => {
+                            matches!(spv.types.get(elem_ty), Some(SpirvType::Float { width: 32 }))
+                        }
+                        _ => false,
+                    };
+                    if !is_f32_scalar_or_vec {
+                        return None;
                     }
                     let DirectPtr::SmoothInput { base_slot, .. } = ptrs.get(&ptr_id)?;
                     let mut leaves = Vec::new();

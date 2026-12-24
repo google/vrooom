@@ -300,6 +300,8 @@ pub struct CompiledFragmentShader {
     pub uses_sample_interp: bool,
     pub uses_centroid_interp: bool,
     pub uses_subgroup_ops: bool,
+    /// True if this fragment shader reads `BuiltIn::HelperInvocation` or `OpIsHelperInvocationEXT`.
+    pub reads_helper_invocation: bool,
     /// True if this fragment shader performs side-effecting memory writes (SSBO/BDA stores,
     /// storage `OpImageWrite`, or atomics). Used to avoid needless pipeline stalls on indirect draws.
     pub has_mem_writes: bool,
@@ -430,6 +432,7 @@ struct StageCompileOut {
     fs_uses_sample_interp: bool,
     fs_uses_centroid_interp: bool,
     fs_uses_subgroup_ops: bool,
+    fs_reads_helper_invocation: bool,
     has_mem_writes: bool,
     fs_early_fragment_tests: bool,
     fs_flat_varying_mask: u64,
@@ -1710,6 +1713,7 @@ fn compile_stage_internal(
         fs_uses_sample_interp: fs_static.uses_sample_interp,
         fs_uses_centroid_interp: fs_static.uses_centroid_interp,
         fs_uses_subgroup_ops: fs_static.uses_subgroup_ops,
+        fs_reads_helper_invocation: fs_static.reads_helper_invocation,
         has_mem_writes,
         fs_early_fragment_tests,
         fs_flat_varying_mask,
@@ -2058,6 +2062,7 @@ fn compile_fragment_shader_uncached(
         uses_sample_interp: out.fs_uses_sample_interp,
         uses_centroid_interp: out.fs_uses_centroid_interp,
         uses_subgroup_ops: out.fs_uses_subgroup_ops,
+        reads_helper_invocation: out.fs_reads_helper_invocation,
         has_mem_writes: out.has_mem_writes,
         early_fragment_tests: out.fs_early_fragment_tests,
         flat_varying_mask: out.fs_flat_varying_mask,

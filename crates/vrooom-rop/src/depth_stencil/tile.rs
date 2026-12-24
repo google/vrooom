@@ -95,20 +95,7 @@ pub(super) fn simd_cmp_i32<S: Simd>(
 
 #[inline(always)]
 fn tile_z_plane(tri: &TriangleSetup, tile_px_x: i32, tile_px_y: i32) -> (f32, f32, f32) {
-    let dx0 = tile_px_x as f64 - tri.x0 as f64;
-    let dy0 = tile_px_y as f64 - tri.y0 as f64;
-    let db1_dx = tri.db1_dx as f64;
-    let db1_dy = tri.db1_dy as f64;
-    let db2_dx = tri.db2_dx as f64;
-    let db2_dy = tri.db2_dy as f64;
-    let dz10 = tri.dz10 as f64;
-    let dz20 = tri.dz20 as f64;
-    let dz_dx = (db1_dx * dz10 + db2_dx * dz20) as f32;
-    let dz_dy = (db1_dy * dz10 + db2_dy * dz20) as f32;
-    let b1_0 = dx0 * db1_dx + dy0 * db1_dy;
-    let b2_0 = dx0 * db2_dx + dy0 * db2_dy;
-    let z_org = (tri.z0 as f64 + b1_0 * dz10 + b2_0 * dz20) as f32;
-    (z_org, dz_dx, dz_dy)
+    tri.tile_z_plane(tile_px_x, tile_px_y)
 }
 
 #[inline(always)]

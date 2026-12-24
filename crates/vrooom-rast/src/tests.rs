@@ -722,18 +722,23 @@ mod tests {
             pos[128 + i] = (i as f32) * 0.015;
             pos[192 + i] = 1.0 + (i as f32) * 0.05;
         }
-        // Inject clipped, w <= 0, NaN, and Inf vertices
+        // Inject clipped, w <= 0, subnormal positive w, NaN, and Inf vertices
         pos[192 + 5] = 0.0;
         pos[192 + 6] = -1.0;
         pos[7] = f32::NAN;
         pos[64 + 8] = f32::INFINITY;
         pos[9] = 2.5; // outside +X
         pos[128 + 10] = -0.1; // outside z < 0
+        pos[11] = 0.0;
+        pos[64 + 11] = 0.0;
+        pos[128 + 11] = 0.0;
+        pos[192 + 11] = 1e-40_f32; // subnormal positive w (1/w = +inf)
 
         for depth_clamp in [false, true] {
             for neg1 in [false, true] {
                 let mut wave = PretransformedWave::default();
                 pretransform_wave_soa(&pos, 64, &vp, depth_clamp, neg1, &mut wave);
+                assert_ne!(wave.oc[11], 0, "subnormal w must set clip outcode");
                 let half_w = 0.5 * vp.width;
                 let half_h = 0.5 * vp.height;
                 let cx = vp.x + half_w;
@@ -756,5 +761,27 @@ mod tests {
                 }
             }
         }
+        // Also verify precheck_triangle_pretransformed rejects non-finite q directly.
+        assert!(
+            precheck_triangle_pretransformed(
+                Fixed24_8::from_f32(100.0),
+                Fixed24_8::from_f32(100.0),
+                0.5,
+                f32::INFINITY,
+                Fixed24_8::from_f32(200.0),
+                Fixed24_8::from_f32(100.0),
+                0.5,
+                1.0,
+                Fixed24_8::from_f32(150.0),
+                Fixed24_8::from_f32(200.0),
+                0.5,
+                1.0,
+                vp.pixel_rect(),
+                CullMode::None,
+                FrontFace::CounterClockwise,
+            )
+            .is_none(),
+            "infinite q must be rejected by precheck_triangle_pretransformed"
+        );
     }
 }

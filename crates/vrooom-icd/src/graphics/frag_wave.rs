@@ -85,6 +85,8 @@ impl GraphicsArena {
         let fs_writes_stencil_ref = pipe.fs.as_ref().is_some_and(|fs| fs.writes_stencil_ref);
         let fs_has_mem_writes = pipe.fs.as_ref().is_some_and(|fs| fs.has_mem_writes);
         let fs_uses_subgroup_ops = pipe.fs.as_ref().is_some_and(|fs| fs.uses_subgroup_ops);
+        let fs_reads_helper_invocation =
+            pipe.fs.as_ref().is_some_and(|fs| fs.reads_helper_invocation);
         let no_color_writes = (0..color_count).all(|rt| {
             state.color_targets[rt].ptr.is_null() || (state.color_blends[rt].write_mask & 0xF) == 0
         });
@@ -146,6 +148,7 @@ impl GraphicsArena {
             && !state.sample_locations_custom
             && (!fs_has_mem_writes || fs_early_frag_tests)
             && (!fs_uses_subgroup_ops || fs_early_frag_tests)
+            && (!fs_reads_helper_invocation || fs_early_frag_tests)
             && (state.fs_invocations_counter.is_null() || fs_early_frag_tests)
             && matches!(
                 depth_att.format,
@@ -455,16 +458,18 @@ impl GraphicsArena {
                 None
             };
             if format_has_depth(depth_att.format) {
+                let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
                 let mut m = pre_live_mask;
                 while m != 0 {
                     let lane = m.trailing_zeros() as usize;
                     m &= m - 1;
                     let (qx, qy) = Z_ORDER_QUAD_OFFSETS[(quad_base as usize) + (lane >> 2)];
-                    let px = (tile_px_x + (qx as i32) + ((lane & 1) as i32)) as f32 + sample_pos_x;
-                    let py = (tile_px_y + (qy as i32) + (((lane >> 1) & 1) as i32)) as f32
-                        + sample_pos_y;
+                    let cx = ((qx as i32) + ((lane & 1) as i32)) as f32 + sample_pos_x;
+                    let cy = ((qy as i32) + (((lane >> 1) & 1) as i32)) as f32 + sample_pos_y;
                     unsafe {
-                        *out_depth_ptr.add(lane) = tri.eval_depth_at(px, py);
+                        *out_depth_ptr.add(lane) =
+                            TriangleSetup::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy)
+                                .clamp(tri.z_clamp_min, tri.z_clamp_max);
                     }
                 }
             }
@@ -681,16 +686,19 @@ impl GraphicsArena {
                 ctx.live_mask
             } else {
                 if !skip_ds_after_fs && format_has_depth(depth_att.format) {
+                    let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
                     let mut m = pre_live_mask;
                     while m != 0 {
                         let lane = m.trailing_zeros() as usize;
                         m &= m - 1;
                         let (qx, qy) = Z_ORDER_QUAD_OFFSETS[(quad_base as usize) + (lane >> 2)];
-                        let px = (tile_px_x + (qx as i32) + ((lane & 1) as i32)) as f32 + sample_pos_x;
-                        let py =
-                            (tile_px_y + (qy as i32) + (((lane >> 1) & 1) as i32)) as f32 + sample_pos_y;
+                        let cx = ((qx as i32) + ((lane & 1) as i32)) as f32 + sample_pos_x;
+                        let cy = ((qy as i32) + (((lane >> 1) & 1) as i32)) as f32 + sample_pos_y;
                         unsafe {
-                            *out_depth_ptr.add(lane) = tri.eval_depth_at(px, py);
+                            *out_depth_ptr.add(lane) = TriangleSetup::eval_tile_depth_unclamped(
+                                z_org, dz_dx, dz_dy, cx, cy,
+                            )
+                            .clamp(tri.z_clamp_min, tri.z_clamp_max);
                         }
                     }
                 }
@@ -698,16 +706,18 @@ impl GraphicsArena {
             }
         } else {
             if !skip_ds_after_fs && format_has_depth(depth_att.format) {
+                let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
                 let mut m = pre_live_mask;
                 while m != 0 {
                     let lane = m.trailing_zeros() as usize;
                     m &= m - 1;
                     let (qx, qy) = Z_ORDER_QUAD_OFFSETS[(quad_base as usize) + (lane >> 2)];
-                    let px = (tile_px_x + (qx as i32) + ((lane & 1) as i32)) as f32 + sample_pos_x;
-                    let py =
-                        (tile_px_y + (qy as i32) + (((lane >> 1) & 1) as i32)) as f32 + sample_pos_y;
+                    let cx = ((qx as i32) + ((lane & 1) as i32)) as f32 + sample_pos_x;
+                    let cy = ((qy as i32) + (((lane >> 1) & 1) as i32)) as f32 + sample_pos_y;
                     unsafe {
-                        *out_depth_ptr.add(lane) = tri.eval_depth_at(px, py);
+                        *out_depth_ptr.add(lane) =
+                            TriangleSetup::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy)
+                                .clamp(tri.z_clamp_min, tri.z_clamp_max);
                     }
                 }
             }
