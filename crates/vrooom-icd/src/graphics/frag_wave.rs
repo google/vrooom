@@ -40,8 +40,662 @@ pub(super) fn alpha_to_coverage_mask_4x(alpha: f32) -> u8 {
     }
 }
 
+#[inline(always)]
+unsafe fn clear_unwritten_fs_colors(
+    fs: &CompiledFragmentShader,
+    state: &GraphicsDrawState,
+    color_count: usize,
+    out_color_ptr: *mut f32,
+) {
+    let mut active_mask = if color_count > 0 {
+        ((1u16 << color_count) - 1) as u8
+    } else {
+        0
+    };
+    if state.alpha_to_coverage_enable {
+        active_mask |= 1;
+    }
+    let n_rt = color_count.max(if state.alpha_to_coverage_enable { 1 } else { 0 });
+    if n_rt > 0 && (fs.full_color_output_mask & active_mask) != active_mask {
+        for rt in 0..n_rt {
+            if (fs.full_color_output_mask & (1u8 << (rt as u8))) == 0 {
+                core::ptr::write_bytes(out_color_ptr.add(rt * 256), 0, 256);
+            }
+        }
+    }
+    if color_count > 0 && blend_uses_src1(&state.color_blends[0]) && !fs.full_dual_src_output {
+        core::ptr::write_bytes(out_color_ptr.add(MAX_COLOR_ATTACHMENTS * 256), 0, 256);
+    }
+}
+
+#[inline(always)]
+unsafe fn fill_tile_depth_from_plane(
+    tri: &TriangleSetup,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    quad_base: u32,
+    sample_pos_x: f32,
+    sample_pos_y: f32,
+    mask: u64,
+    out_depth_ptr: *mut f32,
+) {
+    let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
+    let mut m = mask;
+    while m != 0 {
+        let lane = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let (qx, qy) = Z_ORDER_QUAD_OFFSETS[(quad_base as usize) + (lane >> 2)];
+        let cx = ((qx as i32) + ((lane & 1) as i32)) as f32 + sample_pos_x;
+        let cy = ((qy as i32) + (((lane >> 1) & 1) as i32)) as f32 + sample_pos_y;
+        *out_depth_ptr.add(lane) =
+            TriangleSetup::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy)
+                .clamp(tri.z_clamp_min, tri.z_clamp_max);
+    }
+}
+
+#[inline(always)]
+unsafe fn clamp_frag_depth_lanes(tri: &TriangleSetup, mask: u64, out_depth_ptr: *mut f32) {
+    let mut m = mask;
+    while m != 0 {
+        let lane = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let p = out_depth_ptr.add(lane);
+        *p = (*p).clamp(tri.z_clamp_min, tri.z_clamp_max);
+    }
+}
+
+#[inline(always)]
+fn is_noop_alpha_over_rt(
+    state: &GraphicsDrawState,
+    pipe: &GraphicsPipelineState,
+    rt: usize,
+    surviving_mask: u64,
+    rt_soa: &[f32; 256],
+) -> bool {
+    let blend = &state.color_blends[rt];
+    blend.enable
+        && !pipe.logic_op_enable
+        && !state.alpha_to_one_enable
+        && blend.dst_color == sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+        && matches!(
+            blend.src_color,
+            sys::VK_BLEND_FACTOR_SRC_ALPHA | sys::VK_BLEND_FACTOR_ONE
+        )
+        && is_noop_alpha_over_wave(
+            state.color_targets[rt].format,
+            blend,
+            pipe.logic_op_enable,
+            surviving_mask,
+            rt_soa,
+            state.alpha_to_one_enable,
+        )
+}
+
+#[inline(always)]
+unsafe fn add_msaa4_occlusion_samples(
+    counter: *const AtomicU64,
+    mask: u64,
+    base_lane: usize,
+    sample_cov: &[u8; 64],
+) {
+    let mut passed_samples = 0u64;
+    let mut m = mask;
+    while m != 0 {
+        let lane = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let tlane = base_lane + lane;
+        if tlane < 64 {
+            passed_samples += (sample_cov[tlane] & 0xF).count_ones() as u64;
+        }
+    }
+    if passed_samples != 0 {
+        (*counter).fetch_add(passed_samples, Ordering::Relaxed);
+    }
+}
+
+/// Shared invariant per-wave execution parameters passed to `#[inline(always)]`
+/// DS and Color ROP helpers so LLVM SROA eliminates all struct overhead while
+/// avoiding 20-argument call-site repetition across 1× and 4× MSAA paths.
+struct FragWaveEnv<'a> {
+    st_idx: usize,
+    sub_idx: usize,
+    tile_idx: usize,
+    cached_color_mask: u8,
+    use_depth_cache: bool,
+    depth_interior: bool,
+    state: &'a GraphicsDrawState,
+    pipe: &'a GraphicsPipelineState,
+    tri: &'a TriangleSetup,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    quad_base: u32,
+    hiz_reject: bool,
+    stencil_face: &'a StencilFaceState,
+    color_count: usize,
+    fs_color_mask: u8,
+    out_color_ptr: *mut f32,
+    stats_on: bool,
+}
+
+#[inline(always)]
+fn select_fs_entry_fn(
+    fs: &CompiledFragmentShader,
+    state: &GraphicsDrawState,
+    tri: &TriangleSetup,
+    quad_base: u32,
+    w_exec_eff: u64,
+    allow_fast_affine: bool,
+    allow_fast_persp: bool,
+) -> vrooom_jit::FragmentWaveFn {
+    if state.wave_width == 64 && quad_base == 0 {
+        if allow_fast_affine {
+            if let Some(fast_fn) = fs.fast_affine_nodepth_fn.filter(|_| {
+                w_exec_eff == u64::MAX
+                    && tri.q1 == tri.q0
+                    && tri.q2 == tri.q0
+                    && tri.q0.abs() >= 1e-20
+            }) {
+                return fast_fn;
+            }
+        }
+        if allow_fast_persp {
+            if let Some(fast_persp_fn) = fs.fast_persp_nodepth_fn {
+                return fast_persp_fn;
+            }
+        }
+    }
+    fs.entry_fn
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn build_fs_wave_ctx(
+    state: &GraphicsDrawState,
+    pipe: &GraphicsPipelineState,
+    tri: &TriangleSetup,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    quad_base: u32,
+    exec_mask: u64,
+    live_mask: u64,
+    out_color_ptr: *mut f32,
+    out_depth_ptr: *mut f32,
+    flags: u32,
+    sample_id: u32,
+    sample_pos_x: f32,
+    sample_pos_y: f32,
+    sample_locs_xy: [f32; 8],
+    sample_mask_in: *const u32,
+    sample_mask_out: *mut u32,
+    out_stencil_ref: *mut u32,
+    centroid_dx: *const f32,
+    centroid_dy: *const f32,
+) -> FragmentWaveContext {
+    FragmentWaveContext {
+        wave_width: state.wave_width,
+        quad_base,
+        tile_px_x,
+        tile_px_y,
+        exec_mask,
+        live_mask,
+        tri: tri as *const _,
+        z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
+        out_color: out_color_ptr,
+        out_depth: out_depth_ptr,
+        descriptors: &state.descriptors as *const DescriptorTable,
+        push_constants: state.push_constants.as_ptr(),
+        push_constants_size: state.push_constants_size,
+        flags,
+        sample_id,
+        sample_pos_x,
+        sample_pos_y,
+        sample_locs_xy,
+        sample_mask_in,
+        sample_mask_out,
+        out_stencil_ref,
+        centroid_dx,
+        centroid_dy,
+        view_index: if pipe.frag_view_index_from_device_index {
+            0
+        } else {
+            state.view_index
+        },
+    }
+}
 
 impl GraphicsArena {
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn run_ds_wave_1x(
+        &self,
+        env: &FragWaveEnv<'_>,
+        cache: &mut SuperTileCache,
+        ds_fn: DsWaveFn,
+        mask: u64,
+        out_depth_slice: &[f32; 64],
+        out_sref_opt: Option<&[u32; 64]>,
+        early_z_passed: bool,
+        overwrite_all: bool,
+        record_hist: bool,
+    ) -> DepthTileSummary {
+        let state = env.state;
+        let depth_att = state.depth_target;
+        if env.use_depth_cache {
+            #[cfg(feature = "workload-hist")]
+            if record_hist {
+                let ds_mode = (u8::from(state.depth_test_enable))
+                    | ((u8::from(state.stencil_test_enable)) << 1);
+                vrooom_jit::hist::record_fb_op(
+                    vrooom_jit::hist::FbOpKind::RopDs,
+                    vrooom_jit::hist::FbPath::TileCacheFast,
+                    depth_att.format,
+                    1,
+                    ds_mode,
+                    false,
+                    false,
+                    1,
+                    mask.count_ones() as u64,
+                );
+            }
+            #[cfg(not(feature = "workload-hist"))]
+            let _ = record_hist;
+            let (s, dirty) = unsafe {
+                let z_tile_ptr = cache.get_depth_tile_ptr_mut(
+                    env.sub_idx,
+                    env.tile_px_x,
+                    env.tile_px_y,
+                    env.depth_interior,
+                    overwrite_all,
+                );
+                ds_wave_tile_1x(
+                    z_tile_ptr,
+                    depth_att.format,
+                    env.tile_px_x,
+                    env.tile_px_y,
+                    depth_att.width,
+                    depth_att.height,
+                    env.depth_interior,
+                    env.quad_base,
+                    mask,
+                    out_depth_slice,
+                    out_sref_opt,
+                    early_z_passed,
+                    env.hiz_reject,
+                    state.depth_test_enable,
+                    state.depth_write_enable,
+                    state.depth_compare_op,
+                    state.stencil_test_enable,
+                    env.stencil_face,
+                )
+            };
+            if dirty {
+                cache.mark_depth_dirty(env.sub_idx);
+                if state.track_stencil_dirty {
+                    unsafe {
+                        self.stencil_dirty.mark_dirty(env.st_idx, env.sub_idx);
+                    }
+                }
+            }
+            s
+        } else {
+            #[cfg(feature = "workload-hist")]
+            if record_hist {
+                let ds_mode = (u8::from(state.depth_test_enable))
+                    | ((u8::from(state.stencil_test_enable)) << 1);
+                vrooom_jit::hist::record_fb_op(
+                    vrooom_jit::hist::FbOpKind::RopDs,
+                    vrooom_jit::hist::FbPath::DirectFbFast,
+                    depth_att.format,
+                    1,
+                    ds_mode,
+                    false,
+                    false,
+                    1,
+                    mask.count_ones() as u64,
+                );
+            }
+            #[cfg(not(feature = "workload-hist"))]
+            let _ = record_hist;
+            if state.track_stencil_dirty {
+                unsafe {
+                    self.stencil_dirty.mark_dirty(env.st_idx, env.sub_idx);
+                }
+            }
+            unsafe {
+                ds_fn(
+                    &depth_att,
+                    env.tile_px_x,
+                    env.tile_px_y,
+                    env.quad_base,
+                    mask,
+                    out_depth_slice,
+                    out_sref_opt,
+                    early_z_passed,
+                    env.hiz_reject,
+                    state.depth_test_enable,
+                    state.depth_write_enable,
+                    state.depth_compare_op,
+                    env.stencil_face,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn run_ds_wave_msaa4(
+        &self,
+        env: &FragWaveEnv<'_>,
+        cache: &mut SuperTileCache,
+        mask: u64,
+        sample_cov: &mut [u8; 64],
+        out_depth_slice: &[f32; 64],
+        out_sref_opt: Option<&[u32; 64]>,
+        fs_writes_depth: bool,
+        early_z_passed: bool,
+        overwrite_all: bool,
+        record_hist: bool,
+    ) -> DepthTileSummary {
+        let state = env.state;
+        let depth_att = state.depth_target;
+        if env.use_depth_cache {
+            #[cfg(feature = "workload-hist")]
+            if record_hist {
+                let ds_mode = (u8::from(state.depth_test_enable))
+                    | ((u8::from(state.stencil_test_enable)) << 1);
+                vrooom_jit::hist::record_fb_op(
+                    vrooom_jit::hist::FbOpKind::RopDs,
+                    vrooom_jit::hist::FbPath::Msaa4TileCache,
+                    depth_att.format,
+                    4,
+                    ds_mode,
+                    false,
+                    false,
+                    1,
+                    mask.count_ones() as u64,
+                );
+            }
+            #[cfg(not(feature = "workload-hist"))]
+            let _ = record_hist;
+            let (sum, dirty) = unsafe {
+                if depth_att.format == sys::VK_FORMAT_S8_UINT {
+                    let (s8_tile, z_packed) = cache.get_depth_tile_msaa_s8_mut(
+                        env.sub_idx,
+                        env.tile_idx,
+                        env.tile_px_x,
+                        env.tile_px_y,
+                        env.depth_interior,
+                    );
+                    ds_wave_tile_msaa4_s8(
+                        s8_tile,
+                        z_packed,
+                        env.tile_px_x,
+                        env.tile_px_y,
+                        depth_att.width,
+                        depth_att.height,
+                        env.depth_interior,
+                        env.quad_base,
+                        mask,
+                        sample_cov,
+                        out_sref_opt,
+                        state.stencil_test_enable,
+                        env.stencil_face,
+                    )
+                } else {
+                    let (z_tile, z_s8, z_packed) = cache.get_depth_tile_msaa_mut(
+                        env.sub_idx,
+                        env.tile_idx,
+                        env.tile_px_x,
+                        env.tile_px_y,
+                        env.depth_interior,
+                        overwrite_all,
+                    );
+                    ds_wave_tile_msaa4(
+                        z_tile,
+                        z_s8,
+                        z_packed,
+                        depth_att.format,
+                        env.tile_px_x,
+                        env.tile_px_y,
+                        depth_att.width,
+                        depth_att.height,
+                        env.depth_interior,
+                        env.quad_base,
+                        mask,
+                        sample_cov,
+                        out_depth_slice,
+                        out_sref_opt,
+                        fs_writes_depth,
+                        env.tri,
+                        &state.sample_locations,
+                        early_z_passed,
+                        env.hiz_reject,
+                        state.depth_test_enable,
+                        state.depth_write_enable,
+                        state.depth_compare_op,
+                        state.stencil_test_enable,
+                        env.stencil_face,
+                    )
+                }
+            };
+            if dirty {
+                cache.mark_depth_dirty(env.sub_idx);
+                if state.track_stencil_dirty {
+                    unsafe {
+                        self.stencil_dirty.mark_dirty(env.st_idx, env.sub_idx);
+                    }
+                }
+            }
+            sum
+        } else {
+            let _ = record_hist;
+            if state.track_stencil_dirty {
+                unsafe {
+                    self.stencil_dirty.mark_dirty(env.st_idx, env.sub_idx);
+                }
+            }
+            unsafe {
+                ds_wave_attachment_msaa4_generic(
+                    &depth_att,
+                    env.tile_px_x,
+                    env.tile_px_y,
+                    env.quad_base,
+                    mask,
+                    sample_cov,
+                    out_depth_slice,
+                    out_sref_opt,
+                    fs_writes_depth,
+                    env.tri,
+                    &state.sample_locations,
+                    early_z_passed,
+                    env.hiz_reject,
+                    state.depth_test_enable,
+                    state.depth_write_enable,
+                    state.depth_compare_op,
+                    state.stencil_test_enable,
+                    env.stencil_face,
+                )
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn run_color_rop_msaa4(
+        &self,
+        env: &FragWaveEnv<'_>,
+        cache: &mut SuperTileCache,
+        surviving_mask: u64,
+        sample_cov: &[u8; 64],
+        allow_overwrite_all: bool,
+    ) {
+        let state = env.state;
+        let pipe = env.pipe;
+        let t_rop = if env.stats_on {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        for rt in 0..env.color_count {
+            if (env.fs_color_mask & (1u8 << (rt as u8))) == 0
+                || (state.color_blends[rt].write_mask & 0xF) == 0
+            {
+                continue;
+            }
+            let rt_soa: &[f32; 256] =
+                unsafe { &*(env.out_color_ptr.add(rt * 256) as *const [f32; 256]) };
+            if is_noop_alpha_over_rt(state, pipe, rt, surviving_mask, rt_soa) {
+                continue;
+            }
+            if state.track_subpass_dirty {
+                unsafe {
+                    self.subpass_dirty.mark_dirty(env.st_idx, env.sub_idx);
+                }
+            }
+            let src1_ptr = if rt == 0 {
+                unsafe { env.out_color_ptr.add(MAX_COLOR_ATTACHMENTS * 256) as *const f32 }
+            } else {
+                core::ptr::null()
+            };
+            if (env.cached_color_mask & (1u8 << rt)) != 0 {
+                let plan = state.color_cache_plans[rt];
+                let att = &state.color_targets[rt];
+                #[cfg(feature = "workload-hist")]
+                {
+                    let rmode = crate::rop::classify_rop_mode(
+                        att.format,
+                        &state.color_blends[rt],
+                        pipe.logic_op_enable,
+                    );
+                    vrooom_jit::hist::record_fb_op(
+                        vrooom_jit::hist::FbOpKind::RopColor,
+                        vrooom_jit::hist::FbPath::Msaa4TileCache,
+                        att.format,
+                        4,
+                        rmode,
+                        false,
+                        false,
+                        1,
+                        surviving_mask.count_ones() as u64,
+                    );
+                }
+                let interior = is_tile_interior(env.tile_px_x, env.tile_px_y, att.width, att.height);
+                let overwrite_all = allow_overwrite_all
+                    && interior
+                    && env.quad_base == 0
+                    && surviving_mask == u64::MAX
+                    && is_opaque_full_blend(&state.color_blends[rt], pipe.logic_op_enable)
+                    && all_sample_cov_full(sample_cov);
+                let modified = unsafe {
+                    if plan.bpp == 1 {
+                        let (c_tile, c_packed) = cache.get_color_tile_msaa_u8_mut(
+                            plan.slot as usize,
+                            env.sub_idx,
+                            env.tile_px_x,
+                            env.tile_px_y,
+                            interior,
+                            overwrite_all,
+                        );
+                        write_rt_tile_msaa4_u8(
+                            c_tile,
+                            c_packed,
+                            att.format,
+                            env.tile_px_x,
+                            env.tile_px_y,
+                            att.width,
+                            att.height,
+                            interior,
+                            env.quad_base,
+                            surviving_mask,
+                            sample_cov,
+                            rt_soa,
+                            src1_ptr,
+                            &state.color_blends[rt],
+                            state.blend_constants,
+                            pipe.logic_op_enable,
+                            state.logic_op,
+                            state.alpha_to_one_enable,
+                        )
+                    } else {
+                        let (c_tile, c_packed) = cache.get_color_tile_msaa_mut(
+                            plan.slot as usize,
+                            env.sub_idx,
+                            env.tile_idx,
+                            env.tile_px_x,
+                            env.tile_px_y,
+                            interior,
+                            overwrite_all,
+                        );
+                        write_rt_tile_msaa4_u32(
+                            c_tile,
+                            c_packed,
+                            att.format,
+                            env.tile_px_x,
+                            env.tile_px_y,
+                            att.width,
+                            att.height,
+                            interior,
+                            env.quad_base,
+                            surviving_mask,
+                            sample_cov,
+                            rt_soa,
+                            src1_ptr,
+                            &state.color_blends[rt],
+                            state.blend_constants,
+                            pipe.logic_op_enable,
+                            state.logic_op,
+                            state.alpha_to_one_enable,
+                        )
+                    }
+                };
+                if modified {
+                    cache.mark_color_slot_dirty(plan.slot as usize, env.sub_idx);
+                }
+            } else if !state.color_targets[rt].ptr.is_null() {
+                #[cfg(feature = "workload-hist")]
+                {
+                    let att = &state.color_targets[rt];
+                    let rmode = crate::rop::classify_rop_mode(
+                        att.format,
+                        &state.color_blends[rt],
+                        pipe.logic_op_enable,
+                    );
+                    vrooom_jit::hist::record_fb_op(
+                        vrooom_jit::hist::FbOpKind::RopColor,
+                        vrooom_jit::hist::FbPath::Msaa4DirectFb,
+                        att.format,
+                        4,
+                        rmode,
+                        false,
+                        false,
+                        1,
+                        surviving_mask.count_ones() as u64,
+                    );
+                }
+                unsafe {
+                    write_rt_attachment_msaa4_generic(
+                        &state.color_targets[rt],
+                        env.tile_px_x,
+                        env.tile_px_y,
+                        env.quad_base,
+                        surviving_mask,
+                        sample_cov,
+                        rt_soa,
+                        src1_ptr,
+                        &state.color_blends[rt],
+                        state.blend_constants,
+                        pipe.logic_op_enable,
+                        state.logic_op,
+                        state.alpha_to_one_enable,
+                    );
+                }
+            }
+        }
+        if let Some(t0) = t_rop {
+            crate::stats::STATS
+                .worker_rop_ns
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
     /// Execute one single-sample (`MSAA = false`) fragment wave inline inside a claimed 64×64
     /// super-tile (Early-Z -> FS -> DS -> Color ROP).
     /// Returns `Some((z_min, z_max, written_count))` if any depth pixels were written.
@@ -120,6 +774,26 @@ impl GraphicsArena {
             &state.stencil_front
         } else {
             &state.stencil_back
+        };
+        let env = FragWaveEnv {
+            st_idx,
+            sub_idx,
+            tile_idx: 0,
+            cached_color_mask,
+            use_depth_cache,
+            depth_interior,
+            state,
+            pipe,
+            tri,
+            tile_px_x,
+            tile_px_y,
+            quad_base,
+            hiz_reject: hiz_res == HiZResult::TrivialReject,
+            stencil_face,
+            color_count,
+            fs_color_mask,
+            out_color_ptr,
+            stats_on,
         };
         let stencil_allows_ez =
             !state.stencil_test_enable || stencil_face_allows_early_z_reject(stencil_face);
@@ -410,35 +1084,8 @@ impl GraphicsArena {
 
         if !skip_fs_no_color_output {
             if let Some(ref fs) = pipe.fs {
-                let mut active_mask = if color_count > 0 {
-                    ((1u16 << color_count) - 1) as u8
-                } else {
-                    0
-                };
-                if state.alpha_to_coverage_enable {
-                    active_mask |= 1;
-                }
-                let n_rt = color_count.max(if state.alpha_to_coverage_enable { 1 } else { 0 });
-                if n_rt > 0 && (fs.full_color_output_mask & active_mask) != active_mask {
-                    for rt in 0..n_rt {
-                        if (fs.full_color_output_mask & (1u8 << (rt as u8))) == 0 {
-                            unsafe {
-                                core::ptr::write_bytes(out_color_ptr.add(rt * 256), 0, 256);
-                            }
-                        }
-                    }
-                }
-                if color_count > 0
-                    && blend_uses_src1(&state.color_blends[0])
-                    && !fs.full_dual_src_output
-                {
-                    unsafe {
-                        core::ptr::write_bytes(
-                            out_color_ptr.add(MAX_COLOR_ATTACHMENTS * 256),
-                            0,
-                            256,
-                        );
-                    }
+                unsafe {
+                    clear_unwritten_fs_colors(fs, state, color_count, out_color_ptr);
                 }
             }
         }
@@ -458,86 +1105,32 @@ impl GraphicsArena {
                 None
             };
             if format_has_depth(depth_att.format) {
-                let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
-                let mut m = pre_live_mask;
-                while m != 0 {
-                    let lane = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    let (qx, qy) = Z_ORDER_QUAD_OFFSETS[(quad_base as usize) + (lane >> 2)];
-                    let cx = ((qx as i32) + ((lane & 1) as i32)) as f32 + sample_pos_x;
-                    let cy = ((qy as i32) + (((lane >> 1) & 1) as i32)) as f32 + sample_pos_y;
-                    unsafe {
-                        *out_depth_ptr.add(lane) =
-                            TriangleSetup::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy)
-                                .clamp(tri.z_clamp_min, tri.z_clamp_max);
-                    }
+                unsafe {
+                    fill_tile_depth_from_plane(
+                        tri,
+                        tile_px_x,
+                        tile_px_y,
+                        quad_base,
+                        sample_pos_x,
+                        sample_pos_y,
+                        pre_live_mask,
+                        out_depth_ptr,
+                    );
                 }
             }
             let out_depth_slice: &[f32; 64] = unsafe { &*(out_depth_ptr as *const [f32; 64]) };
             let ds_fn = state.ds_wave_fn.unwrap();
-            let summary = if use_depth_cache {
-                let (s, dirty) = unsafe {
-                    let z_tile_ptr = cache.get_depth_tile_ptr_mut(
-                        sub_idx,
-                        tile_px_x,
-                        tile_px_y,
-                        depth_interior,
-                        false,
-                    );
-                    ds_wave_tile_1x(
-                        z_tile_ptr,
-                        depth_att.format,
-                        tile_px_x,
-                        tile_px_y,
-                        depth_att.width,
-                        depth_att.height,
-                        depth_interior,
-                        quad_base,
-                        pre_live_mask,
-                        out_depth_slice,
-                        None,
-                        early_z_passed,
-                        hiz_res == HiZResult::TrivialReject,
-                        state.depth_test_enable,
-                        state.depth_write_enable,
-                        state.depth_compare_op,
-                        state.stencil_test_enable,
-                        stencil_face,
-                    )
-                };
-                if dirty {
-                    cache.mark_depth_dirty(sub_idx);
-                    if state.track_stencil_dirty {
-                        unsafe {
-                            self.stencil_dirty.mark_dirty(st_idx, sub_idx);
-                        }
-                    }
-                }
-                s
-            } else {
-                if state.track_stencil_dirty {
-                    unsafe {
-                        self.stencil_dirty.mark_dirty(st_idx, sub_idx);
-                    }
-                }
-                unsafe {
-                    ds_fn(
-                        &depth_att,
-                        tile_px_x,
-                        tile_px_y,
-                        quad_base,
-                        pre_live_mask,
-                        out_depth_slice,
-                        None,
-                        early_z_passed,
-                        hiz_res == HiZResult::TrivialReject,
-                        state.depth_test_enable,
-                        state.depth_write_enable,
-                        state.depth_compare_op,
-                        stencil_face,
-                    )
-                }
-            };
+            let summary = self.run_ds_wave_1x(
+                &env,
+                cache,
+                ds_fn,
+                pre_live_mask,
+                out_depth_slice,
+                None,
+                early_z_passed,
+                false,
+                false,
+            );
             if summary.wrote_any_depth {
                 early_depth_write_info = Some((
                     summary.written_z_min,
@@ -621,25 +1214,22 @@ impl GraphicsArena {
                             .fetch_add(pre_live_mask.count_ones() as u64, Ordering::Relaxed);
                     }
                 }
-                let mut ctx = FragmentWaveContext {
-                    wave_width: state.wave_width,
-                    quad_base,
+                let mut ctx = build_fs_wave_ctx(
+                    state,
+                    pipe,
+                    tri,
                     tile_px_x,
                     tile_px_y,
-                    exec_mask: w_exec_eff,
-                    live_mask: pre_live_mask,
-                    tri: tri as *const _,
-                    z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
-                    out_color: out_color_ptr,
-                    out_depth: out_depth_ptr,
-                    descriptors: &state.descriptors as *const DescriptorTable,
-                    push_constants: state.push_constants.as_ptr(),
-                    push_constants_size: state.push_constants_size,
-                    flags: fs_flags,
-                    sample_id: 0,
+                    quad_base,
+                    w_exec_eff,
+                    pre_live_mask,
+                    out_color_ptr,
+                    out_depth_ptr,
+                    fs_flags,
+                    0,
                     sample_pos_x,
                     sample_pos_y,
-                    sample_locs_xy: [
+                    [
                         sample_pos_x,
                         sample_pos_y,
                         sample_pos_x,
@@ -649,76 +1239,48 @@ impl GraphicsArena {
                         sample_pos_x,
                         sample_pos_y,
                     ],
-                    sample_mask_in: sm_in_ptr,
-                    sample_mask_out: sm_out_ptr,
-                    out_stencil_ref: sref_out_ptr,
-                    centroid_dx: core::ptr::null(),
-                    centroid_dy: core::ptr::null(),
-                    view_index: if pipe.frag_view_index_from_device_index {
-                        0
-                    } else {
-                        state.view_index
-                    },
-                };
-                let entry = if state.wave_width == 64
-                    && quad_base == 0
-                    && skip_ds_after_fs
-                    && !state.sample_locations_custom
-                {
-                    if let Some(fast_fn) = fs.fast_affine_nodepth_fn.filter(|_| {
-                        w_exec_eff == u64::MAX
-                            && tri.q1 == tri.q0
-                            && tri.q2 == tri.q0
-                            && tri.q0.abs() >= 1e-20
-                    }) {
-                        fast_fn
-                    } else if let Some(fast_persp_fn) = fs.fast_persp_nodepth_fn {
-                        fast_persp_fn
-                    } else {
-                        fs.entry_fn
-                    }
-                } else {
-                    fs.entry_fn
-                };
+                    sm_in_ptr,
+                    sm_out_ptr,
+                    sref_out_ptr,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                );
+                let fast_ok = skip_ds_after_fs && !state.sample_locations_custom;
+                let entry = select_fs_entry_fn(fs, state, tri, quad_base, w_exec_eff, fast_ok, fast_ok);
                 unsafe {
                     entry(&mut ctx);
                 }
                 ctx.live_mask
             } else {
                 if !skip_ds_after_fs && format_has_depth(depth_att.format) {
-                    let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
-                    let mut m = pre_live_mask;
-                    while m != 0 {
-                        let lane = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        let (qx, qy) = Z_ORDER_QUAD_OFFSETS[(quad_base as usize) + (lane >> 2)];
-                        let cx = ((qx as i32) + ((lane & 1) as i32)) as f32 + sample_pos_x;
-                        let cy = ((qy as i32) + (((lane >> 1) & 1) as i32)) as f32 + sample_pos_y;
-                        unsafe {
-                            *out_depth_ptr.add(lane) = TriangleSetup::eval_tile_depth_unclamped(
-                                z_org, dz_dx, dz_dy, cx, cy,
-                            )
-                            .clamp(tri.z_clamp_min, tri.z_clamp_max);
-                        }
+                    unsafe {
+                        fill_tile_depth_from_plane(
+                            tri,
+                            tile_px_x,
+                            tile_px_y,
+                            quad_base,
+                            sample_pos_x,
+                            sample_pos_y,
+                            pre_live_mask,
+                            out_depth_ptr,
+                        );
                     }
                 }
                 pre_live_mask
             }
         } else {
             if !skip_ds_after_fs && format_has_depth(depth_att.format) {
-                let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
-                let mut m = pre_live_mask;
-                while m != 0 {
-                    let lane = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    let (qx, qy) = Z_ORDER_QUAD_OFFSETS[(quad_base as usize) + (lane >> 2)];
-                    let cx = ((qx as i32) + ((lane & 1) as i32)) as f32 + sample_pos_x;
-                    let cy = ((qy as i32) + (((lane >> 1) & 1) as i32)) as f32 + sample_pos_y;
-                    unsafe {
-                        *out_depth_ptr.add(lane) =
-                            TriangleSetup::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy)
-                                .clamp(tri.z_clamp_min, tri.z_clamp_max);
-                    }
+                unsafe {
+                    fill_tile_depth_from_plane(
+                        tri,
+                        tile_px_x,
+                        tile_px_y,
+                        quad_base,
+                        sample_pos_x,
+                        sample_pos_y,
+                        pre_live_mask,
+                        out_depth_ptr,
+                    );
                 }
             }
             pre_live_mask
@@ -785,14 +1347,8 @@ impl GraphicsArena {
         // Vulkan §26.10: clamp shader-written `gl_FragDepth` to `[min(minDepth, maxDepth), max(minDepth, maxDepth)]`
         // whenever `depthClampEnable` is enabled (required for floating-point `D32_SFLOAT` depth targets).
         if fs_writes_depth && !skip_ds_after_fs && tri.z_clamp_min.is_finite() {
-            let mut m = live_mask;
-            while m != 0 {
-                let lane = m.trailing_zeros() as usize;
-                m &= m - 1;
-                unsafe {
-                    let p = out_depth_ptr.add(lane);
-                    *p = (*p).clamp(tri.z_clamp_min, tri.z_clamp_max);
-                }
+            unsafe {
+                clamp_frag_depth_lanes(tri, live_mask, out_depth_ptr);
             }
         }
 
@@ -806,122 +1362,34 @@ impl GraphicsArena {
         let surviving_mask = if skip_ds_after_fs {
             live_mask
         } else if let Some(ds_fn) = state.ds_wave_fn {
-            let stencil_face = if tri.is_front_facing != 0 {
-                &state.stencil_front
-            } else {
-                &state.stencil_back
-            };
             let out_depth_slice: &[f32; 64] = unsafe { &*(out_depth_ptr as *const [f32; 64]) };
             let out_sref_opt = if fs_writes_stencil_ref {
                 Some(unsafe { sref_out_buf.assume_init_ref() })
             } else {
                 None
             };
-            let summary = if use_depth_cache {
-                #[cfg(feature = "workload-hist")]
-                {
-                    let ds_mode = (u8::from(state.depth_test_enable))
-                        | ((u8::from(state.stencil_test_enable)) << 1);
-                    vrooom_jit::hist::record_fb_op(
-                        vrooom_jit::hist::FbOpKind::RopDs,
-                        vrooom_jit::hist::FbPath::TileCacheFast,
-                        depth_att.format,
-                        1,
-                        ds_mode,
-                        false,
-                        false,
-                        1,
-                        live_mask.count_ones() as u64,
-                    );
-                }
-                let overwrite_all = depth_interior
-                    && quad_base == 0
-                    && live_mask == u64::MAX
-                    && !state.stencil_test_enable
-                    && state.depth_test_enable
-                    && state.depth_write_enable
-                    && (early_z_passed || state.depth_compare_op == sys::VK_COMPARE_OP_ALWAYS)
-                    && hiz_res != HiZResult::TrivialReject
-                    && depth_att.format != sys::VK_FORMAT_D24_UNORM_S8_UINT
-                    && depth_att.format != sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
-                let (s, dirty) = unsafe {
-                    let z_tile_ptr = cache.get_depth_tile_ptr_mut(
-                        sub_idx,
-                        tile_px_x,
-                        tile_px_y,
-                        depth_interior,
-                        overwrite_all,
-                    );
-                    ds_wave_tile_1x(
-                        z_tile_ptr,
-                        depth_att.format,
-                        tile_px_x,
-                        tile_px_y,
-                        depth_att.width,
-                        depth_att.height,
-                        depth_interior,
-                        quad_base,
-                        live_mask,
-                        out_depth_slice,
-                        out_sref_opt,
-                        early_z_passed,
-                        hiz_res == HiZResult::TrivialReject,
-                        state.depth_test_enable,
-                        state.depth_write_enable,
-                        state.depth_compare_op,
-                        state.stencil_test_enable,
-                        stencil_face,
-                    )
-                };
-                if dirty {
-                    cache.mark_depth_dirty(sub_idx);
-                    if state.track_stencil_dirty {
-                        unsafe {
-                            self.stencil_dirty.mark_dirty(st_idx, sub_idx);
-                        }
-                    }
-                }
-                s
-            } else {
-                #[cfg(feature = "workload-hist")]
-                {
-                    let ds_mode = (u8::from(state.depth_test_enable))
-                        | ((u8::from(state.stencil_test_enable)) << 1);
-                    vrooom_jit::hist::record_fb_op(
-                        vrooom_jit::hist::FbOpKind::RopDs,
-                        vrooom_jit::hist::FbPath::DirectFbFast,
-                        depth_att.format,
-                        1,
-                        ds_mode,
-                        false,
-                        false,
-                        1,
-                        live_mask.count_ones() as u64,
-                    );
-                }
-                if state.track_stencil_dirty {
-                    unsafe {
-                        self.stencil_dirty.mark_dirty(st_idx, sub_idx);
-                    }
-                }
-                unsafe {
-                    ds_fn(
-                        &depth_att,
-                        tile_px_x,
-                        tile_px_y,
-                        quad_base,
-                        live_mask,
-                        out_depth_slice,
-                        out_sref_opt,
-                        early_z_passed,
-                        hiz_res == HiZResult::TrivialReject,
-                        state.depth_test_enable,
-                        state.depth_write_enable,
-                        state.depth_compare_op,
-                        stencil_face,
-                    )
-                }
-            };
+            let overwrite_all = use_depth_cache
+                && depth_interior
+                && quad_base == 0
+                && live_mask == u64::MAX
+                && !state.stencil_test_enable
+                && state.depth_test_enable
+                && state.depth_write_enable
+                && (early_z_passed || state.depth_compare_op == sys::VK_COMPARE_OP_ALWAYS)
+                && hiz_res != HiZResult::TrivialReject
+                && depth_att.format != sys::VK_FORMAT_D24_UNORM_S8_UINT
+                && depth_att.format != sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
+            let summary = self.run_ds_wave_1x(
+                &env,
+                cache,
+                ds_fn,
+                live_mask,
+                out_depth_slice,
+                out_sref_opt,
+                early_z_passed,
+                overwrite_all,
+                true,
+            );
             if summary.wrote_any_depth {
                 depth_write_info = Some((
                     summary.written_z_min,
@@ -969,24 +1437,7 @@ impl GraphicsArena {
                 let base = rt * 256;
                 let rt_soa: &[f32; 256] =
                     unsafe { &*(out_color_ptr.add(base) as *const [f32; 256]) };
-                let blend = &state.color_blends[rt];
-                if blend.enable
-                    && !pipe.logic_op_enable
-                    && !state.alpha_to_one_enable
-                    && blend.dst_color == sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
-                    && matches!(
-                        blend.src_color,
-                        sys::VK_BLEND_FACTOR_SRC_ALPHA | sys::VK_BLEND_FACTOR_ONE
-                    )
-                    && is_noop_alpha_over_wave(
-                        state.color_targets[rt].format,
-                        blend,
-                        pipe.logic_op_enable,
-                        surviving_mask,
-                        rt_soa,
-                        state.alpha_to_one_enable,
-                    )
-                {
+                if is_noop_alpha_over_rt(state, pipe, rt, surviving_mask, rt_soa) {
                     continue;
                 }
                 if state.track_subpass_dirty {
@@ -1219,6 +1670,26 @@ impl GraphicsArena {
         } else {
             &state.stencil_back
         };
+        let env = FragWaveEnv {
+            st_idx,
+            sub_idx,
+            tile_idx,
+            cached_color_mask,
+            use_depth_cache,
+            depth_interior,
+            state,
+            pipe,
+            tri,
+            tile_px_x,
+            tile_px_y,
+            quad_base,
+            hiz_reject: hiz_res == HiZResult::TrivialReject,
+            stencil_face,
+            color_count,
+            fs_color_mask,
+            out_color_ptr,
+            stats_on,
+        };
         let stencil_allows_ez =
             !state.stencil_test_enable || stencil_face_allows_early_z_reject(stencil_face);
         let mut early_z_passed = hiz_res == HiZResult::TrivialAccept;
@@ -1372,106 +1843,18 @@ impl GraphicsArena {
                 None
             };
             let out_depth_slice: &[f32; 64] = unsafe { &*(out_depth_ptr as *const [f32; 64]) };
-            let summary = if use_depth_cache {
-                let (sum, dirty) = unsafe {
-                    if depth_att.format == sys::VK_FORMAT_S8_UINT {
-                        let (s8_tile, z_packed) = cache.get_depth_tile_msaa_s8_mut(
-                            sub_idx,
-                            tile_idx,
-                            tile_px_x,
-                            tile_px_y,
-                            depth_interior,
-                        );
-                        ds_wave_tile_msaa4_s8(
-                            s8_tile,
-                            z_packed,
-                            tile_px_x,
-                            tile_px_y,
-                            depth_att.width,
-                            depth_att.height,
-                            depth_interior,
-                            quad_base,
-                            pre_live_mask,
-                            sample_cov,
-                            None,
-                            state.stencil_test_enable,
-                            stencil_face,
-                        )
-                    } else {
-                        let (z_tile, z_s8, z_packed) = cache.get_depth_tile_msaa_mut(
-                            sub_idx,
-                            tile_idx,
-                            tile_px_x,
-                            tile_px_y,
-                            depth_interior,
-                            false,
-                        );
-                        ds_wave_tile_msaa4(
-                            z_tile,
-                            z_s8,
-                            z_packed,
-                            depth_att.format,
-                            tile_px_x,
-                            tile_px_y,
-                            depth_att.width,
-                            depth_att.height,
-                            depth_interior,
-                            quad_base,
-                            pre_live_mask,
-                            sample_cov,
-                            out_depth_slice,
-                            None,
-                            false,
-                            tri,
-                            &state.sample_locations,
-                            early_z_passed,
-                            hiz_res == HiZResult::TrivialReject,
-                            state.depth_test_enable,
-                            state.depth_write_enable,
-                            state.depth_compare_op,
-                            state.stencil_test_enable,
-                            stencil_face,
-                        )
-                    }
-                };
-                if dirty {
-                    cache.mark_depth_dirty(sub_idx);
-                    if state.track_stencil_dirty {
-                        unsafe {
-                            self.stencil_dirty.mark_dirty(st_idx, sub_idx);
-                        }
-                    }
-                }
-                sum
-            } else {
-                if state.track_stencil_dirty {
-                    unsafe {
-                        self.stencil_dirty.mark_dirty(st_idx, sub_idx);
-                    }
-                }
-                unsafe {
-                    ds_wave_attachment_msaa4_generic(
-                        &depth_att,
-                        tile_px_x,
-                        tile_px_y,
-                        quad_base,
-                        pre_live_mask,
-                        sample_cov,
-                        out_depth_slice,
-                        None,
-                        false,
-                        tri,
-                        &state.sample_locations,
-                        early_z_passed,
-                        hiz_res == HiZResult::TrivialReject,
-                        state.depth_test_enable,
-                        state.depth_write_enable,
-                        state.depth_compare_op,
-                        state.stencil_test_enable,
-                        stencil_face,
-                    )
-                }
-            };
+            let summary = self.run_ds_wave_msaa4(
+                &env,
+                cache,
+                pre_live_mask,
+                sample_cov,
+                out_depth_slice,
+                None,
+                false,
+                early_z_passed,
+                false,
+                false,
+            );
             if summary.wrote_any_depth {
                 early_depth_write_info = Some((
                     summary.written_z_min,
@@ -1489,21 +1872,13 @@ impl GraphicsArena {
             }
             pre_live_mask = summary.surviving_mask;
             if pre_live_mask != 0 && !state.occlusion_query_counter.is_null() {
-                let mut passed_samples = 0u64;
-                let mut m = pre_live_mask;
-                while m != 0 {
-                    let lane = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    let tlane = base_lane + lane;
-                    if tlane < 64 {
-                        passed_samples += (sample_cov[tlane] & 0xF).count_ones() as u64;
-                    }
-                }
-                if passed_samples != 0 {
-                    unsafe {
-                        (*state.occlusion_query_counter)
-                            .fetch_add(passed_samples, Ordering::Relaxed);
-                    }
+                unsafe {
+                    add_msaa4_occlusion_samples(
+                        state.occlusion_query_counter,
+                        pre_live_mask,
+                        base_lane,
+                        sample_cov,
+                    );
                 }
             }
             if pre_live_mask == 0 {
@@ -1527,41 +1902,6 @@ impl GraphicsArena {
             FS_FLAG_SKIP_DEPTH
         } else {
             0
-        };
-        let stencil_face = if tri.is_front_facing != 0 {
-            &state.stencil_front
-        } else {
-            &state.stencil_back
-        };
-
-        let clear_unwritten_colors = |fs: &CompiledFragmentShader| {
-            let mut active_mask = if color_count > 0 {
-                ((1u16 << color_count) - 1) as u8
-            } else {
-                0
-            };
-            if state.alpha_to_coverage_enable {
-                active_mask |= 1;
-            }
-            let n_rt = color_count.max(if state.alpha_to_coverage_enable { 1 } else { 0 });
-            if n_rt > 0 && (fs.full_color_output_mask & active_mask) != active_mask {
-                for rt in 0..n_rt {
-                    if (fs.full_color_output_mask & (1u8 << (rt as u8))) == 0 {
-                        unsafe {
-                            core::ptr::write_bytes(out_color_ptr.add(rt * 256), 0, 256);
-                        }
-                    }
-                }
-            }
-            if color_count > 0 && blend_uses_src1(&state.color_blends[0]) && !fs.full_dual_src_output {
-                unsafe {
-                    core::ptr::write_bytes(
-                        out_color_ptr.add(MAX_COLOR_ATTACHMENTS * 256),
-                        0,
-                        256,
-                    );
-                }
-            }
         };
 
         // --------------------------------------------------------------------
@@ -1595,7 +1935,9 @@ impl GraphicsArena {
                     continue;
                 }
 
-                clear_unwritten_colors(fs);
+                unsafe {
+                    clear_unwritten_fs_colors(fs, state, color_count, out_color_ptr);
+                }
 
                 let (sx, sy) = o[s];
                 let mut sm_in_buf = [0u32; 64];
@@ -1650,36 +1992,28 @@ impl GraphicsArena {
                             .fetch_add(s_live.count_ones() as u64, Ordering::Relaxed);
                     }
                 }
-                let mut ctx = FragmentWaveContext {
-                    wave_width: state.wave_width,
-                    quad_base,
+                let mut ctx = build_fs_wave_ctx(
+                    state,
+                    pipe,
+                    tri,
                     tile_px_x,
                     tile_px_y,
-                    exec_mask: s_exec,
-                    live_mask: s_live,
-                    tri: tri as *const _,
-                    z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
-                    out_color: out_color_ptr,
-                    out_depth: out_depth_ptr,
-                    descriptors: &state.descriptors as *const DescriptorTable,
-                    push_constants: state.push_constants.as_ptr(),
-                    push_constants_size: state.push_constants_size,
-                    flags: fs_flags,
-                    sample_id: s as u32,
-                    sample_pos_x: sx,
-                    sample_pos_y: sy,
+                    quad_base,
+                    s_exec,
+                    s_live,
+                    out_color_ptr,
+                    out_depth_ptr,
+                    fs_flags,
+                    s as u32,
+                    sx,
+                    sy,
                     sample_locs_xy,
-                    sample_mask_in: sm_in_ptr,
-                    sample_mask_out: sm_out_ptr,
-                    out_stencil_ref: sref_out_ptr,
-                    centroid_dx: c_dx_ptr,
-                    centroid_dy: c_dy_ptr,
-                    view_index: if pipe.frag_view_index_from_device_index {
-                        0
-                    } else {
-                        state.view_index
-                    },
-                };
+                    sm_in_ptr,
+                    sm_out_ptr,
+                    sref_out_ptr,
+                    c_dx_ptr,
+                    c_dy_ptr,
+                );
                 unsafe {
                     (fs.entry_fn)(&mut ctx);
                 }
@@ -1739,14 +2073,8 @@ impl GraphicsArena {
                     continue;
                 }
                 if fs_writes_depth && !skip_ds_after_fs && tri.z_clamp_min.is_finite() {
-                    let mut km = live;
-                    while km != 0 {
-                        let lane = km.trailing_zeros() as usize;
-                        km &= km - 1;
-                        unsafe {
-                            let p = out_depth_ptr.add(lane);
-                            *p = (*p).clamp(tri.z_clamp_min, tri.z_clamp_max);
-                        }
+                    unsafe {
+                        clamp_frag_depth_lanes(tri, live, out_depth_ptr);
                     }
                 }
 
@@ -1765,122 +2093,18 @@ impl GraphicsArena {
                     } else {
                         None
                     };
-                    let summary = if use_depth_cache {
-                        #[cfg(feature = "workload-hist")]
-                        {
-                            let ds_mode = (u8::from(state.depth_test_enable))
-                                | ((u8::from(state.stencil_test_enable)) << 1);
-                            vrooom_jit::hist::record_fb_op(
-                                vrooom_jit::hist::FbOpKind::RopDs,
-                                vrooom_jit::hist::FbPath::Msaa4TileCache,
-                                depth_att.format,
-                                4,
-                                ds_mode,
-                                false,
-                                false,
-                                1,
-                                live.count_ones() as u64,
-                            );
-                        }
-                        let (sum, dirty) = unsafe {
-                            if depth_att.format == sys::VK_FORMAT_S8_UINT {
-                                let (s8_tile, z_packed) = cache.get_depth_tile_msaa_s8_mut(
-                                    sub_idx,
-                                    tile_idx,
-                                    tile_px_x,
-                                    tile_px_y,
-                                    depth_interior,
-                                );
-                                ds_wave_tile_msaa4_s8(
-                                    s8_tile,
-                                    z_packed,
-                                    tile_px_x,
-                                    tile_px_y,
-                                    depth_att.width,
-                                    depth_att.height,
-                                    depth_interior,
-                                    quad_base,
-                                    live,
-                                    &mut pass_cov,
-                                    out_sref_opt,
-                                    state.stencil_test_enable,
-                                    stencil_face,
-                                )
-                            } else {
-                                let (z_tile, z_s8, z_packed) = cache.get_depth_tile_msaa_mut(
-                                    sub_idx,
-                                    tile_idx,
-                                    tile_px_x,
-                                    tile_px_y,
-                                    depth_interior,
-                                    false,
-                                );
-                                ds_wave_tile_msaa4(
-                                    z_tile,
-                                    z_s8,
-                                    z_packed,
-                                    depth_att.format,
-                                    tile_px_x,
-                                    tile_px_y,
-                                    depth_att.width,
-                                    depth_att.height,
-                                    depth_interior,
-                                    quad_base,
-                                    live,
-                                    &mut pass_cov,
-                                    out_depth_slice,
-                                    out_sref_opt,
-                                    fs_writes_depth,
-                                    tri,
-                                    &state.sample_locations,
-                                    early_z_passed,
-                                    hiz_res == HiZResult::TrivialReject,
-                                    state.depth_test_enable,
-                                    state.depth_write_enable,
-                                    state.depth_compare_op,
-                                    state.stencil_test_enable,
-                                    stencil_face,
-                                )
-                            }
-                        };
-                        if dirty {
-                            cache.mark_depth_dirty(sub_idx);
-                            if state.track_stencil_dirty {
-                                unsafe {
-                                    self.stencil_dirty.mark_dirty(st_idx, sub_idx);
-                                }
-                            }
-                        }
-                        sum
-                    } else {
-                        if state.track_stencil_dirty {
-                            unsafe {
-                                self.stencil_dirty.mark_dirty(st_idx, sub_idx);
-                            }
-                        }
-                        unsafe {
-                            ds_wave_attachment_msaa4_generic(
-                                &depth_att,
-                                tile_px_x,
-                                tile_px_y,
-                                quad_base,
-                                live,
-                                &mut pass_cov,
-                                out_depth_slice,
-                                out_sref_opt,
-                                fs_writes_depth,
-                                tri,
-                                &state.sample_locations,
-                                early_z_passed,
-                                hiz_res == HiZResult::TrivialReject,
-                                state.depth_test_enable,
-                                state.depth_write_enable,
-                                state.depth_compare_op,
-                                state.stencil_test_enable,
-                                stencil_face,
-                            )
-                        }
-                    };
+                    let summary = self.run_ds_wave_msaa4(
+                        &env,
+                        cache,
+                        live,
+                        &mut pass_cov,
+                        out_depth_slice,
+                        out_sref_opt,
+                        fs_writes_depth,
+                        early_z_passed,
+                        false,
+                        true,
+                    );
                     if summary.wrote_any_depth {
                         total_wrote_depth = true;
                         total_z_min = total_z_min.min(summary.written_z_min);
@@ -1906,183 +2130,7 @@ impl GraphicsArena {
                 }
 
                 if kill != crate::stats::KillStage::AfterDs && surv != 0 {
-                    let t_rop = if stats_on {
-                        Some(std::time::Instant::now())
-                    } else {
-                        None
-                    };
-                    for rt in 0..color_count {
-                        if (fs_color_mask & (1u8 << (rt as u8))) == 0
-                            || (state.color_blends[rt].write_mask & 0xF) == 0
-                        {
-                            continue;
-                        }
-                        let rt_soa: &[f32; 256] =
-                            unsafe { &*(out_color_ptr.add(rt * 256) as *const [f32; 256]) };
-                        let blend = &state.color_blends[rt];
-                        if blend.enable
-                            && !pipe.logic_op_enable
-                            && !state.alpha_to_one_enable
-                            && blend.dst_color == sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
-                            && matches!(
-                                blend.src_color,
-                                sys::VK_BLEND_FACTOR_SRC_ALPHA | sys::VK_BLEND_FACTOR_ONE
-                            )
-                            && is_noop_alpha_over_wave(
-                                state.color_targets[rt].format,
-                                blend,
-                                pipe.logic_op_enable,
-                                surv,
-                                rt_soa,
-                                state.alpha_to_one_enable,
-                            )
-                        {
-                            continue;
-                        }
-                        if state.track_subpass_dirty {
-                            unsafe {
-                                self.subpass_dirty.mark_dirty(st_idx, sub_idx);
-                            }
-                        }
-                        let src1_ptr = if rt == 0 {
-                            unsafe { out_color_ptr.add(MAX_COLOR_ATTACHMENTS * 256) as *const f32 }
-                        } else {
-                            core::ptr::null()
-                        };
-                        if (cached_color_mask & (1u8 << rt)) != 0 {
-                            let plan = state.color_cache_plans[rt];
-                            let att = &state.color_targets[rt];
-                            #[cfg(feature = "workload-hist")]
-                            {
-                                let rmode = crate::rop::classify_rop_mode(
-                                    att.format,
-                                    &state.color_blends[rt],
-                                    pipe.logic_op_enable,
-                                );
-                                vrooom_jit::hist::record_fb_op(
-                                    vrooom_jit::hist::FbOpKind::RopColor,
-                                    vrooom_jit::hist::FbPath::Msaa4TileCache,
-                                    att.format,
-                                    4,
-                                    rmode,
-                                    false,
-                                    false,
-                                    1,
-                                    surv.count_ones() as u64,
-                                );
-                            }
-                            let interior =
-                                is_tile_interior(tile_px_x, tile_px_y, att.width, att.height);
-                            let modified = unsafe {
-                                if plan.bpp == 1 {
-                                    let (c_tile, c_packed) = cache.get_color_tile_msaa_u8_mut(
-                                        plan.slot as usize,
-                                        sub_idx,
-                                        tile_px_x,
-                                        tile_px_y,
-                                        interior,
-                                        false,
-                                    );
-                                    write_rt_tile_msaa4_u8(
-                                        c_tile,
-                                        c_packed,
-                                        att.format,
-                                        tile_px_x,
-                                        tile_px_y,
-                                        att.width,
-                                        att.height,
-                                        interior,
-                                        quad_base,
-                                        surv,
-                                        &pass_cov,
-                                        rt_soa,
-                                        src1_ptr,
-                                        &state.color_blends[rt],
-                                        state.blend_constants,
-                                        pipe.logic_op_enable,
-                                        state.logic_op,
-                                        state.alpha_to_one_enable,
-                                    )
-                                } else {
-                                    let (c_tile, c_packed) = cache.get_color_tile_msaa_mut(
-                                        plan.slot as usize,
-                                        sub_idx,
-                                        tile_idx,
-                                        tile_px_x,
-                                        tile_px_y,
-                                        interior,
-                                        false,
-                                    );
-                                    write_rt_tile_msaa4_u32(
-                                        c_tile,
-                                        c_packed,
-                                        att.format,
-                                        tile_px_x,
-                                        tile_px_y,
-                                        att.width,
-                                        att.height,
-                                        interior,
-                                        quad_base,
-                                        surv,
-                                        &pass_cov,
-                                        rt_soa,
-                                        src1_ptr,
-                                        &state.color_blends[rt],
-                                        state.blend_constants,
-                                        pipe.logic_op_enable,
-                                        state.logic_op,
-                                        state.alpha_to_one_enable,
-                                    )
-                                }
-                            };
-                            if modified {
-                                cache.mark_color_slot_dirty(plan.slot as usize, sub_idx);
-                            }
-                        } else if !state.color_targets[rt].ptr.is_null() {
-                            #[cfg(feature = "workload-hist")]
-                            {
-                                let att = &state.color_targets[rt];
-                                let rmode = crate::rop::classify_rop_mode(
-                                    att.format,
-                                    &state.color_blends[rt],
-                                    pipe.logic_op_enable,
-                                );
-                                vrooom_jit::hist::record_fb_op(
-                                    vrooom_jit::hist::FbOpKind::RopColor,
-                                    vrooom_jit::hist::FbPath::Msaa4DirectFb,
-                                    att.format,
-                                    4,
-                                    rmode,
-                                    false,
-                                    false,
-                                    1,
-                                    surv.count_ones() as u64,
-                                );
-                            }
-                            unsafe {
-                                write_rt_attachment_msaa4_generic(
-                                    &state.color_targets[rt],
-                                    tile_px_x,
-                                    tile_px_y,
-                                    quad_base,
-                                    surv,
-                                    &pass_cov,
-                                    rt_soa,
-                                    src1_ptr,
-                                    &state.color_blends[rt],
-                                    state.blend_constants,
-                                    pipe.logic_op_enable,
-                                    state.logic_op,
-                                    state.alpha_to_one_enable,
-                                );
-                            }
-                        }
-                    }
-                    if let Some(t0) = t_rop {
-                        crate::stats::STATS
-                            .worker_rop_ns
-                            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    }
+                    self.run_color_rop_msaa4(&env, cache, surv, &pass_cov, false);
                 }
             }
 
@@ -2098,7 +2146,9 @@ impl GraphicsArena {
         // --------------------------------------------------------------------
         if !skip_fs_no_color_output {
             if let Some(ref fs) = pipe.fs {
-                clear_unwritten_colors(fs);
+                unsafe {
+                    clear_unwritten_fs_colors(fs, state, color_count, out_color_ptr);
+                }
             }
         }
 
@@ -2180,58 +2230,38 @@ impl GraphicsArena {
                             .fetch_add(pre_live_mask.count_ones() as u64, Ordering::Relaxed);
                     }
                 }
-                let mut ctx = FragmentWaveContext {
-                    wave_width: state.wave_width,
-                    quad_base,
+                let mut ctx = build_fs_wave_ctx(
+                    state,
+                    pipe,
+                    tri,
                     tile_px_x,
                     tile_px_y,
-                    exec_mask: w_exec_eff,
-                    live_mask: pre_live_mask,
-                    tri: tri as *const _,
-                    z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
-                    out_color: out_color_ptr,
-                    out_depth: out_depth_ptr,
-                    descriptors: &state.descriptors as *const DescriptorTable,
-                    push_constants: state.push_constants.as_ptr(),
-                    push_constants_size: state.push_constants_size,
-                    flags: fs_flags,
-                    sample_id: 0,
-                    sample_pos_x: 0.5,
-                    sample_pos_y: 0.5,
+                    quad_base,
+                    w_exec_eff,
+                    pre_live_mask,
+                    out_color_ptr,
+                    out_depth_ptr,
+                    fs_flags,
+                    0,
+                    0.5,
+                    0.5,
                     sample_locs_xy,
-                    sample_mask_in: sm_in_ptr,
-                    sample_mask_out: sm_out_ptr,
-                    out_stencil_ref: sref_out_ptr,
-                    centroid_dx: c_dx_ptr,
-                    centroid_dy: c_dy_ptr,
-                    view_index: if pipe.frag_view_index_from_device_index {
-                        0
-                    } else {
-                        state.view_index
-                    },
-                };
-                let entry = if state.wave_width == 64
-                    && quad_base == 0
-                    && !fs_writes_depth
-                    && c_dx_ptr.is_null()
-                {
-                    if let Some(fast_fn) = fs.fast_affine_nodepth_fn.filter(|_| {
-                        w_exec_eff == u64::MAX
-                            && tri.q1 == tri.q0
-                            && tri.q2 == tri.q0
-                            && tri.q0.abs() >= 1e-20
-                    }) {
-                        fast_fn
-                    } else if let Some(fast_persp_fn) =
-                        fs.fast_persp_nodepth_fn.filter(|_| fs_flags == FS_FLAG_SKIP_DEPTH)
-                    {
-                        fast_persp_fn
-                    } else {
-                        fs.entry_fn
-                    }
-                } else {
-                    fs.entry_fn
-                };
+                    sm_in_ptr,
+                    sm_out_ptr,
+                    sref_out_ptr,
+                    c_dx_ptr,
+                    c_dy_ptr,
+                );
+                let base_fast_ok = !fs_writes_depth && c_dx_ptr.is_null();
+                let entry = select_fs_entry_fn(
+                    fs,
+                    state,
+                    tri,
+                    quad_base,
+                    w_exec_eff,
+                    base_fast_ok,
+                    base_fast_ok && fs_flags == FS_FLAG_SKIP_DEPTH,
+                );
                 unsafe {
                     entry(&mut ctx);
                 }
@@ -2303,14 +2333,8 @@ impl GraphicsArena {
             return early_depth_write_info;
         }
         if fs_writes_depth && !skip_ds_after_fs && tri.z_clamp_min.is_finite() {
-            let mut m = live_mask;
-            while m != 0 {
-                let lane = m.trailing_zeros() as usize;
-                m &= m - 1;
-                unsafe {
-                    let p = out_depth_ptr.add(lane);
-                    *p = (*p).clamp(tri.z_clamp_min, tri.z_clamp_max);
-                }
+            unsafe {
+                clamp_frag_depth_lanes(tri, live_mask, out_depth_ptr);
             }
         }
 
@@ -2330,137 +2354,34 @@ impl GraphicsArena {
             } else {
                 None
             };
-            let summary = if use_depth_cache {
-                #[cfg(feature = "workload-hist")]
-                {
-                    let ds_mode = (u8::from(state.depth_test_enable))
-                        | ((u8::from(state.stencil_test_enable)) << 1);
-                    vrooom_jit::hist::record_fb_op(
-                        vrooom_jit::hist::FbOpKind::RopDs,
-                        vrooom_jit::hist::FbPath::Msaa4TileCache,
-                        depth_att.format,
-                        4,
-                        ds_mode,
-                        false,
-                        false,
-                        1,
-                        live_mask.count_ones() as u64,
-                    );
-                }
-                let overwrite_all = depth_interior
-                    && quad_base == 0
-                    && live_mask == u64::MAX
-                    && wave_interior_quads == 0xFFFF
-                    && !state.alpha_to_coverage_enable
-                    && !fs_writes_sample_mask
-                    && (state.sample_mask & 0xF) == 0xF
-                    && !state.stencil_test_enable
-                    && state.depth_test_enable
-                    && state.depth_write_enable
-                    && (early_z_passed || state.depth_compare_op == sys::VK_COMPARE_OP_ALWAYS)
-                    && hiz_res != HiZResult::TrivialReject
-                    && depth_att.format != sys::VK_FORMAT_D24_UNORM_S8_UINT
-                    && depth_att.format != sys::VK_FORMAT_D32_SFLOAT_S8_UINT
-                    && all_sample_cov_full(sample_cov);
-                let (s, dirty) = unsafe {
-                    if depth_att.format == sys::VK_FORMAT_S8_UINT {
-                        let (s8_tile, z_packed) = cache.get_depth_tile_msaa_s8_mut(
-                            sub_idx,
-                            tile_idx,
-                            tile_px_x,
-                            tile_px_y,
-                            depth_interior,
-                        );
-                        ds_wave_tile_msaa4_s8(
-                            s8_tile,
-                            z_packed,
-                            tile_px_x,
-                            tile_px_y,
-                            depth_att.width,
-                            depth_att.height,
-                            depth_interior,
-                            quad_base,
-                            live_mask,
-                            sample_cov,
-                            out_sref_opt,
-                            state.stencil_test_enable,
-                            stencil_face,
-                        )
-                    } else {
-                        let (z_tile, z_s8, z_packed) = cache.get_depth_tile_msaa_mut(
-                            sub_idx,
-                            tile_idx,
-                            tile_px_x,
-                            tile_px_y,
-                            depth_interior,
-                            overwrite_all,
-                        );
-                        ds_wave_tile_msaa4(
-                            z_tile,
-                            z_s8,
-                            z_packed,
-                            depth_att.format,
-                            tile_px_x,
-                            tile_px_y,
-                            depth_att.width,
-                            depth_att.height,
-                            depth_interior,
-                            quad_base,
-                            live_mask,
-                            sample_cov,
-                            out_depth_slice,
-                            out_sref_opt,
-                            fs_writes_depth,
-                            tri,
-                            &state.sample_locations,
-                            early_z_passed,
-                            hiz_res == HiZResult::TrivialReject,
-                            state.depth_test_enable,
-                            state.depth_write_enable,
-                            state.depth_compare_op,
-                            state.stencil_test_enable,
-                            stencil_face,
-                        )
-                    }
-                };
-                if dirty {
-                    cache.mark_depth_dirty(sub_idx);
-                    if state.track_stencil_dirty {
-                        unsafe {
-                            self.stencil_dirty.mark_dirty(st_idx, sub_idx);
-                        }
-                    }
-                }
-                s
-            } else {
-                if state.track_stencil_dirty {
-                    unsafe {
-                        self.stencil_dirty.mark_dirty(st_idx, sub_idx);
-                    }
-                }
-                unsafe {
-                    ds_wave_attachment_msaa4_generic(
-                        &depth_att,
-                        tile_px_x,
-                        tile_px_y,
-                        quad_base,
-                        live_mask,
-                        sample_cov,
-                        out_depth_slice,
-                        out_sref_opt,
-                        fs_writes_depth,
-                        tri,
-                        &state.sample_locations,
-                        early_z_passed,
-                        hiz_res == HiZResult::TrivialReject,
-                        state.depth_test_enable,
-                        state.depth_write_enable,
-                        state.depth_compare_op,
-                        state.stencil_test_enable,
-                        stencil_face,
-                    )
-                }
-            };
+            let overwrite_all = use_depth_cache
+                && depth_interior
+                && quad_base == 0
+                && live_mask == u64::MAX
+                && wave_interior_quads == 0xFFFF
+                && !state.alpha_to_coverage_enable
+                && !fs_writes_sample_mask
+                && (state.sample_mask & 0xF) == 0xF
+                && !state.stencil_test_enable
+                && state.depth_test_enable
+                && state.depth_write_enable
+                && (early_z_passed || state.depth_compare_op == sys::VK_COMPARE_OP_ALWAYS)
+                && hiz_res != HiZResult::TrivialReject
+                && depth_att.format != sys::VK_FORMAT_D24_UNORM_S8_UINT
+                && depth_att.format != sys::VK_FORMAT_D32_SFLOAT_S8_UINT
+                && all_sample_cov_full(sample_cov);
+            let summary = self.run_ds_wave_msaa4(
+                &env,
+                cache,
+                live_mask,
+                sample_cov,
+                out_depth_slice,
+                out_sref_opt,
+                fs_writes_depth,
+                early_z_passed,
+                overwrite_all,
+                true,
+            );
             if summary.wrote_any_depth {
                 depth_write_info = Some((
                     summary.written_z_min,
@@ -2480,20 +2401,13 @@ impl GraphicsArena {
         }
 
         if !early_ds_done && surviving_mask != 0 && !state.occlusion_query_counter.is_null() {
-            let mut passed_samples = 0u64;
-            let mut m = surviving_mask;
-            while m != 0 {
-                let lane = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let tlane = base_lane + lane;
-                if tlane < 64 {
-                    passed_samples += (sample_cov[tlane] & 0xF).count_ones() as u64;
-                }
-            }
-            if passed_samples != 0 {
-                unsafe {
-                    (*state.occlusion_query_counter).fetch_add(passed_samples, Ordering::Relaxed);
-                }
+            unsafe {
+                add_msaa4_occlusion_samples(
+                    state.occlusion_query_counter,
+                    surviving_mask,
+                    base_lane,
+                    sample_cov,
+                );
             }
         }
 
@@ -2503,187 +2417,7 @@ impl GraphicsArena {
             && pipe.fs.is_some()
             && !skip_fs_no_color_output
         {
-            let t_rop = if stats_on {
-                Some(std::time::Instant::now())
-            } else {
-                None
-            };
-            for rt in 0..color_count {
-                if (fs_color_mask & (1u8 << (rt as u8))) == 0
-                    || (state.color_blends[rt].write_mask & 0xF) == 0
-                {
-                    continue;
-                }
-                let rt_soa: &[f32; 256] =
-                    unsafe { &*(out_color_ptr.add(rt * 256) as *const [f32; 256]) };
-                let blend = &state.color_blends[rt];
-                if blend.enable
-                    && !pipe.logic_op_enable
-                    && !state.alpha_to_one_enable
-                    && blend.dst_color == sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
-                    && matches!(
-                        blend.src_color,
-                        sys::VK_BLEND_FACTOR_SRC_ALPHA | sys::VK_BLEND_FACTOR_ONE
-                    )
-                    && is_noop_alpha_over_wave(
-                        state.color_targets[rt].format,
-                        blend,
-                        pipe.logic_op_enable,
-                        surviving_mask,
-                        rt_soa,
-                        state.alpha_to_one_enable,
-                    )
-                {
-                    continue;
-                }
-                if state.track_subpass_dirty {
-                    unsafe {
-                        self.subpass_dirty.mark_dirty(st_idx, sub_idx);
-                    }
-                }
-                let src1_ptr = if rt == 0 {
-                    unsafe { out_color_ptr.add(MAX_COLOR_ATTACHMENTS * 256) as *const f32 }
-                } else {
-                    core::ptr::null()
-                };
-                if (cached_color_mask & (1u8 << rt)) != 0 {
-                    let plan = state.color_cache_plans[rt];
-                    let att = &state.color_targets[rt];
-                    #[cfg(feature = "workload-hist")]
-                    {
-                        let rmode = crate::rop::classify_rop_mode(
-                            att.format,
-                            &state.color_blends[rt],
-                            pipe.logic_op_enable,
-                        );
-                        vrooom_jit::hist::record_fb_op(
-                            vrooom_jit::hist::FbOpKind::RopColor,
-                            vrooom_jit::hist::FbPath::Msaa4TileCache,
-                            att.format,
-                            4,
-                            rmode,
-                            false,
-                            false,
-                            1,
-                            surviving_mask.count_ones() as u64,
-                        );
-                    }
-                    let interior = is_tile_interior(tile_px_x, tile_px_y, att.width, att.height);
-                    let overwrite_all = interior
-                        && quad_base == 0
-                        && surviving_mask == u64::MAX
-                        && is_opaque_full_blend(&state.color_blends[rt], pipe.logic_op_enable)
-                        && all_sample_cov_full(sample_cov);
-                    let modified = unsafe {
-                        if plan.bpp == 1 {
-                            let (c_tile, c_packed) = cache.get_color_tile_msaa_u8_mut(
-                                plan.slot as usize,
-                                sub_idx,
-                                tile_px_x,
-                                tile_px_y,
-                                interior,
-                                overwrite_all,
-                            );
-                            write_rt_tile_msaa4_u8(
-                                c_tile,
-                                c_packed,
-                                att.format,
-                                tile_px_x,
-                                tile_px_y,
-                                att.width,
-                                att.height,
-                                interior,
-                                quad_base,
-                                surviving_mask,
-                                sample_cov,
-                                rt_soa,
-                                src1_ptr,
-                                &state.color_blends[rt],
-                                state.blend_constants,
-                                pipe.logic_op_enable,
-                                state.logic_op,
-                                state.alpha_to_one_enable,
-                            )
-                        } else {
-                            let (c_tile, c_packed) = cache.get_color_tile_msaa_mut(
-                                plan.slot as usize,
-                                sub_idx,
-                                tile_idx,
-                                tile_px_x,
-                                tile_px_y,
-                                interior,
-                                overwrite_all,
-                            );
-                            write_rt_tile_msaa4_u32(
-                                c_tile,
-                                c_packed,
-                                att.format,
-                                tile_px_x,
-                                tile_px_y,
-                                att.width,
-                                att.height,
-                                interior,
-                                quad_base,
-                                surviving_mask,
-                                sample_cov,
-                                rt_soa,
-                                src1_ptr,
-                                &state.color_blends[rt],
-                                state.blend_constants,
-                                pipe.logic_op_enable,
-                                state.logic_op,
-                                state.alpha_to_one_enable,
-                            )
-                        }
-                    };
-                    if modified {
-                        cache.mark_color_slot_dirty(plan.slot as usize, sub_idx);
-                    }
-                } else if !state.color_targets[rt].ptr.is_null() {
-                    #[cfg(feature = "workload-hist")]
-                    {
-                        let att = &state.color_targets[rt];
-                        let rmode = crate::rop::classify_rop_mode(
-                            att.format,
-                            &state.color_blends[rt],
-                            pipe.logic_op_enable,
-                        );
-                        vrooom_jit::hist::record_fb_op(
-                            vrooom_jit::hist::FbOpKind::RopColor,
-                            vrooom_jit::hist::FbPath::Msaa4DirectFb,
-                            att.format,
-                            4,
-                            rmode,
-                            false,
-                            false,
-                            1,
-                            surviving_mask.count_ones() as u64,
-                        );
-                    }
-                    unsafe {
-                        write_rt_attachment_msaa4_generic(
-                            &state.color_targets[rt],
-                            tile_px_x,
-                            tile_px_y,
-                            quad_base,
-                            surviving_mask,
-                            sample_cov,
-                            rt_soa,
-                            src1_ptr,
-                            &state.color_blends[rt],
-                            state.blend_constants,
-                            pipe.logic_op_enable,
-                            state.logic_op,
-                            state.alpha_to_one_enable,
-                        );
-                    }
-                }
-            }
-            if let Some(t0) = t_rop {
-                crate::stats::STATS
-                    .worker_rop_ns
-                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            }
+            self.run_color_rop_msaa4(&env, cache, surviving_mask, sample_cov, true);
         }
 
         depth_write_info

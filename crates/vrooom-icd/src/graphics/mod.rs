@@ -94,8 +94,8 @@ use crate::depth_stencil::{
     early_ds_tile_1x, early_z_tile_1x, early_z_tile_msaa4, format_has_depth, format_has_stencil,
     is_cached_depth_32_format, mask_stencil_write, quantize_d16, quantize_d24,
     resolve_depth_stencil_attachment_msaa4, stencil_compare,
-    stencil_face_allows_early_z_reject, AttachmentTrackKey, DsWaveFn, EarlyZWaveFn, HiZResult,
-    HiZTable, StencilFaceState,
+    stencil_face_allows_early_z_reject, AttachmentTrackKey, DepthTileSummary, DsWaveFn,
+    EarlyZWaveFn, HiZResult, HiZTable, StencilFaceState,
 };
 use crate::device::BufferState;
 use crate::rop::{
