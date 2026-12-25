@@ -770,6 +770,7 @@ impl GraphicsArena {
                 return None;
             }
         }
+        let mut early_depth_bounds_done = false;
         if fs_early_frag_tests && state.depth_bounds.enable {
             pre_live_mask = unsafe {
                 self.filter_depth_bounds_1x(
@@ -788,6 +789,7 @@ impl GraphicsArena {
                 return None;
             }
             w_exec_eff = expand_to_quad_exec(pre_live_mask);
+            early_depth_bounds_done = true;
         }
         let stencil_face = if tri.is_front_facing != 0 {
             &state.stencil_front
@@ -816,8 +818,7 @@ impl GraphicsArena {
         };
         let stencil_allows_ez =
             !state.stencil_test_enable || stencil_face_allows_early_z_reject(stencil_face);
-        let mut early_z_passed =
-            hiz_res == HiZResult::TrivialAccept && !state.depth_bounds.enable;
+        let mut early_z_passed = hiz_res == HiZResult::TrivialAccept;
         let mut early_ds_done = false;
         let mut early_depth_write_info: Option<(f32, f32, u32)> = None;
 
@@ -1344,7 +1345,7 @@ impl GraphicsArena {
         if live_mask == 0 {
             return early_depth_write_info;
         }
-        if state.depth_bounds.enable && !early_ds_done {
+        if state.depth_bounds.enable && !early_ds_done && !early_depth_bounds_done {
             live_mask = unsafe {
                 self.filter_depth_bounds_1x(
                     cache,
@@ -1704,6 +1705,7 @@ impl GraphicsArena {
                 return None;
             }
         }
+        let mut early_depth_bounds_done = false;
         if fs_early_frag_tests && state.depth_bounds.enable {
             pre_live_mask = unsafe {
                 self.filter_depth_bounds_msaa4(
@@ -1724,6 +1726,7 @@ impl GraphicsArena {
                 return None;
             }
             w_exec_eff = expand_to_quad_exec(pre_live_mask);
+            early_depth_bounds_done = true;
         }
         let stencil_face = if tri.is_front_facing != 0 {
             &state.stencil_front
@@ -1752,8 +1755,7 @@ impl GraphicsArena {
         };
         let stencil_allows_ez =
             !state.stencil_test_enable || stencil_face_allows_early_z_reject(stencil_face);
-        let mut early_z_passed =
-            hiz_res == HiZResult::TrivialAccept && !state.depth_bounds.enable;
+        let mut early_z_passed = hiz_res == HiZResult::TrivialAccept;
         if can_hiz
             && !fs_early_frag_tests
             && stencil_allows_ez
@@ -2133,7 +2135,7 @@ impl GraphicsArena {
                 if live == 0 {
                     continue;
                 }
-                if state.depth_bounds.enable && !early_ds_done {
+                if state.depth_bounds.enable && !early_ds_done && !early_depth_bounds_done {
                     live = unsafe {
                         self.filter_depth_bounds_msaa4(
                             cache,
@@ -2413,7 +2415,7 @@ impl GraphicsArena {
         if live_mask == 0 {
             return early_depth_write_info;
         }
-        if state.depth_bounds.enable && !early_ds_done {
+        if state.depth_bounds.enable && !early_ds_done && !early_depth_bounds_done {
             live_mask = unsafe {
                 self.filter_depth_bounds_msaa4(
                     cache,

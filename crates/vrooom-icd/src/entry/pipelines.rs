@@ -686,6 +686,16 @@ pub(crate) unsafe fn compute_pipeline_key_from_create_info(
     key_out
 }
 
+/// Whether static `minDepthBounds`/`maxDepthBounds` belong in the pipeline cache key.
+#[inline]
+pub(crate) fn static_depth_bounds_affect_pipeline_key(
+    depth_bounds_test_enable: sys::VkBool32,
+    dyn_depth_bounds: bool,
+    dyn_depth_bounds_test_enable: bool,
+) -> bool {
+    !dyn_depth_bounds && (dyn_depth_bounds_test_enable || depth_bounds_test_enable != 0)
+}
+
 pub(crate) unsafe fn hash_graphics_pipeline_key(
     dev: &VrooomDevice,
     ci: &sys::VkGraphicsPipelineCreateInfo,
@@ -716,12 +726,20 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
         }
     }
     let mut dyn_rast_discard = false;
+    let mut dyn_depth_bounds = false;
+    let mut dyn_depth_bounds_test_enable = false;
     if !ci.pDynamicState.is_null() && !(*ci.pDynamicState).pDynamicStates.is_null() {
         let ds = &*ci.pDynamicState;
         for i in 0..ds.dynamicStateCount as usize {
             let st = *ds.pDynamicStates.add(i);
             if st == sys::VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE {
                 dyn_rast_discard = true;
+            }
+            if st == sys::VK_DYNAMIC_STATE_DEPTH_BOUNDS {
+                dyn_depth_bounds = true;
+            }
+            if st == sys::VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE {
+                dyn_depth_bounds_test_enable = true;
             }
             fnv1a_update(&mut h, &(st as u32).to_le_bytes());
         }
@@ -751,8 +769,16 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
         fnv1a_update(&mut h, &ds.depthWriteEnable.to_le_bytes());
         fnv1a_update(&mut h, &(ds.depthCompareOp as u32).to_le_bytes());
         fnv1a_update(&mut h, &ds.depthBoundsTestEnable.to_le_bytes());
-        fnv1a_update(&mut h, &ds.minDepthBounds.to_le_bytes());
-        fnv1a_update(&mut h, &ds.maxDepthBounds.to_le_bytes());
+        // Vulkan §28.8: min/maxDepthBounds are ignored when the test is statically
+        // disabled, or when VK_DYNAMIC_STATE_DEPTH_BOUNDS supplies them at draw time.
+        if static_depth_bounds_affect_pipeline_key(
+            ds.depthBoundsTestEnable,
+            dyn_depth_bounds,
+            dyn_depth_bounds_test_enable,
+        ) {
+            fnv1a_update(&mut h, &ds.minDepthBounds.to_le_bytes());
+            fnv1a_update(&mut h, &ds.maxDepthBounds.to_le_bytes());
+        }
         fnv1a_update(&mut h, &ds.stencilTestEnable.to_le_bytes());
     }
     if !rast_discard_static && !ci.pColorBlendState.is_null() {
@@ -2013,4 +2039,19 @@ impl VrooomDriver {
         result
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_depth_bounds_hash_only_when_values_are_used() {
+        assert!(static_depth_bounds_affect_pipeline_key(sys::VK_TRUE, false, false));
+        assert!(!static_depth_bounds_affect_pipeline_key(sys::VK_FALSE, false, false));
+        assert!(!static_depth_bounds_affect_pipeline_key(sys::VK_TRUE, true, false));
+        assert!(!static_depth_bounds_affect_pipeline_key(sys::VK_FALSE, true, true));
+        // Enable is dynamic, bounds values are still static: they can become live at draw time.
+        assert!(static_depth_bounds_affect_pipeline_key(sys::VK_FALSE, false, true));
+    }
 }

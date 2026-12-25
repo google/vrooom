@@ -29,7 +29,7 @@ RUSTFLAGS="-D warnings" cargo test --release --workspace --all-features
 # Debug unit tests (catches alignment/overflow assertions, e.g. from_raw_parts)
 cargo test -p vrooom-vk -p vrooom-spirv -p vrooom-sched -p vrooom-cmd -p vrooom-rast -p vrooom-rop -p vrooom-tex
 
-# Build release ICD & run 11 local C E2E smoke tests
+# Build release ICD & run 12 local C E2E smoke tests
 cargo build --release -p vrooom-icd
 ./scripts/run_vk_tests.sh --driver vrooom --suite local
 

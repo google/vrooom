@@ -1008,6 +1008,29 @@ impl CpTokenSink<'_> {
     }
 
     #[inline]
+    pub(super) fn exec_set_depth_bounds_test_enable(&mut self, raw: u32) {
+        let nv = Some(raw != 0);
+        if self.state.dynamic_depth_bounds_test_enable != nv {
+            self.state.dynamic_depth_bounds_test_enable = nv;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_depth_bounds(&mut self, min: f32, max: f32) {
+        let changed = match self.state.dynamic_depth_bounds {
+            Some((old_min, old_max)) => {
+                old_min.to_bits() != min.to_bits() || old_max.to_bits() != max.to_bits()
+            }
+            None => true,
+        };
+        if changed {
+            self.state.dynamic_depth_bounds = Some((min, max));
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
     pub(super) fn exec_set_vertex_input(&mut self, p: &CmdSetVertexInputPayload) {
         self.state.dynamic_vertex_bindings = [None; 16];
         let b_cnt = (p.binding_count as usize).min(16);
@@ -1828,12 +1851,12 @@ impl TokenSink for CpTokenSink<'_> {
             }
             CmdOpcode::SetDepthBoundsTestEnable => {
                 if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
-                    self.state.dynamic_depth_bounds_test_enable = Some(raw != 0);
+                    self.exec_set_depth_bounds_test_enable(raw);
                 }
             }
             CmdOpcode::SetDepthBounds => {
                 if let Some(p) = unsafe { packet.read_pod::<CmdSetDepthBoundsPayload>() } {
-                    self.state.dynamic_depth_bounds = Some((p.min_depth_bounds, p.max_depth_bounds));
+                    self.exec_set_depth_bounds(p.min_depth_bounds, p.max_depth_bounds);
                 }
             }
             CmdOpcode::SetPatchControlPointsEXT => {}
