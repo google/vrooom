@@ -426,6 +426,7 @@ static void clamp_properties_pnext(void* pNext) {
             p12->shaderDenormFlushToZeroFloat64 = VK_FALSE;
             p12->shaderDenormPreserveFloat64 = VK_FALSE;
             p12->shaderRoundingModeRTEFloat64 = VK_FALSE;
+            p12->shaderRoundingModeRTZFloat16 = VK_FALSE;
             p12->shaderRoundingModeRTZFloat32 = VK_FALSE;
             p12->shaderRoundingModeRTZFloat64 = VK_FALSE;
             p12->shaderSignedZeroInfNanPreserveFloat64 = VK_FALSE;
@@ -437,16 +438,18 @@ static void clamp_properties_pnext(void* pNext) {
             fc->shaderDenormFlushToZeroFloat64 = VK_FALSE;
             fc->shaderDenormPreserveFloat64 = VK_FALSE;
             fc->shaderRoundingModeRTEFloat64 = VK_FALSE;
+            fc->shaderRoundingModeRTZFloat16 = VK_FALSE;
             fc->shaderRoundingModeRTZFloat32 = VK_FALSE;
             fc->shaderRoundingModeRTZFloat64 = VK_FALSE;
             fc->shaderSignedZeroInfNanPreserveFloat64 = VK_FALSE;
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES) {
             VkPhysicalDeviceVulkan13Properties* p13 = (VkPhysicalDeviceVulkan13Properties*)s;
             if (p13->minSubgroupSize < 4) p13->minSubgroupSize = 4;
+            if (p13->minSubgroupSize > 64) p13->minSubgroupSize = 64;
+            if (p13->maxSubgroupSize < 4) p13->maxSubgroupSize = 4;
             if (p13->maxSubgroupSize > 64) p13->maxSubgroupSize = 64;
             if (p13->minSubgroupSize > p13->maxSubgroupSize) {
-                p13->minSubgroupSize = 4;
-                p13->maxSubgroupSize = 4;
+                p13->minSubgroupSize = p13->maxSubgroupSize;
             }
             if (p13->maxComputeWorkgroupSubgroups > 256) p13->maxComputeWorkgroupSubgroups = 256;
             p13->requiredSubgroupSizeStages &= VK_SHADER_STAGE_COMPUTE_BIT;
@@ -460,10 +463,11 @@ static void clamp_properties_pnext(void* pNext) {
             VkPhysicalDeviceSubgroupSizeControlProperties* sc =
                 (VkPhysicalDeviceSubgroupSizeControlProperties*)s;
             if (sc->minSubgroupSize < 4) sc->minSubgroupSize = 4;
+            if (sc->minSubgroupSize > 64) sc->minSubgroupSize = 64;
+            if (sc->maxSubgroupSize < 4) sc->maxSubgroupSize = 4;
             if (sc->maxSubgroupSize > 64) sc->maxSubgroupSize = 64;
             if (sc->minSubgroupSize > sc->maxSubgroupSize) {
-                sc->minSubgroupSize = 4;
-                sc->maxSubgroupSize = 4;
+                sc->minSubgroupSize = sc->maxSubgroupSize;
             }
             if (sc->maxComputeWorkgroupSubgroups > 256) sc->maxComputeWorkgroupSubgroups = 256;
             sc->requiredSubgroupSizeStages &= VK_SHADER_STAGE_COMPUTE_BIT;

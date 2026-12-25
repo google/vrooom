@@ -229,8 +229,10 @@ impl<'a> WaveLowerer<'a> {
         let (rt, rid) = self.inst_result_pair(inst)?;
         let ops = &inst.operands;
         let sg = self.subgroup_size;
-        let wide =
-            self.stage == CompileStage::Compute && sg > 4 && self.has_cross_strip_subgroup_ops;
+        // Strip-local wide-subgroup ballot ops use `subgroup_local_id_v` and 64-bit ballot words
+        // whenever `sg > 4`, even when the shader has no yielding cross-strip ops (`PR34-1`).
+        let wide_sg = self.stage == CompileStage::Compute && sg > 4;
+        let wide = wide_sg && self.has_cross_strip_subgroup_ops;
         let g_mask_u64: u64 = if sg >= 64 { u64::MAX } else { (1u64 << sg) - 1 };
 
         let out = match inst.op {
@@ -522,7 +524,7 @@ impl<'a> WaveLowerer<'a> {
                 let neg1 = self.fb.ins().iconst(types::I32, -1);
                 let zero = self.fb.ins().iconst(types::I32, 0);
                 let mut v = self.splat_i32(0);
-                if wide {
+                if wide_sg {
                     for lane in 0..4u8 {
                         let lid = self.fb.ins().extractlane(self.subgroup_local_id_v, lane);
                         let w0 = self.fb.ins().extractlane(bv[0], lane);
@@ -588,7 +590,7 @@ impl<'a> WaveLowerer<'a> {
                     ));
                 }
                 let mut v = self.splat_i32(0);
-                if wide {
+                if wide_sg {
                     let gm_v = self.fb.ins().iconst(types::I64, g_mask_u64 as i64);
                     let one64 = self.fb.ins().iconst(types::I64, 1);
                     let all64 = self.fb.ins().iconst(types::I64, -1);
@@ -651,7 +653,7 @@ impl<'a> WaveLowerer<'a> {
                     ));
                 }
                 let mut v = self.splat_i32(0);
-                if wide {
+                if wide_sg {
                     let gm_v = self.fb.ins().iconst(types::I64, g_mask_u64 as i64);
                     let c63 = self.fb.ins().iconst(types::I32, 63);
                     for lane in 0..4u8 {

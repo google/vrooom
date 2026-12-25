@@ -1368,6 +1368,21 @@ pub(crate) fn compute_format_properties(format: sys::VkFormat) -> sys::VkFormatP
         return out;
     }
 
+    if matches!(
+        format,
+        sys::VK_FORMAT_R10X6_UNORM_PACK16 | sys::VK_FORMAT_R10X6G10X6_UNORM_2PACK16
+    ) {
+        // P010 plane-compatible formats (Vulkan §48.1.3): sampled + transfer only.
+        let flags = sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+            | sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+            | sys::VK_FORMAT_FEATURE_BLIT_SRC_BIT
+            | sys::VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+            | sys::VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        out.linearTilingFeatures = flags;
+        out.optimalTilingFeatures = flags;
+        return out;
+    }
+
     if ycbcr::is_supported_ycbcr_format(fmt_u32) {
         let mut flags = sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
             | sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
@@ -2856,7 +2871,7 @@ impl VrooomDriver {
                         } else if can_export {
                             supported_types
                         } else {
-                            sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                            0
                         },
                         compatibleHandleTypes: if is_ahb {
                             req_handle_type
@@ -2919,7 +2934,7 @@ impl VrooomDriver {
                 exportFromImportedHandleTypes: if can_export {
                     supported
                 } else {
-                    sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                    0
                 },
                 compatibleHandleTypes: supported,
             };

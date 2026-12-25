@@ -2739,14 +2739,27 @@ impl<'a> WaveLowerer<'a> {
                 pointee_ty,
                 ptr_bounds,
             } => {
-                // V5-9: Reject raw/aggregate stores into non-BDA logical pointer locals
-                // (logical pointers must be stored via emit_store's bounds-preserving path).
+                // V5-9 / PR34-4: Reject raw/aggregate stores into non-BDA logical pointer locals
+                // and verify stored component types match pointee_ty when ptr_bounds is present.
                 if self.type_contains_non_bda_ptr(pointee_ty)
                     || (ptr_bounds.is_some() && pointee_ty == 0)
                 {
                     return Err(CompileError::Unsupported(format!(
                         "OpStore cannot write raw value into non-PhysicalStorageBuffer pointer local %{pointee_ty}"
                     )));
+                }
+                if ptr_bounds.is_some() {
+                    let expected = self.type_component_types(pointee_ty);
+                    let comps_match = comps.len() == expected.len()
+                        && comps
+                            .iter()
+                            .zip(expected.iter())
+                            .all(|(&cv, &et)| self.fb.func.dfg.value_type(cv) == et);
+                    if !comps_match {
+                        return Err(CompileError::Unsupported(format!(
+                            "OpStore component type mismatch on pointer-bearing local %{pointee_ty}"
+                        )));
+                    }
                 }
                 let mask = self.fb.use_var(self.exec_mask_var);
                 if let Some(dyn_var) = dyn_comp_offset {

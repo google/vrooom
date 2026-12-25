@@ -1858,8 +1858,9 @@ impl<'a> WaveLowerer<'a> {
         if let Some(slot) = ret_slot_opt {
             if let Some((_sc, pointee_ty)) = ret_ptr_info {
                 if slot.vars.len() == 4 {
-                    self.ptrs.insert(
+                    self.define_ptr(
                         rid,
+                        ret_ty,
                         PtrVal::RawAddr {
                             addrs: [slot.vars[0], slot.vars[1], slot.vars[2], slot.vars[3]],
                             bounds: slot.ptr_bounds,
@@ -1869,7 +1870,6 @@ impl<'a> WaveLowerer<'a> {
                             is_image: false,
                         },
                     );
-                    self.ssa_types.insert(rid, ret_ty);
                 }
             } else {
                 let vals: Vec<Value> = slot.vars.iter().map(|&v| self.fb.use_var(v)).collect();

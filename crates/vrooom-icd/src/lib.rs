@@ -1771,20 +1771,124 @@ mod tests {
             sys::VK_ERROR_OUT_OF_DEVICE_MEMORY
         );
 
-        // Out-of-range MEMORY_PLANE_2_BIT_EXT on a 2-plane image must fail.
-        let bind_p2 = sys::VkBindImagePlaneMemoryInfo {
-            sType: sys::VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO,
-            pNext: core::ptr::null(),
-            planeAspect: sys::VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT,
-        };
-        let bi2_bad = sys::VkBindImageMemoryInfo {
-            sType: sys::VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
-            pNext: &bind_p2 as *const _ as *const c_void,
-            image: disj_img,
-            memory: mem1,
-            memoryOffset: 0,
-        };
-        assert_ne!(unsafe { VrooomDriver::bind_image_memory2(dev, 1, &bi2_bad) }, sys::VK_SUCCESS);
+        // Out-of-range MEMORY_PLANE_2_BIT_EXT and MEMORY_PLANE_3_BIT_EXT on a 2-plane image must fail.
+        for bad_aspect in [
+            sys::VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT,
+            sys::VK_IMAGE_ASPECT_MEMORY_PLANE_3_BIT_EXT,
+        ] {
+            let bind_bad = sys::VkBindImagePlaneMemoryInfo {
+                sType: sys::VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO,
+                pNext: core::ptr::null(),
+                planeAspect: bad_aspect,
+            };
+            let bi_bad = sys::VkBindImageMemoryInfo {
+                sType: sys::VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+                pNext: &bind_bad as *const _ as *const c_void,
+                image: disj_img,
+                memory: mem1,
+                memoryOffset: 0,
+            };
+            assert_ne!(unsafe { VrooomDriver::bind_image_memory2(dev, 1, &bi_bad) }, sys::VK_SUCCESS);
+        }
+
+        // PR34-6: planeAspect on a non-disjoint image must fail, while PLANE_0 on a 1-plane
+        // disjoint alias image succeeds and PLANE_1 fails.
+        {
+            let mut plain_ci: sys::VkImageCreateInfo = unsafe { core::mem::zeroed() };
+            plain_ci.sType = sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            plain_ci.imageType = sys::VK_IMAGE_TYPE_2D;
+            plain_ci.format = sys::VK_FORMAT_R16_UNORM;
+            plain_ci.extent = sys::VkExtent3D { width: 16, height: 16, depth: 1 };
+            plain_ci.mipLevels = 1;
+            plain_ci.arrayLayers = 1;
+            plain_ci.samples = sys::VK_SAMPLE_COUNT_1_BIT;
+            plain_ci.tiling = sys::VK_IMAGE_TILING_OPTIMAL;
+            plain_ci.usage = sys::VK_IMAGE_USAGE_SAMPLED_BIT;
+            let mut non_disj_img: sys::VkImage = core::ptr::null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_image(dev, &plain_ci, core::ptr::null(), &mut non_disj_img) },
+                sys::VK_SUCCESS
+            );
+            let bi_non_disj = sys::VkBindImageMemoryInfo {
+                sType: sys::VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+                pNext: &bind_p0 as *const _ as *const c_void,
+                image: non_disj_img,
+                memory: mem0,
+                memoryOffset: 0,
+            };
+            assert_ne!(
+                unsafe { VrooomDriver::bind_image_memory2(dev, 1, &bi_non_disj) },
+                sys::VK_SUCCESS,
+                "plane_aspect on non-disjoint image must be rejected"
+            );
+            unsafe { VrooomDriver::destroy_image(dev, non_disj_img, core::ptr::null()) };
+
+            plain_ci.flags = sys::VK_IMAGE_CREATE_DISJOINT_BIT;
+            let mut disj_1p_img: sys::VkImage = core::ptr::null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_image(dev, &plain_ci, core::ptr::null(), &mut disj_1p_img) },
+                sys::VK_SUCCESS
+            );
+            let bi_1p_bad = sys::VkBindImageMemoryInfo {
+                sType: sys::VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+                pNext: &bind_p1 as *const _ as *const c_void,
+                image: disj_1p_img,
+                memory: mem0,
+                memoryOffset: 0,
+            };
+            assert_ne!(
+                unsafe { VrooomDriver::bind_image_memory2(dev, 1, &bi_1p_bad) },
+                sys::VK_SUCCESS,
+                "plane 1 on 1-plane disjoint image must be rejected"
+            );
+            let bi_1p_ok = sys::VkBindImageMemoryInfo {
+                sType: sys::VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+                pNext: &bind_p0 as *const _ as *const c_void,
+                image: disj_1p_img,
+                memory: mem0,
+                memoryOffset: 0,
+            };
+            assert_eq!(
+                unsafe { VrooomDriver::bind_image_memory2(dev, 1, &bi_1p_ok) },
+                sys::VK_SUCCESS,
+                "plane 0 on 1-plane disjoint alias image must succeed"
+            );
+            unsafe { VrooomDriver::destroy_image(dev, disj_1p_img, core::ptr::null()) };
+        }
+
+        // PR34-6: Non-matching depthPitch on 3D image and overflow in explicit layout must fail.
+        {
+            let mut img3d_ci: sys::VkImageCreateInfo = unsafe { core::mem::zeroed() };
+            img3d_ci.imageType = sys::VK_IMAGE_TYPE_3D;
+            img3d_ci.format = sys::VK_FORMAT_R8G8B8A8_UNORM;
+            img3d_ci.extent = sys::VkExtent3D { width: 4, height: 4, depth: 2 };
+            img3d_ci.mipLevels = 1;
+            img3d_ci.arrayLayers = 1;
+            img3d_ci.samples = sys::VK_SAMPLE_COUNT_1_BIT;
+            let mut img3d = ImageState::new(&img3d_ci);
+            let bad_dp = sys::VkSubresourceLayout {
+                offset: 0,
+                size: 0,
+                rowPitch: 16,
+                arrayPitch: 0,
+                depthPitch: 128, // != 16 * 4 = 64
+            };
+            assert_eq!(
+                apply_drm_modifier_explicit_layout(&mut img3d, &[bad_dp]),
+                Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT)
+            );
+            let ovf = sys::VkSubresourceLayout {
+                offset: u64::MAX - 8,
+                size: 0,
+                rowPitch: 16,
+                arrayPitch: 0,
+                depthPitch: 0,
+            };
+            assert_eq!(
+                apply_drm_modifier_explicit_layout(&mut img3d, &[ovf]),
+                Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT)
+            );
+        }
 
         // Binding plane 1 with mem1 succeeds, offsets plane_ptrs[1] by +64, tracks plane_mems,
         // and enables whole-image view caching!

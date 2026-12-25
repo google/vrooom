@@ -132,77 +132,72 @@ pub(crate) fn apply_drm_modifier_explicit_layout(
     if layouts.len() != expected_planes {
         return Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
     }
+    let bad = sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+    let layers = img.array_layers.max(1) as u64;
     if img.plane_count <= 1 {
         let l0 = &layouts[0];
         let bx = img.width.div_ceil(img.block_w.max(1) as u32) as u64;
-        let min_row_bytes = bx.saturating_mul(img.bpp.max(1) as u64);
+        let min_row_bytes = bx.checked_mul(img.bpp.max(1) as u64).ok_or(bad)?;
         if l0.rowPitch < min_row_bytes || l0.rowPitch > u32::MAX as u64 {
-            return Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+            return Err(bad);
         }
         let row_pitch = l0.rowPitch as u32;
         let by = img.height.div_ceil(img.block_h.max(1) as u32) as u64;
-        let min_slice = (row_pitch as u64).saturating_mul(by);
-        let slice_pitch = if img.depth > 1 {
-            if l0.depthPitch == 0 {
-                min_slice
-            } else if l0.depthPitch < min_slice {
-                return Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
-            } else {
-                l0.depthPitch
-            }
-        } else {
-            l0.depthPitch.max(min_slice)
-        };
-        let one_layer = slice_pitch.saturating_mul(img.depth.max(1) as u64);
+        let min_slice = (row_pitch as u64).checked_mul(by).ok_or(bad)?;
+        // ImageState derives 3D slice stride from `by * row_pitch`, so reject non-matching
+        // depthPitch when depth > 1 and ignore depthPitch when depth == 1.
+        if img.depth > 1 && l0.depthPitch != 0 && l0.depthPitch != min_slice {
+            return Err(bad);
+        }
+        let one_layer = min_slice.checked_mul(img.depth.max(1) as u64).ok_or(bad)?;
+        // Ignore arrayPitch when arrayLayers == 1; validate >= one_layer when arrayLayers > 1.
         let layer_stride = if img.array_layers > 1 {
             if l0.arrayPitch == 0 {
                 one_layer
             } else if l0.arrayPitch < one_layer {
-                return Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+                return Err(bad);
             } else {
                 l0.arrayPitch
             }
         } else {
-            l0.arrayPitch.max(one_layer)
+            one_layer
         };
+        let total_layers = layer_stride.checked_mul(layers).ok_or(bad)?;
+        let total = l0.offset.checked_add(total_layers).ok_or(bad)?;
         img.mip_offsets[0] = l0.offset;
         img.mip_strides[0] = row_pitch;
         img.layer_stride = layer_stride;
-        img.alloc_size = l0
-            .offset
-            .saturating_add(layer_stride.saturating_mul(img.array_layers.max(1) as u64))
-            .max(1);
+        img.alloc_size = total.max(1);
     } else {
         let mut total_end = 0u64;
         for (pi, lp) in layouts.iter().enumerate() {
             let (pw, ph) = img.plane_dims(pi);
-            let min_row_bytes = (pw as u64).saturating_mul(img.plane_bpps[pi].max(1) as u64);
+            let min_row_bytes = (pw as u64)
+                .checked_mul(img.plane_bpps[pi].max(1) as u64)
+                .ok_or(bad)?;
             if lp.rowPitch < min_row_bytes || lp.rowPitch > u32::MAX as u64 {
-                return Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+                return Err(bad);
             }
             let pitch = lp.rowPitch as u32;
-            let one_layer = (pitch as u64).saturating_mul(ph as u64);
+            let one_layer = (pitch as u64).checked_mul(ph as u64).ok_or(bad)?;
             let layer_stride = if img.array_layers > 1 {
                 if lp.arrayPitch == 0 {
                     one_layer
                 } else if lp.arrayPitch < one_layer {
-                    return Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+                    return Err(bad);
                 } else {
                     lp.arrayPitch
                 }
             } else {
-                lp.arrayPitch.max(one_layer)
+                one_layer
             };
-            let plane_span = layer_stride.saturating_mul(img.array_layers.max(1) as u64);
+            let plane_span = layer_stride.checked_mul(layers).ok_or(bad)?;
+            let plane_end = lp.offset.checked_add(plane_span).ok_or(bad)?;
             img.plane_offsets[pi] = lp.offset;
             img.plane_strides[pi] = pitch;
             img.plane_layer_strides[pi] = layer_stride;
-            img.plane_alloc_sizes[pi] = if img.is_disjoint {
-                lp.offset.saturating_add(plane_span)
-            } else {
-                plane_span
-            };
-            total_end = total_end.max(lp.offset.saturating_add(plane_span));
+            img.plane_alloc_sizes[pi] = if img.is_disjoint { plane_end } else { plane_span };
+            total_end = total_end.max(plane_end);
         }
         // Plane 0 is sampled with the mip 0 stride; its offset is already part of plane_ptrs[0].
         img.mip_strides[0] = img.plane_strides[0];
@@ -2127,7 +2122,7 @@ impl VrooomDriver {
         let avail = mem_size - memory_offset;
         if ahb_plane_count == 0
             && ahb_stride_pixels == 0
-            && !img.is_disjoint
+            && (img.plane_count <= 1 || !img.is_disjoint)
             && img.alloc_size > 0
             && avail < img.alloc_size
         {
@@ -2349,69 +2344,76 @@ impl VrooomDriver {
                     continue;
                 }
             }
-            if let Some(pl) = ImageState::memory_plane_index_from_aspect(plane_aspect) {
+            if plane_aspect != 0 {
+                let Some(pl) = ImageState::memory_plane_index_from_aspect(plane_aspect) else {
+                    set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
+                    continue;
+                };
                 if info.image.is_null() || info.memory.is_null() {
                     set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
                     continue;
                 }
-                let is_multiplane = {
-                    let img_h = GenHandle::from_raw_handle(info.image);
-                    let imgs = dev.pools.images.lock().unpoisoned();
-                    imgs.get(img_h.slot(), img_h.generation())
-                        .is_some_and(|im| im.plane_count > 1)
+                let mem_h = GenHandle::from_raw_handle(info.memory);
+                let (mem_ptr, mem_size, mem_uncached_ext) = {
+                    let mems = dev.pools.memories.lock().unpoisoned();
+                    let Some(m) = mems.get(mem_h.slot(), mem_h.generation()) else {
+                        set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
+                        continue;
+                    };
+                    (m.ptr, m.size as u64, m.is_uncached_external)
                 };
-                if is_multiplane {
-                    let mem_h = GenHandle::from_raw_handle(info.memory);
-                    let (mem_ptr, mem_size, mem_uncached_ext) = {
-                        let mems = dev.pools.memories.lock().unpoisoned();
-                        let Some(m) = mems.get(mem_h.slot(), mem_h.generation()) else {
-                            set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
-                            continue;
-                        };
-                        (m.ptr, m.size as u64, m.is_uncached_external)
-                    };
-                    if info.memoryOffset > mem_size {
-                        set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
-                        continue;
-                    }
-                    let img_h = GenHandle::from_raw_handle(info.image);
-                    let mut imgs = dev.pools.images.lock().unpoisoned();
-                    let Some(img) = imgs.get_mut(img_h.slot(), img_h.generation()) else {
-                        set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
-                        continue;
-                    };
-                    if pl >= img.plane_count as usize {
-                        set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
-                        continue;
-                    }
-                    let avail = mem_size - info.memoryOffset;
-                    let plane_off = img.plane_offsets[pl];
-                    let req = img.plane_alloc_sizes[pl];
-                    if plane_off > avail || (req > 0 && avail < req) {
-                        set_status(sys::VK_ERROR_OUT_OF_DEVICE_MEMORY, &mut first_err);
-                        continue;
-                    }
-                    let data_avail = avail - plane_off;
-                    let expected_span = req.saturating_sub(plane_off);
-                    let p_ptr = mem_ptr.add((info.memoryOffset + plane_off) as usize);
-                    let p_sz = if expected_span > 0 {
-                        expected_span.min(data_avail)
-                    } else {
-                        data_avail
-                    };
-                    img.plane_ptrs[pl] = p_ptr;
-                    img.plane_sizes[pl] = p_sz;
-                    img.plane_mems[pl] = Some(mem_h);
-                    img.is_uncached_external |= mem_uncached_ext;
-                    if pl == 0 {
-                        img.bound_ptr = p_ptr;
-                        img.bound_size = p_sz;
-                        img.bound_mem = Some(mem_h);
-                    }
-                    dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
-                    set_status(sys::VK_SUCCESS, &mut first_err);
+                if info.memoryOffset > mem_size {
+                    set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
                     continue;
                 }
+                let img_h = GenHandle::from_raw_handle(info.image);
+                let mut imgs = dev.pools.images.lock().unpoisoned();
+                let Some(img) = imgs.get_mut(img_h.slot(), img_h.generation()) else {
+                    set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
+                    continue;
+                };
+                if !img.is_disjoint || pl >= img.plane_count as usize {
+                    set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
+                    continue;
+                }
+                if img.plane_count <= 1 {
+                    drop(imgs);
+                    let res = Self::bind_image_memory(
+                        device,
+                        info.image,
+                        info.memory,
+                        info.memoryOffset,
+                    );
+                    set_status(res, &mut first_err);
+                    continue;
+                }
+                let avail = mem_size - info.memoryOffset;
+                let plane_off = img.plane_offsets[pl];
+                let req = img.plane_alloc_sizes[pl];
+                if plane_off > avail || (req > 0 && avail < req) {
+                    set_status(sys::VK_ERROR_OUT_OF_DEVICE_MEMORY, &mut first_err);
+                    continue;
+                }
+                let data_avail = avail - plane_off;
+                let expected_span = req.saturating_sub(plane_off);
+                let p_ptr = mem_ptr.add((info.memoryOffset + plane_off) as usize);
+                let p_sz = if expected_span > 0 {
+                    expected_span.min(data_avail)
+                } else {
+                    data_avail
+                };
+                img.plane_ptrs[pl] = p_ptr;
+                img.plane_sizes[pl] = p_sz;
+                img.plane_mems[pl] = Some(mem_h);
+                img.is_uncached_external |= mem_uncached_ext;
+                if pl == 0 {
+                    img.bound_ptr = p_ptr;
+                    img.bound_size = p_sz;
+                    img.bound_mem = Some(mem_h);
+                }
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                set_status(sys::VK_SUCCESS, &mut first_err);
+                continue;
             }
             let res = Self::bind_image_memory(device, info.image, info.memory, info.memoryOffset);
             set_status(res, &mut first_err);

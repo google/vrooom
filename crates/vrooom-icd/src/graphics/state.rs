@@ -370,7 +370,7 @@ impl ImageState {
             plane_count: 1,
             chroma_div_x,
             chroma_div_y,
-            is_disjoint: false,
+            is_disjoint,
             layer_stride,
             mip_offsets,
             mip_strides,

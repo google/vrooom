@@ -1720,10 +1720,28 @@ unsafe fn import_ahb_memory_inner(
         if vaddr.is_null() {
             return None;
         }
+        // PR34-2: Expand lock_size to cover height-/page-aligned YUV chroma planes returned
+        // by AHardwareBuffer_lockPlanes so bind_image_memory never clips chroma rows.
+        let mut lock_size = size;
+        if locked_plane_count > 0 && !locked_planes[0].ptr.is_null() {
+            let base0 = locked_planes[0].ptr as usize;
+            let h = desc.height.max(1) as usize;
+            let layers = desc.layers.max(1) as usize;
+            for i in 0..locked_plane_count as usize {
+                let p_addr = locked_planes[i].ptr as usize;
+                let ph = if i == 0 { h } else { h.div_ceil(2) };
+                let span = (locked_planes[i].row_stride as usize)
+                    .saturating_mul(ph)
+                    .saturating_mul(layers);
+                if p_addr >= base0 {
+                    lock_size = lock_size.max((p_addr - base0).saturating_add(span));
+                }
+            }
+        }
         AHardwareBuffer_acquire(ahb);
         Some(DeviceMemoryState::from_ahb_planes(
             vaddr as *mut u8,
-            size,
+            lock_size,
             ahb as *mut c_void,
             locked_planes,
             locked_plane_count,

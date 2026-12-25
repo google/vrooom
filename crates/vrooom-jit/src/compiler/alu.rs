@@ -846,10 +846,17 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::Radians => {
                 let a = self.eval_val(args[0])?;
-                self.map_unary(&a, |s, v| {
-                    let k = s.splat_f32(core::f32::consts::PI / 180.0);
+                let c = if self.float_scalar_width(res_ty) == Some(16) {
+                    // Nearest IEEE-754 binary16 value to pi / 180 (0x2478 = 0.0174560546875).
+                    0.0174560546875_f32
+                } else {
+                    core::f32::consts::PI / 180.0
+                };
+                let r = self.map_unary(&a, |s, v| {
+                    let k = s.splat_f32(c);
                     s.fb.ins().fmul(v, k)
-                })
+                });
+                self.maybe_round_f16(r, res_ty)
             }
             GlslStd450Op::Degrees => {
                 let a = self.eval_val(args[0])?;
@@ -2496,23 +2503,7 @@ impl<'a> WaveLowerer<'a> {
                     }
                     out
                 };
-                let addr_vars = [
-                    self.new_opt_tracked_var(types::I64, addrs[0]),
-                    self.new_opt_tracked_var(types::I64, addrs[1]),
-                    self.new_opt_tracked_var(types::I64, addrs[2]),
-                    self.new_opt_tracked_var(types::I64, addrs[3]),
-                ];
-                self.ptrs.insert(
-                    rid,
-                    PtrVal::RawAddr {
-                        addrs: addr_vars,
-                        bounds: None,
-                        pointee_ty,
-                        matrix_stride: 0,
-                        row_major: false,
-                        is_image: false,
-                    },
-                );
+                self.define_raw_addr_ptr(rid, rt, addrs, None, pointee_ty, false);
                 self.define_ssa(rid, rt, SimdVal::Vector(addrs.to_vec()));
                 Ok(())
             }
@@ -3994,31 +3985,56 @@ impl<'a> WaveLowerer<'a> {
                 let pb = self.resolve_ptr(ops[3])?;
                 #[cfg(feature = "hardened")]
                 {
-                    // Prevent cross-allocation host-VA probing via OpPtrEqual / OpPtrNotEqual.
-                    let same_alloc = match (&pa, &pb) {
-                        (
-                            PtrVal::RawAddr { bounds: None, is_image: false, .. },
-                            PtrVal::RawAddr { bounds: None, is_image: false, .. },
-                        ) => true,
-                        (PtrVal::Workgroup { .. }, PtrVal::Workgroup { .. })
-                        | (PtrVal::PushConstant { .. }, PtrVal::PushConstant { .. }) => true,
-                        (
-                            PtrVal::Buffer { set: sa, binding: ba, dyn_binding: da, .. },
-                            PtrVal::Buffer { set: sb, binding: bb, dyn_binding: db, .. },
-                        ) => sa == sb && ba == bb && da.is_none() && db.is_none(),
-                        (
-                            PtrVal::RawAddr { bounds: Some(_), is_image: ia, .. },
-                            PtrVal::RawAddr { bounds: Some(_), is_image: ib, .. },
-                        ) => ia == ib,
-                        (PtrVal::Local { vars: va, .. }, PtrVal::Local { vars: vb, .. }) => {
-                            va.first() == vb.first()
+                    // PR34-5: Prevent cross-allocation host-VA probing via OpPtrEqual / OpPtrNotEqual
+                    // while still supporting valid VariablePointers (RawAddr vs Buffer/Workgroup/dyn_binding).
+                    let is_eq = inst.op == Op::PtrEqual;
+                    if let (PtrVal::Local { vars: va, .. }, PtrVal::Local { vars: vb, .. }) =
+                        (&pa, &pb)
+                    {
+                        if va.first() != vb.first() {
+                            let sv = self.splat_i32(if is_eq { 0 } else { -1 });
+                            self.define_ssa(rid, rt, SimdVal::Scalar(sv));
+                            return Ok(());
                         }
-                        _ => false,
-                    };
-                    if !same_alloc {
-                        let val = if inst.op == Op::PtrEqual { 0 } else { -1 };
-                        let sv = self.splat_i32(val);
+                    } else if matches!(&pa, PtrVal::Local { .. })
+                        || matches!(&pb, PtrVal::Local { .. })
+                    {
+                        let sv = self.splat_i32(if is_eq { 0 } else { -1 });
                         self.define_ssa(rid, rt, SimdVal::Scalar(sv));
+                        return Ok(());
+                    } else {
+                        let (a, ba_opt) = self.emit_ptr_to_raw_addrs_and_bounds(&pa)?;
+                        let (b, bb_opt) = self.emit_ptr_to_raw_addrs_and_bounds(&pb)?;
+                        let ia = matches!(&pa, PtrVal::RawAddr { is_image: true, .. });
+                        let ib = matches!(&pb, PtrVal::RawAddr { is_image: true, .. });
+                        if ia != ib || ba_opt.is_some() != bb_opt.is_some() {
+                            let sv = self.splat_i32(if is_eq { 0 } else { -1 });
+                            self.define_ssa(rid, rt, SimdVal::Scalar(sv));
+                            return Ok(());
+                        }
+                        let neg1 = self.fb.ins().iconst(types::I32, -1);
+                        let zero = self.fb.ins().iconst(types::I32, 0);
+                        let mut v = self.splat_i32(0);
+                        for lane in 0..4u8 {
+                            let li = lane as usize;
+                            let eq_addr = self.fb.ins().icmp(IntCC::Equal, a[li], b[li]);
+                            let eq_all = if let (Some((ba, ea)), Some((bb, eb))) = (&ba_opt, &bb_opt)
+                            {
+                                let same_b = self.fb.ins().icmp(IntCC::Equal, ba[li], bb[li]);
+                                let same_e = self.fb.ins().icmp(IntCC::Equal, ea[li], eb[li]);
+                                let same_alloc = self.fb.ins().band(same_b, same_e);
+                                self.fb.ins().band(same_alloc, eq_addr)
+                            } else {
+                                eq_addr
+                            };
+                            let m = if is_eq {
+                                self.fb.ins().select(eq_all, neg1, zero)
+                            } else {
+                                self.fb.ins().select(eq_all, zero, neg1)
+                            };
+                            v = self.fb.ins().insertlane(v, m, lane);
+                        }
+                        self.define_ssa(rid, rt, SimdVal::Scalar(v));
                         return Ok(());
                     }
                 }
@@ -4045,40 +4061,30 @@ impl<'a> WaveLowerer<'a> {
                 let pa = self.resolve_ptr(ops[2])?;
                 let pb = self.resolve_ptr(ops[3])?;
                 #[cfg(feature = "hardened")]
-                {
-                    // Prevent cross-allocation host ASLR pointer leaks via OpPtrDiff.
-                    let same_alloc = match (&pa, &pb) {
-                        (
-                            PtrVal::RawAddr { bounds: None, is_image: false, .. },
-                            PtrVal::RawAddr { bounds: None, is_image: false, .. },
-                        ) => true,
-                        (PtrVal::Workgroup { .. }, PtrVal::Workgroup { .. })
-                        | (PtrVal::PushConstant { .. }, PtrVal::PushConstant { .. }) => true,
-                        (
-                            PtrVal::Buffer {
-                                set: s1,
-                                binding: b1,
-                                dyn_binding: None,
-                                ..
-                            },
-                            PtrVal::Buffer {
-                                set: s2,
-                                binding: b2,
-                                dyn_binding: None,
-                                ..
-                            },
-                        ) => s1 == s2 && b1 == b2,
-                        _ => false,
-                    };
-                    if !same_alloc {
+                let (a, b, hardened_bounds) = {
+                    // Prevent cross-allocation host ASLR pointer leaks via OpPtrDiff while
+                    // preserving valid VariablePointers (per-lane matching allocation bounds).
+                    let ia = matches!(&pa, PtrVal::RawAddr { is_image: true, .. });
+                    let ib = matches!(&pb, PtrVal::RawAddr { is_image: true, .. });
+                    let (a, ba_opt) = self.emit_ptr_to_raw_addrs_and_bounds(&pa)?;
+                    let (b, bb_opt) = self.emit_ptr_to_raw_addrs_and_bounds(&pb)?;
+                    if ia || ib || ba_opt.is_some() != bb_opt.is_some() {
                         return Err(CompileError::Unsupported(
                             "hardened: OpPtrDiff requires pointers within the same allocation or PhysicalStorageBuffer"
                                 .into(),
                         ));
                     }
-                }
-                let a = self.emit_ptr_to_raw_addrs(&pa)?;
-                let b = self.emit_ptr_to_raw_addrs(&pb)?;
+                    let hb = match (ba_opt, bb_opt) {
+                        (Some((ba, ea)), Some((bb, eb))) => Some((ba, ea, bb, eb)),
+                        _ => None,
+                    };
+                    (a, b, hb)
+                };
+                #[cfg(not(feature = "hardened"))]
+                let (a, b) = (
+                    self.emit_ptr_to_raw_addrs(&pa)?,
+                    self.emit_ptr_to_raw_addrs(&pb)?,
+                );
                 let ptr_ty = self.value_type_id(ops[2]).unwrap_or(0);
                 let dec_stride = self
                     .spv
@@ -4102,14 +4108,32 @@ impl<'a> WaveLowerer<'a> {
                     self.spv.type_byte_size(pointee_ty).max(1)
                 } as i64;
                 let stride_v = self.fb.ins().iconst(types::I64, stride);
+                #[cfg(feature = "hardened")]
+                let zero64 = self.fb.ins().iconst(types::I64, 0);
                 let mut diffs = [Value::from_u32(0); 4];
                 for lane in 0..4 {
                     let d = self.fb.ins().isub(a[lane], b[lane]);
-                    diffs[lane] = if stride == 1 {
+                    let q = if stride == 1 {
                         d
                     } else {
                         self.fb.ins().sdiv(d, stride_v)
                     };
+                    #[cfg(feature = "hardened")]
+                    {
+                        diffs[lane] = if let Some((ref ba, ref ea, ref bb, ref eb)) = hardened_bounds
+                        {
+                            let same_b = self.fb.ins().icmp(IntCC::Equal, ba[lane], bb[lane]);
+                            let same_e = self.fb.ins().icmp(IntCC::Equal, ea[lane], eb[lane]);
+                            let same_alloc = self.fb.ins().band(same_b, same_e);
+                            self.fb.ins().select(same_alloc, q, zero64)
+                        } else {
+                            q
+                        };
+                    }
+                    #[cfg(not(feature = "hardened"))]
+                    {
+                        diffs[lane] = q;
+                    }
                 }
                 let (res_w, res_signed) = self.int_scalar_info(rt).unwrap_or((32, true));
                 let out = if res_w == 64 {

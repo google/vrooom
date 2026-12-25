@@ -4864,3 +4864,205 @@ fn robustness2_null_descriptor_access() {
     unsafe { (cs.entry_fn)(&mut ctx) };
     assert_eq!(out, [0; 20]);
 }
+
+    #[test]
+    fn pr34_1_strip_local_wide_subgroup_ballot_ops_without_cross_strip_sync() {
+        // PR34-1 regression: a sg_size=64 compute shader using ONLY strip-local ballot ops
+        // (InverseBallot, BallotBitCount, BallotFindLSB, BallotFindMSB) has
+        // has_cross_strip_subgroup_ops == false, yet must still use wide 64-bit ballot words
+        // and subgroup_local_id_v (lanes 32..63)!
+        let glsl = r#"
+            #version 460
+            #extension GL_KHR_shader_subgroup_ballot : require
+            layout(local_size_x = 64) in;
+            layout(std430, set = 0, binding = 0) buffer Out {
+                uint vals[256];
+            };
+            void main() {
+                uint lid = gl_LocalInvocationIndex;
+                // Bit 37 set (word 1, bit 5) + bit 39 set (word 1, bit 7)
+                uvec4 mask_inv = uvec4(0u, 1u << 5u, 0u, 0u);
+                uvec4 mask_cnt = uvec4(0xFFFFFFFFu, 0x0000000Fu, 0u, 0u); // 36 bits set
+                uvec4 mask_find = uvec4(0u, (1u << 7u) | (1u << 12u), 0u, 0u); // bits 39 & 44
+                uint b = lid * 4u;
+                vals[b + 0u] = subgroupInverseBallot(mask_inv) ? 1u : 0u;
+                vals[b + 1u] = subgroupBallotBitCount(mask_cnt);
+                vals[b + 2u] = subgroupBallotFindLSB(mask_find);
+                vals[b + 3u] = subgroupBallotFindMSB(mask_find);
+            }
+        "#;
+        let spv = compile_glsl("comp", glsl);
+        let cs = compile_compute_shader_with_subgroup_size(&spv, "main", &HashMap::new(), &[], 64)
+            .expect("compile strip-local sg64 ballot shader");
+        assert!(
+            !cs.has_cross_strip_subgroup_ops,
+            "strip-local ballot ops must stay Tier 2a (no cross-strip yield)"
+        );
+
+        let mut out = [0u32; 256];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 64,
+            local_linear_base: 0,
+            exec_mask: u64::MAX,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: [64, 1, 1],
+            _pad2: 0,
+            descriptors: &*desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
+        };
+        let yielded = unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(yielded, 0);
+        for lid in 0..64usize {
+            let b = lid * 4;
+            assert_eq!(out[b + 0], u32::from(lid == 37), "InverseBallot lane {lid}");
+            assert_eq!(out[b + 1], 36, "BallotBitCount lane {lid}");
+            assert_eq!(out[b + 2], 39, "BallotFindLSB lane {lid}");
+            assert_eq!(out[b + 3], 44, "BallotFindMSB lane {lid}");
+        }
+    }
+
+    #[test]
+    fn pr34_4_pr34_5_local_oob_const_index_and_hardened_ptr_equal() {
+        // PR34-4: OOB constant array index inside a Function local struct containing a Workgroup
+        // pointer must be rejected at compile time (cannot alias adjacent pointer slots).
+        let mut w_oob = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 64, 0];
+        w_oob.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w_oob.extend(spv_inst(Op::Capability, &[11])); // Int64
+        w_oob.extend(spv_inst(Op::Capability, &[4441])); // VariablePointersStorageBuffer
+        w_oob.extend(spv_inst(Op::Capability, &[4442])); // VariablePointers
+        w_oob.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w_oob.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6e69_616d, 0]));
+        w_oob.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+        w_oob.extend(spv_inst(Op::TypeVoid, &[1]));
+        w_oob.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w_oob.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w_oob.extend(spv_inst(Op::TypeInt, &[4, 64, 0])); // u64
+        w_oob.extend(spv_inst(Op::Constant, &[3, 5, 0])); // 0u32
+        w_oob.extend(spv_inst(Op::Constant, &[3, 6, 2])); // 2u32 (OOB for len 2)
+        w_oob.extend(spv_inst(Op::TypeArray, &[7, 4, 6])); // [u64; 2]
+        w_oob.extend(spv_inst(Op::TypePointer, &[8, 4, 3])); // Workgroup *u32
+        w_oob.extend(spv_inst(Op::TypeStruct, &[9, 7, 8])); // struct { [u64; 2], Workgroup *u32 }
+        w_oob.extend(spv_inst(Op::TypePointer, &[11, 7, 9])); // Function *struct
+        w_oob.extend(spv_inst(Op::TypePointer, &[12, 7, 4])); // Function *u64
+        w_oob.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w_oob.extend(spv_inst(Op::Label, &[20]));
+        w_oob.extend(spv_inst(Op::Variable, &[11, 21, 7]));
+        // AccessChain struct.0[2] -> OOB!
+        w_oob.extend(spv_inst(Op::AccessChain, &[12, 22, 21, 5, 6]));
+        w_oob.extend(spv_inst(Op::Load, &[4, 23, 22]));
+        w_oob.extend(spv_inst(Op::Return, &[]));
+        w_oob.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(
+            compile_compute_shader(&w_oob, "main").is_err(),
+            "PR34-4: OOB constant local array index must be rejected"
+        );
+
+        // PR34-5: OpPtrEqual / OpPtrNotEqual must return true when comparing a bounded
+        // VariablePointers RawAddr (via OpSelect) against a direct Buffer pointer into the
+        // same buffer, and under --features hardened must return false across two distinct
+        // buffer allocations even if PtrAccessChain lands on the other buffer's address!
+        let mut w_peq = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 80, 0];
+        w_peq.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w_peq.extend(spv_inst(Op::Capability, &[4441])); // VariablePointersStorageBuffer
+        w_peq.extend(spv_inst(Op::Capability, &[4442])); // VariablePointers
+        w_peq.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w_peq.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6e69_616d, 0]));
+        w_peq.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+        w_peq.extend(spv_inst(Op::Decorate, &[13, 34, 0])); // set 0
+        w_peq.extend(spv_inst(Op::Decorate, &[13, 33, 0])); // binding 0 (buf A)
+        w_peq.extend(spv_inst(Op::Decorate, &[14, 34, 0])); // set 0
+        w_peq.extend(spv_inst(Op::Decorate, &[14, 33, 1])); // binding 1 (buf B)
+        w_peq.extend(spv_inst(Op::Decorate, &[11, 2])); // Block
+        w_peq.extend(spv_inst(Op::Decorate, &[15, 6, 4])); // ArrayStride 4
+        w_peq.extend(spv_inst(Op::Decorate, &[16, 6, 4])); // ArrayStride 4 on ptr
+        w_peq.extend(spv_inst(Op::MemberDecorate, &[11, 0, 35, 0]));
+        w_peq.extend(spv_inst(Op::TypeVoid, &[1]));
+        w_peq.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w_peq.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w_peq.extend(spv_inst(Op::TypeBool, &[4]));
+        w_peq.extend(spv_inst(Op::TypeRuntimeArray, &[15, 3]));
+        w_peq.extend(spv_inst(Op::TypeStruct, &[11, 15]));
+        w_peq.extend(spv_inst(Op::TypePointer, &[12, 12, 11])); // StorageBuffer *Block
+        w_peq.extend(spv_inst(Op::TypePointer, &[16, 12, 3])); // StorageBuffer *u32
+        w_peq.extend(spv_inst(Op::Variable, &[12, 13, 12])); // buf A
+        w_peq.extend(spv_inst(Op::Variable, &[12, 14, 12])); // buf B
+        w_peq.extend(spv_inst(Op::Constant, &[3, 20, 0])); // 0
+        w_peq.extend(spv_inst(Op::Constant, &[3, 21, 1])); // 1
+        w_peq.extend(spv_inst(Op::Constant, &[3, 22, 4])); // 4 (stride steps from A to B!)
+        w_peq.extend(spv_inst(Op::ConstantTrue, &[4, 23]));
+        w_peq.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w_peq.extend(spv_inst(Op::Label, &[30]));
+        w_peq.extend(spv_inst(Op::AccessChain, &[16, 31, 13, 20, 20])); // &A[0] (Buffer)
+        w_peq.extend(spv_inst(Op::AccessChain, &[16, 32, 14, 20, 20])); // &B[0] (Buffer)
+        w_peq.extend(spv_inst(Op::Select, &[16, 33, 23, 31, 31])); // RawAddr(&A[0], bounds=A)
+        w_peq.extend(spv_inst(Op::Select, &[16, 34, 23, 32, 32])); // RawAddr(&B[0], bounds=B)
+        // Walk RawAddr(&A[0]) + 4 u32s -> physically lands on &B[0] in our contiguous test array!
+        w_peq.extend(spv_inst(Op::PtrAccessChain, &[16, 35, 33, 22]));
+        // 1) RawAddr(&A[0]) == Buffer(&A[0]) -> must be true!
+        w_peq.extend(spv_inst(Op::PtrEqual, &[4, 36, 33, 31]));
+        // 2) Cross-alloc walked RawAddr(&A[0]+4) == RawAddr(&B[0]) -> hardened must be false!
+        w_peq.extend(spv_inst(Op::PtrEqual, &[4, 37, 35, 34]));
+        w_peq.extend(spv_inst(Op::Select, &[3, 38, 36, 21, 20]));
+        w_peq.extend(spv_inst(Op::Select, &[3, 39, 37, 21, 20]));
+        w_peq.extend(spv_inst(Op::AccessChain, &[16, 40, 13, 20, 21])); // &A[1]
+        w_peq.extend(spv_inst(Op::Store, &[31, 38])); // A[0] = same_eq
+        w_peq.extend(spv_inst(Op::Store, &[40, 39])); // A[1] = cross_eq
+        w_peq.extend(spv_inst(Op::Return, &[]));
+        w_peq.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs_peq = compile_compute_shader(&w_peq, "main").expect("compile PtrEqual test");
+        let mut backing = [0u32; 8];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: backing.as_mut_ptr() as *mut u8,
+            size: 16, // backing[0..4]
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: unsafe { backing.as_mut_ptr().add(4) } as *mut u8,
+            size: 16, // backing[4..8]
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 0xF,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: [4, 1, 1],
+            _pad2: 0,
+            descriptors: &*desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
+        };
+        unsafe { (cs_peq.entry_fn)(&mut ctx) };
+        assert_eq!(backing[0], 1, "PR34-5: RawAddr(&A[0]) == Buffer(&A[0]) must be true");
+        #[cfg(feature = "hardened")]
+        assert_eq!(
+            backing[1], 0,
+            "PR34-5 hardened: cross-allocation PtrEqual must be false even at matching VA"
+        );
+    }

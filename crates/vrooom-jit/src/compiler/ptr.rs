@@ -1317,32 +1317,47 @@ impl<'a> WaveLowerer<'a> {
                     if let Some(c) = self.const_u32(idx_id) {
                         let c = c as usize;
                         match self.spv.types.get(&cur_ty).cloned() {
-                            Some(SpirvType::Vector { elem_ty, .. }) => {
+                            Some(SpirvType::Vector { elem_ty, count }) => {
+                                if c >= count as usize {
+                                    return Err(CompileError::Unsupported(format!(
+                                        "local vector index {c} out of bounds (len {count})"
+                                    )));
+                                }
                                 *comp_offset += c;
                                 *pointee_ty = elem_ty;
                             }
-                            Some(SpirvType::Matrix { col_ty, .. }) => {
+                            Some(SpirvType::Matrix { col_ty, col_count }) => {
+                                if c >= col_count as usize {
+                                    return Err(CompileError::Unsupported(format!(
+                                        "local matrix column index {c} out of bounds (len {col_count})"
+                                    )));
+                                }
                                 let col_len = self.type_component_types(col_ty).len();
                                 *comp_offset += c * col_len;
                                 *pointee_ty = col_ty;
                             }
-                            Some(SpirvType::Array { elem_ty, .. }) => {
+                            Some(SpirvType::Array {
+                                elem_ty,
+                                len_const_id,
+                                ..
+                            }) => {
+                                let len = self.spv.const_as_u32(len_const_id).unwrap_or(0) as usize;
+                                if c >= len {
+                                    return Err(CompileError::Unsupported(format!(
+                                        "local array index {c} out of bounds (len {len})"
+                                    )));
+                                }
                                 let elem_len = self.type_component_types(elem_ty).len();
                                 *comp_offset += c * elem_len;
                                 *pointee_ty = elem_ty;
                             }
                             Some(SpirvType::Struct { member_tys, .. }) => {
                                 let &mty = member_tys.get(c).ok_or_else(|| {
-                                    CompileError::Unsupported(
-                                        "local struct member index out of bounds".into(),
-                                    )
-                                })?;
-                                if c >= member_tys.len() {
-                                    return Err(CompileError::Unsupported(format!(
-                                        "OpAccessChain struct member index {c} out of bounds (len {})",
+                                    CompileError::Unsupported(format!(
+                                        "OpAccessChain local struct member index {c} out of bounds (len {})",
                                         member_tys.len()
-                                    )));
-                                }
+                                    ))
+                                })?;
                                 for &m in &member_tys[..c] {
                                     *comp_offset += self.type_component_types(m).len();
                                 }

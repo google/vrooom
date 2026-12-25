@@ -1016,4 +1016,20 @@ fn v5_12_unsupported_1_and_3_byte_formats_do_not_oob_read_or_write() {
     assert_eq!(rgba3, [0.0, 0.0, 0.0, 1.0]);
     unsafe { wfn3(b3.as_mut_ptr(), [1.0, 0.5, 0.25, 1.0]) };
     assert_eq!(b3, [0x11, 0x22, 0x33]);
+
+    // PR34-3: P010 plane-compatible R10X6_UNORM_PACK16 / R10X6G10X6_UNORM_2PACK16 roundtrip.
+    let mut r10 = [0u8; 2];
+    let w_r10 = resolve_texel_write_fn(1000156007);
+    let r_r10 = resolve_texel_read_fn(1000156007);
+    unsafe { w_r10(r10.as_mut_ptr(), [512.0 / 1023.0, 0.0, 0.0, 1.0]) };
+    assert_eq!(u16::from_le_bytes(r10), 512u16 << 6);
+    let got_r10 = unsafe { r_r10(r10.as_ptr()) };
+    assert!((got_r10[0] - 512.0 / 1023.0).abs() < 1e-5 && got_r10[3] == 1.0);
+
+    let mut rg10 = [0u8; 4];
+    let w_rg10 = resolve_texel_write_fn(1000156008);
+    let r_rg10 = resolve_texel_read_fn(1000156008);
+    unsafe { w_rg10(rg10.as_mut_ptr(), [256.0 / 1023.0, 768.0 / 1023.0, 0.0, 1.0]) };
+    let got_rg10 = unsafe { r_rg10(rg10.as_ptr()) };
+    assert!((got_rg10[0] - 256.0 / 1023.0).abs() < 1e-5 && (got_rg10[1] - 768.0 / 1023.0).abs() < 1e-5);
 }

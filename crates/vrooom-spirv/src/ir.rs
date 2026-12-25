@@ -2135,9 +2135,24 @@ impl SpirvModule {
                     }
                 }
                 StorageClass::StorageBuffer | StorageClass::Uniform | StorageClass::PushConstant => {
+                    // PR34-8: Unwrap outer descriptor array (bindless StorageBuffer/Uniform array)
+                    // so large fixed-size descriptor arrays (e.g. up to 500_000 runtime-array blocks)
+                    // check the inner block scalar count instead of multiplying by descriptor count.
+                    let block_ty = if matches!(
+                        gv.storage_class,
+                        StorageClass::StorageBuffer | StorageClass::Uniform
+                    ) {
+                        match self.types.get(&pointee) {
+                            Some(SpirvType::Array { elem_ty, .. })
+                            | Some(SpirvType::RuntimeArray { elem_ty, .. }) => *elem_ty,
+                            _ => pointee,
+                        }
+                    } else {
+                        pointee
+                    };
                     let mut sc_trunc = TypeTrunc::default();
                     let sc =
-                        self.type_scalar_count_memo(pointee, 0, &mut scalar_memo, &mut sc_trunc);
+                        self.type_scalar_count_memo(block_ty, 0, &mut scalar_memo, &mut sc_trunc);
                     if sc_trunc.any() || sc > MAX_BUFFER_SCALARS {
                         return Err(SpirvValidationError::LocalMemoryTooLarge(sc));
                     }
@@ -2666,5 +2681,24 @@ mod tests {
                 "ExecutionMode {mode} must enable uses_float_controls"
             );
         }
+
+        // PR34-8: Large fixed-size StorageBuffer descriptor array (> MAX_BUFFER_SCALARS) of
+        // runtime-array blocks must unwrap the outer descriptor array and pass validate_for_jit().
+        let mut w_desc = base_header(20);
+        w_desc.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
+        w_desc.extend(mk_inst(Op::TypeRuntimeArray, &[2, 1]));
+        w_desc.extend(mk_inst(Op::TypeStruct, &[3, 2]));
+        w_desc.extend(mk_inst(Op::Constant, &[1, 4, 300_000]));
+        w_desc.extend(mk_inst(Op::TypeArray, &[5, 3, 4]));
+        w_desc.extend(mk_inst(
+            Op::TypePointer,
+            &[6, StorageClass::StorageBuffer as u32, 5],
+        ));
+        w_desc.extend(mk_inst(
+            Op::Variable,
+            &[6, 7, StorageClass::StorageBuffer as u32],
+        ));
+        let m_desc = SpirvModule::from_words(&w_desc).expect("parse large SSBO descriptor array");
+        assert_eq!(m_desc.validate_for_jit(), Ok(()));
     }
 }

@@ -407,11 +407,17 @@ impl DeviceMemoryState {
         }
     }
 
-    /// Returns true when `/dev/udmabuf` is accessible for exporting memfds as real `dma-buf` FDs.
+    /// Returns true when `/dev/udmabuf` can actually be opened for exporting memfds as real `dma-buf` FDs.
     pub fn udmabuf_available() -> bool {
         static AVAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *AVAIL.get_or_init(|| {
-            unsafe { libc::access(c"/dev/udmabuf".as_ptr(), libc::R_OK | libc::W_OK) == 0 }
+            let fd = unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+                true
+            } else {
+                false
+            }
         })
     }
 
