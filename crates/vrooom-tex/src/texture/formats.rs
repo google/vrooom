@@ -226,6 +226,7 @@ const fn format_channel_count(fmt: u32) -> usize {
         | VK_FORMAT_R8_SRGB
         | VK_FORMAT_R16_UNORM
         | VK_FORMAT_R10X6_UNORM_PACK16
+        | 1000156017 // VK_FORMAT_R12X4_UNORM_PACK16
         | VK_FORMAT_R16_SNORM
         | VK_FORMAT_R16_UINT
         | VK_FORMAT_R16_SINT
@@ -253,6 +254,7 @@ const fn format_channel_count(fmt: u32) -> usize {
         | VK_FORMAT_R8G8_SRGB
         | VK_FORMAT_R16G16_UNORM
         | VK_FORMAT_R10X6G10X6_UNORM_2PACK16
+        | 1000156018 // VK_FORMAT_R12X4G12X4_UNORM_2PACK16
         | VK_FORMAT_R16G16_SNORM
         | VK_FORMAT_R16G16_UINT
         | VK_FORMAT_R16G16_SINT
@@ -276,6 +278,9 @@ const fn format_channel_count(fmt: u32) -> usize {
         | 147 // VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK
         | 148 // VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK
         | 1000156000..=1000156006 // Packed and multi-planar 8-bit YCbCr
+        | 1000156010..=1000156016 // Packed and multi-planar 10-bit YCbCr (incl. P010)
+        | 1000156020..=1000156033 // Packed and multi-planar 12/16-bit YCbCr
+        | 1000330000..=1000330003 // 2-plane 444 YCbCr
         => 3,
         _ => 4,
     }

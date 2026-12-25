@@ -941,12 +941,20 @@ fn robust_image_fetch_quad() {
 
 #[test]
 fn robustness2_ycbcr_implicit_alpha() {
-    for format in 1000156000..=1000156006 {
+    for format in (1000156000..=1000156008)
+        .chain(1000156010..=1000156018)
+        .chain(1000156020..=1000156033)
+        .chain(1000330000..=1000330003)
+    {
         let img = DescriptorImageBinding {
             format,
             ..Default::default()
         };
-        assert_eq!(robust_oob_texel(&img, false), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(
+            robust_oob_texel(&img, false),
+            [0.0, 0.0, 0.0, 1.0],
+            "YCbCr/plane format {format} has no alpha component"
+        );
     }
 }
 
