@@ -290,7 +290,7 @@ run_local_suite() {
                 tex_buf_gaps_smoke)
                     cmd=("$bin_dir/tex_buf_gaps_smoke") ;;
                 workgroup_subgroup_smoke)
-                    cmd=("$bin_dir/workgroup_subgroup_smoke" "$spv_dir/workgroup_subgroup.comp.spv" "$spv_dir/workgroup_1024.comp.spv") ;;
+                    cmd=("$bin_dir/workgroup_subgroup_smoke" "$spv_dir/workgroup_subgroup.comp.spv" "$spv_dir/workgroup_1024.comp.spv" "$spv_dir/workgroup_subgroup_var.comp.spv") ;;
                 shader_mrt_smoke)
                     cmd=("$bin_dir/shader_mrt_smoke" "$spv_dir/shader_features.comp.spv" "$spv_dir/mrt_quad.vert.spv" "$spv_dir/mrt_quad.frag.spv") ;;
                 rop_accessors_smoke)
