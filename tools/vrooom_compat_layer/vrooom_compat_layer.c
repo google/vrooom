@@ -385,6 +385,7 @@ static void clamp_properties_10(VkPhysicalDeviceProperties* p) {
     if (l->maxVertexInputAttributes > 16) l->maxVertexInputAttributes = 16;
     if (l->maxVertexInputBindings > 16) l->maxVertexInputBindings = 16;
     if (l->maxBoundDescriptorSets > 8) l->maxBoundDescriptorSets = 8;
+    if (l->maxComputeWorkGroupInvocations > 1024) l->maxComputeWorkGroupInvocations = 1024;
     if (l->maxMemoryAllocationCount > 16384) l->maxMemoryAllocationCount = 16384;
     l->strictLines = VK_FALSE;
     // Align offsets to VROOOM's 64-byte minimum alignment so UBO/SSBO offsets are valid on both!

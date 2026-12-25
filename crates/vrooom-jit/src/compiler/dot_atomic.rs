@@ -71,9 +71,15 @@ impl<'a> WaveLowerer<'a> {
                 set,
                 binding,
                 dyn_binding,
+                is_readonly_ubo,
                 byte_offset,
                 ..
             } => {
+                if is_readonly_ubo {
+                    return Err(CompileError::Unsupported(
+                        "atomic op on read-only Uniform buffer pointer is not permitted".into(),
+                    ));
+                }
                 if let Some(dv) = dyn_binding {
                     let raw = self.resolve_dyn_buffer_lane_addrs(set, dv, byte_offset, atomic_bytes);
                     AtomicTarget::DynChecked(raw)
@@ -95,30 +101,42 @@ impl<'a> WaveLowerer<'a> {
                     byte_offset: bo,
                 }
             }
-            PtrVal::RawAddr { addrs, bounds, .. } => AtomicTarget::Raw(
-                [
-                    self.fb.use_var(addrs[0]),
-                    self.fb.use_var(addrs[1]),
-                    self.fb.use_var(addrs[2]),
-                    self.fb.use_var(addrs[3]),
-                ],
-                bounds.map(|(bv, ev)| {
-                    (
-                        [
-                            self.fb.use_var(bv[0]),
-                            self.fb.use_var(bv[1]),
-                            self.fb.use_var(bv[2]),
-                            self.fb.use_var(bv[3]),
-                        ],
-                        [
-                            self.fb.use_var(ev[0]),
-                            self.fb.use_var(ev[1]),
-                            self.fb.use_var(ev[2]),
-                            self.fb.use_var(ev[3]),
-                        ],
-                    )
-                }),
-            ),
+            PtrVal::RawAddr {
+                addrs,
+                bounds,
+                is_readonly,
+                ..
+            } => {
+                if is_readonly {
+                    return Err(CompileError::Unsupported(
+                        "atomic op on read-only pointer is not permitted".into(),
+                    ));
+                }
+                AtomicTarget::Raw(
+                    [
+                        self.fb.use_var(addrs[0]),
+                        self.fb.use_var(addrs[1]),
+                        self.fb.use_var(addrs[2]),
+                        self.fb.use_var(addrs[3]),
+                    ],
+                    bounds.map(|(bv, ev)| {
+                        (
+                            [
+                                self.fb.use_var(bv[0]),
+                                self.fb.use_var(bv[1]),
+                                self.fb.use_var(bv[2]),
+                                self.fb.use_var(bv[3]),
+                            ],
+                            [
+                                self.fb.use_var(ev[0]),
+                                self.fb.use_var(ev[1]),
+                                self.fb.use_var(ev[2]),
+                                self.fb.use_var(ev[3]),
+                            ],
+                        )
+                    }),
+                )
+            }
             _ => {
                 return Err(CompileError::Unsupported(
                     "atomic op requires a storage buffer, workgroup, image texel, or BDA pointer"

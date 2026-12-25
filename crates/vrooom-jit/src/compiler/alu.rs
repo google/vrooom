@@ -1234,6 +1234,11 @@ impl<'a> WaveLowerer<'a> {
                 let n = self.eval_val(args[0])?.as_components();
                 let iv = self.eval_val(args[1])?.as_components();
                 let nref = self.eval_val(args[2])?.as_components();
+                if n.is_empty() || iv.len() != n.len() || nref.len() != n.len() {
+                    return Err(CompileError::Unsupported(
+                        "GLSL FaceForward requires non-empty equal-length operands".into(),
+                    ));
+                }
                 let mut dot = self.fb.ins().fmul(nref[0], iv[0]);
                 for k in 1..nref.len() {
                     dot = self.fb.ins().fma(nref[k], iv[k], dot);
@@ -1256,6 +1261,11 @@ impl<'a> WaveLowerer<'a> {
             GlslStd450Op::Reflect => {
                 let iv = self.eval_val(args[0])?.as_components();
                 let n = self.eval_val(args[1])?.as_components();
+                if iv.is_empty() || iv.len() != n.len() {
+                    return Err(CompileError::Unsupported(
+                        "GLSL Reflect requires non-empty equal-length operands".into(),
+                    ));
+                }
                 let mut dot = self.fb.ins().fmul(n[0], iv[0]);
                 for k in 1..n.len() {
                     dot = self.fb.ins().fma(n[k], iv[k], dot);
@@ -1279,6 +1289,11 @@ impl<'a> WaveLowerer<'a> {
             GlslStd450Op::Refract => {
                 let iv = self.eval_val(args[0])?.as_components();
                 let n = self.eval_val(args[1])?.as_components();
+                if iv.is_empty() || iv.len() != n.len() {
+                    return Err(CompileError::Unsupported(
+                        "GLSL Refract requires non-empty equal-length operands".into(),
+                    ));
+                }
                 let eta = self.eval_val(args[2])?.as_scalar()?;
                 let mut dot = self.fb.ins().fmul(n[0], iv[0]);
                 for k in 1..n.len() {
@@ -1562,6 +1577,11 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::PackUnorm2x16 => {
                 let v = self.eval_val(args[0])?.as_components();
+                if v.len() < 2 {
+                    return Err(CompileError::Unsupported(
+                        "GLSL PackUnorm2x16 requires vec2 operand".into(),
+                    ));
+                }
                 let z = self.splat_f32(0.0);
                 let one = self.splat_f32(1.0);
                 let scale = self.splat_f32(65535.0);
@@ -1585,6 +1605,11 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::PackSnorm2x16 => {
                 let v = self.eval_val(args[0])?.as_components();
+                if v.len() < 2 {
+                    return Err(CompileError::Unsupported(
+                        "GLSL PackSnorm2x16 requires vec2 operand".into(),
+                    ));
+                }
                 let m1 = self.splat_f32(-1.0);
                 let p1 = self.splat_f32(1.0);
                 let scale = self.splat_f32(32767.0);
@@ -1608,6 +1633,11 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::PackUnorm4x8 => {
                 let v = self.eval_val(args[0])?.as_components();
+                if v.len() < 4 {
+                    return Err(CompileError::Unsupported(
+                        "GLSL PackUnorm4x8 requires vec4 operand".into(),
+                    ));
+                }
                 let z = self.splat_f32(0.0);
                 let one = self.splat_f32(1.0);
                 let scale = self.splat_f32(255.0);
@@ -1631,6 +1661,11 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::PackSnorm4x8 => {
                 let v = self.eval_val(args[0])?.as_components();
+                if v.len() < 4 {
+                    return Err(CompileError::Unsupported(
+                        "GLSL PackSnorm4x8 requires vec4 operand".into(),
+                    ));
+                }
                 let m1 = self.splat_f32(-1.0);
                 let p1 = self.splat_f32(1.0);
                 let scale = self.splat_f32(127.0);
@@ -1654,6 +1689,11 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::PackHalf2x16 => {
                 let v = self.eval_val(args[0])?.as_components();
+                if v.len() < 2 {
+                    return Err(CompileError::Unsupported(
+                        "GLSL PackHalf2x16 requires vec2 operand".into(),
+                    ));
+                }
                 let h0 = self.emit_f32x4_to_f16x4_rte(v[0]);
                 let h1 = self.emit_f32x4_to_f16x4_rte(v[1]);
                 let m16 = self.splat_i32(0xFFFF);
@@ -2358,6 +2398,12 @@ impl<'a> WaveLowerer<'a> {
                 let is_signed = inst.op == Op::SMulExtended;
                 let a = self.eval_val(ops[2])?.as_components();
                 let b = self.eval_val(ops[3])?.as_components();
+                if a.is_empty() || a.len() != b.len() {
+                    return Err(CompileError::Unsupported(
+                        "OpUMulExtended/OpSMulExtended requires non-empty equal-length operands"
+                            .into(),
+                    ));
+                }
                 let (int_w, _) = self
                     .value_type_id(ops[2])
                     .and_then(|t| self.int_scalar_info(t))
@@ -2442,6 +2488,11 @@ impl<'a> WaveLowerer<'a> {
                 let is_sub = inst.op == Op::ISubBorrow;
                 let a = self.eval_val(ops[2])?.as_components();
                 let b = self.eval_val(ops[3])?.as_components();
+                if a.is_empty() || a.len() != b.len() {
+                    return Err(CompileError::Unsupported(
+                        "OpIAddCarry/OpISubBorrow requires non-empty equal-length operands".into(),
+                    ));
+                }
                 let mut res_v = Vec::with_capacity(a.len());
                 let mut cb_v = Vec::with_capacity(a.len());
                 for i in 0..a.len() {
@@ -2493,6 +2544,11 @@ impl<'a> WaveLowerer<'a> {
                     }
                 };
                 let comps = self.eval_val(ops[2])?.as_components();
+                if comps.is_empty() {
+                    return Err(CompileError::Unsupported(
+                        "OpConvertUToPtr requires non-empty integer operand".into(),
+                    ));
+                }
                 let addrs = if comps.len() >= 4 && self.fb.func.dfg.value_type(comps[0]) == types::I64 {
                     [comps[0], comps[1], comps[2], comps[3]]
                 } else {
@@ -2503,7 +2559,7 @@ impl<'a> WaveLowerer<'a> {
                     }
                     out
                 };
-                self.define_raw_addr_ptr(rid, rt, addrs, None, pointee_ty, false);
+                self.define_raw_addr_ptr(rid, rt, addrs, None, pointee_ty, false, false);
                 self.define_ssa(rid, rt, SimdVal::Vector(addrs.to_vec()));
                 Ok(())
             }
@@ -2523,6 +2579,11 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     self.eval_val(ops[2])?.as_components()
                 };
+                if addrs.len() < 4 {
+                    return Err(CompileError::Unsupported(
+                        "OpConvertPtrToU requires 64-bit pointer operand".into(),
+                    ));
+                }
                 let out = if self.is_i64_scalar(rt) {
                     SimdVal::Vector(addrs)
                 } else {
@@ -2539,6 +2600,12 @@ impl<'a> WaveLowerer<'a> {
             Op::ConvertUToAccelerationStructureKHR => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let comps = self.eval_val(ops[2])?.as_components();
+                if comps.is_empty() {
+                    return Err(CompileError::Unsupported(
+                        "OpConvertUToAccelerationStructureKHR requires non-empty integer operand"
+                            .into(),
+                    ));
+                }
                 let ptrs =
                     if comps.len() >= 4 && self.fb.func.dfg.value_type(comps[0]) == types::I64 {
                         vec![comps[0], comps[1], comps[2], comps[3]]
@@ -3166,6 +3233,11 @@ impl<'a> WaveLowerer<'a> {
             Op::All => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let comps = self.eval_val(ops[2])?.as_components();
+                if comps.is_empty() {
+                    return Err(CompileError::Unsupported(
+                        "OpAll requires non-empty boolean vector operand".into(),
+                    ));
+                }
                 let mut acc = comps[0];
                 for &c in &comps[1..] {
                     acc = self.fb.ins().band(acc, c);
@@ -3176,6 +3248,11 @@ impl<'a> WaveLowerer<'a> {
             Op::Any => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let comps = self.eval_val(ops[2])?.as_components();
+                if comps.is_empty() {
+                    return Err(CompileError::Unsupported(
+                        "OpAny requires non-empty boolean vector operand".into(),
+                    ));
+                }
                 let mut acc = comps[0];
                 for &c in &comps[1..] {
                     acc = self.fb.ins().bor(acc, c);
@@ -3346,6 +3423,8 @@ impl<'a> WaveLowerer<'a> {
                                 };
                                 let either_image = matches!(pt, PtrVal::RawAddr { is_image: true, .. })
                                     || matches!(pf, PtrVal::RawAddr { is_image: true, .. });
+                                let either_ro =
+                                    self.ptr_is_readonly(&pt) || self.ptr_is_readonly(&pf);
                                 self.define_raw_addr_ptr(
                                     rid,
                                     rt,
@@ -3358,6 +3437,7 @@ impl<'a> WaveLowerer<'a> {
                                     bounds_vals,
                                     pointee_ty,
                                     either_image,
+                                    either_ro,
                                 );
                                 if storage_class == StorageClass::PhysicalStorageBuffer {
                                     self.define_ssa(rid, rt, SimdVal::Vector(blended_addrs));
@@ -3654,21 +3734,73 @@ impl<'a> WaveLowerer<'a> {
                 }
                 let src = self.eval_val(ops[2])?.as_components();
                 let dst_tys = self.type_component_types(rt);
-                let (src_elem_ty, src_cnt) = match self.spv.types.get(&src_ty_id) {
-                    Some(SpirvType::Vector { elem_ty, count }) => (*elem_ty, *count as usize),
-                    _ => (src_ty_id, 1usize),
+                let bitcast_layout = |ty: u32| -> Option<(u32, usize)> {
+                    match self.spv.types.get(&ty) {
+                        Some(SpirvType::Int { width, .. })
+                            if matches!(width, 8 | 16 | 32 | 64) =>
+                        {
+                            Some((ty, 1))
+                        }
+                        Some(SpirvType::Float { width }) if matches!(width, 16 | 32) => {
+                            Some((ty, 1))
+                        }
+                        Some(SpirvType::Pointer {
+                            storage_class: StorageClass::PhysicalStorageBuffer,
+                            ..
+                        }) => Some((ty, 1)),
+                        Some(SpirvType::Vector { elem_ty, count })
+                            if *count >= 2 && *count <= 16 =>
+                        {
+                            match self.spv.types.get(elem_ty) {
+                                Some(SpirvType::Int { width, .. })
+                                    if matches!(width, 8 | 16 | 32 | 64) =>
+                                {
+                                    Some((*elem_ty, *count as usize))
+                                }
+                                Some(SpirvType::Float { width }) if matches!(width, 16 | 32) => {
+                                    Some((*elem_ty, *count as usize))
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
                 };
-                let (dst_elem_ty, dst_cnt) = match self.spv.types.get(&rt) {
-                    Some(SpirvType::Vector { elem_ty, count }) => (*elem_ty, *count as usize),
-                    _ => (rt, 1usize),
+                let Some((src_elem_ty, src_cnt)) = bitcast_layout(src_ty_id) else {
+                    return Err(CompileError::Unsupported(format!(
+                        "OpBitcast unsupported source type %{src_ty_id}"
+                    )));
+                };
+                let Some((dst_elem_ty, dst_cnt)) = bitcast_layout(rt) else {
+                    return Err(CompileError::Unsupported(format!(
+                        "OpBitcast unsupported result type %{rt}"
+                    )));
                 };
                 let (src_kind, src_ebytes) = self.mem_elem_kind(src_elem_ty);
                 let (dst_kind, dst_ebytes) = self.mem_elem_kind(dst_elem_ty);
-                let needs_repack = src_ty_id != 0
-                    && (src_ebytes != dst_ebytes
-                        || src_cnt != dst_cnt
-                        || src_kind == MemElemKind::F16
-                        || dst_kind == MemElemKind::F16);
+                let src_total_bytes = src_cnt.checked_mul(src_ebytes as usize);
+                let dst_total_bytes = dst_cnt.checked_mul(dst_ebytes as usize);
+                if src_total_bytes.is_none() || src_total_bytes != dst_total_bytes {
+                    return Err(CompileError::Unsupported(format!(
+                        "OpBitcast total bit-width mismatch ({src_cnt}*{}B vs {dst_cnt}*{}B)",
+                        src_ebytes, dst_ebytes
+                    )));
+                }
+                let expected_src_len = if src_kind == MemElemKind::I64 {
+                    src_cnt * 4
+                } else {
+                    src_cnt
+                };
+                if src.len() != expected_src_len {
+                    return Err(CompileError::Unsupported(format!(
+                        "OpBitcast operand component count mismatch ({} vs {expected_src_len})",
+                        src.len()
+                    )));
+                }
+                let needs_repack = src_ebytes != dst_ebytes
+                    || src_cnt != dst_cnt
+                    || src_kind == MemElemKind::F16
+                    || dst_kind == MemElemKind::F16;
                 let src_is_64 =
                     !src.is_empty() && self.fb.func.dfg.value_type(src[0]) == types::I64;
                 let dst_is_64 = !dst_tys.is_empty() && dst_tys[0] == types::I64;
@@ -4402,6 +4534,11 @@ impl<'a> WaveLowerer<'a> {
                     1usize
                 };
                 let n = vec_comps.len() / step;
+                if n == 0 || vec_comps.len() < step {
+                    return Err(CompileError::Unsupported(
+                        "OpVectorExtractDynamic requires non-empty vector operand".into(),
+                    ));
+                }
                 let mut acc = vec_comps[0..step].to_vec();
                 for k in 1..n {
                     let kv = self.splat_i32(k as i32);

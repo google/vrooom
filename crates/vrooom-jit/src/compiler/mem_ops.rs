@@ -48,6 +48,7 @@ impl<'a> WaveLowerer<'a> {
                     vars,
                     comp_offset,
                     dyn_comp_offset,
+                    dyn_oob,
                     dyn_stride,
                     dyn_max_offset,
                     pointee_ty,
@@ -64,7 +65,7 @@ impl<'a> WaveLowerer<'a> {
                         && e_vars.len() == vars.len()
                     {
                         let load_quad = |s: &mut Self, vs: &[Variable]| -> [Value; 4] {
-                            if let Some(dyn_var) = dyn_comp_offset {
+                            let mut acc = if let Some(dyn_var) = dyn_comp_offset {
                                 let dyn_v = s.fb.use_var(dyn_var);
                                 let step = if dyn_stride > 0 { dyn_stride } else { 4 };
                                 let avail_max = vs.len().saturating_sub(comp_offset + 4);
@@ -101,7 +102,16 @@ impl<'a> WaveLowerer<'a> {
                                     s.fb.use_var(vs[comp_offset + 2]),
                                     s.fb.use_var(vs[comp_offset + 3]),
                                 ]
+                            };
+                            if let Some(oob_var) = dyn_oob {
+                                let oob_m = s.fb.use_var(oob_var);
+                                let in_b = s.fb.ins().bnot(oob_m);
+                                let z64 = s.fb.ins().iconst(types::I64, 0);
+                                let zeros = [z64; 4];
+                                let masked = s.masked_select_slice(in_b, &acc, &zeros);
+                                acc = [masked[0], masked[1], masked[2], masked[3]];
                             }
+                            acc
                         };
                         let addrs_vals = load_quad(self, &vars);
                         let bv_vals = load_quad(self, &b_vars);
@@ -113,6 +123,7 @@ impl<'a> WaveLowerer<'a> {
                             Some((bv_vals, ev_vals)),
                             res_pt,
                             res_sc == StorageClass::Image,
+                            res_sc == StorageClass::PushConstant,
                         );
                         return Ok(());
                     }
@@ -189,6 +200,7 @@ impl<'a> WaveLowerer<'a> {
                 vars,
                 comp_offset,
                 dyn_comp_offset,
+                dyn_oob,
                 dyn_stride,
                 dyn_max_offset,
                 pointee_ty,
@@ -211,7 +223,8 @@ impl<'a> WaveLowerer<'a> {
                 let comp_count = comp_tys.len().max(1);
                 if let Some(dyn_var) = dyn_comp_offset {
                     let dyn_v = self.fb.use_var(dyn_var);
-                    let mut out: Vec<Value> = comp_tys.iter().map(|&t| self.zero_vec(t)).collect();
+                    let zeros: Vec<Value> = comp_tys.iter().map(|&t| self.zero_vec(t)).collect();
+                    let mut out = zeros.clone();
                     let step = if dyn_stride > 0 { dyn_stride } else { comp_count };
                     let avail_max = vars.len().saturating_sub(comp_offset + comp_count);
                     let max_k = if dyn_stride > 0 {
@@ -235,6 +248,11 @@ impl<'a> WaveLowerer<'a> {
                             out = self.masked_select_slice(eq, &cand, &out);
                         }
                         k += step;
+                    }
+                    if let Some(oob_var) = dyn_oob {
+                        let oob_m = self.fb.use_var(oob_var);
+                        let in_b = self.fb.ins().bnot(oob_m);
+                        out = self.masked_select_slice(in_b, &out, &zeros);
                     }
                     if out.len() == 1 {
                         SimdVal::Scalar(out[0])
@@ -1550,13 +1568,33 @@ impl<'a> WaveLowerer<'a> {
         matrix_stride: u32,
         row_major: bool,
     ) -> Option<u32> {
-        match self.spv.types.get(&ty_id) {
+        let mut memo = HashMap::new();
+        self.typed_mem_byte_extent_memo(ty_id, matrix_stride, row_major, 0, &mut memo)
+    }
+
+    fn typed_mem_byte_extent_memo(
+        &self,
+        ty_id: u32,
+        matrix_stride: u32,
+        row_major: bool,
+        depth: u32,
+        memo: &mut HashMap<(u32, u32, bool), Option<u32>>,
+    ) -> Option<u32> {
+        if depth > 64 {
+            return None;
+        }
+        let key = (ty_id, matrix_stride, row_major);
+        if let Some(&cached) = memo.get(&key) {
+            return cached;
+        }
+        let res = match self.spv.types.get(&ty_id) {
             Some(SpirvType::Struct {
                 member_tys,
                 member_offsets,
                 ..
             }) => {
                 let mut max_end = 0u32;
+                let mut ok = true;
                 for (m, &mty) in member_tys.iter().enumerate() {
                     let moff = member_offsets.get(m).copied().unwrap_or(0);
                     let ms = self
@@ -1571,10 +1609,19 @@ impl<'a> WaveLowerer<'a> {
                         .get(&(ty_id, m as u32))
                         .copied()
                         .unwrap_or(false);
-                    let ext = self.typed_mem_byte_extent(mty, ms, rm)?;
-                    max_end = max_end.max(moff.checked_add(ext)?);
+                    let Some(ext) =
+                        self.typed_mem_byte_extent_memo(mty, ms, rm, depth + 1, memo)
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    let Some(end) = moff.checked_add(ext) else {
+                        ok = false;
+                        break;
+                    };
+                    max_end = max_end.max(end);
                 }
-                Some(max_end)
+                if ok { Some(max_end) } else { None }
             }
             Some(SpirvType::Matrix { col_ty, col_count }) => {
                 let (elem_ty, rows) = match self.spv.types.get(col_ty) {
@@ -1584,61 +1631,81 @@ impl<'a> WaveLowerer<'a> {
                 let (_, esz) = self.mem_elem_kind(elem_ty);
                 let cols = *col_count;
                 let stride = if matrix_stride != 0 {
-                    matrix_stride
+                    Some(matrix_stride)
                 } else if row_major {
-                    cols.checked_mul(esz)?
+                    cols.checked_mul(esz)
                 } else {
-                    rows.checked_mul(esz)?
+                    rows.checked_mul(esz)
                 };
                 if cols == 0 || rows == 0 {
-                    return Some(0);
-                }
-                let last_off = if row_major {
-                    (rows - 1)
-                        .checked_mul(stride)?
-                        .checked_add((cols - 1).checked_mul(esz)?)?
+                    Some(0)
+                } else if let Some(stride) = stride {
+                    let last_off = if row_major {
+                        (rows - 1)
+                            .checked_mul(stride)
+                            .and_then(|a| (cols - 1).checked_mul(esz).and_then(|b| a.checked_add(b)))
+                    } else {
+                        (cols - 1)
+                            .checked_mul(stride)
+                            .and_then(|a| (rows - 1).checked_mul(esz).and_then(|b| a.checked_add(b)))
+                    };
+                    last_off.and_then(|o| o.checked_add(esz))
                 } else {
-                    (cols - 1)
-                        .checked_mul(stride)?
-                        .checked_add((rows - 1).checked_mul(esz)?)?
-                };
-                last_off.checked_add(esz)
+                    None
+                }
             }
             Some(SpirvType::Array {
                 elem_ty,
                 len_const_id,
                 stride,
             }) => {
-                let len = self.const_u32(*len_const_id)?;
-                if len == 0 {
-                    return Some(0);
-                }
-                let actual_stride = if *stride != 0 {
-                    *stride
+                if let Some(len) = self.const_u32(*len_const_id) {
+                    if len == 0 {
+                        Some(0)
+                    } else {
+                        let actual_stride = if *stride != 0 {
+                            *stride
+                        } else {
+                            self.spv.type_byte_size(*elem_ty)
+                        };
+                        self.typed_mem_byte_extent_memo(
+                            *elem_ty,
+                            matrix_stride,
+                            row_major,
+                            depth + 1,
+                            memo,
+                        )
+                        .and_then(|elem_ext| {
+                            (len - 1)
+                                .checked_mul(actual_stride)
+                                .and_then(|o| o.checked_add(elem_ext))
+                        })
+                    }
                 } else {
-                    self.spv.type_byte_size(*elem_ty)
-                };
-                let elem_ext = self.typed_mem_byte_extent(*elem_ty, matrix_stride, row_major)?;
-                (len - 1).checked_mul(actual_stride)?.checked_add(elem_ext)
+                    None
+                }
             }
             Some(SpirvType::RuntimeArray { .. }) => None,
             Some(SpirvType::Vector { elem_ty, count }) => {
                 let (_, esz) = self.mem_elem_kind(*elem_ty);
                 if *count == 0 {
-                    return Some(0);
-                }
-                let step = if row_major && matrix_stride != 0 {
-                    matrix_stride
+                    Some(0)
                 } else {
-                    esz
-                };
-                (*count - 1).checked_mul(step)?.checked_add(esz)
+                    let step = if row_major && matrix_stride != 0 {
+                        matrix_stride
+                    } else {
+                        esz
+                    };
+                    (*count - 1).checked_mul(step).and_then(|o| o.checked_add(esz))
+                }
             }
             _ => {
                 let (_, esz) = self.mem_elem_kind(ty_id);
                 Some(esz)
             }
-        }
+        };
+        memo.insert(key, res);
+        res
     }
 
     pub(super) fn emit_uniform_ro_load_elem(
@@ -2643,6 +2710,7 @@ impl<'a> WaveLowerer<'a> {
                     vars,
                     comp_offset,
                     dyn_comp_offset,
+                    dyn_oob,
                     dyn_stride,
                     dyn_max_offset,
                     pointee_ty,
@@ -2655,6 +2723,11 @@ impl<'a> WaveLowerer<'a> {
                         && e_vars.len() == vars.len()
                     {
                         let vp = self.resolve_ptr(val_id)?;
+                        if self.ptr_is_readonly(&vp) {
+                            return Err(CompileError::Unsupported(format!(
+                                "OpStore cannot store read-only pointer %{val_id} into mutable pointer local"
+                            )));
+                        }
                         let (addrs, bounds_opt) = self.emit_ptr_to_raw_addrs_and_bounds(&vp)?;
                         let (in_b, in_e) = bounds_opt.ok_or_else(|| {
                             CompileError::Unsupported(format!(
@@ -2664,7 +2737,12 @@ impl<'a> WaveLowerer<'a> {
                         let store_quad =
                             |s: &mut Self, vs: &[Variable], new_vals: &[Value; 4]| {
                                 if let Some(dyn_var) = dyn_comp_offset {
-                                    let mask = s.fb.use_var(s.exec_mask_var);
+                                    let mut mask = s.fb.use_var(s.exec_mask_var);
+                                    if let Some(oob_var) = dyn_oob {
+                                        let oob_m = s.fb.use_var(oob_var);
+                                        let in_b = s.fb.ins().bnot(oob_m);
+                                        mask = s.fb.ins().band(mask, in_b);
+                                    }
                                     let dyn_v = s.fb.use_var(dyn_var);
                                     let step = if dyn_stride > 0 { dyn_stride } else { 4 };
                                     let avail_max = vs.len().saturating_sub(comp_offset + 4);
@@ -2688,12 +2766,17 @@ impl<'a> WaveLowerer<'a> {
                                         }
                                         k += step;
                                     }
-                                } else if s.is_uncond_local_lane() {
+                                } else if s.is_uncond_local_lane() && dyn_oob.is_none() {
                                     for i in 0..4 {
                                         s.fb.def_var(vs[comp_offset + i], new_vals[i]);
                                     }
                                 } else {
-                                    let mask = s.fb.use_var(s.exec_mask_var);
+                                    let mut mask = s.fb.use_var(s.exec_mask_var);
+                                    if let Some(oob_var) = dyn_oob {
+                                        let oob_m = s.fb.use_var(oob_var);
+                                        let in_b = s.fb.ins().bnot(oob_m);
+                                        mask = s.fb.ins().band(mask, in_b);
+                                    }
                                     let old: Vec<Value> = vs[comp_offset..comp_offset + 4]
                                         .iter()
                                         .map(|&v| s.fb.use_var(v))
@@ -2734,6 +2817,7 @@ impl<'a> WaveLowerer<'a> {
                 vars,
                 comp_offset,
                 dyn_comp_offset,
+                dyn_oob,
                 dyn_stride,
                 dyn_max_offset,
                 pointee_ty,
@@ -2761,7 +2845,12 @@ impl<'a> WaveLowerer<'a> {
                         )));
                     }
                 }
-                let mask = self.fb.use_var(self.exec_mask_var);
+                let mut mask = self.fb.use_var(self.exec_mask_var);
+                if let Some(oob_var) = dyn_oob {
+                    let oob_m = self.fb.use_var(oob_var);
+                    let in_b = self.fb.ins().bnot(oob_m);
+                    mask = self.fb.ins().band(mask, in_b);
+                }
                 if let Some(dyn_var) = dyn_comp_offset {
                     let dyn_v = self.fb.use_var(dyn_var);
                     let len = comps.len().max(1);
@@ -2795,7 +2884,7 @@ impl<'a> WaveLowerer<'a> {
                         }
                         k += step;
                     }
-                } else if self.is_uncond_local_lane() {
+                } else if self.is_uncond_local_lane() && dyn_oob.is_none() {
                     for (i, &cv) in comps.iter().enumerate() {
                         if comp_offset + i < vars.len() {
                             self.fb.def_var(vars[comp_offset + i], cv);
@@ -3694,7 +3783,13 @@ impl<'a> WaveLowerer<'a> {
                 matrix_stride,
                 row_major,
                 is_image: _,
+                is_readonly,
             } => {
+                if is_readonly {
+                    return Err(CompileError::Unsupported(
+                        "OpStore to read-only pointer is not permitted".into(),
+                    ));
+                }
                 let raw_vals = [
                     self.fb.use_var(addrs[0]),
                     self.fb.use_var(addrs[1]),

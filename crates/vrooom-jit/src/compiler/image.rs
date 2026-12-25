@@ -643,6 +643,11 @@ impl<'a> WaveLowerer<'a> {
         let is_arrayed = self.is_image_arrayed(image_ty);
         let is_cube = dim == 3;
         let coord = self.eval_val(ops[3])?.as_components();
+        if coord.is_empty() {
+            return Err(CompileError::Unsupported(
+                "image gather coordinate operand has 0 components".into(),
+            ));
+        }
         let u_v = coord[0];
         let v_v = coord.get(1).copied().unwrap_or_else(|| self.splat_f32(0.0));
         let w_v = if (is_arrayed || is_cube) && coord.len() >= 3 {
@@ -873,6 +878,11 @@ impl<'a> WaveLowerer<'a> {
                 }
             };
         let coord = self.eval_val(ops[3])?.as_components();
+        if coord.is_empty() {
+            return Err(CompileError::Unsupported(
+                "OpImageQueryLod coordinate operand has 0 components".into(),
+            ));
+        }
         let u_v = coord[0];
         let v_v = coord.get(1).copied().unwrap_or_else(|| self.splat_f32(0.0));
         let w_v = coord.get(2).copied().unwrap_or_else(|| self.splat_f32(0.0));
@@ -961,6 +971,11 @@ impl<'a> WaveLowerer<'a> {
         let is_buf = dim == 5;
         let is_subpass = dim == 6;
         let coord = self.eval_val(ops[3])?.as_components();
+        if coord.is_empty() {
+            return Err(CompileError::Unsupported(
+                "OpImageFetch/Read coordinate operand has 0 components".into(),
+            ));
+        }
         let (mut x_v, mut y_v) = if is_subpass && self.stage == CompileStage::Fragment {
             // Dim::SubpassData (`subpassLoad`): coord is relative offset to integer gl_FragCoord.xy
             let fx = self.fb.ins().fcvt_to_sint_sat(types::I32X4, self.fs_px_v);
@@ -1238,6 +1253,11 @@ impl<'a> WaveLowerer<'a> {
         let is_3d = dim == 2;
         let is_cube = dim == 3;
         let coord = self.eval_val(ops[1])?.as_components();
+        if coord.is_empty() {
+            return Err(CompileError::Unsupported(
+                "OpImageWrite coordinate operand has 0 components".into(),
+            ));
+        }
         let x_v = coord[0];
         let y_v = coord
             .get(1)
@@ -3626,6 +3646,11 @@ impl<'a> WaveLowerer<'a> {
             flags_u32 |= SAMPLE_FLAG_DIM_BUFFER;
         }
         let coord = self.eval_val(ops[3])?.as_components();
+        if coord.is_empty() {
+            return Err(CompileError::Unsupported(
+                "OpImageTexelPointer coordinate operand has 0 components".into(),
+            ));
+        }
         let x_v = coord[0];
         let y_v = coord.get(1).copied().unwrap_or_else(|| self.splat_i32(0));
         let z_v = coord.get(2).copied().unwrap_or_else(|| self.splat_i32(0));
@@ -3690,6 +3715,7 @@ impl<'a> WaveLowerer<'a> {
             Some((bound_lo_vals, bound_hi_vals)),
             elem_ty,
             true,
+            false,
         );
         Ok(())
     }

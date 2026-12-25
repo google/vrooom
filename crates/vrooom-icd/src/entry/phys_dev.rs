@@ -13,6 +13,14 @@
 // limitations under the License.
 
 //! Physical device descriptor helpers, global entrypoints, and physical device queries.
+//!
+//! ## Sections
+//! - `zero_out_struct` / `fill_physical_device_properties` / `fill_feature_struct_node`:
+//!   Vulkan 1.4 & extension feature/property descriptors
+//! - `check_core_features_supported` / `validate_device_create_features`: device create validation
+//! - `compute_format_properties` / `is_supported_color_image_format`: format capability matrix
+//! - `VrooomDriver` instance & physical device queries (`enumerate_*`, `get_physical_device_*`,
+//!   `get_physical_device_external_*_properties`)
 
 use crate::*;
 
@@ -2852,7 +2860,14 @@ impl VrooomDriver {
                         == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
                     let is_dmabuf = req_handle_type
                         == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-                    let can_export = !is_dmabuf || DeviceMemoryState::udmabuf_available();
+                    let udmabuf_ok = DeviceMemoryState::udmabuf_available();
+                    let can_export = !is_dmabuf || udmabuf_ok;
+                    let fd_exportable = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                        | if udmabuf_ok {
+                            sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                        } else {
+                            0
+                        };
                     let feats = sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
                         | if can_export {
                             sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
@@ -2869,14 +2884,16 @@ impl VrooomDriver {
                         exportFromImportedHandleTypes: if is_ahb {
                             req_handle_type
                         } else if can_export {
-                            supported_types
+                            fd_exportable
                         } else {
                             0
                         },
                         compatibleHandleTypes: if is_ahb {
                             req_handle_type
+                        } else if can_export {
+                            fd_exportable
                         } else {
-                            supported_types
+                            req_handle_type
                         },
                     };
                 }
@@ -2921,22 +2938,44 @@ impl VrooomDriver {
         let supported = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
             | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
         let out = &mut (*p_external_buffer_properties).externalMemoryProperties;
-        if (ht & supported) != 0 {
+        if ht.is_power_of_two() && (ht & supported) != 0 {
+            let is_ahb =
+                ht == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
             let is_dmabuf = ht == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-            let can_export = !is_dmabuf || DeviceMemoryState::udmabuf_available();
+            let udmabuf_ok = DeviceMemoryState::udmabuf_available();
+            let can_export = !is_dmabuf || udmabuf_ok;
+            let fd_exportable = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                | if udmabuf_ok {
+                    sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                } else {
+                    0
+                };
             *out = sys::VkExternalMemoryProperties {
                 externalMemoryFeatures: sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
                     | if can_export {
                         sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
                     } else {
                         0
+                    }
+                    | if is_ahb {
+                        sys::VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT
+                    } else {
+                        0
                     },
-                exportFromImportedHandleTypes: if can_export {
-                    supported
+                exportFromImportedHandleTypes: if is_ahb {
+                    ht
+                } else if can_export {
+                    fd_exportable
                 } else {
                     0
                 },
-                compatibleHandleTypes: supported,
+                compatibleHandleTypes: if is_ahb {
+                    ht
+                } else if can_export {
+                    fd_exportable
+                } else {
+                    ht
+                },
             };
         } else {
             *out = sys::VkExternalMemoryProperties::default();

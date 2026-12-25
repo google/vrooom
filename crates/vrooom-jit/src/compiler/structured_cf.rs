@@ -67,6 +67,11 @@ impl<'a> WaveLowerer<'a> {
                     }
                     let (incoming, ptr_bounds_opt) = if is_non_bda_ptr_phi {
                         let p = self.resolve_ptr(val_id)?;
+                        if self.ptr_is_readonly(&p) {
+                            return Err(CompileError::Unsupported(format!(
+                                "OpPhi %{res_id} cannot carry read-only pointer %{val_id}"
+                            )));
+                        }
                         let (addrs, bounds) = self.emit_ptr_to_raw_addrs_and_bounds(&p)?;
                         (addrs.to_vec(), bounds)
                     } else {
@@ -179,7 +184,8 @@ impl<'a> WaveLowerer<'a> {
         let mut out = Vec::with_capacity(n);
         let mut i = 0;
         while i < n {
-            if self.fb.func.dfg.value_type(true_vals[i]) == types::I64 && i + 4 <= n {
+            let vty = self.fb.func.dfg.value_type(true_vals[i]);
+            if (vty == types::I64 || vty == types::F64) && i + 4 <= n {
                 for lane in 0..4u8 {
                     let m = self.fb.ins().extractlane(mask_i32x4, lane);
                     let on = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m, 0);
@@ -367,15 +373,19 @@ impl<'a> WaveLowerer<'a> {
                 .get(&cur_label)
                 .ok_or_else(|| CompileError::Unsupported(format!("missing block %{cur_label}")))?;
 
-            let check_skip = self.call_depth == 0
-                && !self.wave_tex_skip_entry.is_empty()
-                && cur_label == self.wave_tex_entry_label;
-            for (inst_idx, inst) in blk.instructions.iter().enumerate() {
-                if inst.op == Op::Phi || (check_skip && self.wave_tex_skip_entry.contains(&inst_idx))
-                {
-                    continue;
+            let is_loop_hdr = matches!(blk.merge, Some(MergeInfo::Loop { .. }));
+            if !is_loop_hdr {
+                let check_skip = self.call_depth == 0
+                    && !self.wave_tex_skip_entry.is_empty()
+                    && cur_label == self.wave_tex_entry_label;
+                for (inst_idx, inst) in blk.instructions.iter().enumerate() {
+                    if inst.op == Op::Phi
+                        || (check_skip && self.wave_tex_skip_entry.contains(&inst_idx))
+                    {
+                        continue;
+                    }
+                    self.emit_inst(inst)?;
                 }
-                self.emit_inst(inst)?;
             }
 
             match (blk.merge, &blk.terminator) {
@@ -755,14 +765,25 @@ impl<'a> WaveLowerer<'a> {
                         loop_cont_var,
                     };
 
+                    let pre_init_blk = self.fb.create_block();
+                    let pre_guard_blk = self.fb.create_block();
                     let clif_hdr = self.fb.create_block();
                     let clif_body = self.fb.create_block();
+                    let clif_hdr_term = self.fb.create_block();
                     let clif_cont = self.fb.create_block();
                     let clif_cont_exec = self.fb.create_block();
                     let clif_merge = self.fb.create_block();
 
+                    // Jump to `pre_init_blk` (left unvisited until after `hdr_blk.instructions`
+                    // finishes emitting in `clif_body`) so every Cranelift `Variable` declared
+                    // by `hdr_blk.instructions` can be zero-initialized before `pre_guard_blk`
+                    // while keeping every block properly filled before `switch_to_block`.
+                    self.fb.ins().jump(pre_init_blk, &[]);
+                    self.maybe_seal(pre_init_blk);
+
                     // Pre-header guard keeps `clif_merge` out of `clif_hdr`'s domtree children
                     // so Cranelift egraph LICM stays active inside every SPIR-V loop!
+                    self.fb.switch_to_block(pre_guard_blk);
                     let init_alive = self.fb.use_var(self.alive_mask_var);
                     let init_mask = self.fb.ins().band(outer_mask, init_alive);
                     let init_any = if sync_loop {
@@ -802,6 +823,45 @@ impl<'a> WaveLowerer<'a> {
                     self.fb.def_var(self.exec_mask_var, body_loop_mask);
                     let z = self.splat_i32(0);
                     self.fb.def_var(loop_cont_var, z);
+
+                    // Emit the loop header's non-Phi instructions ONCE here inside `clif_body`
+                    // (only when at least one lane is active in the loop), zero-initializing any
+                    // newly declared Cranelift variables in `pre_init_blk` so `clif_merge` stays
+                    // strictly dominated and exited lanes preserve their last-active values.
+                    {
+                        let check_skip = self.call_depth == 0
+                            && !self.wave_tex_skip_entry.is_empty()
+                            && cur_label == self.wave_tex_entry_label;
+                        self.hdr_var_recording.push(Vec::new());
+                        let saved_in_hdr = core::mem::replace(&mut self.in_loop_hdr_emit, true);
+                        let mut hdr_err = Ok(());
+                        for (inst_idx, inst) in blk.instructions.iter().enumerate() {
+                            if inst.op == Op::Phi
+                                || (check_skip && self.wave_tex_skip_entry.contains(&inst_idx))
+                            {
+                                continue;
+                            }
+                            if let Err(e) = self.emit_inst(inst) {
+                                hdr_err = Err(e);
+                                break;
+                            }
+                        }
+                        self.in_loop_hdr_emit = saved_in_hdr;
+                        let hdr_new_vars = self.hdr_var_recording.pop().unwrap_or_default();
+                        if let Err(e) = hdr_err {
+                            return Err(e);
+                        }
+                        self.fb.ins().jump(clif_hdr_term, &[]);
+                        self.fb.switch_to_block(pre_init_blk);
+                        for (var, vty) in hdr_new_vars {
+                            let zv = self.zero_vec(vty);
+                            self.fb.def_var(var, zv);
+                        }
+                        self.fb.ins().jump(pre_guard_blk, &[]);
+                        self.maybe_seal(pre_guard_blk);
+                        self.fb.switch_to_block(clif_hdr_term);
+                        self.maybe_seal(clif_hdr_term);
+                    }
 
                     let saved_cf = self.cf_depth;
                     let saved_blen = self.cf_boundary_labels.len();
@@ -1000,13 +1060,6 @@ impl<'a> WaveLowerer<'a> {
                     self.cf_boundary_labels.push(cur_label);
                     self.emit_region(continue_block, Some(cur_label), Some(inner_ctx), None)?;
                     self.cf_boundary_labels.truncate(saved_blen);
-                    if let Some(&hdr_blk) = self.blocks_by_label.get(&cur_label) {
-                        for inst in &hdr_blk.instructions {
-                            if inst.op != Op::Phi {
-                                self.emit_inst(inst)?;
-                            }
-                        }
-                    }
                     self.cf_depth = saved_cf;
                     self.fb.ins().jump(clif_hdr, &[]);
                     self.maybe_seal(clif_hdr);
@@ -1330,6 +1383,12 @@ impl<'a> WaveLowerer<'a> {
                                 "OpReturnValue",
                             )?;
                             let p = self.resolve_ptr(*val_id)?;
+                            let is_ro = self.ptr_is_readonly(&p);
+                            let is_img = matches!(p, PtrVal::RawAddr { is_image: true, .. });
+                            if let Some(slot_mut) = self.call_ret_stack.last_mut() {
+                                slot_mut.ptr_is_readonly |= is_ro;
+                                slot_mut.ptr_is_image |= is_img;
+                            }
                             let (addrs, bounds) = self.emit_ptr_to_raw_addrs_and_bounds(&p)?;
                             (addrs.to_vec(), bounds)
                         } else {
@@ -1760,6 +1819,8 @@ impl<'a> WaveLowerer<'a> {
                 ret_ty,
                 vars: rvars,
                 ptr_bounds,
+                ptr_is_readonly: false,
+                ptr_is_image: false,
             });
         }
 
@@ -1775,6 +1836,7 @@ impl<'a> WaveLowerer<'a> {
             None
         });
         let saved_callee_early_ret = core::mem::replace(&mut self.callee_early_returned, false);
+        let saved_in_hdr_call = core::mem::replace(&mut self.in_loop_hdr_emit, false);
         let saved_early_events = self.early_exit_events;
         self.call_depth += 1;
         let emit_res = if let Some(first_blk) = callee.blocks.first() {
@@ -1783,6 +1845,7 @@ impl<'a> WaveLowerer<'a> {
             Ok(())
         };
         self.call_depth -= 1;
+        self.in_loop_hdr_emit = saved_in_hdr_call;
         self.callee_early_returned = saved_callee_early_ret;
         self.fn_early_exit_stack.pop();
         // Propagate only Kill events to caller; callee Return stays scoped to callee!
@@ -1856,7 +1919,7 @@ impl<'a> WaveLowerer<'a> {
         }
 
         if let Some(slot) = ret_slot_opt {
-            if let Some((_sc, pointee_ty)) = ret_ptr_info {
+            if let Some((sc, pointee_ty)) = ret_ptr_info {
                 if slot.vars.len() == 4 {
                     self.define_ptr(
                         rid,
@@ -1867,7 +1930,8 @@ impl<'a> WaveLowerer<'a> {
                             pointee_ty,
                             matrix_stride: 0,
                             row_major: false,
-                            is_image: false,
+                            is_image: slot.ptr_is_image || sc == StorageClass::Image,
+                            is_readonly: slot.ptr_is_readonly || sc == StorageClass::PushConstant,
                         },
                     );
                 }

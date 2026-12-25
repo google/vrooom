@@ -1080,6 +1080,7 @@ pub unsafe fn resolve_color_to_external_ycbcr_planes(
     src_stride: usize,
     src_format: sys::VkFormat,
     dst_ptrs: [*mut u8; 3],
+    dst_sizes: [usize; 3],
     dst_row_strides: [usize; 3],
     dst_pixel_strides: [usize; 3],
     dst_is_p010: bool,
@@ -1118,23 +1119,26 @@ pub unsafe fn resolve_color_to_external_ycbcr_planes(
     let elem_b = if dst_is_p010 { 2usize } else { 1usize };
     let cw = w.div_ceil(2);
     let ch = h.div_ceil(2);
-    let stride_ok = |count: usize, ps: usize, rs: usize| -> bool {
-        if count == 0 {
+    let plane_ok = |pw: usize, ph: usize, ps: usize, rs: usize, sz: usize| -> bool {
+        if pw == 0 || ph == 0 {
             return true;
         }
-        (count - 1)
-            .checked_mul(ps)
-            .and_then(|o| o.checked_add(elem_b))
-            .is_some_and(|need| rs >= need)
+        let Some(row_span) = (pw - 1).checked_mul(ps).and_then(|o| o.checked_add(elem_b)) else {
+            return false;
+        };
+        if rs < row_span {
+            return false;
+        }
+        (ph - 1)
+            .checked_mul(rs)
+            .and_then(|o| o.checked_add(row_span))
+            .is_some_and(|need| sz >= need)
     };
     if w.checked_mul(4).is_none_or(|min_s| src_stride < min_s)
-        || !stride_ok(w, y_ps, y_rs)
-        || !stride_ok(cw, cb_ps, cb_rs)
-        || !stride_ok(cw, cr_ps, cr_rs)
+        || !plane_ok(w, h, y_ps, y_rs, dst_sizes[0])
+        || !plane_ok(cw, ch, cb_ps, cb_rs, dst_sizes[1])
+        || !plane_ok(cw, ch, cr_ps, cr_rs, dst_sizes[2])
         || (h - 1).checked_mul(src_stride).is_none()
-        || (h - 1).checked_mul(y_rs).is_none()
-        || (ch - 1).checked_mul(cb_rs).is_none()
-        || (ch - 1).checked_mul(cr_rs).is_none()
     {
         return;
     }
@@ -1674,8 +1678,9 @@ unsafe fn import_ahb_memory_inner(
             let mut planes = AHardwareBufferPlanes::default();
             let rc = AHardwareBuffer_lockPlanes(ahb, usage, -1, core::ptr::null(), &mut planes);
             if rc == 0 {
-                if planes.plane_count > 0 && !planes.planes[0].data.is_null() {
-                    let cnt = (planes.plane_count as usize).min(3);
+                let cnt = (planes.plane_count as usize).min(3);
+                let all_non_null = cnt > 0 && (0..cnt).all(|i| !planes.planes[i].data.is_null());
+                if all_non_null {
                     for i in 0..cnt {
                         locked_planes[i] = crate::device::AhbLockedPlane {
                             ptr: planes.planes[i].data as *mut u8,
@@ -1700,8 +1705,10 @@ unsafe fn import_ahb_memory_inner(
                 let prc =
                     AHardwareBuffer_lockPlanes(ahb, usage, -1, core::ptr::null(), &mut planes);
                 if prc == 0 {
-                    if planes.plane_count > 0 && !planes.planes[0].data.is_null() {
-                        let cnt = (planes.plane_count as usize).min(3);
+                    let cnt = (planes.plane_count as usize).min(3);
+                    let all_non_null =
+                        cnt > 0 && (0..cnt).all(|i| !planes.planes[i].data.is_null());
+                    if all_non_null {
                         for i in 0..cnt {
                             locked_planes[i] = crate::device::AhbLockedPlane {
                                 ptr: planes.planes[i].data as *mut u8,
@@ -1720,22 +1727,42 @@ unsafe fn import_ahb_memory_inner(
         if vaddr.is_null() {
             return None;
         }
-        // PR34-2: Expand lock_size to cover height-/page-aligned YUV chroma planes returned
-        // by AHardwareBuffer_lockPlanes so bind_image_memory never clips chroma rows.
+        // Expand lock_size to cover height-/page-aligned YUV chroma planes returned by
+        // AHardwareBuffer_lockPlanes while rejecting non-contiguous VA gaps.
         let mut lock_size = size;
         if locked_plane_count > 0 && !locked_planes[0].ptr.is_null() {
             let base0 = locked_planes[0].ptr as usize;
             let h = desc.height.max(1) as usize;
             let layers = desc.layers.max(1) as usize;
+            let max_rel = est_size
+                .max(size)
+                .saturating_mul(4)
+                .saturating_add(16 * 1024 * 1024);
+            let mut contiguous = true;
             for i in 0..locked_plane_count as usize {
                 let p_addr = locked_planes[i].ptr as usize;
                 let ph = if i == 0 { h } else { h.div_ceil(2) };
-                let span = (locked_planes[i].row_stride as usize)
-                    .saturating_mul(ph)
-                    .saturating_mul(layers);
-                if p_addr >= base0 {
-                    lock_size = lock_size.max((p_addr - base0).saturating_add(span));
+                let Some(span) = (locked_planes[i].row_stride as usize)
+                    .checked_mul(ph)
+                    .and_then(|v| v.checked_mul(layers))
+                else {
+                    contiguous = false;
+                    break;
+                };
+                if p_addr < base0 || (p_addr - base0) > max_rel {
+                    contiguous = false;
+                    break;
                 }
+                if let Some(end) = (p_addr - base0).checked_add(span) {
+                    lock_size = lock_size.max(end);
+                } else {
+                    contiguous = false;
+                    break;
+                }
+            }
+            if !contiguous {
+                let _ = AHardwareBuffer_unlock(ahb, core::ptr::null_mut());
+                return None;
             }
         }
         AHardwareBuffer_acquire(ahb);
@@ -1790,10 +1817,24 @@ unsafe fn import_ahb_memory_inner(
                 if planes.plane_count > 0 && !planes.planes[0].data.is_null() {
                     let base0 = planes.planes[0].data as usize;
                     let cnt = (planes.plane_count as usize).min(3);
+                    let h = desc.height.max(1) as usize;
+                    let layers = desc.layers.max(1) as usize;
                     let mut valid = true;
                     for i in 0..cnt {
+                        if planes.planes[i].data.is_null() {
+                            valid = false;
+                            break;
+                        }
                         let p_addr = planes.planes[i].data as usize;
-                        if p_addr < base0 || (p_addr - base0) >= mem.size {
+                        let ph = if i == 0 { h } else { h.div_ceil(2) };
+                        let span = (planes.planes[i].row_stride as usize)
+                            .checked_mul(ph)
+                            .and_then(|v| v.checked_mul(layers));
+                        if p_addr < base0
+                            || span.is_none_or(|sp| {
+                                (p_addr - base0).checked_add(sp).is_none_or(|e| e > mem.size)
+                            })
+                        {
                             valid = false;
                             break;
                         }
@@ -2142,5 +2183,31 @@ mod tests {
         }
         assert!(dst_y.iter().all(|&y| y == 235));
         assert!(dst_uv.iter().all(|&c| c == 128));
+
+        // Undersized destination plane buffer must return without writing out of bounds.
+        let mut tiny_y = [0x5Au8; 4];
+        let mut tiny_cb = [0x5Au8; 2];
+        let mut tiny_cr = [0x5Au8; 2];
+        unsafe {
+            resolve_color_to_external_ycbcr_planes(
+                src.as_ptr(),
+                16,
+                sys::VK_FORMAT_R8G8B8A8_UNORM,
+                [tiny_y.as_mut_ptr(), tiny_cb.as_mut_ptr(), tiny_cr.as_mut_ptr()],
+                [tiny_y.len(), tiny_cb.len(), tiny_cr.len()],
+                [4, 2, 2],
+                [1, 1, 1],
+                false,
+                4,
+                4,
+                0,
+                0,
+                4,
+                4,
+            );
+        }
+        assert!(tiny_y.iter().all(|&b| b == 0x5A));
+        assert!(tiny_cb.iter().all(|&b| b == 0x5A));
+        assert!(tiny_cr.iter().all(|&b| b == 0x5A));
     }
 }

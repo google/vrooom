@@ -2221,6 +2221,16 @@ impl SpirvModule {
 
             let mut block_labels: std::collections::HashSet<u32> =
                 std::collections::HashSet::with_capacity(func.blocks.len());
+            let mut val_types: HashMap<u32, u32> = HashMap::new();
+            for (&gid, gv) in &self.global_vars {
+                val_types.insert(gid, gv.ptr_ty);
+            }
+            for &(pty, pid) in &func.params {
+                val_types.insert(pid, pty);
+            }
+            for lv in &func.local_vars {
+                val_types.insert(lv.id, lv.ptr_ty);
+            }
             for blk in &func.blocks {
                 check_id(blk.label_id)?;
                 if !block_labels.insert(blk.label_id) {
@@ -2229,6 +2239,9 @@ impl SpirvModule {
                 for inst in &blk.instructions {
                     if let Some(rid) = inst.result_id {
                         check_id(rid)?;
+                        if let Some(rt) = inst.result_type {
+                            val_types.insert(rid, rt);
+                        }
                     }
                 }
             }
@@ -2283,19 +2296,59 @@ impl SpirvModule {
                     | BlockTerminator::Unreachable => {}
                 }
                 for inst in &blk.instructions {
-                    if inst.op == Op::Phi {
-                        if let Some(rt) = inst.result_type {
-                            let mut phi_trunc = TypeTrunc::default();
-                            let phi_sc = self.type_scalar_count_memo(
+                    // Reject any instruction materializing a non-pointer value larger than
+                    // MAX_LOCAL_SCALARS (blocks diamond-struct DoS via OpLoad/OpComposite*/etc.).
+                    if let Some(rt) = inst.result_type {
+                        if !matches!(self.types.get(&rt), Some(SpirvType::Pointer { .. })) {
+                            let mut inst_trunc = TypeTrunc::default();
+                            let inst_sc = self.type_scalar_count_memo(
                                 rt,
                                 0,
                                 &mut scalar_memo,
-                                &mut phi_trunc,
+                                &mut inst_trunc,
                             );
-                            if phi_trunc.any() || phi_sc > MAX_LOCAL_SCALARS {
-                                return Err(SpirvValidationError::LocalMemoryTooLarge(phi_sc));
+                            if inst_trunc.any() || inst_sc > MAX_LOCAL_SCALARS {
+                                return Err(SpirvValidationError::LocalMemoryTooLarge(inst_sc));
                             }
                         }
+                    }
+                    // Also bound pointee types on memory-writing instructions (OpStore,
+                    // OpCopyMemory, OpCopyMemorySized) that carry no result_type.
+                    let check_ptr_op_ids: &[Option<&u32>] = match inst.op {
+                        Op::Store => &[inst.operands.first()],
+                        Op::CopyMemory | Op::CopyMemorySized => {
+                            &[inst.operands.first(), inst.operands.get(1)]
+                        }
+                        _ => &[],
+                    };
+                    for ptr_id_opt in check_ptr_op_ids {
+                        if let Some(&ptr_id) = ptr_id_opt {
+                            if let Some(&ptr_ty) = val_types.get(&ptr_id) {
+                                if let Some(SpirvType::Pointer { pointee_ty, .. }) =
+                                    self.types.get(&ptr_ty)
+                                {
+                                    if !matches!(
+                                        self.types.get(pointee_ty),
+                                        Some(SpirvType::Pointer { .. })
+                                    ) {
+                                        let mut pt_trunc = TypeTrunc::default();
+                                        let pt_sc = self.type_scalar_count_memo(
+                                            *pointee_ty,
+                                            0,
+                                            &mut scalar_memo,
+                                            &mut pt_trunc,
+                                        );
+                                        if pt_trunc.any() || pt_sc > MAX_LOCAL_SCALARS {
+                                            return Err(SpirvValidationError::LocalMemoryTooLarge(
+                                                pt_sc,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if inst.op == Op::Phi {
                         let pairs = inst.operands.get(2..).unwrap_or(&[]);
                         if pairs.len() % 2 != 0 {
                             return Err(SpirvValidationError::MalformedPhi(blk.label_id));
@@ -2700,5 +2753,40 @@ mod tests {
         ));
         let m_desc = SpirvModule::from_words(&w_desc).expect("parse large SSBO descriptor array");
         assert_eq!(m_desc.validate_for_jit(), Ok(()));
+
+        // Instruction result/pointee validation: a depth-40 diamond struct loaded via
+        // PhysicalStorageBuffer OpConvertUToPtr + OpLoad (or OpCopyMemory) must be rejected
+        // by validate_for_jit() rather than triggering exponential JIT lowering.
+        let mut w_load_dia = base_header(120);
+        w_load_dia.extend(mk_inst(Op::TypeVoid, &[1]));
+        w_load_dia.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w_load_dia.extend(mk_inst(Op::TypeInt, &[3, 64, 0]));
+        w_load_dia.extend(mk_inst(Op::Constant, &[3, 4, 0, 0]));
+        w_load_dia.extend(mk_inst(Op::TypeStruct, &[10])); // empty base struct
+        for lvl in 1..=40u32 {
+            let prev = 10 + lvl - 1;
+            let cur = 10 + lvl;
+            w_load_dia.extend(mk_inst(Op::TypeStruct, &[cur, prev, prev]));
+        }
+        let top_dia = 50u32;
+        w_load_dia.extend(mk_inst(
+            Op::TypePointer,
+            &[60, StorageClass::PhysicalStorageBuffer as u32, top_dia],
+        ));
+        w_load_dia.extend(mk_inst(Op::Function, &[1, 70, 0, 2]));
+        w_load_dia.extend(mk_inst(Op::Label, &[71]));
+        w_load_dia.extend(mk_inst(Op::ConvertUToPtr, &[60, 72, 4]));
+        w_load_dia.extend(mk_inst(Op::Load, &[top_dia, 73, 72]));
+        w_load_dia.extend(mk_inst(Op::Return, &[]));
+        w_load_dia.extend(mk_inst(Op::FunctionEnd, &[]));
+        let m_load_dia =
+            SpirvModule::from_words(&w_load_dia).expect("parse diamond OpLoad via BDA");
+        assert!(
+            matches!(
+                m_load_dia.validate_for_jit(),
+                Err(SpirvValidationError::LocalMemoryTooLarge(_))
+            ),
+            "OpLoad of depth-40 diamond struct via BDA must be rejected"
+        );
     }
 }

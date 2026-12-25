@@ -27,7 +27,7 @@
 //!   procedural AABBs cleanly pause/resume `OpRayQueryProceedKHR` per SIMD lane.
 //!
 //! ## Sections
-//! - Constants, ABI structs (`AsHeader`, `Bvh2Node`, `BlasTri`, `TlasInst`, `RayQueryQuad`)
+//! - Constants, ABI structs (`AsHeader`, `BvhNode`, `BlasPrim`, `TlasInst`, `RayQueryLane`)
 //! - `calc_build_sizes` / `build_blas_ext` / `build_tlas_ext`: binned-SAH BVH2 builders
 //! - `copy_as_bounded` / `serialize_as_bounded` / `deserialize_as_ext`: AS copy & serialization
 //! - `traverse_opaque_only` / `proceed_lane`: single-ray and candidate-yielding BVH2 traversal
@@ -1563,24 +1563,42 @@ pub unsafe fn deserialize_as_ext(
         return;
     }
     let copy_len = copy_len as usize;
-    if hdr.magic == AS_MAGIC_TLAS && hdr.prim_count > 0 {
-        let inst_end = (hdr.prims_offset as usize)
+    let blas_handles: Vec<u64> = if hdr.magic == AS_MAGIC_TLAS && hdr.prim_count > 0 {
+        let prims_off = hdr.prims_offset as usize;
+        let inst_end = prims_off
             .saturating_add((hdr.prim_count as usize).saturating_mul(size_of::<TlasInst>()));
-        if inst_end > copy_len {
-            // V5-16: Reject truncated TLAS before copying so unsanitized `TlasInst.blas_ptr`
-            // bytes can never be left behind in `dst_ptr`.
+        if prims_off < size_of::<AsHeader>() || inst_end > copy_len {
+            // Reject truncated or header-overlapping TLAS before copying so unsanitized
+            // `TlasInst.blas_ptr` bytes can never be left behind or corrupt `AsHeader`.
             return;
         }
-    }
+        // Snapshot the serialized BLAS handle table BEFORE `core::ptr::copy` so overlapping
+        // `src_ptr` / `dst_ptr` buffers cannot overwrite the handle table before remapping.
+        let mut handles = Vec::new();
+        let cnt = blas_count as usize;
+        if cnt > 0 {
+            if handles.try_reserve_exact(cnt).is_err() {
+                return;
+            }
+            let handles_ptr = src_ptr.add(AS_SERIALIZED_HEADER_BYTES) as *const u64;
+            for i in 0..cnt {
+                handles.push(core::ptr::read_unaligned(handles_ptr.add(i)));
+            }
+        }
+        handles
+    } else {
+        Vec::new()
+    };
     core::ptr::copy(body_src, dst_ptr, copy_len);
     if hdr.magic == AS_MAGIC_TLAS && hdr.prim_count > 0 {
-        let handles_ptr = src_ptr.add(AS_SERIALIZED_HEADER_BYTES) as *const u64;
         let dst_insts = dst_ptr.add(hdr.prims_offset as usize) as *mut TlasInst;
         for i in 0..hdr.prim_count as usize {
             let mut inst = core::ptr::read_unaligned(dst_insts.add(i));
-            if inst.blas_ptr < blas_count {
-                inst.blas_ptr =
-                    core::ptr::read_unaligned(handles_ptr.add(inst.blas_ptr as usize));
+            if let Some(&mapped) = usize::try_from(inst.blas_ptr)
+                .ok()
+                .and_then(|idx| blas_handles.get(idx))
+            {
+                inst.blas_ptr = mapped;
             } else {
                 // Always clear out-of-range/sentinel handle indices so crafted serialized
                 // blobs can never smuggle raw host addresses into `blas_ptr`.
@@ -3542,13 +3560,52 @@ mod tests {
             );
             assert_eq!(out_inst.blas_ptr, 0, "forged out-of-range blas_ptr must be zeroed");
 
-            // V5-16: Truncated dst_size must fail BEFORE copying raw TLAS bytes into dst_ptr.
+            // Truncated dst_size must fail BEFORE copying raw TLAS bytes into dst_ptr.
             let trunc_sz = (hdr.prims_offset as usize + size_of::<TlasInst>() - 4) as u64;
             let mut deser_trunc = vec![0u8; trunc_sz as usize];
             deserialize_as(ser_buf.as_ptr(), deser_trunc.as_mut_ptr(), trunc_sz);
             assert!(
                 deser_trunc.iter().all(|&b| b == 0),
-                "V5-16: truncated deserialize_as must leave dst buffer untouched"
+                "truncated deserialize_as must leave dst buffer untouched"
+            );
+
+            // Overlapping in-place deserialize (`dst_ptr == src_ptr`) must snapshot the BLAS
+            // handle table before `core::ptr::copy` so valid handles remap cleanly.
+            let mut ser_valid = vec![0u8; ser_sz];
+            serialize_as_bounded(
+                tlas_buf.as_ptr(),
+                tlas_sz,
+                ser_valid.as_mut_ptr(),
+                ser_sz as u64,
+            );
+            deserialize_as(ser_valid.as_ptr(), ser_valid.as_mut_ptr(), ser_sz as u64);
+            let out_inplace = core::ptr::read_unaligned(
+                ser_valid.as_ptr().add(hdr.prims_offset as usize) as *const TlasInst,
+            );
+            assert_eq!(
+                out_inplace.blas_ptr,
+                blas_buf.as_ptr() as u64,
+                "overlapping in-place deserialize_as must preserve BLAS handle remapping"
+            );
+
+            // Crafted TLAS with `prims_offset < size_of::<AsHeader>()` must be rejected
+            // without corrupting the destination buffer.
+            let mut ser_bad_off = vec![0u8; ser_sz];
+            serialize_as_bounded(
+                tlas_buf.as_ptr(),
+                tlas_sz,
+                ser_bad_off.as_mut_ptr(),
+                ser_sz as u64,
+            );
+            let mut bad_hdr =
+                core::ptr::read_unaligned(ser_bad_off.as_ptr().add(body_off) as *const AsHeader);
+            bad_hdr.prims_offset = 0;
+            core::ptr::write_unaligned(ser_bad_off.as_mut_ptr().add(body_off) as *mut AsHeader, bad_hdr);
+            let mut deser_bad_off = vec![0u8; tlas_sz as usize];
+            deserialize_as(ser_bad_off.as_ptr(), deser_bad_off.as_mut_ptr(), tlas_sz);
+            assert!(
+                deser_bad_off.iter().all(|&b| b == 0),
+                "prims_offset < size_of::<AsHeader>() must be rejected before copy"
             );
         }
     }

@@ -766,6 +766,13 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                 if dst_ptr.is_null() {
                     continue;
                 }
+                if dst.ptr.is_null() {
+                    let mut guard = pools.accel_structs.lock().unpoisoned();
+                    if let Some(a) = guard.get_mut(entry.dst_as.slot(), entry.dst_as.generation()) {
+                        a.ptr = dst_ptr;
+                        a.size = dst_size;
+                    }
+                }
                 vrooom_jit::register_as_range(dst_ptr as u64, dst_size);
                 if entry.is_tlas {
                     let mut tgeoms = entry.tlas_geoms.clone();
@@ -819,8 +826,10 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                                 for idx in 0..prim_count {
                                     let mut raw = unsafe {
                                         if g.array_of_pointers {
-                                            let pp =
-                                                *(base.add(idx * 8) as *const *const vrooom_jit::rt::VkAsInstanceRaw);
+                                            let pp = core::ptr::read_unaligned(
+                                                base.add(idx * 8)
+                                                    as *const *const vrooom_jit::rt::VkAsInstanceRaw,
+                                            );
                                             if pp.is_null() {
                                                 vrooom_jit::rt::VkAsInstanceRaw::default()
                                             } else {
@@ -880,6 +889,16 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                                     .checked_mul(ind_stride as u64)
                                     .and_then(|off| ind_addr.checked_add(off))
                                 else {
+                                    match g {
+                                        vrooom_jit::rt::BlasGeomInput::Triangles {
+                                            primitive_count,
+                                            ..
+                                        }
+                                        | vrooom_jit::rt::BlasGeomInput::Aabbs {
+                                            primitive_count,
+                                            ..
+                                        } => *primitive_count = 0,
+                                    }
                                     continue;
                                 };
                                 if !entry.is_host
@@ -952,6 +971,16 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             if let (Some(s), Some(d)) = (src_opt, dst_opt) {
                 let (s_ptr, s_size) = resolve_as_ptr_size(pools, &s);
                 let (d_ptr, d_size) = resolve_as_ptr_size(pools, &d);
+                if !d_ptr.is_null() {
+                    if d.ptr.is_null() {
+                        let mut guard = pools.accel_structs.lock().unpoisoned();
+                        if let Some(a) = guard.get_mut(dst.slot(), dst.generation()) {
+                            a.ptr = d_ptr;
+                            a.size = d_size;
+                        }
+                    }
+                    vrooom_jit::register_as_range(d_ptr as u64, d_size);
+                }
                 unsafe {
                     vrooom_jit::rt::copy_as_bounded(s_ptr, s_size, d_ptr, d_size);
                 }
@@ -999,6 +1028,16 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             };
             if let Some(d) = dst_opt {
                 let (d_ptr, d_size) = resolve_as_ptr_size(pools, &d);
+                if !d_ptr.is_null() {
+                    if d.ptr.is_null() {
+                        let mut guard = pools.accel_structs.lock().unpoisoned();
+                        if let Some(a) = guard.get_mut(dst.slot(), dst.generation()) {
+                            a.ptr = d_ptr;
+                            a.size = d_size;
+                        }
+                    }
+                    vrooom_jit::register_as_range(d_ptr as u64, d_size);
+                }
                 unsafe {
                     vrooom_jit::rt::deserialize_as_ext(*src_addr as *const u8, d_ptr, d_size, *is_host);
                 }

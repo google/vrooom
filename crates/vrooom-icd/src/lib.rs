@@ -1888,6 +1888,66 @@ mod tests {
                 apply_drm_modifier_explicit_layout(&mut img3d, &[ovf]),
                 Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT)
             );
+            // Multi-sample and multi-mip images must be rejected by explicit DRM modifier layout.
+            let ok_l0 = sys::VkSubresourceLayout {
+                offset: 0,
+                size: 0,
+                rowPitch: 16,
+                arrayPitch: 0,
+                depthPitch: 0,
+            };
+            let mut img_msaa_ci = img3d_ci;
+            img_msaa_ci.imageType = sys::VK_IMAGE_TYPE_2D;
+            img_msaa_ci.extent.depth = 1;
+            img_msaa_ci.samples = sys::VK_SAMPLE_COUNT_4_BIT;
+            let mut img_msaa = ImageState::new(&img_msaa_ci);
+            assert_eq!(
+                apply_drm_modifier_explicit_layout(&mut img_msaa, &[ok_l0]),
+                Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT)
+            );
+            let mut img_mip_ci = img_msaa_ci;
+            img_mip_ci.samples = sys::VK_SAMPLE_COUNT_1_BIT;
+            img_mip_ci.mipLevels = 2;
+            let mut img_mip = ImageState::new(&img_mip_ci);
+            assert_eq!(
+                apply_drm_modifier_explicit_layout(&mut img_mip, &[ok_l0]),
+                Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT)
+            );
+        }
+
+        // External buffer properties: non-power-of-two handleType must report zero, and
+        // OPAQUE_FD_BIT must not advertise DMA_BUF_BIT_EXT when /dev/udmabuf is unavailable.
+        {
+            let mut pds = [core::ptr::null_mut(); 1];
+            let mut pd_cnt = 1u32;
+            assert_eq!(
+                unsafe { VrooomDriver::enumerate_physical_devices(dev_inst, &mut pd_cnt, pds.as_mut_ptr()) },
+                sys::VK_SUCCESS
+            );
+            let pd = pds[0];
+            let mut ebi: sys::VkPhysicalDeviceExternalBufferInfo = unsafe { core::mem::zeroed() };
+            ebi.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+            ebi.handleType = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            let mut ebp: sys::VkExternalBufferProperties = unsafe { core::mem::zeroed() };
+            ebp.sType = sys::VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+            unsafe { VrooomDriver::get_physical_device_external_buffer_properties(pd, &ebi, &mut ebp) };
+            assert_eq!(ebp.externalMemoryProperties.externalMemoryFeatures, 0);
+
+            ebi.handleType = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+            unsafe { VrooomDriver::get_physical_device_external_buffer_properties(pd, &ebi, &mut ebp) };
+            let udmabuf_ok = crate::device::DeviceMemoryState::udmabuf_available();
+            let expected_compat = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                | if udmabuf_ok {
+                    sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                } else {
+                    0
+                };
+            assert_eq!(ebp.externalMemoryProperties.compatibleHandleTypes, expected_compat);
+            assert_eq!(
+                ebp.externalMemoryProperties.exportFromImportedHandleTypes,
+                expected_compat
+            );
         }
 
         // Binding plane 1 with mem1 succeeds, offsets plane_ptrs[1] by +64, tracks plane_mems,

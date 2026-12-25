@@ -43,7 +43,8 @@ pub use jit_arena::{
 };
 pub use runtime::{
     register_as_range, register_device_memory_range, unregister_as_range,
-    unregister_device_memory_range, validate_as_ptr, validate_device_addr_range,
+    unregister_as_ranges_in, unregister_device_memory_range, validate_as_ptr,
+    validate_device_addr_range,
     ComputeWaveContext, ComputeWaveFn, DescriptorBufferBinding, DescriptorImageBinding,
     DescriptorSamplerBinding, DescriptorSetExt, DescriptorTable, FragmentWaveContext,
     FragmentWaveFn, GeometryWaveContext, GeometryWaveFn, GsInVertex, GsOutVertex,

@@ -1103,6 +1103,15 @@ impl<'a> WaveLowerer<'a> {
             (strip, shift_amt, shift_i64)
         };
 
+        // Reset hardened loop fuel once per strip so every 4-lane strip receives a full
+        // 1M iteration budget instead of sharing one counter across all 16 strips in a wave.
+        // (For coroutine resumes, `restore_blk` overwrites `loop_fuel_var` from the spill frame.)
+        #[cfg(feature = "hardened")]
+        {
+            let strip_fuel = self.fb.ins().iconst(types::I32, 1_000_000);
+            self.fb.def_var(self.loop_fuel_var, strip_fuel);
+        }
+
         // Stage-specific per-strip setup!
         match self.stage {
             CompileStage::Compute => {

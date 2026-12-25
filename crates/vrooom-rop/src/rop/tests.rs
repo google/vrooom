@@ -1107,3 +1107,26 @@ fn bench_opaque_masked_vs_full() {
         );
     }
 }
+
+#[test]
+fn read_color_pixel_fast_r10x6_and_unknown_safe() {
+    // R10X6_UNORM_PACK16 stores 10-bit unorm in bits [15:6] (2 bytes/texel).
+    let px10: [u8; 2] = (512u16 << 6).to_le_bytes();
+    let c1 = read_color_pixel_fast(px10.as_ptr(), sys::VK_FORMAT_R10X6_UNORM_PACK16);
+    assert!((c1[0] - 512.0 / 1023.0).abs() < 1e-5);
+    assert_eq!((c1[1], c1[2], c1[3]), (0.0, 0.0, 1.0));
+
+    // R10X6G10X6_UNORM_2PACK16 stores two 10-bit unorm channels in bits [15:6] (4 bytes/texel).
+    let mut px10x2 = [0u8; 4];
+    px10x2[0..2].copy_from_slice(&(1023u16 << 6).to_le_bytes());
+    px10x2[2..4].copy_from_slice(&(256u16 << 6).to_le_bytes());
+    let c2 = read_color_pixel_fast(px10x2.as_ptr(), sys::VK_FORMAT_R10X6G10X6_UNORM_2PACK16);
+    assert!((c2[0] - 1.0).abs() < 1e-5);
+    assert!((c2[1] - 256.0 / 1023.0).abs() < 1e-5);
+    assert_eq!((c2[2], c2[3]), (0.0, 1.0));
+
+    // Unsupported formats must return safe [0, 0, 0, 1] without reading 4 bytes out of a 1-byte slice.
+    let one_byte = [0xABu8; 1];
+    let cu = read_color_pixel_fast(one_byte.as_ptr(), sys::VK_FORMAT_UNDEFINED);
+    assert_eq!(cu, [0.0, 0.0, 0.0, 1.0]);
+}

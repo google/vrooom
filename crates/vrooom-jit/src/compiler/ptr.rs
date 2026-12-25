@@ -19,9 +19,10 @@
 //! - `resolve_ptr` / `clone_ptr_fresh`: pointer lookup & fresh variable cloning
 //! - `emit_access_chain` / `emit_ptr_access_chain` / `apply_access_chain_indices`:
 //!   structured & pointer access chains across Local/Buffer/Workgroup/RawAddr/StageIO
-//! - `load_buffer_base_and_size*` / `emit_ptr_to_raw_addrs_and_bounds`: descriptor address & bounds
+//! - `load_buffer_base_and_size*` / `resolve_dyn_buffer_lane_addrs`: descriptor address & bounds
 //! - `emit_masked_*` / `emit_raw_*`: branchless bounded SIMD memory element accessors
-//! - `eval_fs_varying_*` / `eval_gs_input_*`: pull-model FS barycentrics & GS vertex loads
+//! - `emit_fs_pull_varying*` / `emit_fs_centroid_bary` / `emit_fs_bary_at_delta` /
+//!   `compute_gs_in_vert_ptr` / `emit_gs_lane0_guarded`: pull-model FS barycentrics & GS vertex loads
 
 use super::*;
 
@@ -51,6 +52,7 @@ impl<'a> WaveLowerer<'a> {
                 vars,
                 comp_offset: 0,
                 dyn_comp_offset: None,
+                dyn_oob: None,
                 dyn_stride: 0,
                 dyn_max_offset: 0,
                 pointee_ty,
@@ -344,6 +346,7 @@ impl<'a> WaveLowerer<'a> {
                                 matrix_stride: 0,
                                 row_major: false,
                                 is_image: *storage_class == StorageClass::Image,
+                                is_readonly: *storage_class == StorageClass::PushConstant,
                             });
                         }
                     }
@@ -390,6 +393,7 @@ impl<'a> WaveLowerer<'a> {
                                 matrix_stride: 0,
                                 row_major: false,
                                 is_image: *storage_class == StorageClass::Image,
+                                is_readonly: *storage_class == StorageClass::PushConstant,
                             });
                         }
                     }
@@ -471,6 +475,7 @@ impl<'a> WaveLowerer<'a> {
                 vars,
                 comp_offset,
                 dyn_comp_offset,
+                dyn_oob,
                 dyn_stride,
                 dyn_max_offset,
                 pointee_ty,
@@ -480,10 +485,15 @@ impl<'a> WaveLowerer<'a> {
                     let val = self.fb.use_var(v);
                     self.new_opt_tracked_var(types::I32X4, val)
                 });
+                let oob = dyn_oob.map(|v| {
+                    let val = self.fb.use_var(v);
+                    self.new_opt_tracked_var(types::I32X4, val)
+                });
                 PtrVal::Local {
                     vars,
                     comp_offset,
                     dyn_comp_offset: d,
+                    dyn_oob: oob,
                     dyn_stride,
                     dyn_max_offset,
                     pointee_ty,
@@ -560,6 +570,7 @@ impl<'a> WaveLowerer<'a> {
                 matrix_stride,
                 row_major,
                 is_image,
+                is_readonly,
             } => {
                 let mut new_addrs = addrs;
                 for lane in 0..4 {
@@ -584,6 +595,7 @@ impl<'a> WaveLowerer<'a> {
                     matrix_stride,
                     row_major,
                     is_image,
+                    is_readonly,
                 }
             }
             PtrVal::Builtin {
@@ -1308,6 +1320,7 @@ impl<'a> WaveLowerer<'a> {
                 PtrVal::Local {
                     comp_offset,
                     dyn_comp_offset,
+                    dyn_oob,
                     dyn_stride,
                     dyn_max_offset,
                     pointee_ty,
@@ -1383,7 +1396,7 @@ impl<'a> WaveLowerer<'a> {
                                     ..
                                 }) => (
                                     self.type_component_types(elem_ty).len(),
-                                    self.const_u32(len_const_id).unwrap_or(1) as usize,
+                                    self.spv.const_as_u32(len_const_id).unwrap_or(0) as usize,
                                     elem_ty,
                                 ),
                                 other => {
@@ -1392,17 +1405,41 @@ impl<'a> WaveLowerer<'a> {
                                     )));
                                 }
                             };
+                        if dim_len == 0 {
+                            return Err(CompileError::Unsupported(
+                                "dynamic index on zero-length local aggregate".into(),
+                            ));
+                        }
+                        // Bounds-check every dynamic dimension BEFORE flattening into
+                        // `dyn_comp_offset` and clamp OOB lanes to 0 so `arr[dyn_i].a[dyn_j]`
+                        // can never alias a sibling struct member (e.g. a logical pointer).
+                        let dim_v = self.splat_i32(dim_len as i32);
+                        let zero_v = self.splat_i32(0);
+                        let in_bounds = self.fb.ins().icmp(IntCC::UnsignedLessThan, idx_v, dim_v);
+                        let is_oob = self.fb.ins().bnot(in_bounds);
+                        let clamped_idx = self.fb.ins().bitselect(in_bounds, idx_v, zero_v);
+                        *dyn_oob = Some(match *dyn_oob {
+                            Some(prev_oob) => {
+                                let prev = self.fb.use_var(prev_oob);
+                                let next = self.fb.ins().bor(prev, is_oob);
+                                self.fb.def_var(prev_oob, next);
+                                self.record_var_def(prev_oob);
+                                prev_oob
+                            }
+                            None => self.new_opt_tracked_var(types::I32X4, is_oob),
+                        });
                         let delta = if elem_stride == 1 {
-                            idx_v
+                            clamped_idx
                         } else {
                             let s = self.splat_i32(elem_stride as i32);
-                            self.fb.ins().imul(idx_v, s)
+                            self.fb.ins().imul(clamped_idx, s)
                         };
                         *dyn_comp_offset = Some(match *dyn_comp_offset {
                             Some(prev_var) => {
                                 let prev = self.fb.use_var(prev_var);
                                 let next = self.fb.ins().iadd(prev, delta);
                                 self.fb.def_var(prev_var, next);
+                                self.record_var_def(prev_var);
                                 prev_var
                             }
                             None => self.new_opt_tracked_var(types::I32X4, delta),

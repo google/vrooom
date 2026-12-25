@@ -15,8 +15,8 @@
 //! Milestone 2 Software Graphics Pipeline Execution Engine:
 //! - Vulkan graphics object states (`ImageState`, `ImageViewState`, `RenderPassState`,
 //!   `FramebufferState`, `GraphicsPipelineState`)
-//! - Fixed-size zero-alloc `GraphicsArena` hosting `TileRunScheduler<65536>` and
-//!   `TriangleSetupPool<65536>` (demand-zeroed via lazy `StateRing`)
+//! - Fixed-size zero-alloc `GraphicsArena` hosting `SuperTileScheduler<65536>`,
+//!   demand-zeroed `TriangleSetupPool<65536>`, and lazy `StateRing<GraphicsDrawState, 1024>`
 //! - Super-tile-sharded parallel geometry, binning, and tile rasterizer
 //! - Pull-model Cranelift Fragment Shader execution + ROP (depth test, alpha blend, format pack)
 //! - Vertex input SOA gatherer + `vkCmdCopyImageToBuffer` + attachment clears.

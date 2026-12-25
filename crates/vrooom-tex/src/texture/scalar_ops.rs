@@ -484,6 +484,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && !has_grad
         && !has_min_lod
         && img.layout_kind == IMG_LAYOUT_LINEAR
+        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
         && img.format == VK_FORMAT_R16G16_SFLOAT
         && img.bpp == 4
@@ -814,6 +815,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && !(samp.anisotropy_enable != 0 && samp.max_anisotropy > 1.0)
         && samp.ycbcr_enable == 0
         && img.layout_kind == IMG_LAYOUT_LINEAR
+        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
         && is_identity_swizzle(img.swizzle)
         && !img.ptr.is_null()
         && samp.address_u != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
@@ -1090,6 +1092,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && !has_offset
         && samp.unnormalized == 0
         && img.layout_kind == IMG_LAYOUT_LINEAR
+        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
         && is_identity_swizzle(img.swizzle)
         && !img.ptr.is_null()
@@ -1456,6 +1459,7 @@ pub extern "C" fn vrooom_image_gather_quad(
         && !has_dyn_offset
         && !has_dyn_comp
         && img.layout_kind == IMG_LAYOUT_LINEAR
+        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
         && samp.unnormalized == 0
         && samp.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
@@ -2001,6 +2005,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
         && uniform_layer.is_some()
         && uniform_lod.is_some()
         && img.layout_kind == IMG_LAYOUT_LINEAR
+        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
         && ((!has_sample && img.samples <= 1) || msaa_uniform_sample)
         && is_identity_swizzle(img.swizzle)
@@ -2503,6 +2508,7 @@ pub extern "C" fn vrooom_image_write_quad(
         && !is_3d
         && !is_2d_arr
         && img.layout_kind == IMG_LAYOUT_LINEAR
+        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
         && !img.ptr.is_null()
         && matches!(
             img.format,

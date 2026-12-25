@@ -118,8 +118,11 @@ fn channel_bit_depths(fmt: u32) -> [u32; 4] {
         58 | 64 => [10, 10, 10, 2],
         // R16 / R16G16 / R16G16B16A16 UNORM
         70 | 77 | 91 => [16, 16, 16, 16],
-        // P010 (10-bit values packed in upper 10 bits of 16-bit LE words)
-        VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 => [10, 10, 10, 10],
+        // P010 and R10X6 plane-compatible formats (10-bit values packed in upper 10 bits of 16-bit LE words)
+        VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+        | 1000156007 // VK_FORMAT_R10X6_UNORM_PACK16
+        | 1000156008 // VK_FORMAT_R10X6G10X6_UNORM_2PACK16
+        => [10, 10, 10, 10],
         _ => [8, 8, 8, 8],
     }
 }

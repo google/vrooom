@@ -598,10 +598,15 @@ pub(super) fn texel_byte_offset_sample(
                 .saturating_mul(img.layer_stride)
                 .saturating_add(s_idx.saturating_mul(img.sample_stride))
         };
+        let pstride = if img.layout_kind == IMG_LAYOUT_LINEAR {
+            (img.plane_pixel_strides[0] as u64).max(img.bpp as u64)
+        } else {
+            img.bpp as u64
+        };
         slice_off
             .saturating_add(img.mip_offsets[abs_mip])
             .saturating_add((y as u64).saturating_mul(stride))
-            .saturating_add((x as u64).saturating_mul(img.bpp as u64))
+            .saturating_add((x as u64).saturating_mul(pstride))
     };
 
     if off.saturating_add(img.bpp as u64) > img.size {
@@ -1545,7 +1550,7 @@ pub(super) unsafe fn read_uncached_texel_cached(
     x: i32,
     y: i32,
 ) -> Option<[f32; 4]> {
-    if img.ptr.is_null() {
+    if img.ptr.is_null() || u32::from(img.plane_pixel_strides[0]) > img.bpp {
         return None;
     }
     let (w_shift, h_shift) = tex_tile_shifts_for_bpp(img.bpp)?;

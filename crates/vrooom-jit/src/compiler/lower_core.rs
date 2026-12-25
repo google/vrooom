@@ -59,6 +59,8 @@ pub(super) enum PtrVal {
         vars: Vec<Variable>,
         comp_offset: usize,
         dyn_comp_offset: Option<Variable>,
+        /// Per-lane OOB mask (`I32X4`, `-1` if any dynamic index was out of `[0, dim_len)`).
+        dyn_oob: Option<Variable>,
         /// GCD stride (in flattened components) of dynamic index terms (0 if static).
         dyn_stride: usize,
         /// Exact maximum sum of `(dim_len - 1) * elem_stride` across dynamic index terms.
@@ -192,6 +194,8 @@ pub(super) enum PtrVal {
         row_major: bool,
         /// True when derived from `OpImageTexelPointer` (forbids `OpPtrAccessChain` even after `OpCopyObject`).
         is_image: bool,
+        /// True when derived from a read-only UBO or PushConstant (forbids `OpStore` and `OpAtomic*`).
+        is_readonly: bool,
     },
     /// Pointer to a `Function`/`Private` `OpTypeRayQueryKHR` scalar or array.
     RayQuery {
@@ -239,8 +243,15 @@ impl PtrVal {
     /// (excluding `Local::vars`, which are tracked via `local_vars`).
     pub(super) fn for_each_tracked_var(&self, mut f: impl FnMut(Variable)) {
         match self {
-            PtrVal::Local { dyn_comp_offset, .. } => {
+            PtrVal::Local {
+                dyn_comp_offset,
+                dyn_oob,
+                ..
+            } => {
                 if let Some(v) = *dyn_comp_offset {
+                    f(v);
+                }
+                if let Some(v) = *dyn_oob {
                     f(v);
                 }
             }
@@ -409,6 +420,8 @@ pub(super) struct CallRetSlot {
     pub(super) ret_ty: u32,
     pub(super) vars: Vec<Variable>,
     pub(super) ptr_bounds: Option<([Variable; 4], [Variable; 4])>,
+    pub(super) ptr_is_readonly: bool,
+    pub(super) ptr_is_image: bool,
 }
 
 pub(super) struct WaveLowerer<'a> {
@@ -600,6 +613,12 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) call_depth: usize,
     /// Total SPIR-V basic-block emissions across `emit_region` to prevent exponential diamond-CFG DoS.
     pub(super) emitted_blocks: u32,
+    /// Stack of variable lists recorded during loop-header emission so newly declared Cranelift
+    /// variables are zero-initialized in the loop's pre-header block for SSA dominance.
+    pub(super) hdr_var_recording: Vec<Vec<(Variable, types::Type)>>,
+    /// True while emitting a loop header's non-Phi instructions inside `clif_body` so `define_ssa`
+    /// lane-blends by `exec_mask_var` (preserving exited lanes' last-active values).
+    pub(super) in_loop_hdr_emit: bool,
 }
 
 /// Returns `true` if `OpControlBarrier` has execution scope <= `Scope::Workgroup` (2),
@@ -1045,6 +1064,8 @@ impl<'a> WaveLowerer<'a> {
             call_ret_stack: Vec::new(),
             call_depth: 0,
             emitted_blocks: 0,
+            hdr_var_recording: Vec::new(),
+            in_loop_hdr_emit: false,
         }
     }
 
@@ -1868,6 +1889,9 @@ impl<'a> WaveLowerer<'a> {
 
     pub(super) fn declare_tracked_var(&mut self, vty: types::Type) -> Variable {
         let var = self.fb.declare_var(vty);
+        if let Some(rec) = self.hdr_var_recording.last_mut() {
+            rec.push((var, vty));
+        }
         if self.has_barrier_coroutine {
             self.spill_candidates.push((var, vty, SpillPolicy::Always));
         }
@@ -1876,6 +1900,9 @@ impl<'a> WaveLowerer<'a> {
 
     pub(super) fn declare_tracked_var_opt(&mut self, vty: types::Type) -> Variable {
         let var = self.fb.declare_var(vty);
+        if let Some(rec) = self.hdr_var_recording.last_mut() {
+            rec.push((var, vty));
+        }
         if self.has_barrier_coroutine {
             self.spill_candidates.push((var, vty, SpillPolicy::Tracked));
         }
@@ -1902,6 +1929,9 @@ impl<'a> WaveLowerer<'a> {
         bar_start: usize,
     ) -> (Variable, Option<usize>) {
         let var = self.fb.declare_var(vty);
+        if let Some(rec) = self.hdr_var_recording.last_mut() {
+            rec.push((var, vty));
+        }
         self.fb.def_var(var, init);
         let idx = if self.has_barrier_coroutine {
             let i = self.spill_candidates.len();
@@ -1976,6 +2006,18 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
+    #[inline]
+    pub(super) fn ptr_is_readonly(&self, ptr: &PtrVal) -> bool {
+        match ptr {
+            PtrVal::Buffer {
+                is_readonly_ubo, ..
+            } => *is_readonly_ubo,
+            PtrVal::PushConstant { .. } => true,
+            PtrVal::RawAddr { is_readonly, .. } => *is_readonly,
+            _ => false,
+        }
+    }
+
     pub(super) fn define_ssa(&mut self, id: u32, ty_id: u32, val: SimdVal) {
         let comps = val.as_components();
         let vars = if let Some(existing) = self.ssa_vars.get(&id).cloned() {
@@ -1989,17 +2031,26 @@ impl<'a> WaveLowerer<'a> {
             self.ssa_vars.insert(id, declared.clone());
             declared
         };
-        for (&var, &v) in vars.iter().zip(comps.iter()) {
-            self.fb.def_var(var, v);
-            self.record_var_def(var);
+        if self.in_loop_hdr_emit && vars.len() == comps.len() && !comps.is_empty() {
+            let em = self.fb.use_var(self.exec_mask_var);
+            let old_vals: Vec<Value> = vars.iter().map(|&v| self.fb.use_var(v)).collect();
+            let blended = self.masked_select_slice(em, &comps, &old_vals);
+            for (&var, &v) in vars.iter().zip(blended.iter()) {
+                self.fb.def_var(var, v);
+                self.record_var_def(var);
+            }
+        } else {
+            for (&var, &v) in vars.iter().zip(comps.iter()) {
+                self.fb.def_var(var, v);
+                self.record_var_def(var);
+            }
         }
         self.ssa_types.insert(id, ty_id);
     }
 
-    /// Define (or update in-place when a loop header block is re-emitted on its back-edge)
-    /// any `PtrVal` entry in `self.ptrs`, reusing existing Cranelift `Variable`s for
-    /// `RawAddr` / `Buffer` / `Workgroup` / `PushConstant` so Cranelift SSA builds valid loop
-    /// phis at `clif_hdr`, and only recording `ssa_vars` for `PhysicalStorageBuffer` pointers.
+    /// Define (or update in-place when re-emitted on a back-edge) any `PtrVal` entry in
+    /// `self.ptrs`, reusing existing Cranelift `Variable`s for all dynamic pointer variants so
+    /// Cranelift SSA builds valid loop phis, and only recording `ssa_vars` for BDA pointers.
     pub(super) fn define_ptr(&mut self, res_id: u32, res_ty: u32, ptr: PtrVal) {
         let is_bda = matches!(
             self.spv.types.get(&res_ty),
@@ -2008,6 +2059,18 @@ impl<'a> WaveLowerer<'a> {
                 ..
             })
         );
+        let update_opt_var = |s: &mut Self, prev: Option<Variable>, cur: Option<Variable>| -> bool {
+            match (prev, cur) {
+                (Some(pv), Some(cv)) => {
+                    let v = s.fb.use_var(cv);
+                    s.fb.def_var(pv, v);
+                    s.record_var_def(pv);
+                    true
+                }
+                (None, None) => true,
+                _ => false,
+            }
+        };
         match ptr {
             PtrVal::RawAddr {
                 addrs,
@@ -2016,6 +2079,7 @@ impl<'a> WaveLowerer<'a> {
                 matrix_stride,
                 row_major,
                 is_image,
+                is_readonly,
             } => {
                 let addrs_vals = [
                     self.fb.use_var(addrs[0]),
@@ -2042,6 +2106,8 @@ impl<'a> WaveLowerer<'a> {
                 if let Some(PtrVal::RawAddr {
                     addrs: prev_a,
                     bounds: prev_b,
+                    is_readonly: prev_ro,
+                    is_image: prev_img,
                     ..
                 }) = self.ptrs.get(&res_id).cloned()
                 {
@@ -2056,6 +2122,15 @@ impl<'a> WaveLowerer<'a> {
                             self.fb.def_var(pe[i], ev[i]);
                             self.record_var_def(pe[i]);
                         }
+                    }
+                    if let Some(PtrVal::RawAddr {
+                        is_readonly: ro_slot,
+                        is_image: img_slot,
+                        ..
+                    }) = self.ptrs.get_mut(&res_id)
+                    {
+                        *ro_slot = prev_ro || is_readonly;
+                        *img_slot = prev_img || is_image;
                     }
                     if is_bda {
                         self.define_ssa(res_id, res_ty, SimdVal::Vector(addrs_vals.to_vec()));
@@ -2078,6 +2153,7 @@ impl<'a> WaveLowerer<'a> {
                         matrix_stride,
                         row_major,
                         is_image,
+                        is_readonly,
                     },
                 );
             }
@@ -2095,11 +2171,7 @@ impl<'a> WaveLowerer<'a> {
                     let bo_v = self.fb.use_var(byte_offset);
                     self.fb.def_var(prev_bo, bo_v);
                     self.record_var_def(prev_bo);
-                    if let (Some(pdb), Some(db)) = (prev_db, dyn_binding) {
-                        let db_v = self.fb.use_var(db);
-                        self.fb.def_var(pdb, db_v);
-                        self.record_var_def(pdb);
-                    }
+                    let _ = update_opt_var(self, prev_db, dyn_binding);
                     self.ssa_types.insert(res_id, res_ty);
                     return;
                 }
@@ -2136,6 +2208,195 @@ impl<'a> WaveLowerer<'a> {
                 self.ssa_types.insert(res_id, res_ty);
                 self.ptrs.insert(res_id, ptr);
             }
+            PtrVal::Local {
+                dyn_comp_offset,
+                dyn_oob,
+                ..
+            } => {
+                if let Some(PtrVal::Local {
+                    dyn_comp_offset: prev_d,
+                    dyn_oob: prev_oob,
+                    ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    if update_opt_var(self, prev_d, dyn_comp_offset)
+                        && update_opt_var(self, prev_oob, dyn_oob)
+                    {
+                        self.ssa_types.insert(res_id, res_ty);
+                        return;
+                    }
+                }
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, ptr);
+            }
+            PtrVal::UniformConstant { dyn_binding, .. } => {
+                if let Some(PtrVal::UniformConstant {
+                    dyn_binding: prev_db,
+                    ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    if update_opt_var(self, prev_db, dyn_binding) {
+                        self.ssa_types.insert(res_id, res_ty);
+                        return;
+                    }
+                }
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, ptr);
+            }
+            PtrVal::RayQuery {
+                dyn_elem_offset, ..
+            } => {
+                if let Some(PtrVal::RayQuery {
+                    dyn_elem_offset: prev_d,
+                    ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    if update_opt_var(self, prev_d, dyn_elem_offset) {
+                        self.ssa_types.insert(res_id, res_ty);
+                        return;
+                    }
+                }
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, ptr);
+            }
+            PtrVal::Builtin { dyn_comp, .. } => {
+                if let Some(PtrVal::Builtin {
+                    dyn_comp: prev_dc, ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    if update_opt_var(self, prev_dc, dyn_comp) {
+                        self.ssa_types.insert(res_id, res_ty);
+                        return;
+                    }
+                }
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, ptr);
+            }
+            PtrVal::VsInput { dyn_slot, .. } => {
+                if let Some(PtrVal::VsInput {
+                    dyn_slot: prev_ds, ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    if update_opt_var(self, prev_ds, dyn_slot) {
+                        self.ssa_types.insert(res_id, res_ty);
+                        return;
+                    }
+                }
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, ptr);
+            }
+            PtrVal::VsOutput { dyn_slot, .. } => {
+                if let Some(PtrVal::VsOutput {
+                    dyn_slot: prev_ds, ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    if update_opt_var(self, prev_ds, dyn_slot) {
+                        self.ssa_types.insert(res_id, res_ty);
+                        return;
+                    }
+                }
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, ptr);
+            }
+            PtrVal::GsOutput { dyn_slot, .. } => {
+                if let Some(PtrVal::GsOutput {
+                    dyn_slot: prev_ds, ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    if update_opt_var(self, prev_ds, dyn_slot) {
+                        self.ssa_types.insert(res_id, res_ty);
+                        return;
+                    }
+                }
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, ptr);
+            }
+            PtrVal::FsInput { dyn_slot, .. } => {
+                if let Some(PtrVal::FsInput {
+                    dyn_slot: prev_ds, ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    if update_opt_var(self, prev_ds, dyn_slot) {
+                        self.ssa_types.insert(res_id, res_ty);
+                        return;
+                    }
+                }
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, ptr);
+            }
+            PtrVal::FsOutput {
+                dyn_loc, dyn_comp, ..
+            } => {
+                if let Some(PtrVal::FsOutput {
+                    dyn_loc: prev_dl,
+                    dyn_comp: prev_dc,
+                    ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    if update_opt_var(self, prev_dl, dyn_loc)
+                        && update_opt_var(self, prev_dc, dyn_comp)
+                    {
+                        self.ssa_types.insert(res_id, res_ty);
+                        return;
+                    }
+                }
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, ptr);
+            }
+            PtrVal::GsInputBlock { vert_ptr, .. } => {
+                if let Some(PtrVal::GsInputBlock {
+                    vert_ptr: prev_vp, ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    let vp_v = self.fb.use_var(vert_ptr);
+                    self.fb.def_var(prev_vp, vp_v);
+                    self.record_var_def(prev_vp);
+                    self.ssa_types.insert(res_id, res_ty);
+                    return;
+                }
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, ptr);
+            }
+            PtrVal::GsInputBuiltin {
+                vert_ptr, dyn_comp, ..
+            } => {
+                if let Some(PtrVal::GsInputBuiltin {
+                    vert_ptr: prev_vp,
+                    dyn_comp: prev_dc,
+                    ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    if update_opt_var(self, prev_dc, dyn_comp) {
+                        let vp_v = self.fb.use_var(vert_ptr);
+                        self.fb.def_var(prev_vp, vp_v);
+                        self.record_var_def(prev_vp);
+                        self.ssa_types.insert(res_id, res_ty);
+                        return;
+                    }
+                }
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, ptr);
+            }
+            PtrVal::GsInputVarying {
+                vert_ptr, dyn_slot, ..
+            } => {
+                if let Some(PtrVal::GsInputVarying {
+                    vert_ptr: prev_vp,
+                    dyn_slot: prev_ds,
+                    ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    if update_opt_var(self, prev_ds, dyn_slot) {
+                        let vp_v = self.fb.use_var(vert_ptr);
+                        self.fb.def_var(prev_vp, vp_v);
+                        self.record_var_def(prev_vp);
+                        self.ssa_types.insert(res_id, res_ty);
+                        return;
+                    }
+                }
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, ptr);
+            }
             other => {
                 self.ssa_types.insert(res_id, res_ty);
                 self.ptrs.insert(res_id, other);
@@ -2143,9 +2404,8 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
-    /// Define (or update in-place when a loop header block is re-emitted on its back-edge)
-    /// a `PtrVal::RawAddr` entry in `self.ptrs`, reusing existing Cranelift `Variable`s so
-    /// Cranelift SSA constructs proper loop phis at `clif_hdr`.
+    /// Define (or update in-place when re-emitted on a back-edge) a `PtrVal::RawAddr` entry in
+    /// `self.ptrs`, reusing existing Cranelift `Variable`s so Cranelift SSA constructs proper loop phis.
     pub(super) fn define_raw_addr_ptr(
         &mut self,
         res_id: u32,
@@ -2154,10 +2414,13 @@ impl<'a> WaveLowerer<'a> {
         bounds_vals: Option<([Value; 4], [Value; 4])>,
         pointee_ty: u32,
         is_image: bool,
+        is_readonly: bool,
     ) {
         if let Some(PtrVal::RawAddr {
             addrs: prev_a,
             bounds: prev_b,
+            is_image: prev_img,
+            is_readonly: prev_ro,
             ..
         }) = self.ptrs.get(&res_id).cloned()
         {
@@ -2172,6 +2435,15 @@ impl<'a> WaveLowerer<'a> {
                     self.fb.def_var(pe[i], ev[i]);
                     self.record_var_def(pe[i]);
                 }
+            }
+            if let Some(PtrVal::RawAddr {
+                is_image: img_slot,
+                is_readonly: ro_slot,
+                ..
+            }) = self.ptrs.get_mut(&res_id)
+            {
+                *img_slot = prev_img || is_image;
+                *ro_slot = prev_ro || is_readonly;
             }
             self.ssa_types.insert(res_id, res_ty);
             return;
@@ -2207,6 +2479,7 @@ impl<'a> WaveLowerer<'a> {
                 matrix_stride: 0,
                 row_major: false,
                 is_image,
+                is_readonly,
             },
         );
         self.ssa_types.insert(res_id, res_ty);

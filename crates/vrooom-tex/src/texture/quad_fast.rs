@@ -981,7 +981,7 @@ pub(super) unsafe fn wave_level_info(
     let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
     let mw = mip_dim(img.width, abs_mip) as i32;
     let mh = mip_dim(img.height, abs_mip) as i32;
-    if mw <= 0 || mh <= 0 || img.ptr.is_null() {
+    if mw <= 0 || mh <= 0 || img.ptr.is_null() || u32::from(img.plane_pixel_strides[0]) > img.bpp {
         return None;
     }
     let stride = img.mip_strides[abs_mip as usize] as usize;

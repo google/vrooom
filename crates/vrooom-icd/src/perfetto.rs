@@ -22,7 +22,8 @@
 //! zero-sized no-op with zero runtime cost.
 //!
 //! ## Sections
-//! - Public tracing API (`TraceSpan`, `Category`, `begin_debug_label`, `flush_current_thread`)
+//! - Public tracing API (`Scope`, `Category`, `scope_frame`, `scope_tile`, `scope_all`, `record_span`,
+//!   `begin_debug_label`, `flush_current_thread`)
 //! - Zero-dependency protobuf wire encoder & `.pftrace` standalone ring/file writer
 //! - `GpuRenderStageEvent` / `TrackDescriptor` interning & ELF `.fini_array` safe flush
 //! - Unix `traced` producer IPC client (`SharedMemoryABI` v1) & Android `atrace` bridge

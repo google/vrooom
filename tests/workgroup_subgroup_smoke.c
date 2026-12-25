@@ -107,7 +107,7 @@ static void destroy_buf(VkDevice dev, BufAlloc* b) {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s <workgroup_subgroup.comp.spv> <workgroup_1024.comp.spv>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <workgroup_subgroup.comp.spv> <workgroup_1024.comp.spv> [workgroup_subgroup_var.comp.spv]\n", argv[0]);
         return 2;
     }
 
@@ -555,7 +555,10 @@ int main(int argc, char** argv) {
         const uint32_t test_sizes[6] = { 4, 8, 16, 32, 64, 0 };
         for (size_t idx = 0; idx < 6; ++idx) {
             uint32_t req_sz = test_sizes[idx];
-            if (req_sz != 0 && (req_sz < sg_sc_props.minSubgroupSize || req_sz > sg_sc_props.maxSubgroupSize)) {
+            if (req_sz != 0
+                && ((sg_sc_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) == 0
+                    || req_sz < sg_sc_props.minSubgroupSize
+                    || req_sz > sg_sc_props.maxSubgroupSize)) {
                 continue;
             }
             VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_info = {
@@ -563,7 +566,9 @@ int main(int argc, char** argv) {
                 .requiredSubgroupSize = req_sz,
             };
             VkPipelineShaderStageCreateFlags stage_flags = req_sz != 0
-                ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
+                ? (sg_sc_feats.computeFullSubgroups == VK_TRUE
+                    ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
+                    : 0)
                 : VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
             VkComputePipelineCreateInfo cpci3 = {
                 .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,

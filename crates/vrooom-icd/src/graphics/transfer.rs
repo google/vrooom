@@ -725,9 +725,18 @@ pub fn copy_image(src: &ImageState, dst: &ImageState, p: &CmdCopyImagePayload) {
         && d_pstride == d_bpp;
     let elem_bytes = s_asp_len.min(d_asp_len);
     let bpp = s_bpp.min(d_bpp);
-    let row_bytes = copy_bx * bpp;
-    let s_slice_stride = sh.div_ceil(s_bh) * s_stride;
-    let d_slice_stride = dh.div_ceil(d_bh) * d_stride;
+    let row_bytes = match copy_bx.checked_mul(bpp) {
+        Some(v) => v,
+        None => return,
+    };
+    let s_slice_stride = match sh.div_ceil(s_bh).checked_mul(s_stride) {
+        Some(v) => v,
+        None => return,
+    };
+    let d_slice_stride = match dh.div_ceil(d_bh).checked_mul(d_stride) {
+        Some(v) => v,
+        None => return,
+    };
     let contiguous_copy = whole_pixel_copy
         && s_bx == 0
         && d_bx == 0
@@ -740,12 +749,32 @@ pub fn copy_image(src: &ImageState, dst: &ImageState, p: &CmdCopyImagePayload) {
     let copy_2d_slice = |s_slice: usize, d_slice: usize| {
         if !whole_pixel_copy {
             for row in 0..copy_by {
-                let s_row = s_slice + (s_by + row) * s_stride;
-                let d_row = d_slice + (d_by + row) * d_stride;
+                let (Some(s_row), Some(d_row)) = (
+                    s_by.checked_add(row)
+                        .and_then(|r| r.checked_mul(s_stride))
+                        .and_then(|o| s_slice.checked_add(o)),
+                    d_by.checked_add(row)
+                        .and_then(|r| r.checked_mul(d_stride))
+                        .and_then(|o| d_slice.checked_add(o)),
+                ) else {
+                    continue;
+                };
                 for col in 0..copy_bx {
-                    let s_off = s_row + (s_bx + col) * s_pstride + s_asp_off;
-                    let d_off = d_row + (d_bx + col) * d_pstride + d_asp_off;
-                    if s_off + elem_bytes <= s_size && d_off + elem_bytes <= d_size {
+                    let (Some(s_off), Some(d_off)) = (
+                        s_bx.checked_add(col)
+                            .and_then(|c| c.checked_mul(s_pstride))
+                            .and_then(|o| s_row.checked_add(o))
+                            .and_then(|o| o.checked_add(s_asp_off)),
+                        d_bx.checked_add(col)
+                            .and_then(|c| c.checked_mul(d_pstride))
+                            .and_then(|o| d_row.checked_add(o))
+                            .and_then(|o| o.checked_add(d_asp_off)),
+                    ) else {
+                        continue;
+                    };
+                    if s_off.checked_add(elem_bytes).is_some_and(|e| e <= s_size)
+                        && d_off.checked_add(elem_bytes).is_some_and(|e| e <= d_size)
+                    {
                         unsafe {
                             core::ptr::copy(s_ptr.add(s_off), d_ptr.add(d_off), elem_bytes);
                         }
@@ -755,20 +784,37 @@ pub fn copy_image(src: &ImageState, dst: &ImageState, p: &CmdCopyImagePayload) {
             return;
         }
         if contiguous_copy && copy_by > 0 {
-            let s_off = s_slice + s_by * s_stride;
-            let d_off = d_slice + d_by * d_stride;
-            let total_bytes = copy_by * s_stride;
-            if s_off + total_bytes <= s_size && d_off + total_bytes <= d_size {
-                unsafe {
-                    core::ptr::copy(s_ptr.add(s_off), d_ptr.add(d_off), total_bytes);
+            if let (Some(s_off), Some(d_off), Some(total_bytes)) = (
+                s_by.checked_mul(s_stride).and_then(|o| s_slice.checked_add(o)),
+                d_by.checked_mul(d_stride).and_then(|o| d_slice.checked_add(o)),
+                copy_by.checked_mul(s_stride),
+            ) {
+                if s_off.checked_add(total_bytes).is_some_and(|e| e <= s_size)
+                    && d_off.checked_add(total_bytes).is_some_and(|e| e <= d_size)
+                {
+                    unsafe {
+                        core::ptr::copy(s_ptr.add(s_off), d_ptr.add(d_off), total_bytes);
+                    }
+                    return;
                 }
-                return;
             }
         }
         for row in 0..copy_by {
-            let s_off = s_slice + (s_by + row) * s_stride + s_bx * s_bpp;
-            let d_off = d_slice + (d_by + row) * d_stride + d_bx * d_bpp;
-            if s_off + row_bytes <= s_size && d_off + row_bytes <= d_size {
+            let (Some(s_off), Some(d_off)) = (
+                s_by.checked_add(row)
+                    .and_then(|r| r.checked_mul(s_stride))
+                    .and_then(|o| s_slice.checked_add(o))
+                    .and_then(|o| s_bx.checked_mul(s_bpp).and_then(|x| o.checked_add(x))),
+                d_by.checked_add(row)
+                    .and_then(|r| r.checked_mul(d_stride))
+                    .and_then(|o| d_slice.checked_add(o))
+                    .and_then(|o| d_bx.checked_mul(d_bpp).and_then(|x| o.checked_add(x))),
+            ) else {
+                continue;
+            };
+            if s_off.checked_add(row_bytes).is_some_and(|e| e <= s_size)
+                && d_off.checked_add(row_bytes).is_some_and(|e| e <= d_size)
+            {
                 unsafe {
                     core::ptr::copy(s_ptr.add(s_off), d_ptr.add(d_off), row_bytes);
                 }
@@ -797,8 +843,17 @@ pub fn copy_image(src: &ImageState, dst: &ImageState, p: &CmdCopyImagePayload) {
             .min(dst_req_layers as usize);
         let s_base = s_mip_off;
         for i in 0..n_slices {
-            let d_base = ((p.dst_base_layer + i as u32) as usize) * d_layer_stride + d_mip_off;
-            copy_2d_slice(s_base + (sz + i) * s_slice_stride, d_base);
+            if let (Some(s_slice), Some(d_base)) = (
+                sz.checked_add(i)
+                    .and_then(|z| z.checked_mul(s_slice_stride))
+                    .and_then(|o| s_base.checked_add(o)),
+                (p.dst_base_layer as usize)
+                    .checked_add(i)
+                    .and_then(|l| l.checked_mul(d_layer_stride))
+                    .and_then(|o| o.checked_add(d_mip_off)),
+            ) {
+                copy_2d_slice(s_slice, d_base);
+            }
         }
         return;
     }
@@ -808,8 +863,17 @@ pub fn copy_image(src: &ImageState, dst: &ImageState, p: &CmdCopyImagePayload) {
             .min(src_req_layers as usize);
         let d_base = d_mip_off;
         for i in 0..n_slices {
-            let s_base = ((p.src_base_layer + i as u32) as usize) * s_layer_stride + s_mip_off;
-            copy_2d_slice(s_base, d_base + (dz + i) * d_slice_stride);
+            if let (Some(s_base), Some(d_slice)) = (
+                (p.src_base_layer as usize)
+                    .checked_add(i)
+                    .and_then(|l| l.checked_mul(s_layer_stride))
+                    .and_then(|o| o.checked_add(s_mip_off)),
+                dz.checked_add(i)
+                    .and_then(|z| z.checked_mul(d_slice_stride))
+                    .and_then(|o| d_base.checked_add(o)),
+            ) {
+                copy_2d_slice(s_base, d_slice);
+            }
         }
         return;
     }
@@ -817,15 +881,40 @@ pub fn copy_image(src: &ImageState, dst: &ImageState, p: &CmdCopyImagePayload) {
     let copy_d = (p.extent[2].max(1) as usize).min(sd - sz).min(dd - dz);
     let layers = src_req_layers.min(dst_req_layers);
     for l in 0..layers {
-        let s_layer_base = ((p.src_base_layer + l) as usize) * s_layer_stride + s_mip_off;
-        let d_layer_base = ((p.dst_base_layer + l) as usize) * d_layer_stride + d_mip_off;
+        let (Some(s_layer_base), Some(d_layer_base)) = (
+            (p.src_base_layer as usize)
+                .checked_add(l as usize)
+                .and_then(|ly| ly.checked_mul(s_layer_stride))
+                .and_then(|o| o.checked_add(s_mip_off)),
+            (p.dst_base_layer as usize)
+                .checked_add(l as usize)
+                .and_then(|ly| ly.checked_mul(d_layer_stride))
+                .and_then(|o| o.checked_add(d_mip_off)),
+        ) else {
+            continue;
+        };
         for sample in 0..copy_samples {
-            let s_base = s_layer_base + sample * s_sample_stride;
-            let d_base = d_layer_base + sample * d_sample_stride;
+            let (Some(s_base), Some(d_base)) = (
+                sample
+                    .checked_mul(s_sample_stride)
+                    .and_then(|o| s_layer_base.checked_add(o)),
+                sample
+                    .checked_mul(d_sample_stride)
+                    .and_then(|o| d_layer_base.checked_add(o)),
+            ) else {
+                continue;
+            };
             for z in 0..copy_d {
-                let s_slice = s_base + (sz + z) * s_slice_stride;
-                let d_slice = d_base + (dz + z) * d_slice_stride;
-                copy_2d_slice(s_slice, d_slice);
+                if let (Some(s_slice), Some(d_slice)) = (
+                    sz.checked_add(z)
+                        .and_then(|zz| zz.checked_mul(s_slice_stride))
+                        .and_then(|o| s_base.checked_add(o)),
+                    dz.checked_add(z)
+                        .and_then(|zz| zz.checked_mul(d_slice_stride))
+                        .and_then(|o| d_base.checked_add(o)),
+                ) {
+                    copy_2d_slice(s_slice, d_slice);
+                }
             }
         }
     }

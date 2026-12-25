@@ -803,6 +803,8 @@ mod hardened_reg {
     #[inline(always)]
     pub fn unregister_as_range(_ptr: u64) {}
     #[inline(always)]
+    pub fn unregister_as_ranges_in(_base: u64, _len: u64) {}
+    #[inline(always)]
     pub fn validate_as_ptr(_ptr: u64) -> Option<u64> {
         Some(u64::MAX)
     }
@@ -895,6 +897,16 @@ mod hardened_reg {
         }
     }
 
+    pub fn unregister_as_ranges_in(base: u64, len: u64) {
+        if base == 0 || len == 0 {
+            return;
+        }
+        let end = base.saturating_add(len);
+        if let Ok(mut g) = as_ranges().write() {
+            g.retain(|&ptr, _| ptr < base || ptr >= end);
+        }
+    }
+
     #[inline]
     pub fn validate_as_ptr(ptr: u64) -> Option<u64> {
         if ptr == 0 {
@@ -906,7 +918,8 @@ mod hardened_reg {
 
 pub use hardened_reg::{
     register_as_range, register_device_memory_range, unregister_as_range,
-    unregister_device_memory_range, validate_as_ptr, validate_device_addr_range,
+    unregister_as_ranges_in, unregister_device_memory_range, validate_as_ptr,
+    validate_device_addr_range,
 };
 
 #[cfg(feature = "hardened")]
