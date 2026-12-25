@@ -420,8 +420,7 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             let f = zero_out_struct::<sys::VkPhysicalDeviceRobustness2FeaturesKHR>(node);
             f.robustBufferAccess2 = sys::VK_TRUE;
             f.robustImageAccess2 = sys::VK_TRUE;
-            // nullDescriptor stays VK_FALSE: null sampler/push-descriptor handling is a
-            // separate follow-up, so device creation requesting it is rejected above.
+            f.nullDescriptor = sys::VK_TRUE;
             feat_end!(sys::VkPhysicalDeviceRobustness2FeaturesKHR, nullDescriptor)
         }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES => {

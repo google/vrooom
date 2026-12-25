@@ -4297,3 +4297,44 @@ fn robust_dynamic_buffer_partial_ranges() {
     unsafe { (cs.entry_fn)(&mut ctx) };
     assert_eq!(dst, [[1, 2, 3, 0], [5, 6, 99, 99], [9, 0, 0, 99], [10; 4]]);
 }
+
+#[test]
+fn robustness2_null_descriptor_access() {
+    let spv = compile_glsl(
+        "comp",
+        r#"
+        #version 450
+        layout(local_size_x = 1) in;
+        layout(binding=0) uniform sampler2D tex;
+        layout(binding=1, r32ui) uniform uimage2DMS ms;
+        layout(binding=2, r32ui) uniform uimageBuffer buf;
+        layout(binding=3) buffer Data { uint v[]; } data;
+        layout(binding=4) buffer Result { uvec4 outv[5]; };
+        void main() {
+            outv[0] = uvec4(textureSize(tex, 0), textureQueryLevels(tex), imageSamples(ms));
+            outv[1] = floatBitsToUint(textureLod(tex, vec2(0), 0.0));
+            imageStore(buf, 0, uvec4(42));
+            outv[2] = imageLoad(buf, 0);
+            data.v[0] = 42;
+            outv[3] = uvec4(data.v.length(), data.v[0], atomicAdd(data.v[0], 1), imageSize(buf));
+            outv[4] = imageLoad(ms, ivec2(0), 0);
+        }"#,
+    );
+    let cs = compile_compute_shader(&spv, "main").unwrap();
+    let mut desc = Box::new(DescriptorTable::default());
+    let mut out = [99u32; 20];
+    desc.buffers[0][4] = DescriptorBufferBinding {
+        ptr: out.as_mut_ptr().cast(),
+        size: core::mem::size_of_val(&out) as u64,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 4,
+        exec_mask: 1,
+        local_size: cs.local_size,
+        num_workgroups: [1; 3],
+        descriptors: &*desc,
+        ..unsafe { core::mem::zeroed() }
+    };
+    unsafe { (cs.entry_fn)(&mut ctx) };
+    assert_eq!(out, [0; 20]);
+}

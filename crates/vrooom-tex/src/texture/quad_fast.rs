@@ -81,23 +81,9 @@ pub unsafe extern "C" fn vrooom_sample_2d_single_mip_fast<
     out_rgba4: *mut f32,
 ) {
     let Some((img, samp)) = lookup_img_samp(desc, img_sb, samp_sb) else {
-        for c in 0..4 {
-            let fill = if c == 3 { 1.0 } else { 0.0 };
-            for l in 0..4 {
-                *out_rgba4.add(c * 4 + l) = fill;
-            }
-        }
+        core::ptr::write_bytes(out_rgba4, 0, 16);
         return;
     };
-    if img.ptr.is_null() {
-        for c in 0..4 {
-            let fill = if c == 3 { 1.0 } else { 0.0 };
-            for l in 0..4 {
-                *out_rgba4.add(c * 4 + l) = fill;
-            }
-        }
-        return;
-    }
     crate::hist::record_quad_sample(crate::hist::SamplePath::QuadSimd, img, samp, _flags);
     let u = &*(u4 as *const [f32; 4]);
     let v = &*(v4 as *const [f32; 4]);
@@ -119,23 +105,9 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
     out_rgba4: *mut f32,
 ) {
     let Some((img, samp)) = lookup_img_samp(desc, img_sb, samp_sb) else {
-        for c in 0..4 {
-            let fill = if c == 3 { 1.0 } else { 0.0 };
-            for l in 0..4 {
-                *out_rgba4.add(c * 4 + l) = fill;
-            }
-        }
+        core::ptr::write_bytes(out_rgba4, 0, 16);
         return;
     };
-    if img.ptr.is_null() {
-        for c in 0..4 {
-            let fill = if c == 3 { 1.0 } else { 0.0 };
-            for l in 0..4 {
-                *out_rgba4.add(c * 4 + l) = fill;
-            }
-        }
-        return;
-    }
     crate::hist::record_quad_sample(crate::hist::SamplePath::QuadSimd, img, samp, flags);
     let u = &*(u4 as *const [f32; 4]);
     let v = &*(v4 as *const [f32; 4]);
@@ -588,23 +560,9 @@ pub unsafe extern "C" fn vrooom_sample_2d_single_mip_cached<
     out_rgba4: *mut f32,
 ) {
     let Some((img, samp)) = lookup_img_samp(desc, img_sb, samp_sb) else {
-        for c in 0..4 {
-            let fill = if c == 3 { 1.0 } else { 0.0 };
-            for l in 0..4 {
-                *out_rgba4.add(c * 4 + l) = fill;
-            }
-        }
+        core::ptr::write_bytes(out_rgba4, 0, 16);
         return;
     };
-    if img.ptr.is_null() {
-        for c in 0..4 {
-            let fill = if c == 3 { 1.0 } else { 0.0 };
-            for l in 0..4 {
-                *out_rgba4.add(c * 4 + l) = fill;
-            }
-        }
-        return;
-    }
     crate::hist::record_quad_sample(crate::hist::SamplePath::QuadSimd, img, samp, _flags);
     let u = &*(u4 as *const [f32; 4]);
     let v = &*(v4 as *const [f32; 4]);
@@ -904,7 +862,13 @@ pub(super) unsafe fn fill_wave_rgba(req: *mut TexWaveRequest, r: f32, g: f32, b:
 #[cold]
 #[inline(never)]
 pub(super) unsafe fn fill_wave_default(req: *mut TexWaveRequest) {
-    fill_wave_rgba(req, 0.0, 0.0, 0.0, 1.0);
+    let img = (*req).img;
+    let alpha = if img.is_null() || (*img).ptr.is_null() {
+        0.0
+    } else {
+        1.0
+    };
+    fill_wave_rgba(req, 0.0, 0.0, 0.0, alpha);
 }
 
 /// Stub wave sampler used when `VROOOM_KILL=tex` is active.
@@ -930,8 +894,8 @@ unsafe fn sample_wave_fallback_inner(req: *mut TexWaveRequest) {
         return;
     }
     let r = &mut *req;
-    if r.img.is_null() || r.samp.is_null() {
-        fill_wave_rgba(req, 0.0, 0.0, 0.0, 1.0);
+    if r.img.is_null() || r.samp.is_null() || (*r.img).ptr.is_null() {
+        fill_wave_default(req);
         return;
     }
     let img = &*r.img;
@@ -1608,13 +1572,13 @@ pub unsafe extern "C" fn vrooom_sample_wave_rgba8_aniso<const BGRA: bool, const 
     }
     let r = &mut *req;
     if r.img.is_null() || r.samp.is_null() {
-        fill_wave_rgba(req, 0.0, 0.0, 0.0, 1.0);
+        fill_wave_default(req);
         return;
     }
     let img = &*r.img;
     let samp = &*r.samp;
     if img.ptr.is_null() {
-        fill_wave_rgba(req, 0.0, 0.0, 0.0, 1.0);
+        fill_wave_default(req);
         return;
     }
     let flags = r.flags;
@@ -1969,13 +1933,13 @@ unsafe fn sample_wave_compressed_impl(
     }
     let r = &mut *req;
     if r.img.is_null() || r.samp.is_null() {
-        fill_wave_rgba(req, 0.0, 0.0, 0.0, 1.0);
+        fill_wave_default(req);
         return;
     }
     let img = &*r.img;
     let samp = &*r.samp;
     if img.ptr.is_null() {
-        fill_wave_rgba(req, 0.0, 0.0, 0.0, 1.0);
+        fill_wave_default(req);
         return;
     }
     let flags = r.flags;

@@ -1416,7 +1416,16 @@ impl<'a> WaveLowerer<'a> {
         );
         let safe_ext = self.fb.ins().select(ext_ok, ext_elem, inline_ptr);
         let img_ptr = self.fb.ins().select(is_inline, inline_ptr, safe_ext);
-        (img_ptr, valid)
+        // An allocated table slot can hold a null descriptor. Its size, levels
+        // and sample count are all zero, regardless of the ABI defaults.
+        let data = self.fb.ins().load(
+            self.ptr_ty,
+            ro,
+            img_ptr,
+            offset_of!(DescriptorImageBinding, ptr) as i32,
+        );
+        let bound = self.fb.ins().icmp_imm_u(IntCC::NotEqual, data, 0);
+        (img_ptr, self.fb.ins().band(valid, bound))
     }
 
     /// Resolve `*const DescriptorSamplerBinding` for a static `(set, binding)` (< 8, < 16),
@@ -3255,7 +3264,8 @@ impl<'a> WaveLowerer<'a> {
             );
             let one = self.fb.ins().iconst(types::I32, 1);
             let clamped = self.fb.ins().umax(raw, one);
-            let s = self.fb.ins().select(valid, clamped, one);
+            let zero = self.fb.ins().iconst(types::I32, 0);
+            let s = self.fb.ins().select(valid, clamped, zero);
             let s_v = self.fb.ins().splat(types::I32X4, s);
             self.define_ssa(rid, rt, SimdVal::Scalar(s_v));
             return Ok(());

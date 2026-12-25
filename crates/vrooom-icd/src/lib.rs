@@ -1038,7 +1038,7 @@ mod tests {
         assert!(end.is_some());
         assert_eq!(feat.robustBufferAccess2, sys::VK_TRUE);
         assert_eq!(feat.robustImageAccess2, sys::VK_TRUE);
-        assert_eq!(feat.nullDescriptor, sys::VK_FALSE);
+        assert_eq!(feat.nullDescriptor, sys::VK_TRUE);
     }
 
     #[test]

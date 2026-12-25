@@ -862,3 +862,16 @@ fn robust_vertex_oob_components() {
         1
     );
 }
+
+#[test]
+fn robustness2_null_vertex_binding() {
+    let vb = ResolvedVertexBuffer::default();
+    assert_eq!(
+        decode_vertex_attr(vb, 0, sys::VK_FORMAT_R8G8B8A8_UNORM),
+        [0.0; 4]
+    );
+    assert_eq!(
+        decode_vertex_attr(vb, 0, sys::VK_FORMAT_R32_SFLOAT),
+        [0.0, 0.0, 0.0, 1.0]
+    );
+}

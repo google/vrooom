@@ -949,3 +949,39 @@ fn robustness2_ycbcr_implicit_alpha() {
         assert_eq!(robust_oob_texel(&img, false), [0.0, 0.0, 0.0, 1.0]);
     }
 }
+
+#[test]
+fn robustness2_null_image_queries_and_sampling() {
+    let table = crate::abi::DescriptorTable::default();
+    let mut size = [-1; 4];
+    vrooom_image_query_size(&table, 0, i32::MAX, size.as_mut_ptr());
+    assert_eq!(size, [0; 4]);
+    assert_eq!(vrooom_image_query_samples(&table, 0), 0);
+    let uv = [0.0; 4];
+    let mut out = [f32::NAN; 16];
+    unsafe {
+        vrooom_sample_2d_single_mip_fast::<false, false, false>(
+            &table,
+            0,
+            0,
+            uv.as_ptr(),
+            uv.as_ptr(),
+            core::ptr::null(),
+            0,
+            out.as_mut_ptr(),
+        );
+    }
+    assert_eq!(out, [0.0; 16]);
+    let mut req = TexWaveRequest {
+        img: &table.images[0][0],
+        samp: &table.samplers[0][0],
+        lane_count: 4,
+        active_quad_mask: 1,
+        data: [[1.0; 64]; 4],
+        ..unsafe { core::mem::zeroed() }
+    };
+    unsafe { vrooom_sample_wave_fallback(&mut req) };
+    for channel in req.data {
+        assert_eq!(channel[..4], [0.0; 4]);
+    }
+}

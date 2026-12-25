@@ -354,6 +354,11 @@ pub(super) fn lookup_img_samp(
         return None;
     };
 
+    // A null view has no format or dimensions. Skip component substitution,
+    // address modes and depth comparison, even with a valid sampler.
+    if img.ptr.is_null() {
+        return None;
+    }
     let samp_ext = &dt.set_ext[sset];
     let samp: &'static DescriptorSamplerBinding = if samp_ext.samplers_ptr.is_null() {
         if sbind < MAX_BINDINGS_PER_SET {
@@ -418,12 +423,7 @@ pub extern "C" fn vrooom_sample_2d_quad(
     }
     let Some((img, samp)) = lookup_img_samp(desc, img_sb, samp_sb) else {
         unsafe {
-            for c in 0..4 {
-                let fill = if c == 3 { 1.0 } else { 0.0 };
-                for l in 0..4 {
-                    *out_rgba4.add(c * 4 + l) = fill;
-                }
-            }
+            core::ptr::write_bytes(out_rgba4, 0, 16);
         }
         return;
     };
@@ -2735,7 +2735,7 @@ pub extern "C" fn vrooom_image_write_quad(
 /// Query sample count for `OpImageQuerySamples` (`textureSamples` / `imageSamples`).
 pub extern "C" fn vrooom_image_query_samples(desc: *const DescriptorTable, img_sb: u32) -> i32 {
     let Some((img, _)) = lookup_img_samp(desc, img_sb, 0) else {
-        return 1;
+        return 0;
     };
     img.samples.max(1) as i32
 }

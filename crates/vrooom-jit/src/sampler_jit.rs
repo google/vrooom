@@ -960,15 +960,11 @@ fn build_cranelift_sampler_kernel(
         let non_null = fb.ins().icmp_imm_u(IntCC::NotEqual, data_ptr, 0);
         fb.ins().brif(non_null, body_blk, &[], null_blk, &[]);
 
-        // Null / out-of-bounds image fast exit -> write (0, 0, 0, 1)
+        // A null descriptor returns zero in all four components.
         fb.switch_to_block(null_blk);
-        let z0 = fb.ins().f32const(0.0);
-        let one = fb.ins().f32const(1.0);
-        for l in 0..4i32 {
-            fb.ins().store(MemFlagsData::new(), z0, out_ptr, (0 * 4 + l) * 4);
-            fb.ins().store(MemFlagsData::new(), z0, out_ptr, (1 * 4 + l) * 4);
-            fb.ins().store(MemFlagsData::new(), z0, out_ptr, (2 * 4 + l) * 4);
-            fb.ins().store(MemFlagsData::new(), one, out_ptr, (3 * 4 + l) * 4);
+        let zero = fb.ins().f32const(0.0);
+        for i in 0..16 {
+            fb.ins().store(MemFlagsData::new(), zero, out_ptr, i * 4);
         }
         fb.ins().return_(&[]);
 
