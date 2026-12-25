@@ -792,4 +792,95 @@ mod tests {
             "infinite q must be rejected by precheck_triangle_pretransformed"
         );
     }
+
+    #[test]
+    fn build_and_precheck_snap_shared_edges_identically() {
+        fn vert(p: [f32; 2], w: f32) -> ClipVertex {
+            let mut v = ClipVertex { pos: [p[0], p[1], 0.25 * w, w], ..Default::default() };
+            v.varyings[0] = p[0];
+            v
+        }
+        fn state(s: &TriangleSetup) -> ([u32; 15], [(i64, i64, i64, i64); 3], PixelRect, u32) {
+            let [p0, p10, p20] = s.varyings[0];
+            (
+                [
+                    s.x0, s.y0, s.z0, s.dz10, s.dz20, s.q0, s.q1, s.q2, s.db1_dx, s.db1_dy,
+                    s.db2_dx, s.db2_dy, p0, p10, p20,
+                ]
+                .map(f32::to_bits),
+                s.edges.map(|e| (e.a, e.b, e.c, e.bias)),
+                s.bbox,
+                s.is_front_facing,
+            )
+        }
+        fn covers(s: &TriangleSetup, x: i32, y: i32) -> bool {
+            s.bbox.contains_pixel(x, y)
+                && s.edges.iter().all(|e| e.eval_pixel_center(x, y) >= 0)
+        }
+
+        let vp = Viewport::new(800, 600);
+        let flipped = Viewport { y: 600.0, height: -600.0, ..vp };
+        let shifted = Viewport { x: 16.0, ..vp };
+        // Inclusive sample ranges (x0, y0, x1, y1); all run along the shared edge.
+        let column = (774, 61, 774, 299);
+        let row = (84, 341, 399, 341);
+        let row_flipped = (84, 258, 399, 258);
+        let shifted_column = (790, 61, 790, 299);
+        // (name, viewport, w, shared edge, left apex, right apex, sample range)
+        let cases = [
+            ("gap", vp, 251.0, [[235.0, 0.0], [235.0, -200.0]], [-235.0, 0.0], [753.0, 0.0], column),
+            ("double", vp, 251.0, [[235.0, 0.0], [235.0, -200.0]], [-753.0, 0.0], [250.0, 0.0], column),
+            ("inside", vp, 251.0, [[235.0, 0.0], [235.0, -200.0]], [-235.0, 0.0], [250.0, 0.0], column),
+            ("outside", vp, 251.0, [[235.0, 0.0], [235.0, -200.0]], [-753.0, 0.0], [753.0, 0.0], column),
+            ("y axis", vp, 253.0, [[0.0, 35.0], [-200.0, 35.0]], [0.0, -240.0], [0.0, 759.0], row),
+            ("flipped", flipped, 253.0, [[0.0, 35.0], [-200.0, 35.0]], [0.0, -240.0], [0.0, 759.0], row_flipped),
+            ("shifted", shifted, 251.0, [[235.0, 0.0], [235.0, -200.0]], [-235.0, 0.0], [753.0, 0.0], shifted_column),
+        ];
+
+        for (name, vp, w, [a, b], left, right, (x0, y0, x1, y1)) in cases {
+            let clip = vp.pixel_rect();
+            for swap in [false, true] {
+                // [left, right] x [build_with_opts, precheck + fill]
+                let setups = [[a, b, left], [b, a, right]].map(|mut p| {
+                    if swap {
+                        p.swap(1, 2);
+                    }
+                    let v = p.map(|p| vert(p, w));
+                    let opts = RasterOptions::default();
+                    let (cull, face) = (CullMode::None, FrontFace::CounterClockwise);
+
+                    let mut built = TriangleSetup::default();
+                    assert!(built.build_with_opts(
+                        &v[0], &v[1], &v[2], &vp, clip, cull, face, 1, &opts,
+                    ));
+                    let pre =
+                        precheck_triangle(v[0].pos, v[1].pos, v[2].pos, &vp, clip, cull, face)
+                            .expect("visible triangle");
+                    let mut filled = TriangleSetup::default();
+                    filled.fill_from_prechecked(
+                        &pre,
+                        &v[0].varyings[..1],
+                        &v[1].varyings[..1],
+                        &v[2].varyings[..1],
+                        &vp,
+                        &opts,
+                    );
+                    assert_eq!(state(&built), state(&filled), "{name} swap={swap}");
+                    [built, filled]
+                });
+
+                // Geometry shards mix the two paths across an edge: every pairing must cover once.
+                for l in &setups[0] {
+                    for r in &setups[1] {
+                        for y in y0..=y1 {
+                            for x in x0..=x1 {
+                                let n = u8::from(covers(l, x, y)) + u8::from(covers(r, x, y));
+                                assert_eq!(n, 1, "{name} swap={swap} pixel=({x},{y})");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

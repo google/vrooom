@@ -272,6 +272,23 @@ pub struct PrecheckedTri {
     pub swapped_12: bool,
 }
 
+/// Project clip-space `(x, y)` to fixed-point window coordinates with the centered viewport
+/// transform shared by precheck, wave pretransform, and guard-band clip paths.
+#[inline(always)]
+fn screen_fixed_xy(
+    x: f32,
+    y: f32,
+    q: f32,
+    cx: f32,
+    cy: f32,
+    half_w: f32,
+    half_h: f32,
+) -> (Fixed28_4, Fixed28_4) {
+    let sx = cx + (x * q) * half_w;
+    let sy = cy + (y * q) * half_h;
+    (Fixed28_4::from_f32(sx), Fixed28_4::from_f32(sy))
+}
+
 /// Fast position-only triangle pre-check (culling + winding normalization + clipped bbox).
 /// Returns `None` if degenerate, culled, or outside `clip_rect` — zero varying accesses!
 #[inline]
@@ -304,12 +321,9 @@ pub fn precheck_triangle(
     let cx = viewport.x + half_w;
     let cy = viewport.y + half_h;
 
-    let fx0 = Fixed28_4::from_f32(cx + p0[0] * q0 * half_w);
-    let fy0 = Fixed28_4::from_f32(cy + p0[1] * q0 * half_h);
-    let fx1 = Fixed28_4::from_f32(cx + p1[0] * q1 * half_w);
-    let fy1 = Fixed28_4::from_f32(cy + p1[1] * q1 * half_h);
-    let fx2 = Fixed28_4::from_f32(cx + p2[0] * q2 * half_w);
-    let fy2 = Fixed28_4::from_f32(cy + p2[1] * q2 * half_h);
+    let (fx0, fy0) = screen_fixed_xy(p0[0], p0[1], q0, cx, cy, half_w, half_h);
+    let (fx1, fy1) = screen_fixed_xy(p1[0], p1[1], q1, cx, cy, half_w, half_h);
+    let (fx2, fy2) = screen_fixed_xy(p2[0], p2[1], q2, cx, cy, half_w, half_h);
 
     let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
     let z0 = z_bias + (p0[2] * q0) * z_scale;
@@ -439,7 +453,7 @@ unsafe fn pretransform_wave_soa_simd<S: Simd>(
                 all_valid.select(w, ones)
             };
             let q = ones / w_safe;
-            // Separate mul + add (not FMA) to match scalar `cx + p[0] * q * half_w` bit-for-bit.
+            // Separate mul + add (not FMA) to match `screen_fixed_xy` bit-for-bit.
             let sx = v_cx + (x * q) * v_hw;
             let sy = v_cy + (y * q) * v_hh;
             let sx_c = sx.max_precise(v_neg8m).min_precise(v_pos8m);
@@ -515,8 +529,9 @@ pub fn pretransform_wave_soa(
         out.oc[i] = oc;
         if oc == 0 {
             let q = 1.0 / p[3];
-            out.fx[i] = Fixed28_4::from_f32(cx + p[0] * q * half_w);
-            out.fy[i] = Fixed28_4::from_f32(cy + p[1] * q * half_h);
+            let (fx, fy) = screen_fixed_xy(p[0], p[1], q, cx, cy, half_w, half_h);
+            out.fx[i] = fx;
+            out.fy[i] = fy;
             out.z[i] = z_bias + (p[2] * q) * z_scale;
             out.q[i] = q;
         }
@@ -944,12 +959,15 @@ impl TriangleSetup {
             return false;
         }
 
+        let half_w = 0.5 * viewport.width;
+        let half_h = 0.5 * viewport.height;
+        let cx = viewport.x + half_w;
+        let cy = viewport.y + half_h;
         let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
         let to_screen = |v: &ClipVertex, q: f32| -> (Fixed28_4, Fixed28_4, f32) {
-            let sx = viewport.x + (v.pos[0] * q * 0.5 + 0.5) * viewport.width;
-            let sy = viewport.y + (v.pos[1] * q * 0.5 + 0.5) * viewport.height;
+            let (fx, fy) = screen_fixed_xy(v.pos[0], v.pos[1], q, cx, cy, half_w, half_h);
             let sz = z_bias + (v.pos[2] * q) * z_scale;
-            (Fixed28_4::from_f32(sx), Fixed28_4::from_f32(sy), sz)
+            (fx, fy, sz)
         };
 
         let (fx0, fy0, z0) = to_screen(v0, q0);
