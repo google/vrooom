@@ -981,6 +981,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn robustness2_pipeline_defaults() {
+        let mut pd = VrooomPhysicalDevice {
+            header: DispatchableHeader::new(),
+            instance: core::ptr::null_mut(),
+            wave_width: WaveWidth::from_env(),
+        };
+        let mut props: sys::VkPhysicalDeviceProperties2 = unsafe { core::mem::zeroed() };
+        let mut pipeline: sys::VkPhysicalDevicePipelineRobustnessProperties =
+            unsafe { core::mem::zeroed() };
+        let mut core14: sys::VkPhysicalDeviceVulkan14Properties = unsafe { core::mem::zeroed() };
+        props.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        pipeline.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_PROPERTIES;
+        core14.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES;
+        props.pNext = core::ptr::from_mut(&mut pipeline).cast();
+        pipeline.pNext = core::ptr::from_mut(&mut core14).cast();
+        unsafe {
+            VrooomDriver::get_physical_device_properties2(
+                core::ptr::from_mut(&mut pd).cast(),
+                &mut props,
+            );
+        }
+        for value in [
+            pipeline.defaultRobustnessStorageBuffers,
+            pipeline.defaultRobustnessUniformBuffers,
+            pipeline.defaultRobustnessVertexInputs,
+            core14.defaultRobustnessStorageBuffers,
+            core14.defaultRobustnessUniformBuffers,
+            core14.defaultRobustnessVertexInputs,
+        ] {
+            assert_eq!(
+                value,
+                sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2
+            );
+        }
+        for value in [
+            pipeline.defaultRobustnessImages,
+            core14.defaultRobustnessImages,
+        ] {
+            assert_eq!(
+                value,
+                sys::VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2
+            );
+        }
+    }
+
+    #[test]
     fn robustness2_extensions_features_and_properties() {
         assert!(DEVICE_EXTENSIONS.contains(&"VK_EXT_robustness2"));
         assert!(DEVICE_EXTENSIONS.contains(&"VK_KHR_robustness2"));

@@ -135,6 +135,8 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_EXT_subgroup_size_control",
     "VK_EXT_image_robustness",
     "VK_EXT_pipeline_robustness",
+    "VK_EXT_robustness2",
+    "VK_KHR_robustness2",
     "VK_EXT_primitives_generated_query",
     "VK_EXT_pipeline_protected_access",
     "VK_KHR_extended_flags",

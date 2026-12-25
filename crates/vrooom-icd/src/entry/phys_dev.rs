@@ -2121,13 +2121,13 @@ impl VrooomDriver {
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_PROPERTIES => {
                 let pr = zero_out_struct::<sys::VkPhysicalDevicePipelineRobustnessProperties>(node);
                 pr.defaultRobustnessStorageBuffers =
-                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
                 pr.defaultRobustnessUniformBuffers =
-                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
                 pr.defaultRobustnessVertexInputs =
-                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
                 pr.defaultRobustnessImages =
-                    sys::VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2;
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES => {
                 let lr = zero_out_struct::<sys::VkPhysicalDeviceLineRasterizationProperties>(node);
@@ -2320,13 +2320,13 @@ impl VrooomDriver {
                 p14.maxCombinedImageSamplerDescriptorCount = 1;
                 p14.fragmentShadingRateClampCombinerInputs = sys::VK_FALSE;
                 p14.defaultRobustnessStorageBuffers =
-                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
                 p14.defaultRobustnessUniformBuffers =
-                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
                 p14.defaultRobustnessVertexInputs =
-                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
                 p14.defaultRobustnessImages =
-                    sys::VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2;
                 p14.optimalTilingLayoutUUID = *b"VROOOM-OPT-00001";
                 p14.identicalMemoryTypeRequirements = sys::VK_TRUE;
                 p14.pCopySrcLayouts = src_ptr;

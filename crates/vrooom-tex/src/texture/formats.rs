@@ -273,6 +273,7 @@ const fn format_channel_count(fmt: u32) -> usize {
         | 144 // VK_FORMAT_BC6H_SFLOAT_BLOCK
         | 147 // VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK
         | 148 // VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK
+        | 1000156000..=1000156006 // Packed and multi-planar 8-bit YCbCr
         => 3,
         _ => 4,
     }

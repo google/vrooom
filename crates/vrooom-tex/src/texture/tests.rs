@@ -938,3 +938,14 @@ fn robust_image_fetch_quad() {
         assert_eq!(out[4..], [0.0; 12]);
     }
 }
+
+#[test]
+fn robustness2_ycbcr_implicit_alpha() {
+    for format in 1000156000..=1000156006 {
+        let img = DescriptorImageBinding {
+            format,
+            ..Default::default()
+        };
+        assert_eq!(robust_oob_texel(&img, false), [0.0, 0.0, 0.0, 1.0]);
+    }
+}
