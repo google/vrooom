@@ -1743,6 +1743,29 @@ pub fn select_wave_rgba8_aniso(bgra: bool, srgb: bool) -> crate::abi::WaveSample
     }
 }
 
+/// Exact block-coordinate divmod for ASTC block extents.
+///
+/// Dispatching to a const-generic divisor lets LLVM replace the runtime
+/// `div`/`rem` pair with reciprocal multiplication for the non-power-of-two
+/// ASTC extents (5, 6, 10, 12); 4 and 8 stay shifts. Unknown extents keep
+/// the generic runtime path.
+#[inline(always)]
+fn astc_block_divmod(x: u32, d: u32) -> (u32, u32) {
+    #[inline(always)]
+    fn divmod_const<const D: u32>(x: u32) -> (u32, u32) {
+        (x / D, x % D)
+    }
+    match d {
+        4 => (x >> 2, x & 3),
+        5 => divmod_const::<5>(x),
+        6 => divmod_const::<6>(x),
+        8 => (x >> 3, x & 7),
+        10 => divmod_const::<10>(x),
+        12 => divmod_const::<12>(x),
+        _ => (x / d, x % d),
+    }
+}
+
 pub(super) const COMPRESSED_CODEC_ETC2: u8 = 0;
 pub(super) const COMPRESSED_CODEC_ASTC: u8 = 1;
 pub(super) const COMPRESSED_CODEC_BC: u8 = 2;
@@ -1814,19 +1837,15 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB
     let mut fetch_px = |x: i32, y: i32| -> u32 {
         let xu = x as u32;
         let yu = y as u32;
-        let (bx, lx) = if CODEC == COMPRESSED_CODEC_ASTC && bw == 8 {
-            (xu >> 3, xu & 7)
-        } else if CODEC != COMPRESSED_CODEC_ASTC || bw == 4 {
+        let (bx, lx) = if CODEC == COMPRESSED_CODEC_ASTC {
+            astc_block_divmod(xu, bw)
+        } else {
             (xu >> 2, xu & 3)
-        } else {
-            (xu / bw, xu % bw)
         };
-        let (by, ly) = if CODEC == COMPRESSED_CODEC_ASTC && bh == 8 {
-            (yu >> 3, yu & 7)
-        } else if CODEC != COMPRESSED_CODEC_ASTC || bh == 4 {
-            (yu >> 2, yu & 3)
+        let (by, ly) = if CODEC == COMPRESSED_CODEC_ASTC {
+            astc_block_divmod(yu, bh)
         } else {
-            (yu / bh, yu % bh)
+            (yu >> 2, yu & 3)
         };
         if bx != cur_bx || by != cur_by {
             let bptr = base_ptr.add((by as usize) * stride + (bx as usize) * block_bytes);
@@ -2102,20 +2121,8 @@ pub(super) unsafe fn sample_quad_astc_unorm_soa(
     let mut fetch_px = |x: i32, y: i32| -> [u16; 4] {
         let xu = x as u32;
         let yu = y as u32;
-        let (bx, lx) = if bw == 8 {
-            (xu >> 3, xu & 7)
-        } else if bw == 4 {
-            (xu >> 2, xu & 3)
-        } else {
-            (xu / bw, xu % bw)
-        };
-        let (by, ly) = if bh == 8 {
-            (yu >> 3, yu & 7)
-        } else if bh == 4 {
-            (yu >> 2, yu & 3)
-        } else {
-            (yu / bh, yu % bh)
-        };
+        let (bx, lx) = astc_block_divmod(xu, bw);
+        let (by, ly) = astc_block_divmod(yu, bh);
         if bx != cur_bx || by != cur_by {
             let bptr = base_ptr.add((by as usize) * stride + (bx as usize) * block_bytes);
             cur_blk = crate::astc::get_astc_gen16_block(fmt, bptr);
@@ -2194,3 +2201,69 @@ pub fn select_wave_compressed_bc_8bit(srgb: bool) -> crate::abi::WaveSampleFn {
     }
 }
 
+#[cfg(test)]
+mod astc_divmod_tests {
+    use super::astc_block_divmod;
+
+    #[test]
+    fn astc_block_divmod_matches_runtime_divmod() {
+        // Every ASTC LDR block extent, exhaustive over plausible texture
+        // coordinates plus boundaries near u32::MAX.
+        for d in [4u32, 5, 6, 8, 10, 12] {
+            for x in 0..=65_535u32 {
+                assert_eq!(astc_block_divmod(x, d), (x / d, x % d), "x={x} d={d}");
+            }
+            let mut state = 0x9E37_79B9u32 ^ d;
+            for _ in 0..100_000 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                assert_eq!(
+                    astc_block_divmod(state, d),
+                    (state / d, state % d),
+                    "x={state} d={d}"
+                );
+            }
+            for x in [u32::MAX - 12, u32::MAX - 1, u32::MAX] {
+                assert_eq!(astc_block_divmod(x, d), (x / d, x % d), "x={x} d={d}");
+            }
+        }
+    }
+
+    /// Manual bench: `cargo test --release -p vrooom-tex astc_divmod_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn astc_divmod_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        // 16 bilinear corners of a quad, mixed non-power-of-two extents.
+        let coords: Vec<u32> = (0..16_384u32).map(|i| (i * 2_654_435_761) >> 13).collect();
+        for d in [5u32, 6, 10, 12] {
+            let mut best = [f64::MAX; 2];
+            for _ in 0..7 {
+                let t = Instant::now();
+                let mut acc = 0u32;
+                for &x in &coords {
+                    let (q, r) = (black_box(x) / black_box(d), black_box(x) % black_box(d));
+                    acc = acc.wrapping_add(q ^ r);
+                }
+                black_box(acc);
+                best[0] = best[0].min(t.elapsed().as_nanos() as f64 / coords.len() as f64);
+                let t = Instant::now();
+                let mut acc = 0u32;
+                for &x in &coords {
+                    let (q, r) = astc_block_divmod(black_box(x), black_box(d));
+                    acc = acc.wrapping_add(q ^ r);
+                }
+                black_box(acc);
+                best[1] = best[1].min(t.elapsed().as_nanos() as f64 / coords.len() as f64);
+            }
+            println!(
+                "astc divmod d={d}: runtime {:.3} ns/op, const-dispatch {:.3} ns/op ({:.2}x)",
+                best[0],
+                best[1],
+                best[0] / best[1]
+            );
+        }
+    }
+}
