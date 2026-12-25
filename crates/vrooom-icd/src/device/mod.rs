@@ -95,7 +95,7 @@ use vrooom_jit::{
 };
 use vrooom_spirv::GeomOutputTopology;
 use vrooom_rast::{
-    clip_and_expand_line_vulkan_mode, clip_outcode_opts, clip_triangle_vulkan_guard_band,
+    clip_and_expand_line_vulkan_with_interp, clip_outcode_opts, clip_triangle_vulkan_guard_band,
     compute_depth_bias_offset, evaluate_supertile_conservative, expand_point_vulkan,
     precheck_triangle, precheck_triangle_from_wave, precheck_triangle_pretransformed,
     pretransform_wave_soa, ClipVertex, CullMode, ExpandedQuadVerts, Fixed24_8, FrontFace,

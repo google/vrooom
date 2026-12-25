@@ -550,9 +550,29 @@ impl CpTokenSink<'_> {
                     depth_bias_enable: false,
                     ..*rast_opts
                 };
+                let (e1, e2);
+                let (v1_poly, v2_poly) = if flat_mask != 0 {
+                    let mut c1 = *tv1;
+                    let mut c2 = *tv2;
+                    let n_user = active_varyings.min(CLIP_DIST_VARYING_BASE);
+                    let mut fm = flat_mask;
+                    while fm != 0 {
+                        let c = fm.trailing_zeros() as usize;
+                        fm &= fm - 1;
+                        if c < n_user {
+                            c1.varyings[c] = tv0.varyings[c];
+                            c2.varyings[c] = tv0.varyings[c];
+                        }
+                    }
+                    e1 = c1;
+                    e2 = c2;
+                    (&e1, &e2)
+                } else {
+                    (tv1, tv2)
+                };
                 if pipe.polygon_mode == sys::VK_POLYGON_MODE_LINE {
-                    for (ea, eb) in [(tv0, tv1), (tv1, tv2), (tv2, tv0)] {
-                        if let Some((mut q, _)) = clip_and_expand_line_vulkan_mode(
+                    for (ea, eb) in [(tv0, v1_poly), (v1_poly, v2_poly), (v2_poly, tv0)] {
+                        if let Some((mut q, _)) = clip_and_expand_line_vulkan_with_interp(
                             ea,
                             eb,
                             active_varyings,
@@ -563,6 +583,8 @@ impl CpTokenSink<'_> {
                             cull_dist_count,
                             pipe.line_rasterization_mode,
                             0.0,
+                            flat_mask,
+                            nopersp_mask,
                         ) {
                             if poly_bias != 0.0 {
                                 for c in &mut q.corners {
@@ -580,7 +602,7 @@ impl CpTokenSink<'_> {
                         }
                     }
                 } else {
-                    for pv in [tv0, tv1, tv2] {
+                    for pv in [tv0, v1_poly, v2_poly] {
                         if let Some(mut q) = expand_point_vulkan(
                             pv,
                             viewport,
@@ -841,18 +863,26 @@ impl CpTokenSink<'_> {
                                         layer: prov.layer,
                                         viewport_index: prov.viewport_index,
                                     };
-                                    if let Some((q, next_stip)) = clip_and_expand_line_vulkan_mode(
-                                        &la,
-                                        &lb,
-                                        active_varyings,
-                                        vp,
-                                        eff_line_width,
-                                        pipe.depth_clamp_enable,
-                                        clip_dist_count,
-                                        cull_dist_count,
-                                        pipe.line_rasterization_mode,
-                                        gs_stipple,
-                                    ) {
+                                    let (flat_mask, nopersp_mask) = pipe
+                                        .fs
+                                        .as_ref()
+                                        .map(|fs| (fs.flat_varying_mask, fs.nopersp_varying_mask))
+                                        .unwrap_or((0, 0));
+                                    if let Some((q, next_stip)) =
+                                        clip_and_expand_line_vulkan_with_interp(
+                                            &la,
+                                            &lb,
+                                            active_varyings,
+                                            vp,
+                                            eff_line_width,
+                                            pipe.depth_clamp_enable,
+                                            clip_dist_count,
+                                            cull_dist_count,
+                                            pipe.line_rasterization_mode,
+                                            gs_stipple,
+                                            flat_mask,
+                                            nopersp_mask,
+                                        ) {
                                         gs_stipple = next_stip;
                                         self.submit_expanded_quad(
                                             &q,

@@ -2803,8 +2803,13 @@ impl CpTokenSink<'_> {
                                             layer: 0,
                                             viewport_index: la.viewport_index,
                                         };
+                                        let (flat_mask, nopersp_mask) = pipe
+                                            .fs
+                                            .as_ref()
+                                            .map(|fs| (fs.flat_varying_mask, fs.nopersp_varying_mask))
+                                            .unwrap_or((0, 0));
                                         if let Some((q, next_stipple)) =
-                                            clip_and_expand_line_vulkan_mode(
+                                            clip_and_expand_line_vulkan_with_interp(
                                                 la,
                                                 lb,
                                                 active_varyings,
@@ -2815,6 +2820,8 @@ impl CpTokenSink<'_> {
                                                 cull_dist_count,
                                                 pipe.line_rasterization_mode,
                                                 cur_stipple,
+                                                flat_mask,
+                                                nopersp_mask,
                                             )
                                         {
                                             if is_strip_topo {

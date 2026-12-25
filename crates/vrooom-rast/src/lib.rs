@@ -304,7 +304,8 @@ mod wave_interp;
 mod tests;
 
 pub use clip::{
-    clip_and_expand_line_vulkan, clip_and_expand_line_vulkan_mode, clip_triangle_vulkan,
+    clip_and_expand_line_vulkan, clip_and_expand_line_vulkan_mode,
+    clip_and_expand_line_vulkan_with_interp, clip_triangle_vulkan,
     clip_triangle_vulkan_full, clip_triangle_vulkan_guard_band, clip_triangle_vulkan_opts,
     clip_triangle_vulkan_with_interp, expand_point_vulkan, ExpandedQuadVerts, MAX_CLIP_POLY_VERTS,
 };

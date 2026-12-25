@@ -883,4 +883,103 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn line_clip_preserves_flat_bits_and_noperspective() {
+        let vp = Viewport::new(100, 100);
+        let flat_nan_bits: u32 = 0xFFFF_FFFF; // -1i32 / u32::MAX (IEEE-754 qNaN payload)
+        let flat_nan_payload: u32 = 0x7FC0_1234;
+        let flat_mask: u64 = (1 << 0) | (1 << 1) | (1 << 2);
+        let nopersp_mask: u64 = 1 << 3;
+
+        // 1. Unclipped line: flat integer/NaN bit patterns must survive untouched on both endpoints.
+        let mut u0 = ClipVertex {
+            pos: [-0.5, 0.0, 0.5, 1.0],
+            ..Default::default()
+        };
+        u0.varyings[0] = 42.0;
+        u0.varyings[1] = f32::from_bits(flat_nan_bits);
+        u0.varyings[2] = f32::from_bits(flat_nan_payload);
+        u0.varyings[3] = 2.0;
+        u0.varyings[4] = 10.0;
+        let mut u1 = ClipVertex {
+            pos: [0.5, 0.0, 0.5, 1.0],
+            ..Default::default()
+        };
+        u1.varyings[0] = 99.0;
+        u1.varyings[1] = f32::from_bits(0xDEAD_BEEF);
+        u1.varyings[2] = f32::from_bits(0x0000_0007);
+        u1.varyings[3] = 6.0;
+        u1.varyings[4] = 20.0;
+
+        let (uq, _) = clip_and_expand_line_vulkan_with_interp(
+            &u0,
+            &u1,
+            5,
+            &vp,
+            1.0,
+            false,
+            0,
+            0,
+            0,
+            0.0,
+            flat_mask,
+            nopersp_mask,
+        )
+        .expect("unclipped line visible");
+        for ep in &uq.endpoint_varyings {
+            assert_eq!(ep[0].to_bits(), 42.0f32.to_bits());
+            assert_eq!(ep[1].to_bits(), flat_nan_bits);
+            assert_eq!(ep[2].to_bits(), flat_nan_payload);
+        }
+        assert_eq!(uq.endpoint_varyings[0][3], 2.0);
+        assert_eq!(uq.endpoint_varyings[1][3], 6.0);
+
+        // 2. Clipped line with w0 != w1: left endpoint outside x = -w (v0: x=-3, w=1; v1: x=3, w=3).
+        // Clip plane x + w = 0 => d0 = -2, d1 = 6 => t0 = 2/8 = 0.25.
+        // Clipped pos w = 1 + 0.25*(3-1) = 1.5, so s_nopersp = (0.25 * 3.0) / 1.5 = 0.5.
+        let mut c0 = ClipVertex {
+            pos: [-3.0, 0.0, 0.5, 1.0],
+            ..Default::default()
+        };
+        c0.varyings[0] = 42.0;
+        c0.varyings[1] = f32::from_bits(flat_nan_bits);
+        c0.varyings[2] = f32::from_bits(flat_nan_payload);
+        c0.varyings[3] = 0.0;
+        c0.varyings[4] = 0.0;
+        let mut c1 = ClipVertex {
+            pos: [3.0, 0.0, 1.5, 3.0],
+            ..Default::default()
+        };
+        c1.varyings[0] = 99.0;
+        c1.varyings[1] = f32::from_bits(0x1234_5678);
+        c1.varyings[2] = f32::from_bits(0x8765_4321);
+        c1.varyings[3] = 8.0;
+        c1.varyings[4] = 8.0;
+
+        let (cq, _) = clip_and_expand_line_vulkan_with_interp(
+            &c0,
+            &c1,
+            5,
+            &vp,
+            1.0,
+            false,
+            0,
+            0,
+            0,
+            0.0,
+            flat_mask,
+            nopersp_mask,
+        )
+        .expect("clipped line visible");
+        for ep in &cq.endpoint_varyings {
+            assert_eq!(ep[0].to_bits(), 42.0f32.to_bits());
+            assert_eq!(ep[1].to_bits(), flat_nan_bits);
+            assert_eq!(ep[2].to_bits(), flat_nan_payload);
+        }
+        // NoPerspective varying uses s_nopersp = 0.5 -> 4.0 (not clip-space t = 0.25 -> 2.0).
+        assert!((cq.endpoint_varyings[0][3] - 4.0).abs() < 1e-5, "got {}", cq.endpoint_varyings[0][3]);
+        // Smooth varying uses clip-space t = 0.25 -> 2.0.
+        assert!((cq.endpoint_varyings[0][4] - 2.0).abs() < 1e-5, "got {}", cq.endpoint_varyings[0][4]);
+    }
 }
