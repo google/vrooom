@@ -17,6 +17,8 @@
 
 use core::cell::UnsafeCell;
 
+use fearless_simd::prelude::*;
+
 use vrooom_rast::{PixelRect, SampleLocations, TriangleSetup, Z_ORDER_QUAD_OFFSETS};
 use vrooom_sched::{
     box_zeroed_array, morton_st_idx, morton_tile_idx, CachePadded, SuperTileSize, MAX_SUPER_TILES,
@@ -1147,6 +1149,129 @@ pub unsafe fn ds_wave_attachment_msaa4_generic(
     }
 }
 
+
+// Fast row-wise depth/stencil resolve for the common same-format 4x MSAA cases.
+// D32 depth keeps the scalar f32 operation order; D24 depth/stencil resolve in
+// exact integer space instead of round-tripping through f32/f64 per sample.
+#[inline(always)]
+unsafe fn resolve_ds_row_simd<S: Simd>(
+    simd: S,
+    format: sys::VkFormat,
+    depth_mode: sys::VkResolveModeFlagBits,
+    stencil_mode: sys::VkResolveModeFlagBits,
+    do_d: bool,
+    do_s: bool,
+    s0: *const u8,
+    s1: *const u8,
+    s2: *const u8,
+    s3: *const u8,
+    d: *mut u8,
+    count: usize,
+) {
+    let load32 = |p: *const u8, i: usize, w: usize| {
+        S::u8s::from_slice(simd, core::slice::from_raw_parts(p.add(i * 4), w * 4))
+            .bitcast::<S::u32s>()
+    };
+    let w = S::u32s::LEN;
+    let mut i = 0usize;
+    while i + w <= count {
+        let v0 = load32(s0, i, w);
+        let v1 = load32(s1, i, w);
+        let v2 = load32(s2, i, w);
+        let v3 = load32(s3, i, w);
+        let out = if format == sys::VK_FORMAT_D32_SFLOAT {
+            let d0 = v0.bitcast::<S::f32s>();
+            let d1 = v1.bitcast::<S::f32s>();
+            let d2 = v2.bitcast::<S::f32s>();
+            let d3 = v3.bitcast::<S::f32s>();
+            let od = match depth_mode {
+                sys::VK_RESOLVE_MODE_AVERAGE_BIT => ((d0 + d1) + d2 + d3) * 0.25,
+                sys::VK_RESOLVE_MODE_MIN_BIT => d0.min_precise(d1).min_precise(d2).min_precise(d3),
+                sys::VK_RESOLVE_MODE_MAX_BIT => d0.max_precise(d1).max_precise(d2).max_precise(d3),
+                _ => d0,
+            };
+            od.bitcast::<S::u32s>()
+        } else {
+            // D24_UNORM_S8_UINT / X8_D24_UNORM_PACK32 packed word.
+            let dm = S::u32s::splat(simd, 0x00FF_FFFF);
+            let (a, b, c, e) = (v0 & dm, v1 & dm, v2 & dm, v3 & dm);
+            let od = match depth_mode {
+                sys::VK_RESOLVE_MODE_AVERAGE_BIT => (((a + b) + c + e) + S::u32s::splat(simd, 2)) >> 2,
+                sys::VK_RESOLVE_MODE_MIN_BIT => a.min(b).min(c).min(e),
+                sys::VK_RESOLVE_MODE_MAX_BIT => a.max(b).max(c).max(e),
+                _ => a,
+            };
+            let (a, b, c, e) = (v0 >> 24, v1 >> 24, v2 >> 24, v3 >> 24);
+            let os = match stencil_mode {
+                sys::VK_RESOLVE_MODE_MIN_BIT => a.min(b).min(c).min(e),
+                sys::VK_RESOLVE_MODE_MAX_BIT => a.max(b).max(c).max(e),
+                _ => a,
+            };
+            let cur = load32(d, i, w);
+            let depth_bits = if do_d { od } else { cur & dm };
+            let stencil_bits = if do_s { os << 24 } else { cur & S::u32s::splat(simd, 0xFF00_0000) };
+            depth_bits | stencil_bits
+        };
+        out.bitcast::<S::u8s>()
+            .store_slice(core::slice::from_raw_parts_mut(d.add(i * 4), w * 4));
+        i += w;
+    }
+    while i < count {
+        let v = [
+            (s0.add(i * 4) as *const u32).read_unaligned(),
+            (s1.add(i * 4) as *const u32).read_unaligned(),
+            (s2.add(i * 4) as *const u32).read_unaligned(),
+            (s3.add(i * 4) as *const u32).read_unaligned(),
+        ];
+        let out = if format == sys::VK_FORMAT_D32_SFLOAT {
+            let dv = v.map(f32::from_bits);
+            let od = match depth_mode {
+                sys::VK_RESOLVE_MODE_AVERAGE_BIT => ((dv[0] + dv[1]) + dv[2] + dv[3]) * 0.25,
+                sys::VK_RESOLVE_MODE_MIN_BIT => dv[0].min(dv[1]).min(dv[2]).min(dv[3]),
+                sys::VK_RESOLVE_MODE_MAX_BIT => dv[0].max(dv[1]).max(dv[2]).max(dv[3]),
+                _ => dv[0],
+            };
+            od.to_bits()
+        } else {
+            let dm = 0x00FF_FFFFu32;
+            let od = match depth_mode {
+                sys::VK_RESOLVE_MODE_AVERAGE_BIT => {
+                    ((v[0] & dm) + (v[1] & dm) + (v[2] & dm) + (v[3] & dm) + 2) >> 2
+                }
+                sys::VK_RESOLVE_MODE_MIN_BIT => (v[0] & dm).min(v[1] & dm).min(v[2] & dm).min(v[3] & dm),
+                sys::VK_RESOLVE_MODE_MAX_BIT => (v[0] & dm).max(v[1] & dm).max(v[2] & dm).max(v[3] & dm),
+                _ => v[0] & dm,
+            };
+            let os = match stencil_mode {
+                sys::VK_RESOLVE_MODE_MIN_BIT => (v[0] >> 24).min(v[1] >> 24).min(v[2] >> 24).min(v[3] >> 24),
+                sys::VK_RESOLVE_MODE_MAX_BIT => (v[0] >> 24).max(v[1] >> 24).max(v[2] >> 24).max(v[3] >> 24),
+                _ => v[0] >> 24,
+            };
+            let cur = (d.add(i * 4) as *const u32).read_unaligned();
+            (if do_d { od } else { cur & dm })
+                | (if do_s { os << 24 } else { cur & 0xFF00_0000 })
+        };
+        (d.add(i * 4) as *mut u32).write_unaligned(out);
+        i += 1;
+    }
+}
+
+crate::define_simd_dispatch! {
+    unsafe fn resolve_ds_row_fast(
+        format: sys::VkFormat,
+        depth_mode: sys::VkResolveModeFlagBits,
+        stencil_mode: sys::VkResolveModeFlagBits,
+        do_d: bool,
+        do_s: bool,
+        s0: *const u8,
+        s1: *const u8,
+        s2: *const u8,
+        s3: *const u8,
+        d: *mut u8,
+        count: usize,
+    ) => resolve_ds_row_simd
+}
+
 /// Resolve a 4× MSAA depth/stencil attachment (`src`) into a 1× depth/stencil attachment (`dst`)
 /// over `area`, supporting independent Vulkan 1.2 depth & stencil resolve modes
 /// (`SAMPLE_ZERO`, `AVERAGE`, `MIN`, `MAX`, `NONE`).
@@ -1180,6 +1305,59 @@ pub unsafe fn resolve_depth_stencil_attachment_msaa4(
         return;
     }
     let n_samples = src.samples.clamp(1, 4) as usize;
+    // Row-wise SIMD fast path: same format, 4 samples, no fast-clear tiles.
+    let fast_format = matches!(
+        src.format,
+        sys::VK_FORMAT_D32_SFLOAT
+            | sys::VK_FORMAT_D24_UNORM_S8_UINT
+            | sys::VK_FORMAT_X8_D24_UNORM_PACK32
+    );
+    let depth_mode_ok = matches!(
+        depth_mode,
+        sys::VK_RESOLVE_MODE_NONE
+            | sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+            | sys::VK_RESOLVE_MODE_AVERAGE_BIT
+            | sys::VK_RESOLVE_MODE_MIN_BIT
+            | sys::VK_RESOLVE_MODE_MAX_BIT
+    );
+    let stencil_mode_ok = matches!(
+        stencil_mode,
+        sys::VK_RESOLVE_MODE_NONE
+            | sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+            | sys::VK_RESOLVE_MODE_MIN_BIT
+            | sys::VK_RESOLVE_MODE_MAX_BIT
+    );
+    if fast_clear.is_none()
+        && fast_format
+        && src.format == dst.format
+        && src.samples == 4
+        && src.sample_stride > 0
+        && src.bpp == dst.bpp
+        && depth_mode_ok
+        && stencil_mode_ok
+    {
+        let bpp = src.bpp as usize;
+        let count = (bounds.max_x - bounds.min_x) as usize;
+        let ss = src.sample_stride as usize;
+        for py in bounds.min_y..bounds.max_y {
+            let s_off = (py as usize) * (src.row_stride as usize) + (bounds.min_x as usize) * bpp;
+            let d_off = (py as usize) * (dst.row_stride as usize) + (bounds.min_x as usize) * bpp;
+            resolve_ds_row_fast(
+                src.format,
+                depth_mode,
+                stencil_mode,
+                do_d,
+                do_s,
+                src.ptr.add(s_off),
+                src.ptr.add(ss + s_off),
+                src.ptr.add(ss * 2 + s_off),
+                src.ptr.add(ss * 3 + s_off),
+                dst.ptr.add(d_off),
+                count,
+            );
+        }
+        return;
+    }
     for py in bounds.min_y..bounds.max_y {
         for px in bounds.min_x..bounds.max_x {
             let ux = px as u32;

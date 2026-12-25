@@ -1263,3 +1263,231 @@ fn depth_bounds_filters_msaa4_per_sample_coverage() {
     assert_eq!(surviving, 0b0001);
     assert_eq!(sample_cov[0], 0b1010, "only samples 1 and 3 are inside [0.25, 0.75]");
 }
+
+#[test]
+fn msaa_ds_resolve_fast_matches_reference_all_modes() {
+    let (w, h, x0) = (40usize, 3usize, 3i32);
+    let modes_d = [
+        sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+        sys::VK_RESOLVE_MODE_AVERAGE_BIT,
+        sys::VK_RESOLVE_MODE_MIN_BIT,
+        sys::VK_RESOLVE_MODE_MAX_BIT,
+    ];
+    let modes_s = [
+        sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+        sys::VK_RESOLVE_MODE_MIN_BIT,
+        sys::VK_RESOLVE_MODE_MAX_BIT,
+    ];
+    let mut state = 0x1234_5678u32;
+    let mut rnd = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    for format in [
+        sys::VK_FORMAT_D32_SFLOAT,
+        sys::VK_FORMAT_D32_SFLOAT_S8_UINT,
+        sys::VK_FORMAT_D24_UNORM_S8_UINT,
+    ] {
+        let bpp = if format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT { 8 } else { 4 };
+        let stride = w * bpp + 4;
+        let plane = stride * h;
+        let mut src_buf = vec![0u8; plane * 4];
+        for b in src_buf.iter_mut() {
+            *b = rnd() as u8;
+        }
+        if format != sys::VK_FORMAT_D24_UNORM_S8_UINT {
+            for (k, bits) in [f32::NAN.to_bits(), f32::INFINITY.to_bits(), 0, 0x3F80_0000]
+                .iter()
+                .enumerate()
+            {
+                let off = k * plane + x0 as usize * bpp;
+                src_buf[off..off + 4].copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        for &dm in &modes_d {
+            for &sm in &modes_s {
+                for (do_d, do_s) in [(true, true), (true, false), (false, true)] {
+                    if format == sys::VK_FORMAT_D32_SFLOAT && do_s {
+                        continue;
+                    }
+                    let mut dst_buf = vec![0xA5u8; plane];
+                    let src_att = ActiveAttachment {
+                        ptr: src_buf.as_mut_ptr(),
+                        width: w as u32,
+                        height: h as u32,
+                        row_stride: stride as u32,
+                        bpp: bpp as u32,
+                        format,
+                        samples: 4,
+                        sample_stride: plane as u64,
+                        ..ActiveAttachment::default()
+                    };
+                    let dst_att = ActiveAttachment {
+                        ptr: dst_buf.as_mut_ptr(),
+                        samples: 1,
+                        sample_stride: 0,
+                        ..src_att
+                    };
+                    let area = PixelRect { min_x: x0, min_y: 0, max_x: w as i32, max_y: h as i32 };
+                    unsafe {
+                        resolve_depth_stencil_attachment_msaa4(
+                            &src_att,
+                            &dst_att,
+                            area,
+                            if do_d { dm } else { sys::VK_RESOLVE_MODE_NONE },
+                            if do_s { sm } else { sys::VK_RESOLVE_MODE_NONE },
+                            None,
+                        );
+                    }
+                    for py in 0..h {
+                        for px in x0 as usize..w {
+                            let words: Vec<u32> = (0..4)
+                                .map(|s| {
+                                    let off = s * plane + py * stride + px * bpp;
+                                    u32::from_le_bytes(src_buf[off..off + 4].try_into().unwrap())
+                                })
+                                .collect();
+                            let doff = py * stride + px * bpp;
+                            let got = u32::from_le_bytes(dst_buf[doff..doff + 4].try_into().unwrap());
+                            if format == sys::VK_FORMAT_D24_UNORM_S8_UINT {
+                                let dm24 = 0x00FF_FFFFu32;
+                                let ed = match dm {
+                                    sys::VK_RESOLVE_MODE_AVERAGE_BIT => {
+                                        (words.iter().map(|v| v & dm24).sum::<u32>() + 2) >> 2
+                                    }
+                                    sys::VK_RESOLVE_MODE_MIN_BIT => {
+                                        words.iter().map(|v| v & dm24).min().unwrap()
+                                    }
+                                    sys::VK_RESOLVE_MODE_MAX_BIT => {
+                                        words.iter().map(|v| v & dm24).max().unwrap()
+                                    }
+                                    _ => words[0] & dm24,
+                                };
+                                let es = match sm {
+                                    sys::VK_RESOLVE_MODE_MIN_BIT => {
+                                        words.iter().map(|v| v >> 24).min().unwrap()
+                                    }
+                                    sys::VK_RESOLVE_MODE_MAX_BIT => {
+                                        words.iter().map(|v| v >> 24).max().unwrap()
+                                    }
+                                    _ => words[0] >> 24,
+                                };
+                                let exp = (if do_d { ed } else { 0x00A5_A5A5 })
+                                    | (if do_s { es << 24 } else { 0xA500_0000 });
+                                assert_eq!(got, exp, "D24 dm={dm} sm={sm} px={px} py={py}");
+                            } else if do_d {
+                                let dv: [f32; 4] = words.iter().map(|v| f32::from_bits(*v)).collect::<Vec<_>>().try_into().unwrap();
+                                let ed = match dm {
+                                    sys::VK_RESOLVE_MODE_AVERAGE_BIT => {
+                                        ((dv[0] + dv[1]) + dv[2] + dv[3]) * 0.25
+                                    }
+                                    sys::VK_RESOLVE_MODE_MIN_BIT => {
+                                        dv[0].min(dv[1]).min(dv[2]).min(dv[3])
+                                    }
+                                    sys::VK_RESOLVE_MODE_MAX_BIT => {
+                                        dv[0].max(dv[1]).max(dv[2]).max(dv[3])
+                                    }
+                                    _ => dv[0],
+                                };
+                                assert!(
+                                    got == ed.to_bits() || (f32::from_bits(got).is_nan() && ed.is_nan()),
+                                    "D32 dm={dm} px={px} py={py} got={got:#x} exp={:#x}",
+                                    ed.to_bits()
+                                );
+                            }
+                            if format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT && do_s {
+                                let sv: Vec<u8> = (0..4)
+                                    .map(|s| src_buf[s * plane + py * stride + px * bpp + 4])
+                                    .collect();
+                                let es = match sm {
+                                    sys::VK_RESOLVE_MODE_MIN_BIT => *sv.iter().min().unwrap(),
+                                    sys::VK_RESOLVE_MODE_MAX_BIT => *sv.iter().max().unwrap(),
+                                    _ => sv[0],
+                                };
+                                assert_eq!(dst_buf[doff + 4], es, "S8 sm={sm} px={px}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Manual bench: `cargo test --release -p vrooom-rop msaa_ds_resolve_bench -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn msaa_ds_resolve_bench() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    let (w, h) = (1920usize, 1080usize);
+    for format in [sys::VK_FORMAT_D24_UNORM_S8_UINT, sys::VK_FORMAT_D32_SFLOAT] {
+        let bpp = if format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT { 8 } else { 4 };
+        let stride = w * bpp;
+        let plane = stride * h;
+        let mut src_buf = vec![0u8; plane * 4];
+        let mut state = 0x9E37_79B9u32;
+        for chunk in src_buf.chunks_exact_mut(4) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let word = if format == sys::VK_FORMAT_D32_SFLOAT {
+                ((state >> 8) as f32 / 16_777_216.0).to_bits()
+            } else {
+                state
+            };
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        let mut dst_buf = vec![0u8; plane];
+        let src_att = ActiveAttachment {
+            ptr: src_buf.as_mut_ptr(),
+            width: w as u32,
+            height: h as u32,
+            row_stride: stride as u32,
+            bpp: bpp as u32,
+            format,
+            samples: 4,
+            sample_stride: plane as u64,
+            ..ActiveAttachment::default()
+        };
+        let dst_att = ActiveAttachment {
+            ptr: dst_buf.as_mut_ptr(),
+            samples: 1,
+            sample_stride: 0,
+            ..src_att
+        };
+        let area = PixelRect { min_x: 0, min_y: 0, max_x: w as i32, max_y: h as i32 };
+        let mut best = [f64::MAX; 2];
+        for _ in 0..5 {
+            let t = Instant::now();
+            for py in 0..h as u32 {
+                for px in 0..w as u32 {
+                    let (d0, s0) = unsafe { read_depth_stencil_sample(&src_att, px, py, 0) };
+                    let (mut sum, mut mn, mut mx) = (d0, s0, s0);
+                    for s in 1..4 {
+                        let (ds, ss) = unsafe { read_depth_stencil_sample(&src_att, px, py, s) };
+                        sum += ds;
+                        mn = mn.min(ss);
+                        mx = mx.max(ss);
+                    }
+                    let _ = mn;
+                    unsafe { write_depth_stencil_sample(&dst_att, px, py, 0, true, sum * 0.25, true, mx) };
+                }
+            }
+            black_box(&dst_buf);
+            best[0] = best[0].min(t.elapsed().as_nanos() as f64 / (w * h) as f64);
+            let t = Instant::now();
+            unsafe { resolve_depth_stencil_attachment_msaa4(&src_att, &dst_att, area, sys::VK_RESOLVE_MODE_AVERAGE_BIT, sys::VK_RESOLVE_MODE_MAX_BIT, None) };
+            black_box(&dst_buf);
+            best[1] = best[1].min(t.elapsed().as_nanos() as f64 / (w * h) as f64);
+        }
+        println!(
+            "msaa ds resolve fmt={format} 1920x1080 avg+stencil-max: scalar {:.3} ns/px, fast {:.3} ns/px ({:.2}x)",
+            best[0],
+            best[1],
+            best[0] / best[1]
+        );
+    }
+}
