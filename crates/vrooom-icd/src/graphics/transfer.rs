@@ -69,40 +69,56 @@ pub fn copy_image_to_buffer(
         return;
     }
     let mip = p.mip_level.min(img.mip_levels.saturating_sub(1));
-    let (img_ptr, img_size, mw, mh, md, stride, img_bpp, bw, bh, layer_stride, mip_off) =
-        if img.plane_count > 1 {
-            let pl = ImageState::plane_index_from_aspect(p.aspect_mask)
-                .unwrap_or(0)
-                .min((img.plane_count - 1) as usize);
-            let (pw, ph) = img.plane_dims(pl);
-            (
-                img.plane_ptrs[pl],
-                img.plane_sizes[pl] as usize,
-                pw as usize,
-                ph as usize,
-                1usize,
-                img.plane_strides[pl] as usize,
-                img.plane_bpps[pl].max(1) as usize,
-                1usize,
-                1usize,
-                img.plane_layer_strides[pl] as usize,
-                0usize,
-            )
-        } else {
-            (
-                img.bound_ptr,
-                img.bound_size as usize,
-                ImageState::mip_dim(img.width, mip) as usize,
-                ImageState::mip_dim(img.height, mip) as usize,
-                ImageState::mip_dim(img.depth, mip) as usize,
-                img.mip_stride(mip) as usize,
-                img.bpp as usize,
-                img.block_w.max(1) as usize,
-                img.block_h.max(1) as usize,
-                img.layer_stride as usize,
-                img.mip_offsets[(mip as usize).min(MAX_MIP_LEVELS - 1)] as usize,
-            )
-        };
+    let (
+        img_ptr,
+        img_size,
+        mw,
+        mh,
+        md,
+        stride,
+        img_bpp,
+        img_pstride,
+        bw,
+        bh,
+        layer_stride,
+        mip_off,
+    ) = if img.plane_count > 1 {
+        let pl = ImageState::plane_index_from_aspect(p.aspect_mask)
+            .unwrap_or(0)
+            .min((img.plane_count - 1) as usize);
+        let (pw, ph) = img.plane_dims(pl);
+        let pbpp = img.plane_bpps[pl].max(1) as usize;
+        let pstride = (img.plane_pixel_strides[pl] as usize).max(pbpp);
+        (
+            img.plane_ptrs[pl],
+            img.plane_sizes[pl] as usize,
+            pw as usize,
+            ph as usize,
+            1usize,
+            img.plane_strides[pl] as usize,
+            pbpp,
+            pstride,
+            1usize,
+            1usize,
+            img.plane_layer_strides[pl] as usize,
+            0usize,
+        )
+    } else {
+        (
+            img.bound_ptr,
+            img.bound_size as usize,
+            ImageState::mip_dim(img.width, mip) as usize,
+            ImageState::mip_dim(img.height, mip) as usize,
+            ImageState::mip_dim(img.depth, mip) as usize,
+            img.mip_stride(mip) as usize,
+            img.bpp as usize,
+            img.bpp as usize,
+            img.block_w.max(1) as usize,
+            img.block_h.max(1) as usize,
+            img.layer_stride as usize,
+            img.mip_offsets[(mip as usize).min(MAX_MIP_LEVELS - 1)] as usize,
+        )
+    };
     if img_ptr.is_null() {
         return;
     }
@@ -142,7 +158,15 @@ pub fn copy_image_to_buffer(
     let Some(dst_slice_bytes) = dst_row_bytes.checked_mul(dst_img_block_rows) else {
         return;
     };
-    let Some(copy_img_row_bytes) = copy_bx.checked_mul(img_bpp) else {
+    let Some(copy_img_row_bytes) = (if copy_bx == 0 {
+        Some(0usize)
+    } else if img_pstride == img_bpp {
+        copy_bx.checked_mul(img_bpp)
+    } else {
+        (copy_bx - 1)
+            .checked_mul(img_pstride)
+            .and_then(|v| v.checked_add(img_bpp))
+    }) else {
         return;
     };
     let Some(copy_buf_row_bytes) = copy_bx.checked_mul(buf_bpp) else {
@@ -183,7 +207,7 @@ pub fn copy_image_to_buffer(
                 let Some(src_off) = (oby + row)
                     .checked_mul(stride)
                     .and_then(|v| img_slice_off.checked_add(v))
-                    .and_then(|v| obx.checked_mul(img_bpp).and_then(|x| v.checked_add(x)))
+                    .and_then(|v| obx.checked_mul(img_pstride).and_then(|x| v.checked_add(x)))
                 else {
                     break;
                 };
@@ -203,7 +227,21 @@ pub fn copy_image_to_buffer(
                         let d_ptr = dst.bound_ptr.add(dst_off);
                         match ds_aspect {
                             DsCopyAspect::Whole => {
-                                core::ptr::copy_nonoverlapping(s_ptr, d_ptr, copy_buf_row_bytes);
+                                if img_pstride == img_bpp {
+                                    core::ptr::copy_nonoverlapping(
+                                        s_ptr,
+                                        d_ptr,
+                                        copy_buf_row_bytes,
+                                    );
+                                } else {
+                                    for x in 0..copy_bx {
+                                        core::ptr::copy_nonoverlapping(
+                                            s_ptr.add(x * img_pstride),
+                                            d_ptr.add(x * img_bpp),
+                                            img_bpp,
+                                        );
+                                    }
+                                }
                             }
                             DsCopyAspect::D24S8Stencil => {
                                 for x in 0..copy_w {
@@ -258,40 +296,56 @@ pub fn copy_buffer_to_image(
         return;
     }
     let mip = p.mip_level.min(dst.mip_levels.saturating_sub(1));
-    let (img_ptr, img_size, mw, mh, md, stride, img_bpp, bw, bh, layer_stride, mip_off) =
-        if dst.plane_count > 1 {
-            let pl = ImageState::plane_index_from_aspect(p.aspect_mask)
-                .unwrap_or(0)
-                .min((dst.plane_count - 1) as usize);
-            let (pw, ph) = dst.plane_dims(pl);
-            (
-                dst.plane_ptrs[pl],
-                dst.plane_sizes[pl] as usize,
-                pw as usize,
-                ph as usize,
-                1usize,
-                dst.plane_strides[pl] as usize,
-                dst.plane_bpps[pl].max(1) as usize,
-                1usize,
-                1usize,
-                dst.plane_layer_strides[pl] as usize,
-                0usize,
-            )
-        } else {
-            (
-                dst.bound_ptr,
-                dst.bound_size as usize,
-                ImageState::mip_dim(dst.width, mip) as usize,
-                ImageState::mip_dim(dst.height, mip) as usize,
-                ImageState::mip_dim(dst.depth, mip) as usize,
-                dst.mip_stride(mip) as usize,
-                dst.bpp as usize,
-                dst.block_w.max(1) as usize,
-                dst.block_h.max(1) as usize,
-                dst.layer_stride as usize,
-                dst.mip_offsets[(mip as usize).min(MAX_MIP_LEVELS - 1)] as usize,
-            )
-        };
+    let (
+        img_ptr,
+        img_size,
+        mw,
+        mh,
+        md,
+        stride,
+        img_bpp,
+        img_pstride,
+        bw,
+        bh,
+        layer_stride,
+        mip_off,
+    ) = if dst.plane_count > 1 {
+        let pl = ImageState::plane_index_from_aspect(p.aspect_mask)
+            .unwrap_or(0)
+            .min((dst.plane_count - 1) as usize);
+        let (pw, ph) = dst.plane_dims(pl);
+        let pbpp = dst.plane_bpps[pl].max(1) as usize;
+        let pstride = (dst.plane_pixel_strides[pl] as usize).max(pbpp);
+        (
+            dst.plane_ptrs[pl],
+            dst.plane_sizes[pl] as usize,
+            pw as usize,
+            ph as usize,
+            1usize,
+            dst.plane_strides[pl] as usize,
+            pbpp,
+            pstride,
+            1usize,
+            1usize,
+            dst.plane_layer_strides[pl] as usize,
+            0usize,
+        )
+    } else {
+        (
+            dst.bound_ptr,
+            dst.bound_size as usize,
+            ImageState::mip_dim(dst.width, mip) as usize,
+            ImageState::mip_dim(dst.height, mip) as usize,
+            ImageState::mip_dim(dst.depth, mip) as usize,
+            dst.mip_stride(mip) as usize,
+            dst.bpp as usize,
+            dst.bpp as usize,
+            dst.block_w.max(1) as usize,
+            dst.block_h.max(1) as usize,
+            dst.layer_stride as usize,
+            dst.mip_offsets[(mip as usize).min(MAX_MIP_LEVELS - 1)] as usize,
+        )
+    };
     if img_ptr.is_null() {
         return;
     }
@@ -334,7 +388,15 @@ pub fn copy_buffer_to_image(
     let Some(copy_buf_row_bytes) = copy_bx.checked_mul(buf_bpp) else {
         return;
     };
-    let Some(copy_img_row_bytes) = copy_bx.checked_mul(img_bpp) else {
+    let Some(copy_img_row_bytes) = (if copy_bx == 0 {
+        Some(0usize)
+    } else if img_pstride == img_bpp {
+        copy_bx.checked_mul(img_bpp)
+    } else {
+        (copy_bx - 1)
+            .checked_mul(img_pstride)
+            .and_then(|v| v.checked_add(img_bpp))
+    }) else {
         return;
     };
     let Ok(buf_base_off) = usize::try_from(p.buffer_offset) else {
@@ -348,6 +410,7 @@ pub fn copy_buffer_to_image(
 
     let mut buf_slice_idx = 0usize;
     let contiguous_whole = ds_aspect == DsCopyAspect::Whole
+        && img_pstride == img_bpp
         && obx == 0
         && copy_buf_row_bytes == stride
         && src_row_bytes == stride;
@@ -406,7 +469,7 @@ pub fn copy_buffer_to_image(
                 let Some(dst_off) = (oby + row)
                     .checked_mul(stride)
                     .and_then(|v| img_slice_off.checked_add(v))
-                    .and_then(|v| obx.checked_mul(img_bpp).and_then(|x| v.checked_add(x)))
+                    .and_then(|v| obx.checked_mul(img_pstride).and_then(|x| v.checked_add(x)))
                 else {
                     break;
                 };
@@ -422,7 +485,21 @@ pub fn copy_buffer_to_image(
                         let d_ptr = img_ptr.add(dst_off);
                         match ds_aspect {
                             DsCopyAspect::Whole => {
-                                core::ptr::copy_nonoverlapping(s_ptr, d_ptr, copy_buf_row_bytes);
+                                if img_pstride == img_bpp {
+                                    core::ptr::copy_nonoverlapping(
+                                        s_ptr,
+                                        d_ptr,
+                                        copy_buf_row_bytes,
+                                    );
+                                } else {
+                                    for x in 0..copy_bx {
+                                        core::ptr::copy_nonoverlapping(
+                                            s_ptr.add(x * img_bpp),
+                                            d_ptr.add(x * img_pstride),
+                                            img_bpp,
+                                        );
+                                    }
+                                }
                             }
                             DsCopyAspect::D24S8Stencil => {
                                 for x in 0..copy_w {
@@ -513,70 +590,102 @@ pub fn copy_image(src: &ImageState, dst: &ImageState, p: &CmdCopyImagePayload) {
     let src_mip = p.src_mip_level.min(src.mip_levels.saturating_sub(1));
     let dst_mip = p.dst_mip_level.min(dst.mip_levels.saturating_sub(1));
 
-    let (s_ptr, s_size, sw, sh, sd, s_stride, s_bpp, s_bw, s_bh, s_layer_stride, s_mip_off) =
-        if src.plane_count > 1 {
-            let pl = src_pl_opt.unwrap_or(0).min((src.plane_count - 1) as usize);
-            let (pw, ph) = src.plane_dims(pl);
-            (
-                src.plane_ptrs[pl],
-                src.plane_sizes[pl] as usize,
-                pw as usize,
-                ph as usize,
-                1usize,
-                src.plane_strides[pl] as usize,
-                src.plane_bpps[pl].max(1) as usize,
-                1usize,
-                1usize,
-                src.plane_layer_strides[pl] as usize,
-                0usize,
-            )
-        } else {
-            (
-                src.bound_ptr,
-                src.bound_size as usize,
-                ImageState::mip_dim(src.width, src_mip) as usize,
-                ImageState::mip_dim(src.height, src_mip) as usize,
-                ImageState::mip_dim(src.depth, src_mip) as usize,
-                src.mip_stride(src_mip) as usize,
-                src.bpp as usize,
-                src.block_w.max(1) as usize,
-                src.block_h.max(1) as usize,
-                src.layer_stride as usize,
-                src.mip_offsets[(src_mip as usize).min(MAX_MIP_LEVELS - 1)] as usize,
-            )
-        };
-    let (d_ptr, d_size, dw, dh, dd, d_stride, d_bpp, d_bw, d_bh, d_layer_stride, d_mip_off) =
-        if dst.plane_count > 1 {
-            let pl = dst_pl_opt.unwrap_or(0).min((dst.plane_count - 1) as usize);
-            let (pw, ph) = dst.plane_dims(pl);
-            (
-                dst.plane_ptrs[pl],
-                dst.plane_sizes[pl] as usize,
-                pw as usize,
-                ph as usize,
-                1usize,
-                dst.plane_strides[pl] as usize,
-                dst.plane_bpps[pl].max(1) as usize,
-                1usize,
-                1usize,
-                dst.plane_layer_strides[pl] as usize,
-                0usize,
-            )
-        } else {
-            (
-                dst.bound_ptr,
-                dst.bound_size as usize,
-                ImageState::mip_dim(dst.width, dst_mip) as usize,
-                ImageState::mip_dim(dst.height, dst_mip) as usize,
-                ImageState::mip_dim(dst.depth, dst_mip) as usize,
-                dst.mip_stride(dst_mip) as usize,
-                dst.bpp as usize,
-                dst.block_w.max(1) as usize,
-                dst.block_h.max(1) as usize,
-                dst.layer_stride as usize,
-                dst.mip_offsets[(dst_mip as usize).min(MAX_MIP_LEVELS - 1)] as usize,
-            )
-        };
+    let (
+        s_ptr,
+        s_size,
+        sw,
+        sh,
+        sd,
+        s_stride,
+        s_bpp,
+        s_pstride,
+        s_bw,
+        s_bh,
+        s_layer_stride,
+        s_mip_off,
+    ) = if src.plane_count > 1 {
+        let pl = src_pl_opt.unwrap_or(0).min((src.plane_count - 1) as usize);
+        let (pw, ph) = src.plane_dims(pl);
+        let pbpp = src.plane_bpps[pl].max(1) as usize;
+        let pstride = (src.plane_pixel_strides[pl] as usize).max(pbpp);
+        (
+            src.plane_ptrs[pl],
+            src.plane_sizes[pl] as usize,
+            pw as usize,
+            ph as usize,
+            1usize,
+            src.plane_strides[pl] as usize,
+            pbpp,
+            pstride,
+            1usize,
+            1usize,
+            src.plane_layer_strides[pl] as usize,
+            0usize,
+        )
+    } else {
+        (
+            src.bound_ptr,
+            src.bound_size as usize,
+            ImageState::mip_dim(src.width, src_mip) as usize,
+            ImageState::mip_dim(src.height, src_mip) as usize,
+            ImageState::mip_dim(src.depth, src_mip) as usize,
+            src.mip_stride(src_mip) as usize,
+            src.bpp as usize,
+            src.bpp as usize,
+            src.block_w.max(1) as usize,
+            src.block_h.max(1) as usize,
+            src.layer_stride as usize,
+            src.mip_offsets[(src_mip as usize).min(MAX_MIP_LEVELS - 1)] as usize,
+        )
+    };
+    let (
+        d_ptr,
+        d_size,
+        dw,
+        dh,
+        dd,
+        d_stride,
+        d_bpp,
+        d_pstride,
+        d_bw,
+        d_bh,
+        d_layer_stride,
+        d_mip_off,
+    ) = if dst.plane_count > 1 {
+        let pl = dst_pl_opt.unwrap_or(0).min((dst.plane_count - 1) as usize);
+        let (pw, ph) = dst.plane_dims(pl);
+        let pbpp = dst.plane_bpps[pl].max(1) as usize;
+        let pstride = (dst.plane_pixel_strides[pl] as usize).max(pbpp);
+        (
+            dst.plane_ptrs[pl],
+            dst.plane_sizes[pl] as usize,
+            pw as usize,
+            ph as usize,
+            1usize,
+            dst.plane_strides[pl] as usize,
+            pbpp,
+            pstride,
+            1usize,
+            1usize,
+            dst.plane_layer_strides[pl] as usize,
+            0usize,
+        )
+    } else {
+        (
+            dst.bound_ptr,
+            dst.bound_size as usize,
+            ImageState::mip_dim(dst.width, dst_mip) as usize,
+            ImageState::mip_dim(dst.height, dst_mip) as usize,
+            ImageState::mip_dim(dst.depth, dst_mip) as usize,
+            dst.mip_stride(dst_mip) as usize,
+            dst.bpp as usize,
+            dst.bpp as usize,
+            dst.block_w.max(1) as usize,
+            dst.block_h.max(1) as usize,
+            dst.layer_stride as usize,
+            dst.mip_offsets[(dst_mip as usize).min(MAX_MIP_LEVELS - 1)] as usize,
+        )
+    };
     if s_ptr.is_null() || d_ptr.is_null() {
         return;
     }
@@ -607,8 +716,13 @@ pub fn copy_image(src: &ImageState, dst: &ImageState, p: &CmdCopyImagePayload) {
         image_aspect_byte_slice(src.format, p.src_aspect_mask as u32, s_bpp);
     let (d_asp_off, d_asp_len) =
         image_aspect_byte_slice(dst.format, p.dst_aspect_mask as u32, d_bpp);
-    let whole_pixel_copy =
-        s_asp_off == 0 && d_asp_off == 0 && s_asp_len == s_bpp && d_asp_len == d_bpp && s_bpp == d_bpp;
+    let whole_pixel_copy = s_asp_off == 0
+        && d_asp_off == 0
+        && s_asp_len == s_bpp
+        && d_asp_len == d_bpp
+        && s_bpp == d_bpp
+        && s_pstride == s_bpp
+        && d_pstride == d_bpp;
     let elem_bytes = s_asp_len.min(d_asp_len);
     let bpp = s_bpp.min(d_bpp);
     let row_bytes = copy_bx * bpp;
@@ -629,8 +743,8 @@ pub fn copy_image(src: &ImageState, dst: &ImageState, p: &CmdCopyImagePayload) {
                 let s_row = s_slice + (s_by + row) * s_stride;
                 let d_row = d_slice + (d_by + row) * d_stride;
                 for col in 0..copy_bx {
-                    let s_off = s_row + (s_bx + col) * s_bpp + s_asp_off;
-                    let d_off = d_row + (d_bx + col) * d_bpp + d_asp_off;
+                    let s_off = s_row + (s_bx + col) * s_pstride + s_asp_off;
+                    let d_off = d_row + (d_bx + col) * d_pstride + d_asp_off;
                     if s_off + elem_bytes <= s_size && d_off + elem_bytes <= d_size {
                         unsafe {
                             core::ptr::copy(s_ptr.add(s_off), d_ptr.add(d_off), elem_bytes);

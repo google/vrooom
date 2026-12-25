@@ -408,14 +408,17 @@ impl CpTokenSink<'_> {
         #[cfg(target_os = "android")]
         {
             let sync_img = |im: ImageState| {
-                let Some(mh) = im.bound_mem.or(im.native_buffer_mem) else {
-                    return;
-                };
-                let fd = {
+                let mem_handles = im.unique_bound_mems();
+                let mut fds = [None; 5];
+                {
                     let mems = self.shared.pools.memories.lock().unpoisoned();
-                    mems.get(mh.slot(), mh.generation()).and_then(|m| m.fd)
-                };
-                if let Some(fd) = fd {
+                    for (slot, mh) in mem_handles.into_iter().enumerate() {
+                        if let Some(mh) = mh {
+                            fds[slot] = mems.get(mh.slot(), mh.generation()).and_then(|m| m.fd);
+                        }
+                    }
+                }
+                for fd in fds.into_iter().flatten() {
                     unsafe { crate::android::dmabuf_sync_fd(fd, end) };
                 }
             };

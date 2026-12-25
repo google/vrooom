@@ -2587,10 +2587,10 @@ impl VrooomDriver {
         }
         let fp = compute_format_properties(format);
         let feat = match tiling {
-            sys::VK_IMAGE_TILING_LINEAR => fp.linearTilingFeatures,
-            sys::VK_IMAGE_TILING_OPTIMAL | sys::VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT => {
-                fp.optimalTilingFeatures
+            sys::VK_IMAGE_TILING_LINEAR | sys::VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT => {
+                fp.linearTilingFeatures
             }
+            sys::VK_IMAGE_TILING_OPTIMAL => fp.optimalTilingFeatures,
             _ => 0,
         };
         if feat == 0 {
@@ -2708,6 +2708,7 @@ impl VrooomDriver {
             && !is_ycbcr
             && format != sys::VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
             && tiling != sys::VK_IMAGE_TILING_LINEAR
+            && tiling != sys::VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
             && (flags & sys::VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) == 0;
         *p_image_format_properties = sys::VkImageFormatProperties {
             maxExtent: max_extent,
@@ -2834,8 +2835,15 @@ impl VrooomDriver {
                 if req_handle_type != 0 {
                     let is_ahb = req_handle_type
                         == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
-                    let feats = sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
-                        | sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
+                    let is_dmabuf = req_handle_type
+                        == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                    let can_export = !is_dmabuf || DeviceMemoryState::udmabuf_available();
+                    let feats = sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
+                        | if can_export {
+                            sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
+                        } else {
+                            0
+                        }
                         | if is_ahb {
                             sys::VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT
                         } else {
@@ -2845,8 +2853,10 @@ impl VrooomDriver {
                         externalMemoryFeatures: feats,
                         exportFromImportedHandleTypes: if is_ahb {
                             req_handle_type
-                        } else {
+                        } else if can_export {
                             supported_types
+                        } else {
+                            sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
                         },
                         compatibleHandleTypes: if is_ahb {
                             req_handle_type
@@ -2897,10 +2907,20 @@ impl VrooomDriver {
             | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
         let out = &mut (*p_external_buffer_properties).externalMemoryProperties;
         if (ht & supported) != 0 {
+            let is_dmabuf = ht == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            let can_export = !is_dmabuf || DeviceMemoryState::udmabuf_available();
             *out = sys::VkExternalMemoryProperties {
-                externalMemoryFeatures: sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
-                    | sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
-                exportFromImportedHandleTypes: supported,
+                externalMemoryFeatures: sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
+                    | if can_export {
+                        sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
+                    } else {
+                        0
+                    },
+                exportFromImportedHandleTypes: if can_export {
+                    supported
+                } else {
+                    sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                },
                 compatibleHandleTypes: supported,
             };
         } else {

@@ -407,23 +407,41 @@ impl DeviceMemoryState {
         }
     }
 
+    /// Returns true when `/dev/udmabuf` is accessible for exporting memfds as real `dma-buf` FDs.
+    pub fn udmabuf_available() -> bool {
+        static AVAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAIL.get_or_init(|| {
+            unsafe { libc::access(c"/dev/udmabuf".as_ptr(), libc::R_OK | libc::W_OK) == 0 }
+        })
+    }
+
     pub fn export_fd(&self, handle_type: sys::VkExternalMemoryHandleTypeFlagBits) -> Option<i32> {
         let fd = self.fd?;
         if handle_type == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT {
-            let udev = unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-            if udev >= 0 {
-                let req = UdmabufCreate {
-                    memfd: fd as u32,
-                    flags: UDMABUF_FLAGS_CLOEXEC,
-                    offset: 0,
-                    size: self.size as u64,
-                };
-                let dmabuf_fd = unsafe { libc::ioctl(udev, UDMABUF_CREATE_IOCTL as IoctlRequest, &req) };
-                unsafe { libc::close(udev) };
-                if dmabuf_fd >= 0 {
-                    return Some(dmabuf_fd);
-                }
+            // An imported non-memfd descriptor (`F_GET_SEALS < 0`) is already a real dma-buf FD;
+            // duplicate it directly instead of passing it to `/dev/udmabuf`.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let is_memfd = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) } >= 0;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let is_memfd = !self.imported;
+            if !is_memfd {
+                let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+                return (dup >= 0).then_some(dup);
             }
+            let udev = unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            if udev < 0 {
+                // Never silently return a raw memfd when a real dma-buf FD was requested.
+                return None;
+            }
+            let req = UdmabufCreate {
+                memfd: fd as u32,
+                flags: UDMABUF_FLAGS_CLOEXEC,
+                offset: 0,
+                size: self.size as u64,
+            };
+            let dmabuf_fd = unsafe { libc::ioctl(udev, UDMABUF_CREATE_IOCTL as IoctlRequest, &req) };
+            unsafe { libc::close(udev) };
+            return (dmabuf_fd >= 0).then_some(dmabuf_fd);
         }
         let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
         (dup >= 0).then_some(dup)

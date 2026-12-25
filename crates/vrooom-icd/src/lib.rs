@@ -1059,7 +1059,8 @@ mod tests {
             arrayPitch: 0,
             depthPitch: 0,
         };
-        apply_drm_modifier_explicit_layout(&mut img, &[plane(4096, 256), plane(12288, 256)]);
+        apply_drm_modifier_explicit_layout(&mut img, &[plane(4096, 256), plane(12288, 256)])
+            .expect("valid 2-plane explicit layout");
 
         assert_eq!(img.plane_offsets[..2], [4096, 12288]);
         assert_eq!(img.plane_strides[..2], [256, 256]);
@@ -1423,6 +1424,414 @@ mod tests {
         }
 
         unsafe {
+            VrooomDriver::destroy_device(dev, core::ptr::null());
+            VrooomDriver::destroy_instance(dev_inst, core::ptr::null());
+        }
+    }
+
+    #[test]
+    fn v5_19_through_v5_23_multiplane_drm_modifier_and_disjoint_lifecycle() {
+        let mut dev_inst: sys::VkInstance = core::ptr::null_mut();
+        let mut inst_ci: sys::VkInstanceCreateInfo = unsafe { core::mem::zeroed() };
+        inst_ci.sType = sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        assert_eq!(
+            unsafe { VrooomDriver::create_instance(&inst_ci, core::ptr::null(), &mut dev_inst) },
+            sys::VK_SUCCESS
+        );
+        let mut pdev_cnt = 1u32;
+        let mut pdev: sys::VkPhysicalDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                VrooomDriver::enumerate_physical_devices(dev_inst, &mut pdev_cnt, &mut pdev)
+            },
+            sys::VK_SUCCESS
+        );
+        let q_prio = 1.0f32;
+        let mut qci: sys::VkDeviceQueueCreateInfo = unsafe { core::mem::zeroed() };
+        qci.sType = sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &q_prio;
+        let mut dci: sys::VkDeviceCreateInfo = unsafe { core::mem::zeroed() };
+        dci.sType = sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        let mut dev: sys::VkDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pdev, &dci, core::ptr::null(), &mut dev) },
+            sys::VK_SUCCESS
+        );
+        let dev_ref = unsafe { &*(dev as *const VrooomDevice) };
+
+        // V5-23: DRM modifier tiling reports sampleCounts == 1_BIT only (never 4x MSAA).
+        let mut ifp: sys::VkImageFormatProperties = unsafe { core::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                VrooomDriver::get_physical_device_image_format_properties(
+                    pdev,
+                    sys::VK_FORMAT_R8G8B8A8_UNORM,
+                    sys::VK_IMAGE_TYPE_2D,
+                    sys::VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                    sys::VK_IMAGE_USAGE_SAMPLED_BIT | sys::VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                    0,
+                    &mut ifp,
+                )
+            },
+            sys::VK_SUCCESS
+        );
+        assert_eq!(ifp.sampleCounts, sys::VK_SAMPLE_COUNT_1_BIT);
+
+        // V5-20a: Tightly packed non-64B-aligned explicit layout (30x20 NV12 -> rowPitch=30,
+        // plane0=0..600, plane1=600..900) must preserve verbatim strides and NOT inflate alloc_size.
+        let tight_layouts = [
+            sys::VkSubresourceLayout {
+                offset: 0,
+                size: 0,
+                rowPitch: 30,
+                arrayPitch: 0,
+                depthPitch: 0,
+            },
+            sys::VkSubresourceLayout {
+                offset: 600,
+                size: 0,
+                rowPitch: 30,
+                arrayPitch: 0,
+                depthPitch: 0,
+            },
+        ];
+        let mut drm_ci: sys::VkImageDrmFormatModifierExplicitCreateInfoEXT =
+            unsafe { core::mem::zeroed() };
+        drm_ci.sType = sys::VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+        drm_ci.drmFormatModifier = 0;
+        drm_ci.drmFormatModifierPlaneCount = 2;
+        drm_ci.pPlaneLayouts = tight_layouts.as_ptr();
+
+        let mut ici: sys::VkImageCreateInfo = unsafe { core::mem::zeroed() };
+        ici.sType = sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ici.pNext = &drm_ci as *const _ as *const c_void;
+        ici.imageType = sys::VK_IMAGE_TYPE_2D;
+        ici.format = sys::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+        ici.extent = sys::VkExtent3D { width: 30, height: 20, depth: 1 };
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = sys::VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = sys::VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+        ici.usage = sys::VK_IMAGE_USAGE_SAMPLED_BIT;
+        let mut tight_img: sys::VkImage = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_image(dev, &ici, core::ptr::null(), &mut tight_img) },
+            sys::VK_SUCCESS
+        );
+
+        // V5-19: Querying MEMORY_PLANE_{0,1}_BIT_EXT returns distinct exact layouts.
+        let mut sr0 = sys::VkImageSubresource {
+            aspectMask: sys::VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
+            mipLevel: 0,
+            arrayLayer: 0,
+        };
+        let mut sr1 = sys::VkImageSubresource {
+            aspectMask: sys::VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT,
+            mipLevel: 0,
+            arrayLayer: 0,
+        };
+        let mut out_l0: sys::VkSubresourceLayout = unsafe { core::mem::zeroed() };
+        let mut out_l1: sys::VkSubresourceLayout = unsafe { core::mem::zeroed() };
+        unsafe {
+            VrooomDriver::get_image_subresource_layout(dev, tight_img, &sr0, &mut out_l0);
+            VrooomDriver::get_image_subresource_layout(dev, tight_img, &sr1, &mut out_l1);
+        }
+        assert_eq!((out_l0.offset, out_l0.rowPitch, out_l0.size), (0, 30, 600));
+        assert_eq!((out_l1.offset, out_l1.rowPitch, out_l1.size), (600, 30, 300));
+
+        // Tightly packed 900-byte layout must keep exact alloc_size=900 (no 64B inflation):
+        // binding at mem_size - 899 fails with OOM, while binding at mem_size - 900 succeeds!
+        let mut mai: sys::VkMemoryAllocateInfo = unsafe { core::mem::zeroed() };
+        mai.sType = sys::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = 900;
+        mai.memoryTypeIndex = 0;
+        let mut tight_mem: sys::VkDeviceMemory = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::allocate_memory(dev, &mai, core::ptr::null(), &mut tight_mem) },
+            sys::VK_SUCCESS
+        );
+        let tight_mem_sz = {
+            let mh = GenHandle::from_raw_handle(tight_mem);
+            dev_ref.pools.memories.lock().unpoisoned().get(mh.slot(), mh.generation()).unwrap().size as u64
+        };
+        assert_eq!(
+            unsafe {
+                VrooomDriver::bind_image_memory(dev, tight_img, tight_mem, tight_mem_sz - 899)
+            },
+            sys::VK_ERROR_OUT_OF_DEVICE_MEMORY
+        );
+        assert_eq!(
+            unsafe {
+                VrooomDriver::bind_image_memory(dev, tight_img, tight_mem, tight_mem_sz - 900)
+            },
+            sys::VK_SUCCESS
+        );
+
+        // V5-23: get_image_drm_format_modifier_properties_ext validates handle.
+        let mut mod_props: sys::VkImageDrmFormatModifierPropertiesEXT =
+            unsafe { core::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                VrooomDriver::get_image_drm_format_modifier_properties_ext(
+                    dev,
+                    tight_img,
+                    &mut mod_props,
+                )
+            },
+            sys::VK_SUCCESS
+        );
+        assert_eq!(mod_props.drmFormatModifier, 0);
+        assert_ne!(
+            unsafe {
+                VrooomDriver::get_image_drm_format_modifier_properties_ext(
+                    dev,
+                    core::ptr::null_mut(),
+                    &mut mod_props,
+                )
+            },
+            sys::VK_SUCCESS
+        );
+        unsafe {
+            VrooomDriver::destroy_image(dev, tight_img, core::ptr::null());
+            VrooomDriver::free_memory(dev, tight_mem, core::ptr::null());
+        }
+
+        // V5-20b: Mismatched plane count or too-small rowPitch must fail with
+        // VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT.
+        drm_ci.drmFormatModifierPlaneCount = 1;
+        ici.pNext = &drm_ci as *const _ as *const c_void;
+        let mut bad_img: sys::VkImage = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_image(dev, &ici, core::ptr::null(), &mut bad_img) },
+            sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT
+        );
+        let narrow_layouts = [
+            sys::VkSubresourceLayout { offset: 0, size: 0, rowPitch: 16, arrayPitch: 0, depthPitch: 0 },
+            sys::VkSubresourceLayout { offset: 600, size: 0, rowPitch: 30, arrayPitch: 0, depthPitch: 0 },
+        ];
+        drm_ci.drmFormatModifierPlaneCount = 2;
+        drm_ci.pPlaneLayouts = narrow_layouts.as_ptr();
+        ici.pNext = &drm_ci as *const _ as *const c_void;
+        assert_eq!(
+            unsafe { VrooomDriver::create_image(dev, &ici, core::ptr::null(), &mut bad_img) },
+            sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT
+        );
+
+        // V5-20c: Multi-layer single-plane explicit layout does not double-count offset on layer 1.
+        {
+            let mut single_ci: sys::VkImageCreateInfo = unsafe { core::mem::zeroed() };
+            single_ci.imageType = sys::VK_IMAGE_TYPE_2D;
+            single_ci.format = sys::VK_FORMAT_R8G8B8A8_UNORM;
+            single_ci.extent = sys::VkExtent3D { width: 4, height: 4, depth: 1 };
+            single_ci.mipLevels = 1;
+            single_ci.arrayLayers = 2;
+            single_ci.samples = sys::VK_SAMPLE_COUNT_1_BIT;
+            let mut simg = ImageState::new(&single_ci);
+            let sl = sys::VkSubresourceLayout {
+                offset: 128,
+                size: 0,
+                rowPitch: 16,
+                arrayPitch: 256,
+                depthPitch: 0,
+            };
+            apply_drm_modifier_explicit_layout(&mut simg, &[sl]).expect("single-plane multi-layer");
+            assert_eq!(simg.subresource_layout_for(0, 0, sys::VK_IMAGE_ASPECT_COLOR_BIT).offset, 128);
+            assert_eq!(simg.subresource_layout_for(0, 1, sys::VK_IMAGE_ASPECT_COLOR_BIT).offset, 384);
+            assert_eq!(simg.alloc_size, 640);
+        }
+
+        // V5-19 + V5-20d + V5-22 + V5-23: Disjoint 2-plane DRM image with explicit non-zero
+        // plane 1 offset, MEMORY_PLANE_{0,1}_BIT_EXT memreqs/layout/bind, size validation,
+        // plane_mems tracking, and deferred whole-view caching until all planes are bound.
+        let disj_layouts = [
+            sys::VkSubresourceLayout { offset: 0, size: 0, rowPitch: 32, arrayPitch: 0, depthPitch: 0 },
+            sys::VkSubresourceLayout { offset: 64, size: 0, rowPitch: 32, arrayPitch: 0, depthPitch: 0 },
+        ];
+        drm_ci.drmFormatModifierPlaneCount = 2;
+        drm_ci.pPlaneLayouts = disj_layouts.as_ptr();
+        ici.pNext = &drm_ci as *const _ as *const c_void;
+        ici.flags = sys::VK_IMAGE_CREATE_DISJOINT_BIT;
+        ici.extent = sys::VkExtent3D { width: 32, height: 16, depth: 1 };
+        let mut disj_img: sys::VkImage = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_image(dev, &ici, core::ptr::null(), &mut disj_img) },
+            sys::VK_SUCCESS
+        );
+        sr0.aspectMask = sys::VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT;
+        sr1.aspectMask = sys::VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT;
+        unsafe {
+            VrooomDriver::get_image_subresource_layout(dev, disj_img, &sr0, &mut out_l0);
+            VrooomDriver::get_image_subresource_layout(dev, disj_img, &sr1, &mut out_l1);
+        }
+        assert_eq!((out_l0.offset, out_l0.rowPitch, out_l0.size), (0, 32, 512));
+        assert_eq!((out_l1.offset, out_l1.rowPitch, out_l1.size), (64, 32, 256));
+
+        // Memory requirements via MEMORY_PLANE_1_BIT_EXT must return plane 1 size (64 + 256 = 320).
+        let plane1_req_info = sys::VkImagePlaneMemoryRequirementsInfo {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO,
+            pNext: core::ptr::null(),
+            planeAspect: sys::VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT,
+        };
+        let mri2 = sys::VkImageMemoryRequirementsInfo2 {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+            pNext: &plane1_req_info as *const _ as *const c_void,
+            image: disj_img,
+        };
+        let mut mr2: sys::VkMemoryRequirements2 = unsafe { core::mem::zeroed() };
+        mr2.sType = sys::VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+        unsafe { VrooomDriver::get_image_memory_requirements2(dev, &mri2, &mut mr2) };
+        assert_eq!(mr2.memoryRequirements.size, 320);
+
+        // Allocate separate memories for plane 0 (512B) and plane 1 (320B).
+        let mut mem0: sys::VkDeviceMemory = core::ptr::null_mut();
+        let mut mem1: sys::VkDeviceMemory = core::ptr::null_mut();
+        let mut tiny_mem: sys::VkDeviceMemory = core::ptr::null_mut();
+        mai.allocationSize = 512;
+        assert_eq!(
+            unsafe { VrooomDriver::allocate_memory(dev, &mai, core::ptr::null(), &mut mem0) },
+            sys::VK_SUCCESS
+        );
+        mai.allocationSize = 320;
+        assert_eq!(
+            unsafe { VrooomDriver::allocate_memory(dev, &mai, core::ptr::null(), &mut mem1) },
+            sys::VK_SUCCESS
+        );
+        mai.allocationSize = 64;
+        assert_eq!(
+            unsafe { VrooomDriver::allocate_memory(dev, &mai, core::ptr::null(), &mut tiny_mem) },
+            sys::VK_SUCCESS
+        );
+
+        // Binding plane 0 via MEMORY_PLANE_0_BIT_EXT succeeds; binding plane 1 with a tiny
+        // memory fails with VK_ERROR_OUT_OF_DEVICE_MEMORY (not silently clamped).
+        let bind_p0 = sys::VkBindImagePlaneMemoryInfo {
+            sType: sys::VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO,
+            pNext: core::ptr::null(),
+            planeAspect: sys::VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
+        };
+        let bi0 = sys::VkBindImageMemoryInfo {
+            sType: sys::VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+            pNext: &bind_p0 as *const _ as *const c_void,
+            image: disj_img,
+            memory: mem0,
+            memoryOffset: 0,
+        };
+        assert_eq!(unsafe { VrooomDriver::bind_image_memory2(dev, 1, &bi0) }, sys::VK_SUCCESS);
+
+        // V5-23: Whole-image view created while plane 1 is still unbound must NOT cache yet.
+        let mut vci: sys::VkImageViewCreateInfo = unsafe { core::mem::zeroed() };
+        vci.sType = sys::VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vci.image = disj_img;
+        vci.viewType = sys::VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = sys::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+        vci.subresourceRange = sys::VkImageSubresourceRange {
+            aspectMask: sys::VK_IMAGE_ASPECT_COLOR_BIT,
+            baseMipLevel: 0,
+            levelCount: 1,
+            baseArrayLayer: 0,
+            layerCount: 1,
+        };
+        let mut partial_view: sys::VkImageView = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_image_view(dev, &vci, core::ptr::null(), &mut partial_view) },
+            sys::VK_SUCCESS
+        );
+        {
+            let vh = GenHandle::from_raw_handle(partial_view);
+            let views = dev_ref.pools.image_views.lock().unpoisoned();
+            assert!(
+                views.get(vh.slot(), vh.generation()).unwrap().cached_desc_binding.is_none(),
+                "V5-23: whole multi-plane view must not cache when plane 1 is unbound"
+            );
+        }
+        unsafe { VrooomDriver::destroy_image_view(dev, partial_view, core::ptr::null()) };
+
+        // Binding plane 1 with fewer than 320 remaining bytes must fail with VK_ERROR_OUT_OF_DEVICE_MEMORY.
+        let tiny_mem_sz = {
+            let mh = GenHandle::from_raw_handle(tiny_mem);
+            dev_ref.pools.memories.lock().unpoisoned().get(mh.slot(), mh.generation()).unwrap().size as u64
+        };
+        let bind_p1 = sys::VkBindImagePlaneMemoryInfo {
+            sType: sys::VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO,
+            pNext: core::ptr::null(),
+            planeAspect: sys::VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT,
+        };
+        let bi1_bad = sys::VkBindImageMemoryInfo {
+            sType: sys::VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+            pNext: &bind_p1 as *const _ as *const c_void,
+            image: disj_img,
+            memory: tiny_mem,
+            memoryOffset: tiny_mem_sz - 64,
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::bind_image_memory2(dev, 1, &bi1_bad) },
+            sys::VK_ERROR_OUT_OF_DEVICE_MEMORY
+        );
+
+        // Out-of-range MEMORY_PLANE_2_BIT_EXT on a 2-plane image must fail.
+        let bind_p2 = sys::VkBindImagePlaneMemoryInfo {
+            sType: sys::VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO,
+            pNext: core::ptr::null(),
+            planeAspect: sys::VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT,
+        };
+        let bi2_bad = sys::VkBindImageMemoryInfo {
+            sType: sys::VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+            pNext: &bind_p2 as *const _ as *const c_void,
+            image: disj_img,
+            memory: mem1,
+            memoryOffset: 0,
+        };
+        assert_ne!(unsafe { VrooomDriver::bind_image_memory2(dev, 1, &bi2_bad) }, sys::VK_SUCCESS);
+
+        // Binding plane 1 with mem1 succeeds, offsets plane_ptrs[1] by +64, tracks plane_mems,
+        // and enables whole-image view caching!
+        let bi1_ok = sys::VkBindImageMemoryInfo {
+            sType: sys::VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+            pNext: &bind_p1 as *const _ as *const c_void,
+            image: disj_img,
+            memory: mem1,
+            memoryOffset: 0,
+        };
+        assert_eq!(unsafe { VrooomDriver::bind_image_memory2(dev, 1, &bi1_ok) }, sys::VK_SUCCESS);
+        {
+            let ih = GenHandle::from_raw_handle(disj_img);
+            let m0h = GenHandle::from_raw_handle(mem0);
+            let m1h = GenHandle::from_raw_handle(mem1);
+            let imgs = dev_ref.pools.images.lock().unpoisoned();
+            let im = imgs.get(ih.slot(), ih.generation()).unwrap();
+            let mems = dev_ref.pools.memories.lock().unpoisoned();
+            let m1_base = mems.get(m1h.slot(), m1h.generation()).unwrap().ptr;
+            assert_eq!(im.plane_ptrs[1], unsafe { m1_base.add(64) });
+            assert_eq!(im.plane_sizes[1], 256);
+            assert_eq!(im.plane_mems[0], Some(m0h));
+            assert_eq!(im.plane_mems[1], Some(m1h));
+            let uniq = im.unique_bound_mems();
+            assert!(uniq.contains(&Some(m0h)) && uniq.contains(&Some(m1h)));
+        }
+
+        let mut full_view: sys::VkImageView = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_image_view(dev, &vci, core::ptr::null(), &mut full_view) },
+            sys::VK_SUCCESS
+        );
+        {
+            let vh = GenHandle::from_raw_handle(full_view);
+            let views = dev_ref.pools.image_views.lock().unpoisoned();
+            assert!(
+                views.get(vh.slot(), vh.generation()).unwrap().cached_desc_binding.is_some(),
+                "V5-23: whole multi-plane view must cache once all planes are bound"
+            );
+        }
+
+        unsafe {
+            VrooomDriver::destroy_image_view(dev, full_view, core::ptr::null());
+            VrooomDriver::destroy_image(dev, disj_img, core::ptr::null());
+            VrooomDriver::free_memory(dev, mem0, core::ptr::null());
+            VrooomDriver::free_memory(dev, mem1, core::ptr::null());
+            VrooomDriver::free_memory(dev, tiny_mem, core::ptr::null());
             VrooomDriver::destroy_device(dev, core::ptr::null());
             VrooomDriver::destroy_instance(dev_inst, core::ptr::null());
         }

@@ -1341,19 +1341,24 @@ unsafe fn sync_native_image_dmabuf(dev: &VrooomDevice, image: sys::VkImage, end:
     if !img_h.matches_kind(HandleKind::Image) {
         return;
     }
-    let mem_h = {
+    let mems_to_sync = {
         let imgs = dev.pools.images.lock().unpoisoned();
         imgs.get(img_h.slot(), img_h.generation())
-            .and_then(|im| im.bound_mem.or(im.native_buffer_mem))
+            .map(|im| im.unique_bound_mems())
     };
-    let Some(mh) = mem_h else {
+    let Some(mem_handles) = mems_to_sync else {
         return;
     };
-    let fd = {
+    let mut fds = [None; 5];
+    {
         let mems = dev.pools.memories.lock().unpoisoned();
-        mems.get(mh.slot(), mh.generation()).and_then(|m| m.fd)
-    };
-    if let Some(fd) = fd {
+        for (slot, mh) in mem_handles.into_iter().enumerate() {
+            if let Some(mh) = mh {
+                fds[slot] = mems.get(mh.slot(), mh.generation()).and_then(|m| m.fd);
+            }
+        }
+    }
+    for fd in fds.into_iter().flatten() {
         dmabuf_sync_fd(fd, end);
     }
 }
@@ -1631,6 +1636,15 @@ pub unsafe fn import_ahb_memory(
     ahb: *mut AHardwareBuffer,
     alloc_size: usize,
 ) -> Option<DeviceMemoryState> {
+    import_ahb_memory_inner(ahb, alloc_size, false)
+}
+
+#[cfg(target_os = "android")]
+unsafe fn import_ahb_memory_inner(
+    ahb: *mut AHardwareBuffer,
+    alloc_size: usize,
+    prefer_dmabuf_first: bool,
+) -> Option<DeviceMemoryState> {
     if ahb.is_null() {
         return None;
     }
@@ -1648,7 +1662,8 @@ pub unsafe fn import_ahb_memory(
     };
     const AHARDWAREBUFFER_USAGE_CPU_READ_MASK: u64 = 0x0F;
     let has_cpu_read = (desc.usage & AHARDWAREBUFFER_USAGE_CPU_READ_MASK) != 0;
-    let (prefer_lock_first, lock_usage) = ahb_lock_strategy(&desc);
+    let (strategy_lock_first, lock_usage) = ahb_lock_strategy(&desc);
+    let prefer_lock_first = !prefer_dmabuf_first && strategy_lock_first;
 
     let try_lock = |usage: u64| -> Option<DeviceMemoryState> {
         let mut locked_planes = [crate::device::AhbLockedPlane::default(); 3];
@@ -1783,8 +1798,8 @@ pub unsafe fn import_ahb_memory(
         return Some(mem);
     }
 
-    // Last-resort fallback for non-dma-buf read-only CPU AHBs.
-    if !prefer_lock_first && has_cpu_read {
+    // Last-resort fallback when direct dma-buf mmap is unavailable.
+    if !prefer_lock_first && (has_cpu_read || prefer_dmabuf_first) {
         return try_lock(lock_usage);
     }
     None
@@ -1834,8 +1849,10 @@ pub unsafe fn allocate_exportable_ahb_memory(
     if AHardwareBuffer_allocate(&desc, &mut ahb) != 0 || ahb.is_null() {
         return None;
     }
-    let mem = import_ahb_memory(ahb, alloc_size);
-    // `import_ahb_memory` acquired its own reference; drop the initial ref from allocate().
+    // Prefer rw dma-buf mmap + DMA_BUF_IOCTL_SYNC on exportable AHBs so exporting via
+    // vkGetMemoryAndroidHardwareBufferANDROID does not hand out a permanently CPU-locked buffer.
+    let mem = import_ahb_memory_inner(ahb, alloc_size, true);
+    // `import_ahb_memory_inner` acquired its own reference; drop the initial ref from allocate().
     AHardwareBuffer_release(ahb);
     mem
 }

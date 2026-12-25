@@ -124,41 +124,92 @@ pub(crate) unsafe fn emit_address_binding_report(
     }
 }
 
-pub(crate) fn apply_drm_modifier_explicit_layout(img: &mut ImageState, layouts: &[sys::VkSubresourceLayout]) {
+pub(crate) fn apply_drm_modifier_explicit_layout(
+    img: &mut ImageState,
+    layouts: &[sys::VkSubresourceLayout],
+) -> Result<(), sys::VkResult> {
+    let expected_planes = img.plane_count.max(1) as usize;
+    if layouts.len() != expected_planes {
+        return Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+    }
     if img.plane_count <= 1 {
-        if let Some(l0) = layouts.first() {
-            let row_pitch = (l0.rowPitch as u32).max(img.mip_strides[0]);
-            img.mip_offsets[0] = l0.offset;
-            img.mip_strides[0] = row_pitch;
-            let req = l0
-                .offset
-                .saturating_add((row_pitch as u64).saturating_mul(img.height as u64));
-            img.alloc_size = img.alloc_size.max(req);
-            img.layer_stride = img.alloc_size;
+        let l0 = &layouts[0];
+        let bx = img.width.div_ceil(img.block_w.max(1) as u32) as u64;
+        let min_row_bytes = bx.saturating_mul(img.bpp.max(1) as u64);
+        if l0.rowPitch < min_row_bytes || l0.rowPitch > u32::MAX as u64 {
+            return Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
         }
-    } else {
-        let mut total_end = img.alloc_size;
-        for (pi, lp) in layouts.iter().enumerate().take(img.plane_count as usize) {
-            if pi < 3 {
-                let ph = if pi == 0 {
-                    img.height
-                } else {
-                    img.height.div_ceil(img.chroma_div_y.max(1) as u32)
-                };
-                let pitch = (lp.rowPitch as u32).max(img.plane_strides[pi]);
-                img.plane_offsets[pi] = lp.offset;
-                img.plane_strides[pi] = pitch;
-                let psz = (pitch as u64).saturating_mul(ph as u64);
-                img.plane_layer_strides[pi] = psz;
-                img.plane_alloc_sizes[pi] = img.plane_alloc_sizes[pi].max(psz);
-                total_end = total_end.max(lp.offset.saturating_add(psz));
+        let row_pitch = l0.rowPitch as u32;
+        let by = img.height.div_ceil(img.block_h.max(1) as u32) as u64;
+        let min_slice = (row_pitch as u64).saturating_mul(by);
+        let slice_pitch = if img.depth > 1 {
+            if l0.depthPitch == 0 {
+                min_slice
+            } else if l0.depthPitch < min_slice {
+                return Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+            } else {
+                l0.depthPitch
             }
+        } else {
+            l0.depthPitch.max(min_slice)
+        };
+        let one_layer = slice_pitch.saturating_mul(img.depth.max(1) as u64);
+        let layer_stride = if img.array_layers > 1 {
+            if l0.arrayPitch == 0 {
+                one_layer
+            } else if l0.arrayPitch < one_layer {
+                return Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+            } else {
+                l0.arrayPitch
+            }
+        } else {
+            l0.arrayPitch.max(one_layer)
+        };
+        img.mip_offsets[0] = l0.offset;
+        img.mip_strides[0] = row_pitch;
+        img.layer_stride = layer_stride;
+        img.alloc_size = l0
+            .offset
+            .saturating_add(layer_stride.saturating_mul(img.array_layers.max(1) as u64))
+            .max(1);
+    } else {
+        let mut total_end = 0u64;
+        for (pi, lp) in layouts.iter().enumerate() {
+            let (pw, ph) = img.plane_dims(pi);
+            let min_row_bytes = (pw as u64).saturating_mul(img.plane_bpps[pi].max(1) as u64);
+            if lp.rowPitch < min_row_bytes || lp.rowPitch > u32::MAX as u64 {
+                return Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+            }
+            let pitch = lp.rowPitch as u32;
+            let one_layer = (pitch as u64).saturating_mul(ph as u64);
+            let layer_stride = if img.array_layers > 1 {
+                if lp.arrayPitch == 0 {
+                    one_layer
+                } else if lp.arrayPitch < one_layer {
+                    return Err(sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+                } else {
+                    lp.arrayPitch
+                }
+            } else {
+                lp.arrayPitch.max(one_layer)
+            };
+            let plane_span = layer_stride.saturating_mul(img.array_layers.max(1) as u64);
+            img.plane_offsets[pi] = lp.offset;
+            img.plane_strides[pi] = pitch;
+            img.plane_layer_strides[pi] = layer_stride;
+            img.plane_alloc_sizes[pi] = if img.is_disjoint {
+                lp.offset.saturating_add(plane_span)
+            } else {
+                plane_span
+            };
+            total_end = total_end.max(lp.offset.saturating_add(plane_span));
         }
         // Plane 0 is sampled with the mip 0 stride; its offset is already part of plane_ptrs[0].
         img.mip_strides[0] = img.plane_strides[0];
         img.layer_stride = img.plane_layer_strides[0];
-        img.alloc_size = total_end;
+        img.alloc_size = total_end.max(1);
     }
+    Ok(())
 }
 
 pub(crate) unsafe fn check_image_compression_control(_p_next: *const c_void) -> sys::VkResult {
@@ -600,11 +651,20 @@ impl VrooomDriver {
     }
 
     pub(crate) unsafe fn get_image_drm_format_modifier_properties_ext(
-        _device: sys::VkDevice,
-        _image: sys::VkImage,
+        device: sys::VkDevice,
+        image: sys::VkImage,
         p_properties: *mut sys::VkImageDrmFormatModifierPropertiesEXT,
     ) -> sys::VkResult {
-        if p_properties.is_null() {
+        if device.is_null() || image.is_null() || p_properties.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let h = GenHandle::from_raw_handle(image);
+        if !h.matches_kind(HandleKind::Image) {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let guard = dev.pools.images.lock().unpoisoned();
+        if guard.get(h.slot(), h.generation()).is_none() {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         (*p_properties).drmFormatModifier = 0; // DRM_FORMAT_MOD_LINEAR
@@ -663,6 +723,9 @@ impl VrooomDriver {
                             if in_mem(img.plane_ptrs[p]) {
                                 img.plane_ptrs[p] = core::ptr::null_mut();
                                 img.plane_sizes[p] = 0;
+                            }
+                            if img.plane_mems[p] == Some(h) {
+                                img.plane_mems[p] = None;
                             }
                         }
                         if img.bound_mem == Some(h) {
@@ -1259,11 +1322,17 @@ impl VrooomDriver {
             }
             sys::VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT => {
                 let ei = &*(node as *const sys::VkImageDrmFormatModifierExplicitCreateInfoEXT);
-                if ei.drmFormatModifier != 0 {
+                if ei.drmFormatModifier != 0
+                    || ei.drmFormatModifierPlaneCount == 0
+                    || ei.drmFormatModifierPlaneCount > 4
+                    || ei.pPlaneLayouts.is_null()
+                {
                     drm_modifier_unsupported = true;
-                } else if ei.drmFormatModifierPlaneCount > 0 && !ei.pPlaneLayouts.is_null() {
-                    let n = (ei.drmFormatModifierPlaneCount as usize).min(4);
-                    let slice = core::slice::from_raw_parts(ei.pPlaneLayouts, n);
+                } else {
+                    let slice = core::slice::from_raw_parts(
+                        ei.pPlaneLayouts,
+                        ei.drmFormatModifierPlaneCount as usize,
+                    );
                     drm_explicit = Some((ei.drmFormatModifier, slice.to_vec()));
                 }
             }
@@ -1287,7 +1356,9 @@ impl VrooomDriver {
         let mut img = ImageState::new(&eff_info);
         img.external_format = ext_fmt;
         if let Some((_mod0, layouts)) = drm_explicit {
-            apply_drm_modifier_explicit_layout(&mut img, &layouts);
+            if let Err(err) = apply_drm_modifier_explicit_layout(&mut img, &layouts) {
+                return err;
+            }
         }
         walk_pnext(info.pNext, |node| {
             if (*node).sType == sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR {
@@ -1441,7 +1512,7 @@ impl VrooomDriver {
             let guard = dev.pools.images.lock().unpoisoned();
             if let Some(img) = guard.get(h.slot(), h.generation()) {
                 if img.plane_count > 1 {
-                    if let Some(pl) = ImageState::plane_index_from_aspect(plane_aspect) {
+                    if let Some(pl) = ImageState::memory_plane_index_from_aspect(plane_aspect) {
                         if pl < img.plane_count as usize {
                             let sz = img.plane_alloc_sizes[pl].max(64).saturating_add(63) & !63;
                             (*p_memory_requirements).memoryRequirements = sys::VkMemoryRequirements {
@@ -1492,11 +1563,17 @@ impl VrooomDriver {
             }
             sys::VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT => {
                 let ei = &*(node as *const sys::VkImageDrmFormatModifierExplicitCreateInfoEXT);
-                if ei.drmFormatModifier != 0 {
+                if ei.drmFormatModifier != 0
+                    || ei.drmFormatModifierPlaneCount == 0
+                    || ei.drmFormatModifierPlaneCount > 4
+                    || ei.pPlaneLayouts.is_null()
+                {
                     drm_modifier_unsupported = true;
-                } else if ei.drmFormatModifierPlaneCount > 0 && !ei.pPlaneLayouts.is_null() {
-                    let n = (ei.drmFormatModifierPlaneCount as usize).min(4);
-                    let slice = core::slice::from_raw_parts(ei.pPlaneLayouts, n);
+                } else {
+                    let slice = core::slice::from_raw_parts(
+                        ei.pPlaneLayouts,
+                        ei.drmFormatModifierPlaneCount as usize,
+                    );
                     drm_explicit = Some((ei.drmFormatModifier, slice.to_vec()));
                 }
             }
@@ -1521,7 +1598,10 @@ impl VrooomDriver {
         let mut img = ImageState::new(&eff_info);
         img.external_format = ext_fmt;
         if let Some((_mod0, layouts)) = drm_explicit {
-            apply_drm_modifier_explicit_layout(&mut img, &layouts);
+            if apply_drm_modifier_explicit_layout(&mut img, &layouts).is_err() {
+                (*p_memory_requirements).memoryRequirements = sys::VkMemoryRequirements::default();
+                return;
+            }
         }
         walk_pnext(info.pNext, |node| {
             if (*node).sType == sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR {
@@ -1539,7 +1619,7 @@ impl VrooomDriver {
             }
         }
         let raw_size = if img.plane_count > 1 {
-            if let Some(pl) = ImageState::plane_index_from_aspect((*p_info).planeAspect) {
+            if let Some(pl) = ImageState::memory_plane_index_from_aspect((*p_info).planeAspect) {
                 if pl < img.plane_count as usize {
                     img.plane_alloc_sizes[pl]
                 } else {
@@ -1663,11 +1743,17 @@ impl VrooomDriver {
             }
             sys::VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT => {
                 let ei = &*(node as *const sys::VkImageDrmFormatModifierExplicitCreateInfoEXT);
-                if ei.drmFormatModifier != 0 {
+                if ei.drmFormatModifier != 0
+                    || ei.drmFormatModifierPlaneCount == 0
+                    || ei.drmFormatModifierPlaneCount > 4
+                    || ei.pPlaneLayouts.is_null()
+                {
                     drm_modifier_unsupported = true;
-                } else if ei.drmFormatModifierPlaneCount > 0 && !ei.pPlaneLayouts.is_null() {
-                    let n = (ei.drmFormatModifierPlaneCount as usize).min(4);
-                    let slice = core::slice::from_raw_parts(ei.pPlaneLayouts, n);
+                } else {
+                    let slice = core::slice::from_raw_parts(
+                        ei.pPlaneLayouts,
+                        ei.drmFormatModifierPlaneCount as usize,
+                    );
                     drm_explicit = Some((ei.drmFormatModifier, slice.to_vec()));
                 }
             }
@@ -1692,7 +1778,10 @@ impl VrooomDriver {
         let mut img = ImageState::new(&eff_info);
         img.external_format = ext_fmt;
         if let Some((_mod0, layouts)) = drm_explicit {
-            apply_drm_modifier_explicit_layout(&mut img, &layouts);
+            if apply_drm_modifier_explicit_layout(&mut img, &layouts).is_err() {
+                (*p_layout).subresourceLayout = sys::VkSubresourceLayout::default();
+                return;
+            }
         }
         walk_pnext(info.pNext, |node| {
             if (*node).sType == sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR {
@@ -2050,20 +2139,46 @@ impl VrooomDriver {
         img.is_uncached_external = mem_uncached_ext;
         if ahb_plane_count > 0 && memory_offset == 0 {
             let cnt = (ahb_plane_count as usize).min(3);
+            let comp_bytes: u8 = if img.format
+                == sys::VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+            {
+                2
+            } else {
+                1
+            };
+            let base_addr = ahb_planes[0].ptr as usize;
             img.plane_count = cnt as u8;
+            img.plane_mems = [None; 3];
             for p in 0..cnt {
                 let (_, ph) = img.plane_dims(p);
-                let plane_bytes = (ahb_planes[p].row_stride as u64)
-                    .saturating_mul(ph.max(1) as u64)
-                    .max(img.plane_alloc_sizes[p])
-                    .min(mem_size);
+                let rstride = ahb_planes[p].row_stride;
+                let pstride = ahb_planes[p].pixel_stride.max(comp_bytes as u32);
+                let layer_bytes = (rstride as u64).saturating_mul(ph.max(1) as u64);
+                let p_addr = ahb_planes[p].ptr as usize;
+                let rel_off = if p_addr >= base_addr {
+                    (p_addr - base_addr) as u64
+                } else {
+                    0
+                };
+                let max_avail = mem_size.saturating_sub(rel_off);
+                let palloc = layer_bytes.saturating_mul(img.array_layers.max(1) as u64);
+                img.plane_offsets[p] = rel_off;
+                img.plane_strides[p] = rstride;
+                img.plane_pixel_strides[p] = pstride;
+                img.plane_bpps[p] = if cnt == 2 && p == 1 {
+                    comp_bytes * 2
+                } else {
+                    comp_bytes
+                };
+                img.plane_layer_strides[p] = layer_bytes;
+                img.plane_alloc_sizes[p] = palloc;
                 img.plane_ptrs[p] = ahb_planes[p].ptr;
-                img.plane_strides[p] = ahb_planes[p].row_stride;
-                img.plane_pixel_strides[p] = ahb_planes[p].pixel_stride.max(1);
-                img.plane_sizes[p] = plane_bytes;
+                img.plane_sizes[p] = palloc.max(layer_bytes).min(max_avail);
+                img.plane_mems[p] = Some(mem_h);
             }
             if ahb_planes[0].row_stride > 0 {
                 img.mip_strides[0] = ahb_planes[0].row_stride;
+                img.layer_stride = img.plane_layer_strides[0];
             }
         } else if ahb_stride_pixels > 0 && img.plane_count <= 1 && memory_offset == 0 {
             let stride_bytes = ahb_stride_pixels.saturating_mul(img.bpp.max(1));
@@ -2078,6 +2193,7 @@ impl VrooomDriver {
                 if off <= img.bound_size {
                     img.plane_ptrs[p] = img.bound_ptr.add(off as usize);
                     img.plane_sizes[p] = img.plane_alloc_sizes[p].min(img.bound_size - off);
+                    img.plane_mems[p] = Some(mem_h);
                 }
             }
         }
@@ -2170,9 +2286,19 @@ impl VrooomDriver {
                     dst.mip_strides[0] = src.mip_strides[0];
                     dst.layer_stride = src.layer_stride;
                     dst.alloc_size = src.alloc_size;
+                    dst.plane_count = src.plane_count;
+                    dst.plane_bpps = src.plane_bpps;
+                    dst.plane_strides = src.plane_strides;
+                    dst.plane_pixel_strides = src.plane_pixel_strides;
+                    dst.plane_layer_strides = src.plane_layer_strides;
+                    dst.plane_offsets = src.plane_offsets;
+                    dst.plane_alloc_sizes = src.plane_alloc_sizes;
                     dst.plane_ptrs = src.plane_ptrs;
                     dst.plane_sizes = src.plane_sizes;
-                    dst.plane_strides = src.plane_strides;
+                    dst.plane_mems = src.plane_mems;
+                    dst.external_format = src.external_format;
+                    dst.bound_mem = src.bound_mem;
+                    dst.is_uncached_external = src.is_uncached_external;
                     dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
                     set_status(sys::VK_SUCCESS, &mut first_err);
                 } else {
@@ -2223,7 +2349,7 @@ impl VrooomDriver {
                     continue;
                 }
             }
-            if let Some(pl) = ImageState::plane_index_from_aspect(plane_aspect) {
+            if let Some(pl) = ImageState::memory_plane_index_from_aspect(plane_aspect) {
                 if info.image.is_null() || info.memory.is_null() {
                     set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
                     continue;
@@ -2236,13 +2362,13 @@ impl VrooomDriver {
                 };
                 if is_multiplane {
                     let mem_h = GenHandle::from_raw_handle(info.memory);
-                    let (mem_ptr, mem_size) = {
+                    let (mem_ptr, mem_size, mem_uncached_ext) = {
                         let mems = dev.pools.memories.lock().unpoisoned();
                         let Some(m) = mems.get(mem_h.slot(), mem_h.generation()) else {
                             set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
                             continue;
                         };
-                        (m.ptr, m.size as u64)
+                        (m.ptr, m.size as u64, m.is_uncached_external)
                     };
                     if info.memoryOffset > mem_size {
                         set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
@@ -2254,17 +2380,35 @@ impl VrooomDriver {
                         set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
                         continue;
                     };
-                    if pl < img.plane_count as usize {
-                        let p_ptr = mem_ptr.add(info.memoryOffset as usize);
-                        let p_sz = img.plane_alloc_sizes[pl].min(mem_size - info.memoryOffset);
-                        img.plane_ptrs[pl] = p_ptr;
-                        img.plane_sizes[pl] = p_sz;
-                        if pl == 0 {
-                            img.bound_ptr = p_ptr;
-                            img.bound_size = p_sz;
-                        }
-                        dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                    if pl >= img.plane_count as usize {
+                        set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
+                        continue;
                     }
+                    let avail = mem_size - info.memoryOffset;
+                    let plane_off = img.plane_offsets[pl];
+                    let req = img.plane_alloc_sizes[pl];
+                    if plane_off > avail || (req > 0 && avail < req) {
+                        set_status(sys::VK_ERROR_OUT_OF_DEVICE_MEMORY, &mut first_err);
+                        continue;
+                    }
+                    let data_avail = avail - plane_off;
+                    let expected_span = req.saturating_sub(plane_off);
+                    let p_ptr = mem_ptr.add((info.memoryOffset + plane_off) as usize);
+                    let p_sz = if expected_span > 0 {
+                        expected_span.min(data_avail)
+                    } else {
+                        data_avail
+                    };
+                    img.plane_ptrs[pl] = p_ptr;
+                    img.plane_sizes[pl] = p_sz;
+                    img.plane_mems[pl] = Some(mem_h);
+                    img.is_uncached_external |= mem_uncached_ext;
+                    if pl == 0 {
+                        img.bound_ptr = p_ptr;
+                        img.bound_size = p_sz;
+                        img.bound_mem = Some(mem_h);
+                    }
+                    dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
                     set_status(sys::VK_SUCCESS, &mut first_err);
                     continue;
                 }
@@ -2383,8 +2527,15 @@ impl VrooomDriver {
                         }
                     }
                 }
-                let is_bound = !img.bound_ptr.is_null()
-                    || (img.plane_count > 1 && !img.plane_ptrs[0].is_null());
+                let is_bound = if img.plane_count > 1 {
+                    if let Some(p) = ImageState::plane_index_from_aspect(sr.aspectMask) {
+                        p < img.plane_count as usize && !img.plane_ptrs[p].is_null()
+                    } else {
+                        (0..img.plane_count as usize).all(|p| !img.plane_ptrs[p].is_null())
+                    }
+                } else {
+                    !img.bound_ptr.is_null()
+                };
                 if is_bound {
                     view_state.cached_desc_binding = Some(img.to_descriptor_binding(&view_state));
                 }
