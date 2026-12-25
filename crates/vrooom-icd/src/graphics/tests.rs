@@ -806,3 +806,59 @@ use super::*;
             }
         }
     }
+
+#[test]
+fn robust_vertex_oob_components() {
+    let data = [0xffu8; 16];
+    let vb = ResolvedVertexBuffer {
+        ptr: data.as_ptr(),
+        size: 0,
+    };
+    let binding = VertexBindingDesc {
+        binding: 0,
+        stride: 16,
+        input_rate: sys::VK_VERTEX_INPUT_RATE_VERTEX,
+        divisor: 1,
+    };
+    for format in [
+        sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+        sys::VK_FORMAT_R32G32B32A32_SINT,
+        sys::VK_FORMAT_R16G16B16A16_UINT,
+        sys::VK_FORMAT_R8G8B8A8_UNORM,
+        sys::VK_FORMAT_B8G8R8A8_UNORM,
+        sys::VK_FORMAT_A8B8G8R8_SNORM_PACK32,
+        sys::VK_FORMAT_A2B10G10R10_UINT_PACK32,
+        sys::VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+    ] {
+        let attr = VertexAttrDesc {
+            location: 0,
+            binding: 0,
+            format,
+            offset: 0,
+        };
+        let mut out = [f32::NAN; MAX_VARYING_SCALARS * 64];
+        gather_vertex_inputs_soa_descs(
+            &[Some(binding); 16],
+            &[Some(attr); 16],
+            1,
+            &[vb; 16],
+            &[0; 64],
+            1,
+            0,
+            0,
+            1,
+            0,
+            &mut out,
+        );
+        assert_eq!([out[0], out[64], out[128], out[192]], [0.0; 4], "{format}");
+        assert_eq!(decode_vertex_attr(vb, 0, format), [0.0; 4]);
+    }
+    assert_eq!(
+        decode_vertex_attr(vb, 0, sys::VK_FORMAT_R32G32B32_SFLOAT)[3],
+        1.0
+    );
+    assert_eq!(
+        decode_vertex_attr(vb, 0, sys::VK_FORMAT_R16_UINT)[3].to_bits(),
+        1
+    );
+}
