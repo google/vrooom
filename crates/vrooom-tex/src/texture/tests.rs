@@ -985,3 +985,35 @@ fn robustness2_null_image_queries_and_sampling() {
         assert_eq!(channel[..4], [0.0; 4]);
     }
 }
+
+#[test]
+fn v5_12_unsupported_1_and_3_byte_formats_do_not_oob_read_or_write() {
+    use crate::texture::formats::{resolve_texel_read_fn, resolve_texel_write_fn};
+    // Exact 1-byte and 3-byte heap allocations so Valgrind/ASan immediately catches any
+    // 4-byte _ => RGBA8 fallback OOB read or write.
+    let mut b1 = vec![0xA5u8; 1];
+    let mut b3 = vec![0x11u8, 0x22u8, 0x33u8];
+
+    // S8_UINT (127): 1-byte read succeeds safely; unsupported write must be a no-op (no 4B OOB).
+    let rfn_s8 = resolve_texel_read_fn(127);
+    let wfn_s8 = resolve_texel_write_fn(127);
+    let s8_rgba = unsafe { rfn_s8(b1.as_ptr()) };
+    assert_eq!(s8_rgba[0].to_bits(), 0xA5);
+    unsafe { wfn_s8(b1.as_mut_ptr(), [1.0, 0.5, 0.25, 1.0]) };
+    assert_eq!(b1[0], 0xA5);
+
+    // R8_USCALED (11): unsupported 1-byte read/write must not fall back to 4B RGBA8.
+    let rfn1 = resolve_texel_read_fn(11);
+    let wfn1 = resolve_texel_write_fn(11);
+    let rgba1 = unsafe { rfn1(b1.as_ptr()) };
+    assert_eq!(rgba1, [0.0, 0.0, 0.0, 1.0]);
+    unsafe { wfn1(b1.as_mut_ptr(), [1.0, 0.5, 0.25, 1.0]) };
+    assert_eq!(b1[0], 0xA5);
+
+    let rfn3 = resolve_texel_read_fn(23); // VK_FORMAT_R8G8B8_UNORM
+    let wfn3 = resolve_texel_write_fn(23);
+    let rgba3 = unsafe { rfn3(b3.as_ptr()) };
+    assert_eq!(rgba3, [0.0, 0.0, 0.0, 1.0]);
+    unsafe { wfn3(b3.as_mut_ptr(), [1.0, 0.5, 0.25, 1.0]) };
+    assert_eq!(b3, [0x11, 0x22, 0x33]);
+}

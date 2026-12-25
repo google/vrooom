@@ -92,7 +92,7 @@ impl CpShared {
     #[inline]
     pub fn wake_cp(&self) {
         core::sync::atomic::fence(Ordering::SeqCst);
-        if self.cp_sleeping.load(Ordering::Relaxed) {
+        if self.cp_sleeping.load(Ordering::SeqCst) {
             self.wake_notify.notify_all();
         }
     }
@@ -104,6 +104,7 @@ impl CpShared {
             return;
         }
         self.idle_waiters.fetch_add(1, Ordering::SeqCst);
+        core::sync::atomic::fence(Ordering::SeqCst);
         let mut g = self.idle_lock.lock().unpoisoned();
         while self.completed_submit_seq.load(Ordering::Acquire) < target_seq
             && !self.shutdown.load(Ordering::Acquire)

@@ -953,6 +953,7 @@ impl GraphicsArena {
             && !fs_uses_sample_mask_in
             && !fs_writes_sample_mask
             && !fs_reads_helper_invocation
+            && !fs_uses_subgroup_ops
             && hiz_res == HiZResult::Indeterminate
         {
             if state.early_z_fn.is_some() {
@@ -1771,6 +1772,7 @@ impl GraphicsArena {
             && !fs_uses_sample_mask_in
             && !fs_uses_centroid
             && !fs_reads_helper_invocation
+            && !fs_uses_subgroup_ops
             && hiz_res == HiZResult::Indeterminate
             && use_depth_cache
         {

@@ -14,6 +14,13 @@
 
 //! Command Processor render pass, dynamic rendering, subpass resolve, parallel transfer,
 //! and attachment clear execution.
+//!
+//! ## Sections
+//! - `resolve_image_cmd_parallel` / `build_active_attachment`: MSAA resolve & attachment setup
+//! - `begin_render_pass` / `next_subpass` / `end_render_pass` / `begin_rendering`:
+//!   tile-cache pass lifecycle, load/store ops, and subpass resolves
+//! - `clear_attachments` / `clear_color_image` / `clear_depth_stencil_image`: fast & direct clears
+//! - `copy_buffer*` / `copy_image*` / `blit_image`: parallel band transfer dispatch
 
 use super::*;
 
@@ -282,7 +289,15 @@ impl CpTokenSink<'_> {
                     view.layer_count.min(rem)
                 };
                 let layer_off = (layer as u64).saturating_mul(img.plane_layer_strides[p]);
-                let ptr = if img.plane_ptrs[p].is_null() || layer_off >= img.plane_sizes[p] {
+                let plane_bpp = img.plane_bpps[p].max(1) as u64;
+                let plane_span = (ph as u64)
+                    .saturating_sub(1)
+                    .saturating_mul(img.plane_strides[p] as u64)
+                    .saturating_add((pw as u64).saturating_mul(plane_bpp));
+                let span_ok = layer_off
+                    .checked_add(plane_span)
+                    .is_some_and(|end| end <= img.plane_sizes[p]);
+                let ptr = if img.plane_ptrs[p].is_null() || !span_ok {
                     core::ptr::null_mut()
                 } else {
                     unsafe { img.plane_ptrs[p].add(layer_off as usize) }

@@ -96,6 +96,7 @@ pub unsafe fn early_z_tile_msaa4(
     let is_d32 =
         format == sys::VK_FORMAT_D32_SFLOAT || format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
     let (dz_s, flat_z) = sample_depth_deltas(tri, samples);
+    let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
     let base_lane = (quad_base as usize) * 4;
     let mut surviving = 0u64;
     let mut m = live_mask;
@@ -121,7 +122,9 @@ pub unsafe fn early_z_tile_msaa4(
         }
         let s0_idx = ((tlane >> 2) << 4) + (tlane & 3);
         let is_packed = (packed & (1u64 << tlane)) != 0;
-        let z_center_raw = tri.eval_depth_unclamped(px as f32 + 0.5, py as f32 + 0.5);
+        let cx = (qx as f32) + ((tlane & 1) as f32) + 0.5;
+        let cy = (qy as f32) + (((tlane >> 1) & 1) as f32) + 0.5;
+        let z_center_raw = TriangleSetup::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy);
         let z_center_clamped = z_center_raw.clamp(tri.z_clamp_min, tri.z_clamp_max);
         if is_packed && flat_z {
             let (src_z, dst_z) = if is_d32 {
@@ -240,6 +243,7 @@ pub unsafe fn ds_wave_tile_msaa4(
             );
         }
 
+        let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
         let mut surviving = 0u64;
         let mut wrote_any = false;
         let mut z_min = f32::INFINITY;
@@ -273,7 +277,9 @@ pub unsafe fn ds_wave_tile_msaa4(
                 let z = out_depth[lane];
                 (z, z)
             } else {
-                let raw = tri.eval_depth_unclamped(px as f32 + 0.5, py as f32 + 0.5);
+                let cx = (qx as f32) + ((tlane & 1) as f32) + 0.5;
+                let cy = (qy as f32) + (((tlane >> 1) & 1) as f32) + 0.5;
+                let raw = TriangleSetup::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy);
                 (raw, raw.clamp(tri.z_clamp_min, tri.z_clamp_max))
             };
             let z_center = if is_d32 {
@@ -448,6 +454,7 @@ pub unsafe fn ds_wave_tile_msaa4(
             false,
         );
     }
+    let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
     let mut surviving = 0u64;
     let mut wrote_any = false;
     let mut dirty = false;
@@ -482,7 +489,9 @@ pub unsafe fn ds_wave_tile_msaa4(
             let z = out_depth[lane];
             (z, z)
         } else {
-            let raw = tri.eval_depth_unclamped(px as f32 + 0.5, py as f32 + 0.5);
+            let cx = (qx as f32) + ((tlane & 1) as f32) + 0.5;
+            let cy = (qy as f32) + (((tlane >> 1) & 1) as f32) + 0.5;
+            let raw = TriangleSetup::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy);
             (raw, raw.clamp(tri.z_clamp_min, tri.z_clamp_max))
         };
         let z_center = if is_d32 {
@@ -1037,6 +1046,7 @@ pub unsafe fn ds_wave_attachment_msaa4_generic(
     let max_samples = att.samples.clamp(1, 4) as usize;
     let sample_mask_max = (1u8 << max_samples) - 1;
 
+    let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
     let mut surviving = 0u64;
     let mut wrote_any = false;
     let mut z_min = f32::INFINITY;
@@ -1071,7 +1081,9 @@ pub unsafe fn ds_wave_attachment_msaa4_generic(
             let z = out_depth[lane];
             (z, z)
         } else {
-            let raw = tri.eval_depth_unclamped(px as f32 + 0.5, py as f32 + 0.5);
+            let cx = (qx as f32) + ((tlane & 1) as f32) + 0.5;
+            let cy = (qy as f32) + (((tlane >> 1) & 1) as f32) + 0.5;
+            let raw = TriangleSetup::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy);
             (raw, raw.clamp(tri.z_clamp_min, tri.z_clamp_max))
         };
         let mut pass_cov = 0u8;

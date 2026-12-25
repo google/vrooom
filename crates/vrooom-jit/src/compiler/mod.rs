@@ -35,8 +35,10 @@
 //! - [`helpers`]: Runtime math & texture helper declarations/imports (`MathHelperIds`, `MathHelperRefs`).
 //! - [`lower_core`]: `WaveLowerer` state, `SimdVal`/`PtrVal`/`ResourceVal`, f16 quantization,
 //!   ray-query helpers, and SSA/constant evaluation.
-//! - [`wave_cf`]: `emit_wave_function` (stage prologues/epilogues, pull-model FS barycentrics,
-//!   barrier coroutine), wave-tex prepasses, PHIs, structured CF (`emit_region*`), and function calls.
+//! - [`wave_entry`]: `emit_wave_function` (stage prologues/epilogues, pull-model FS barycentrics,
+//!   barrier coroutine save/restore/dispatch) and wave-batched texture prepasses.
+//! - [`structured_cf`]: PHIs, structured CF (`emit_region*`, loops, switches), helper call inlining,
+//!   and cross-strip subgroup synchronization helpers.
 //! - [`ptr`]: Pointer resolution, access chains, buffer base/size loaders, masked/raw memory
 //!   element ops, FS pull-varying interpolation, and GS input vertex helpers.
 //! - [`mem_ops`]: `emit_load`/`emit_store`, uniform RO loads, and typed/raw memory loads & stores.
@@ -44,18 +46,23 @@
 //!   and main SPIR-V opcode dispatch (`emit_inst`).
 //! - [`image`]: Image sample/gather/query/fetch/read/write, inline 2D fast paths, `OpArrayLength`,
 //!   and `OpImageTexelPointer`.
-//! - [`atomic_subgroup`]: Atomic ops, integer dot product, subgroup ops, and int/float comparisons.
+//! - [`dot_atomic`]: Atomic memory ops, SIMD integer dot products (`Op*Dot`/`*AccSat`), lane
+//!   packing helpers, and int/float comparisons.
+//! - [`subgroup`]: Narrow (W=4) and wide (`subgroup_size ∈ {8, 16, 32, 64}`) `OpGroupNonUniform*`
+//!   subgroup lowering over `SubgroupScratch`.
 //! - `tests`: Unit and end-to-end JIT shader execution tests.
 
 mod alu;
-mod atomic_subgroup;
+mod dot_atomic;
 mod helpers;
 mod image;
 mod lower_core;
 mod mem_ops;
 mod prepass;
 mod ptr;
-mod wave_cf;
+mod structured_cf;
+mod subgroup;
+mod wave_entry;
 
 #[cfg(test)]
 mod tests;

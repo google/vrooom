@@ -715,7 +715,7 @@ impl VrooomDevice {
                             .completed_submit_seq
                             .store(contiguous_retired, Ordering::Release);
                         core::sync::atomic::fence(Ordering::SeqCst);
-                        if cp_clone.idle_waiters.load(Ordering::Relaxed) > 0 {
+                        if cp_clone.idle_waiters.load(Ordering::SeqCst) > 0 {
                             let mut idle = cp_clone.idle_lock.lock().unpoisoned();
                             if contiguous_retired > *idle {
                                 *idle = contiguous_retired;
@@ -728,6 +728,7 @@ impl VrooomDevice {
                     }
                     let seq = cp_clone.wake_notify.lock.lock().unpoisoned();
                     cp_clone.cp_sleeping.store(true, Ordering::SeqCst);
+                    core::sync::atomic::fence(Ordering::SeqCst);
                     if !cp_clone.shutdown.load(Ordering::Acquire)
                         && cp_clone.submit_ring.approx_len() == 0
                     {

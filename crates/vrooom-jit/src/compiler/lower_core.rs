@@ -700,7 +700,7 @@ pub(super) fn func_has_cross_strip_subgroup_ops(
         memo: &mut HashMap<(u32, usize), bool>,
         visiting: &mut HashSet<u32>,
     ) -> bool {
-        if depth >= 16 {
+        if depth > 16 {
             return false;
         }
         if let Some(&cached) = memo.get(&(func.id, depth)) {
@@ -744,7 +744,7 @@ pub(super) fn count_barriers_in_func(spv: &SpirvModule, func: &SpirvFunction, de
         memo: &mut HashMap<(u32, usize), usize>,
         visiting: &mut HashSet<u32>,
     ) -> usize {
-        if depth >= 16 {
+        if depth > 16 {
             return 0;
         }
         if let Some(&cached) = memo.get(&(func.id, depth)) {
@@ -1997,6 +1997,153 @@ impl<'a> WaveLowerer<'a> {
     }
 
     /// Define (or update in-place when a loop header block is re-emitted on its back-edge)
+    /// any `PtrVal` entry in `self.ptrs`, reusing existing Cranelift `Variable`s for
+    /// `RawAddr` / `Buffer` / `Workgroup` / `PushConstant` so Cranelift SSA builds valid loop
+    /// phis at `clif_hdr`, and only recording `ssa_vars` for `PhysicalStorageBuffer` pointers.
+    pub(super) fn define_ptr(&mut self, res_id: u32, res_ty: u32, ptr: PtrVal) {
+        let is_bda = matches!(
+            self.spv.types.get(&res_ty),
+            Some(SpirvType::Pointer {
+                storage_class: StorageClass::PhysicalStorageBuffer,
+                ..
+            })
+        );
+        match ptr {
+            PtrVal::RawAddr {
+                addrs,
+                bounds,
+                pointee_ty,
+                matrix_stride,
+                row_major,
+                is_image,
+            } => {
+                let addrs_vals = [
+                    self.fb.use_var(addrs[0]),
+                    self.fb.use_var(addrs[1]),
+                    self.fb.use_var(addrs[2]),
+                    self.fb.use_var(addrs[3]),
+                ];
+                let bounds_vals = bounds.map(|(bv, ev)| {
+                    (
+                        [
+                            self.fb.use_var(bv[0]),
+                            self.fb.use_var(bv[1]),
+                            self.fb.use_var(bv[2]),
+                            self.fb.use_var(bv[3]),
+                        ],
+                        [
+                            self.fb.use_var(ev[0]),
+                            self.fb.use_var(ev[1]),
+                            self.fb.use_var(ev[2]),
+                            self.fb.use_var(ev[3]),
+                        ],
+                    )
+                });
+                if let Some(PtrVal::RawAddr {
+                    addrs: prev_a,
+                    bounds: prev_b,
+                    ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    for i in 0..4 {
+                        self.fb.def_var(prev_a[i], addrs_vals[i]);
+                        self.record_var_def(prev_a[i]);
+                    }
+                    if let (Some((pb, pe)), Some((bv, ev))) = (prev_b, bounds_vals) {
+                        for i in 0..4 {
+                            self.fb.def_var(pb[i], bv[i]);
+                            self.record_var_def(pb[i]);
+                            self.fb.def_var(pe[i], ev[i]);
+                            self.record_var_def(pe[i]);
+                        }
+                    }
+                    if is_bda {
+                        self.define_ssa(res_id, res_ty, SimdVal::Vector(addrs_vals.to_vec()));
+                    } else {
+                        self.ssa_types.insert(res_id, res_ty);
+                    }
+                    return;
+                }
+                if is_bda {
+                    self.define_ssa(res_id, res_ty, SimdVal::Vector(addrs_vals.to_vec()));
+                } else {
+                    self.ssa_types.insert(res_id, res_ty);
+                }
+                self.ptrs.insert(
+                    res_id,
+                    PtrVal::RawAddr {
+                        addrs,
+                        bounds,
+                        pointee_ty,
+                        matrix_stride,
+                        row_major,
+                        is_image,
+                    },
+                );
+            }
+            PtrVal::Buffer {
+                byte_offset,
+                dyn_binding,
+                ..
+            } => {
+                if let Some(PtrVal::Buffer {
+                    byte_offset: prev_bo,
+                    dyn_binding: prev_db,
+                    ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    let bo_v = self.fb.use_var(byte_offset);
+                    self.fb.def_var(prev_bo, bo_v);
+                    self.record_var_def(prev_bo);
+                    if let (Some(pdb), Some(db)) = (prev_db, dyn_binding) {
+                        let db_v = self.fb.use_var(db);
+                        self.fb.def_var(pdb, db_v);
+                        self.record_var_def(pdb);
+                    }
+                    self.ssa_types.insert(res_id, res_ty);
+                    return;
+                }
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, ptr);
+            }
+            PtrVal::Workgroup { byte_offset, .. } => {
+                if let Some(PtrVal::Workgroup {
+                    byte_offset: prev_bo,
+                    ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    let bo_v = self.fb.use_var(byte_offset);
+                    self.fb.def_var(prev_bo, bo_v);
+                    self.record_var_def(prev_bo);
+                    self.ssa_types.insert(res_id, res_ty);
+                    return;
+                }
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, ptr);
+            }
+            PtrVal::PushConstant { byte_offset, .. } => {
+                if let Some(PtrVal::PushConstant {
+                    byte_offset: prev_bo,
+                    ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    let bo_v = self.fb.use_var(byte_offset);
+                    self.fb.def_var(prev_bo, bo_v);
+                    self.record_var_def(prev_bo);
+                    self.ssa_types.insert(res_id, res_ty);
+                    return;
+                }
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, ptr);
+            }
+            other => {
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(res_id, other);
+            }
+        }
+    }
+
+    /// Define (or update in-place when a loop header block is re-emitted on its back-edge)
     /// a `PtrVal::RawAddr` entry in `self.ptrs`, reusing existing Cranelift `Variable`s so
     /// Cranelift SSA constructs proper loop phis at `clif_hdr`.
     pub(super) fn define_raw_addr_ptr(
@@ -2131,25 +2278,37 @@ impl<'a> WaveLowerer<'a> {
     /// type (`StorageBuffer`/`Workgroup`/`Uniform`), requiring companion `(base, end)` bounds
     /// tracking in `local_ptr_bounds`.
     pub(super) fn type_contains_non_bda_ptr(&self, ty_id: u32) -> bool {
-        fn go(spv: &SpirvModule, ty_id: u32, depth: usize) -> bool {
-            if depth >= 16 {
+        fn go(
+            spv: &SpirvModule,
+            ty_id: u32,
+            depth: usize,
+            memo: &mut HashMap<u32, bool>,
+        ) -> bool {
+            if depth > 64 {
                 return false;
             }
-            match spv.types.get(&ty_id) {
+            if let Some(&cached) = memo.get(&ty_id) {
+                return cached;
+            }
+            // Insert `false` eagerly to break any malformed cyclic type graphs.
+            memo.insert(ty_id, false);
+            let res = match spv.types.get(&ty_id) {
                 Some(SpirvType::Pointer { storage_class, .. }) => {
                     *storage_class != StorageClass::PhysicalStorageBuffer
                         && is_first_class_ptr_sc(*storage_class)
                 }
                 Some(SpirvType::Array { elem_ty, .. } | SpirvType::RuntimeArray { elem_ty, .. }) => {
-                    go(spv, *elem_ty, depth + 1)
+                    go(spv, *elem_ty, depth + 1, memo)
                 }
                 Some(SpirvType::Struct { member_tys, .. }) => {
-                    member_tys.iter().any(|&m| go(spv, m, depth + 1))
+                    member_tys.iter().any(|&m| go(spv, m, depth + 1, memo))
                 }
                 _ => false,
-            }
+            };
+            memo.insert(ty_id, res);
+            res
         }
-        go(self.spv, ty_id, 0)
+        go(self.spv, ty_id, 0, &mut HashMap::new())
     }
 
     /// Resolve the SPIR-V `StorageClass` of any pointer ID (SSA, constant, global, or Function local).

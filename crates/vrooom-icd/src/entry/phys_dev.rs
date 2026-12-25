@@ -2718,7 +2718,7 @@ impl VrooomDriver {
             } else {
                 sys::VK_SAMPLE_COUNT_1_BIT
             },
-            maxResourceSize: 1u64 << 31,
+            maxResourceSize: host_max_allocation_size(),
         };
         sys::VK_SUCCESS
     }
@@ -2822,7 +2822,9 @@ impl VrooomDriver {
         #[cfg(not(target_os = "android"))]
         let supported_types = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
             | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-        if req_handle_type != 0 && (req_handle_type & supported_types) == 0 {
+        if req_handle_type != 0
+            && (!req_handle_type.is_power_of_two() || (req_handle_type & supported_types) == 0)
+        {
             (*p_image_format_properties).imageFormatProperties = sys::VkImageFormatProperties::default();
             return sys::VK_ERROR_FORMAT_NOT_SUPPORTED;
         }

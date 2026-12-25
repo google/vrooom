@@ -1005,14 +1005,15 @@ unsafe fn read_texel_fmt<const FMT: u32>(p: *const u8) -> [f32; 4] {
             let v = core::ptr::read_unaligned(p as *const u16);
             [(v as f32) * (1.0 / 65_535.0), 0.0, 0.0, 1.0]
         }
-        _ => [
-            (*p) as f32 * (1.0 / 255.0),
-            (*p.add(1)) as f32 * (1.0 / 255.0),
-            (*p.add(2)) as f32 * (1.0 / 255.0),
-            (*p.add(3)) as f32 * (1.0 / 255.0),
-        ],
+        _ => [0.0, 0.0, 0.0, 1.0],
     }
 }
+
+unsafe fn read_texel_unsupported(_p: *const u8) -> [f32; 4] {
+    [0.0, 0.0, 0.0, 1.0]
+}
+
+unsafe fn write_texel_unsupported(_p: *mut u8, _rgba: [f32; 4]) {}
 
 unsafe fn read_texel_stencil_s8(p: *const u8) -> [f32; 4] {
     [f32::from_bits((*p) as u32), 0.0, 0.0, f32::from_bits(1)]
@@ -1124,7 +1125,7 @@ pub fn resolve_texel_read_fn(fmt: u32) -> TexelReadFn {
         }
         VK_FORMAT_D16_UNORM | VK_FORMAT_D16_UNORM_S8_UINT => read_texel_fmt::<VK_FORMAT_D16_UNORM>,
         VK_FORMAT_S8_UINT => read_texel_stencil_s8,
-        _ => read_texel_fmt::<VK_FORMAT_R8G8B8A8_UNORM>,
+        _ => read_texel_unsupported,
     }
 }
 
@@ -1364,12 +1365,7 @@ unsafe fn write_texel_fmt<const FMT: u32>(p: *mut u8, rgba: [f32; 4]) {
                 core::ptr::write_unaligned(u.add(c), rgba[c].to_bits());
             }
         }
-        _ => {
-            *p = f32_to_u8(rgba[0]);
-            *p.add(1) = f32_to_u8(rgba[1]);
-            *p.add(2) = f32_to_u8(rgba[2]);
-            *p.add(3) = f32_to_u8(rgba[3]);
-        }
+        _ => {}
     }
 }
 
@@ -1448,7 +1444,7 @@ pub fn resolve_texel_write_fn(fmt: u32) -> TexelWriteFn {
         VK_FORMAT_R32G32B32A32_SFLOAT
         | VK_FORMAT_R32G32B32A32_UINT
         | VK_FORMAT_R32G32B32A32_SINT => write_texel_fmt::<VK_FORMAT_R32G32B32A32_UINT>,
-        _ => write_texel_fmt::<VK_FORMAT_R8G8B8A8_UNORM>,
+        _ => write_texel_unsupported,
     }
 }
 

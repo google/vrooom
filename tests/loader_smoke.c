@@ -178,8 +178,6 @@ int main(void) {
     VkResult unsupported = vkGetPhysicalDeviceImageFormatProperties2(pd, &image_info, &image_props);
     assert(unsupported == VK_ERROR_FORMAT_NOT_SUPPORTED);
 
-
-
     // Test Headless surface creation via loader extension dispatch
     PFN_vkCreateHeadlessSurfaceEXT pfn_create_headless =
         (PFN_vkCreateHeadlessSurfaceEXT)vkGetInstanceProcAddr(instance, "vkCreateHeadlessSurfaceEXT");

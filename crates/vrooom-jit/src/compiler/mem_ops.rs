@@ -14,6 +14,13 @@
 
 //! High-level `OpLoad`/`OpStore` lowering, uniform read-only loads, and typed/raw
 //! aggregate memory loads and stores.
+//!
+//! ## Sections
+//! - `emit_load` / `load_from_ptr`: `SPV_KHR_variable_pointers` local-bounds loads, uniform
+//!   resources, local variables, stage blocks, SSBO/UBO/LDS/PushConstant/RawAddr loads
+//! - `emit_load_typed_mem` / `emit_load_typed_raw`: recursive aggregate & coalesced SIMD loads
+//! - `emit_store` / `emit_store_to_ptr`: bounded pointer-local stores, stage outputs, SSBO/LDS
+//!   and raw address stores (`emit_store_typed_mem` / `emit_store_typed_raw`)
 
 use super::*;
 
@@ -184,8 +191,22 @@ impl<'a> WaveLowerer<'a> {
                 dyn_comp_offset,
                 dyn_stride,
                 dyn_max_offset,
-                ..
+                pointee_ty,
+                ptr_bounds,
             } => {
+                // V5-9: Reject raw/aggregate/BDA reads overlapping any non-BDA logical pointer
+                // local so host VAs can never be leaked or re-tagged via OpLoad.
+                if self.type_contains_non_bda_ptr(pointee_ty)
+                    || self.type_contains_non_bda_ptr(res_ty)
+                    || (ptr_bounds.is_some()
+                        && (pointee_ty == 0
+                            || self.type_component_types(pointee_ty)
+                                != self.type_component_types(res_ty)))
+                {
+                    return Err(CompileError::Unsupported(format!(
+                        "OpLoad cannot read non-PhysicalStorageBuffer pointer local %{pointee_ty} as %{res_ty}"
+                    )));
+                }
                 let comp_tys = self.type_component_types(res_ty);
                 let comp_count = comp_tys.len().max(1);
                 if let Some(dyn_var) = dyn_comp_offset {
@@ -2635,10 +2656,11 @@ impl<'a> WaveLowerer<'a> {
                     {
                         let vp = self.resolve_ptr(val_id)?;
                         let (addrs, bounds_opt) = self.emit_ptr_to_raw_addrs_and_bounds(&vp)?;
-                        let (in_b, in_e) = bounds_opt.unwrap_or_else(|| {
-                            let z = self.fb.ins().iconst(types::I64, 0);
-                            ([z; 4], [z; 4])
-                        });
+                        let (in_b, in_e) = bounds_opt.ok_or_else(|| {
+                            CompileError::Unsupported(format!(
+                                "OpStore requires bounded provenance for logical pointer %{val_id}"
+                            ))
+                        })?;
                         let store_quad =
                             |s: &mut Self, vs: &[Variable], new_vals: &[Value; 4]| {
                                 if let Some(dyn_var) = dyn_comp_offset {
@@ -2714,8 +2736,18 @@ impl<'a> WaveLowerer<'a> {
                 dyn_comp_offset,
                 dyn_stride,
                 dyn_max_offset,
-                ..
+                pointee_ty,
+                ptr_bounds,
             } => {
+                // V5-9: Reject raw/aggregate stores into non-BDA logical pointer locals
+                // (logical pointers must be stored via emit_store's bounds-preserving path).
+                if self.type_contains_non_bda_ptr(pointee_ty)
+                    || (ptr_bounds.is_some() && pointee_ty == 0)
+                {
+                    return Err(CompileError::Unsupported(format!(
+                        "OpStore cannot write raw value into non-PhysicalStorageBuffer pointer local %{pointee_ty}"
+                    )));
+                }
                 let mask = self.fb.use_var(self.exec_mask_var);
                 if let Some(dyn_var) = dyn_comp_offset {
                     let dyn_v = self.fb.use_var(dyn_var);
@@ -3581,8 +3613,12 @@ impl<'a> WaveLowerer<'a> {
                 pointee_ty,
                 matrix_stride,
                 row_major,
+                is_readonly_ubo,
                 ..
             } => {
+                if is_readonly_ubo {
+                    return Ok(());
+                }
                 if dyn_binding.is_some() {
                     // Validate layout arithmetic, then check each element against its lane's range.
                     self.typed_mem_byte_extent(pointee_ty, matrix_stride, row_major)

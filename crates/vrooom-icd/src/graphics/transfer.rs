@@ -1017,7 +1017,7 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
         #[inline(always)]
         fn fast_floor_i32(x: f32) -> i32 {
             let i = x as i32;
-            i - ((x < (i as f32)) as i32)
+            i.saturating_sub((x < (i as f32)) as i32)
         }
         let swap_rb = src.format != dst.format;
         // Map each pixel center independently: repeated f32 additions drift across wide rows.
@@ -1070,7 +1070,7 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                         let y0_i = fast_floor_i32(v);
                         let fy = ((v - y0_i as f32).clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
                         let iy0 = y0_i.clamp(0, max_sy) as usize;
-                        let iy1 = (y0_i + 1).clamp(0, max_sy) as usize;
+                        let iy1 = y0_i.saturating_add(1).clamp(0, max_sy) as usize;
                         let s_row0 = s_ptr.add(iy0 * s_stride) as *const u32;
                         let s_row1 = s_ptr.add(iy1 * s_stride) as *const u32;
                         let ify = 256 - fy;
@@ -1080,7 +1080,7 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                             let fx = ((u - x0_i as f32).clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
                             let ifx = 256 - fx;
                             let ix0 = x0_i.clamp(0, max_sx) as usize;
-                            let ix1 = (x0_i + 1).clamp(0, max_sx) as usize;
+                            let ix1 = x0_i.saturating_add(1).clamp(0, max_sx) as usize;
                             let p00 = core::ptr::read_unaligned(s_row0.add(ix0));
                             let p10 = core::ptr::read_unaligned(s_row0.add(ix1));
                             let p01 = core::ptr::read_unaligned(s_row1.add(ix0));

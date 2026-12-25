@@ -21,6 +21,7 @@
 //!   pack/unpack & sRGB LUTs, portable `fearless_simd` blend/ROP wave writers, and MSAA4 resolves.
 //! - [`depth_stencil`]: Depth/stencil format helpers, quantized D16/D24/D32F/S8 wave tests,
 //!   depth bounds, MSAA4 depth/stencil execution & resolve, and hierarchical-Z (`HiZTable`).
+//! - [`blit`]: Portable `fearless_simd` 2×2 downsample and row blit helpers.
 
 pub mod blit;
 pub mod depth_stencil;

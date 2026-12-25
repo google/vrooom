@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! Configurable wide-wave SIMD shader JIT compiler (Cranelift) for VROOOM
-//! supporting Compute, Vertex, and Pull-Model Fragment shaders.
+//! supporting Compute (including variable subgroup sizes `4/8/16/32/64`), Vertex,
+//! Geometry, and Pull-Model Fragment shaders.
 
 pub mod compiler;
 pub mod jit_arena;

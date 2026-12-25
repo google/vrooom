@@ -326,8 +326,11 @@ impl VrooomDriver {
             return sys::VK_SUCCESS;
         }
         dev.cp_shared.idle_waiters.fetch_add(1, Ordering::SeqCst);
+        core::sync::atomic::fence(Ordering::SeqCst);
         let mut g = dev.cp_shared.idle_lock.lock().unpoisoned();
-        while dev.cp_shared.completed_submit_seq.load(Ordering::Acquire) < target {
+        while dev.cp_shared.completed_submit_seq.load(Ordering::Acquire) < target
+            && !dev.cp_shared.shutdown.load(Ordering::Acquire)
+        {
             g = dev.cp_shared.idle_cv.wait(g).unpoisoned();
         }
         drop(g);
@@ -350,6 +353,9 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let info = &*p_allocate_info;
+        if info.memoryTypeIndex >= 2 {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
         let mut import_fd: Option<i32> = None;
         let mut import_fd_handle_type: sys::VkExternalMemoryHandleTypeFlagBits = 0;
         #[cfg(target_os = "android")]
@@ -429,6 +435,22 @@ impl VrooomDriver {
         };
         #[cfg(not(target_os = "android"))]
         let mem_ahb_opt: Option<DeviceMemoryState> = None;
+
+        if mem_ahb_opt.is_none()
+            && import_fd.is_none()
+            && info.allocationSize > super::phys_dev::host_max_allocation_size()
+        {
+            emit_device_memory_report(
+                dev,
+                sys::VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATION_FAILED_EXT,
+                0,
+                info.allocationSize,
+                sys::VK_OBJECT_TYPE_DEVICE_MEMORY,
+                0,
+                0,
+            );
+            return sys::VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
 
         let mut mem = if let Some(m) = mem_ahb_opt {
             m
@@ -1129,6 +1151,8 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
+        #[cfg(feature = "hardened")]
+        dev.cp_shared.wait_cp_idle();
         let mem_h = GenHandle::from_raw_handle(memory);
         let (mem_ptr, mem_size) = {
             let mems = dev.pools.memories.lock().unpoisoned();
@@ -1341,12 +1365,15 @@ impl VrooomDriver {
                 }
                 dev.cp_shared.graphics_arena.bump_track_epoch();
                 if let Some(mh) = img.native_buffer_mem {
-                    let _ = dev
+                    if let Some(m) = dev
                         .pools
                         .memories
                         .lock()
                         .unpoisoned()
-                        .remove(mh.slot(), mh.generation());
+                        .remove(mh.slot(), mh.generation())
+                    {
+                        vrooom_jit::unregister_device_memory_range(m.ptr as u64, m.size as u64);
+                    }
                 }
                 if !img.bound_ptr.is_null() && img.bound_size > 0 {
                     emit_address_binding_report(
@@ -1976,6 +2003,8 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
+        #[cfg(feature = "hardened")]
+        dev.cp_shared.wait_cp_idle();
         let mem_h = GenHandle::from_raw_handle(memory);
         let (
             mem_ptr,
@@ -2078,6 +2107,8 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
+        #[cfg(feature = "hardened")]
+        dev.cp_shared.wait_cp_idle();
         let mut first_err = sys::VK_SUCCESS;
         for i in 0..bind_info_count as usize {
             let info = &*p_bind_infos.add(i);
@@ -2297,9 +2328,17 @@ impl VrooomDriver {
                 // and compressed block dimensions so reinterpreted views (e.g. 8B BC1 as 16B BC7,
                 // ASTC_12x12 as ASTC_4x4_SRGB, or packed-422 YCbCr as RGBA8) can never trigger
                 // out-of-bounds block reads or attachment writes.
-                if info.format != sys::VK_FORMAT_UNDEFINED && info.format != img.format {
+                let is_plane_aspect = ImageState::plane_index_from_aspect(sr.aspectMask).is_some();
+                if (info.format != sys::VK_FORMAT_UNDEFINED && info.format != img.format)
+                    || (img.plane_count > 1 && is_plane_aspect)
+                {
+                    let eff_view_fmt = if info.format == sys::VK_FORMAT_UNDEFINED {
+                        img.format
+                    } else {
+                        info.format
+                    };
                     let (view_bw, view_bh, view_layout, view_bytes) =
-                        crate::graphics::vk_format_layout_and_block(info.format);
+                        crate::graphics::vk_format_layout_and_block(eff_view_fmt);
                     if img.plane_count > 1 {
                         let Some(p) = ImageState::plane_index_from_aspect(sr.aspectMask)
                             .filter(|&p| p < img.plane_count as usize)

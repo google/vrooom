@@ -277,6 +277,12 @@ impl ComputeArena {
                 if lds_bytes > 0 {
                     cu.lds.0[..lds_bytes].fill(0);
                 }
+                #[cfg(feature = "hardened")]
+                if needs_coro && needed_spill > 0 {
+                    unsafe {
+                        core::ptr::write_bytes(spill_base_ptr, 0, needed_spill);
+                    }
+                }
 
                 if !needs_coro {
                     // Tier 1: Barrier- and cross-strip-subgroup-free workgroup — run all waves
@@ -383,15 +389,20 @@ impl ComputeArena {
                     // or pauses at a workgroup-wide `OpControlBarrier` (bit 30 == 0).
                     let num_sgs = wg_inv.div_ceil(sg_size) as usize;
                     let mut sg_phases = [0u32; 256];
+                    let mut sg_done = [false; 256];
                     let sg_ptrs = [
                         cu.sg_scratch[0].as_mut() as *mut SubgroupScratch,
                         cu.sg_scratch[1].as_mut() as *mut SubgroupScratch,
                     ];
                     #[cfg(feature = "hardened")]
                     let mut total_phase_iters = 0u32;
-                    loop {
+                    #[allow(unused_labels)]
+                    'wg_loop: loop {
                         let mut any_wg_barrier = 0u32;
                         for sg in 0..num_sgs.min(256) {
+                            if sg_done[sg] {
+                                continue;
+                            }
                             let sg_base = (sg as u32) * sg_size;
                             let sg_lanes = (wg_inv - sg_base).min(sg_size);
                             let sg_wave_w = (sg_lanes + 3) & !3;
@@ -400,9 +411,21 @@ impl ComputeArena {
                             } else {
                                 (1u64 << sg_lanes) - 1
                             };
-                            if sg_lanes < sg_size {
-                                // Clear tail strip slots once in both ping-pong buffers for a partial subgroup.
-                                for buf in &mut cu.sg_scratch {
+                            // Clear subgroup scratch metadata before every subgroup so divergent
+                            // early exits from a previous subgroup can never leak stale masks.
+                            for buf in &mut cu.sg_scratch {
+                                #[cfg(feature = "hardened")]
+                                {
+                                    unsafe {
+                                        core::ptr::write_bytes(
+                                            buf.as_mut() as *mut SubgroupScratch,
+                                            0,
+                                            1,
+                                        );
+                                    }
+                                }
+                                #[cfg(not(feature = "hardened"))]
+                                {
                                     buf.strip_active = [0u64; 16];
                                     buf.strip_pred = [0u64; 16];
                                 }
@@ -426,8 +449,7 @@ impl ComputeArena {
                                 {
                                     total_phase_iters += 1;
                                     if total_phase_iters > 4_000_000 {
-                                        sg_phases[sg] = 0;
-                                        break;
+                                        break 'wg_loop;
                                     }
                                 }
                                 let mut ctx = ComputeWaveContext {
@@ -457,7 +479,9 @@ impl ComputeArena {
                                     sg_buf ^= 1;
                                     continue;
                                 }
-                                if yielded != 0 {
+                                if yielded == 0 {
+                                    sg_done[sg] = true;
+                                } else {
                                     any_wg_barrier = yielded;
                                 }
                                 break;
@@ -822,7 +846,12 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                                     resolved.push(raw);
                                 }
                             }
-                            g.data = resolved.as_ptr() as u64;
+                            g.primitive_count = resolved.len() as u32;
+                            g.data = if resolved.is_empty() {
+                                0
+                            } else {
+                                resolved.as_ptr() as u64
+                            };
                             g.array_of_pointers = false;
                             g.primitive_offset = 0;
                             resolved_host_insts.push(resolved);

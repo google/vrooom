@@ -549,6 +549,8 @@ impl SpirvModule {
                                     module.uses_float_controls = true;
                                 }
                                 ExecutionMode::SignedZeroInfNanPreserve
+                                | ExecutionMode::RoundingModeRTE
+                                | ExecutionMode::DenormPreserve
                                 | ExecutionMode::FPFastMathDefault => {
                                     module.uses_float_controls = true;
                                 }
@@ -1465,13 +1467,18 @@ impl SpirvModule {
                 len_const_id,
                 ..
             }) => {
-                let len = self.const_as_u32(*len_const_id).unwrap_or(0) as u64;
+                let len = self.const_as_u32(*len_const_id).unwrap_or(0).max(1) as u64;
                 self.type_scalar_count_memo(*elem_ty, depth + 1, memo, &mut sub)
                     .saturating_mul(len)
             }
-            Some(SpirvType::Struct { member_tys, .. }) => member_tys.iter().fold(0u64, |acc, &m| {
-                acc.saturating_add(self.type_scalar_count_memo(m, depth + 1, memo, &mut sub))
-            }),
+            // Count empty `OpTypeStruct {}` as weight 1 so exponential binary diamonds
+            // or huge arrays of empty structs cannot bypass `validate_for_jit()` (V5-10).
+            Some(SpirvType::Struct { member_tys, .. }) => member_tys
+                .iter()
+                .fold(0u64, |acc, &m| {
+                    acc.saturating_add(self.type_scalar_count_memo(m, depth + 1, memo, &mut sub))
+                })
+                .max(1),
             _ => 0,
         };
         if sub.cyclic {
@@ -1966,7 +1973,18 @@ impl SpirvModule {
             state.insert(tid, DfsState::Done(max_h));
             Ok(max_h)
         }
-        for &tid in self.types.keys() {
+        for (&tid, ty) in &self.types {
+            // S6: Validate scalar bit widths up front so width==0 or unsupported widths
+            // can never trigger division-by-zero or shift overflow in layout/JIT lowering.
+            match ty {
+                SpirvType::Int { width, .. } if !matches!(*width, 8 | 16 | 32 | 64) => {
+                    return Err(SpirvValidationError::InvalidScalarWidth(tid, *width));
+                }
+                SpirvType::Float { width } if !matches!(*width, 16 | 32 | 64) => {
+                    return Err(SpirvValidationError::InvalidScalarWidth(tid, *width));
+                }
+                _ => {}
+            }
             dfs_type(&self.types, tid, 0, &mut ty_state)?;
         }
 
@@ -2020,13 +2038,48 @@ impl SpirvModule {
         let mut total_lds_scalars: u64 = 0;
         let mut total_private: u64 = 0;
         let mut total_private_scalars: u64 = 0;
-        for c in self.consts.values() {
-            if let SpirvConst::Null { ty_id } | SpirvConst::Undef { ty_id } = c {
-                let mut trunc = TypeTrunc::default();
-                let sc = self.type_scalar_count_memo(*ty_id, 0, &mut scalar_memo, &mut trunc);
-                if trunc.any() || sc > MAX_LOCAL_SCALARS {
-                    return Err(SpirvValidationError::LocalMemoryTooLarge(sc));
+        let mut comp_const_memo: HashMap<u32, u64> = HashMap::new();
+        fn composite_const_nodes(
+            consts: &HashMap<u32, SpirvConst>,
+            cid: u32,
+            depth: u32,
+            memo: &mut HashMap<u32, u64>,
+        ) -> u64 {
+            if depth > 64 {
+                return u64::MAX;
+            }
+            if let Some(&n) = memo.get(&cid) {
+                return n;
+            }
+            let n = match consts.get(&cid) {
+                Some(SpirvConst::Composite { constituents, .. }) => constituents
+                    .iter()
+                    .fold(1u64, |acc, &e| {
+                        acc.saturating_add(composite_const_nodes(consts, e, depth + 1, memo))
+                    }),
+                _ => 1,
+            };
+            memo.insert(cid, n);
+            n
+        }
+        for (&cid, c) in &self.consts {
+            match c {
+                SpirvConst::Null { ty_id } | SpirvConst::Undef { ty_id } => {
+                    let mut trunc = TypeTrunc::default();
+                    let sc = self.type_scalar_count_memo(*ty_id, 0, &mut scalar_memo, &mut trunc);
+                    if trunc.any() || sc > MAX_LOCAL_SCALARS {
+                        return Err(SpirvValidationError::LocalMemoryTooLarge(sc));
+                    }
                 }
+                SpirvConst::Composite { ty_id, .. } => {
+                    let mut trunc = TypeTrunc::default();
+                    let sc = self.type_scalar_count_memo(*ty_id, 0, &mut scalar_memo, &mut trunc);
+                    let nodes = composite_const_nodes(&self.consts, cid, 0, &mut comp_const_memo);
+                    if trunc.any() || sc > MAX_LOCAL_SCALARS || nodes > MAX_LOCAL_SCALARS {
+                        return Err(SpirvValidationError::LocalMemoryTooLarge(sc.max(nodes)));
+                    }
+                }
+                _ => {}
             }
         }
         for (&gid, gv) in &self.global_vars {
@@ -2089,15 +2142,36 @@ impl SpirvModule {
                         return Err(SpirvValidationError::LocalMemoryTooLarge(sc));
                     }
                 }
+                StorageClass::Input | StorageClass::Output => {
+                    let mut sc_trunc = TypeTrunc::default();
+                    let sc =
+                        self.type_scalar_count_memo(pointee, 0, &mut scalar_memo, &mut sc_trunc);
+                    if sc_trunc.any() || sc > MAX_LOCAL_SCALARS {
+                        return Err(SpirvValidationError::LocalMemoryTooLarge(sc));
+                    }
+                }
                 _ => {}
             }
         }
 
-        // 5. Function local variable budgets & CFG structural validity.
+        // 5. Function local variable budgets, param/return/Phi type budgets & CFG validity.
         for (&fid, func) in &self.functions {
             check_id(fid)?;
-            for &(_, pid) in &func.params {
+            {
+                let mut ret_trunc = TypeTrunc::default();
+                let ret_sc =
+                    self.type_scalar_count_memo(func.ret_ty, 0, &mut scalar_memo, &mut ret_trunc);
+                if ret_trunc.any() || ret_sc > MAX_LOCAL_SCALARS {
+                    return Err(SpirvValidationError::LocalMemoryTooLarge(ret_sc));
+                }
+            }
+            for &(pty, pid) in &func.params {
                 check_id(pid)?;
+                let mut p_trunc = TypeTrunc::default();
+                let p_sc = self.type_scalar_count_memo(pty, 0, &mut scalar_memo, &mut p_trunc);
+                if p_trunc.any() || p_sc > MAX_LOCAL_SCALARS {
+                    return Err(SpirvValidationError::LocalMemoryTooLarge(p_sc));
+                }
             }
             let mut total_fn_local: u64 = 0;
             let mut total_fn_scalars: u64 = 0;
@@ -2195,6 +2269,18 @@ impl SpirvModule {
                 }
                 for inst in &blk.instructions {
                     if inst.op == Op::Phi {
+                        if let Some(rt) = inst.result_type {
+                            let mut phi_trunc = TypeTrunc::default();
+                            let phi_sc = self.type_scalar_count_memo(
+                                rt,
+                                0,
+                                &mut scalar_memo,
+                                &mut phi_trunc,
+                            );
+                            if phi_trunc.any() || phi_sc > MAX_LOCAL_SCALARS {
+                                return Err(SpirvValidationError::LocalMemoryTooLarge(phi_sc));
+                            }
+                        }
                         let pairs = inst.operands.get(2..).unwrap_or(&[]);
                         if pairs.len() % 2 != 0 {
                             return Err(SpirvValidationError::MalformedPhi(blk.label_id));
@@ -2215,6 +2301,7 @@ impl SpirvModule {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpirvValidationError {
     InvalidId(u32),
+    InvalidScalarWidth(u32, u32),
     InvalidVectorCount { ty_id: u32, count: u32 },
     InvalidMatrixCount { ty_id: u32, count: u32 },
     CyclicType(u32),
@@ -2454,5 +2541,130 @@ mod tests {
             m_k16.validate_for_jit(),
             Err(SpirvValidationError::CyclicType(_))
         ));
+    }
+
+    #[test]
+    fn v5_empty_struct_diamond_and_composite_dos_rejected() {
+        // V5-10a: 40-level binary diamond over an empty OpTypeStruct {} in a Private global
+        // must be rejected cleanly by validate_for_jit() without exponential hang.
+        let mut w_dia = base_header(60);
+        w_dia.extend(mk_inst(Op::TypeStruct, &[1])); // empty struct {}
+        for i in 2..=42u32 {
+            w_dia.extend(mk_inst(Op::TypeStruct, &[i, i - 1, i - 1]));
+        }
+        w_dia.extend(mk_inst(
+            Op::TypePointer,
+            &[43, StorageClass::Private as u32, 42],
+        ));
+        w_dia.extend(mk_inst(Op::Variable, &[43, 44, StorageClass::Private as u32]));
+        let m_dia = SpirvModule::from_words(&w_dia).expect("parse empty-struct diamond");
+        assert!(matches!(
+            m_dia.validate_for_jit(),
+            Err(SpirvValidationError::LocalMemoryTooLarge(_))
+        ));
+
+        // V5-10b: OpTypeArray %EmptyStruct 1_000_000_000 in Private must be rejected.
+        let mut w_arr = base_header(20);
+        w_arr.extend(mk_inst(Op::TypeStruct, &[1]));
+        w_arr.extend(mk_inst(Op::TypeInt, &[2, 32, 0]));
+        w_arr.extend(mk_inst(Op::Constant, &[2, 3, 1_000_000_000]));
+        w_arr.extend(mk_inst(Op::TypeArray, &[4, 1, 3]));
+        w_arr.extend(mk_inst(
+            Op::TypePointer,
+            &[5, StorageClass::Private as u32, 4],
+        ));
+        w_arr.extend(mk_inst(Op::Variable, &[5, 6, StorageClass::Private as u32]));
+        let m_arr = SpirvModule::from_words(&w_arr).expect("parse empty-struct huge array");
+        assert!(matches!(
+            m_arr.validate_for_jit(),
+            Err(SpirvValidationError::LocalMemoryTooLarge(_))
+        ));
+
+        // V5-10c: SpirvConst::Composite 32-level binary diamond must be rejected.
+        let mut w_cmp = base_header(120);
+        w_cmp.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
+        w_cmp.extend(mk_inst(Op::Constant, &[1, 2, 7]));
+        // Struct types %10..=%42, constant composites %50..=%82
+        w_cmp.extend(mk_inst(Op::TypeStruct, &[10, 1, 1]));
+        w_cmp.extend(mk_inst(Op::ConstantComposite, &[10, 50, 2, 2]));
+        for k in 1..=30u32 {
+            w_cmp.extend(mk_inst(Op::TypeStruct, &[10 + k, 10 + k - 1, 10 + k - 1]));
+            w_cmp.extend(mk_inst(
+                Op::ConstantComposite,
+                &[10 + k, 50 + k, 50 + k - 1, 50 + k - 1],
+            ));
+        }
+        let m_cmp = SpirvModule::from_words(&w_cmp).expect("parse composite diamond");
+        assert!(matches!(
+            m_cmp.validate_for_jit(),
+            Err(SpirvValidationError::LocalMemoryTooLarge(_))
+        ));
+
+        // V5-10d: Huge Input global and huge OpPhi result type must be rejected.
+        let mut w_io = base_header(20);
+        w_io.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
+        w_io.extend(mk_inst(Op::Constant, &[1, 2, 500_000]));
+        w_io.extend(mk_inst(Op::TypeArray, &[3, 1, 2]));
+        w_io.extend(mk_inst(Op::TypePointer, &[4, StorageClass::Input as u32, 3]));
+        w_io.extend(mk_inst(Op::Variable, &[4, 5, StorageClass::Input as u32]));
+        let m_io = SpirvModule::from_words(&w_io).expect("parse huge Input");
+        assert!(matches!(
+            m_io.validate_for_jit(),
+            Err(SpirvValidationError::LocalMemoryTooLarge(_))
+        ));
+
+        let mut w_phi = base_header(30);
+        w_phi.extend(mk_inst(Op::TypeVoid, &[1]));
+        w_phi.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w_phi.extend(mk_inst(Op::TypeInt, &[3, 32, 0]));
+        w_phi.extend(mk_inst(Op::Constant, &[3, 4, 500_000]));
+        w_phi.extend(mk_inst(Op::TypeArray, &[5, 3, 4]));
+        w_phi.extend(mk_inst(Op::Function, &[1, 6, 0, 2]));
+        w_phi.extend(mk_inst(Op::Label, &[7]));
+        w_phi.extend(mk_inst(Op::Branch, &[8]));
+        w_phi.extend(mk_inst(Op::Label, &[8]));
+        w_phi.extend(mk_inst(Op::Phi, &[5, 9, 4, 7]));
+        w_phi.extend(mk_inst(Op::Return, &[]));
+        w_phi.extend(mk_inst(Op::FunctionEnd, &[]));
+        let m_phi = SpirvModule::from_words(&w_phi).expect("parse huge OpPhi");
+        assert!(matches!(
+            m_phi.validate_for_jit(),
+            Err(SpirvValidationError::LocalMemoryTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn v5_scalar_width_and_float_controls_validation() {
+        // S6: Invalid integer/float scalar bit widths rejected by validate_for_jit().
+        let mut w_int0 = base_header(10);
+        w_int0.extend(mk_inst(Op::TypeInt, &[1, 0, 0]));
+        let m_int0 = SpirvModule::from_words(&w_int0).expect("parse int0");
+        assert_eq!(
+            m_int0.validate_for_jit(),
+            Err(SpirvValidationError::InvalidScalarWidth(1, 0))
+        );
+
+        let mut w_flt128 = base_header(10);
+        w_flt128.extend(mk_inst(Op::TypeFloat, &[1, 128]));
+        let m_flt128 = SpirvModule::from_words(&w_flt128).expect("parse float128");
+        assert_eq!(
+            m_flt128.validate_for_jit(),
+            Err(SpirvValidationError::InvalidScalarWidth(1, 128))
+        );
+
+        // V5-4: ExecutionMode::RoundingModeRTE and DenormPreserve set uses_float_controls.
+        for &mode in &[
+            crate::ExecutionMode::RoundingModeRTE as u32,
+            crate::ExecutionMode::DenormPreserve as u32,
+        ] {
+            let mut w = base_header(20);
+            w.extend(mk_inst(Op::EntryPoint, &[5, 10, 0x6e69_616d, 0]));
+            w.extend(mk_inst(Op::ExecutionMode, &[10, mode, 16]));
+            let m = SpirvModule::from_words(&w).expect("parse float control mode");
+            assert!(
+                m.uses_float_controls,
+                "ExecutionMode {mode} must enable uses_float_controls"
+            );
+        }
     }
 }

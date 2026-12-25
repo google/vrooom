@@ -1255,10 +1255,13 @@ impl VrooomDriver {
     }
 
     pub(crate) unsafe fn queue_begin_debug_utils_label_ext(
-        _queue: sys::VkQueue,
+        queue: sys::VkQueue,
         p_label_info: *const sys::VkDebugUtilsLabelEXT,
     ) {
-        let name = if !p_label_info.is_null() && !(*p_label_info).pLabelName.is_null() {
+        if queue.is_null() || p_label_info.is_null() {
+            return;
+        }
+        let name = if !(*p_label_info).pLabelName.is_null() {
             CStr::from_ptr((*p_label_info).pLabelName).to_string_lossy()
         } else {
             std::borrow::Cow::Borrowed("QueueLabel")
@@ -1266,15 +1269,21 @@ impl VrooomDriver {
         crate::perfetto::begin_debug_label(crate::perfetto::Category::Api, &name);
     }
 
-    pub(crate) unsafe fn queue_end_debug_utils_label_ext(_queue: sys::VkQueue) {
+    pub(crate) unsafe fn queue_end_debug_utils_label_ext(queue: sys::VkQueue) {
+        if queue.is_null() {
+            return;
+        }
         crate::perfetto::end_debug_label(crate::perfetto::Category::Api);
     }
 
     pub(crate) unsafe fn queue_insert_debug_utils_label_ext(
-        _queue: sys::VkQueue,
+        queue: sys::VkQueue,
         p_label_info: *const sys::VkDebugUtilsLabelEXT,
     ) {
-        let name = if !p_label_info.is_null() && !(*p_label_info).pLabelName.is_null() {
+        if queue.is_null() || p_label_info.is_null() {
+            return;
+        }
+        let name = if !(*p_label_info).pLabelName.is_null() {
             CStr::from_ptr((*p_label_info).pLabelName).to_string_lossy()
         } else {
             std::borrow::Cow::Borrowed("QueueMarker")

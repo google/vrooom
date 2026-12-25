@@ -25,6 +25,13 @@
 //! - **Fast Opaque Path + Full Resumable Candidate Path**: Opaque-only rays (e.g. `vkQuake`
 //!   `r_rtshadows`) traverse in registers with zero stack spills; non-opaque triangles and
 //!   procedural AABBs cleanly pause/resume `OpRayQueryProceedKHR` per SIMD lane.
+//!
+//! ## Sections
+//! - Constants, ABI structs (`AsHeader`, `Bvh2Node`, `BlasTri`, `TlasInst`, `RayQueryQuad`)
+//! - `calc_build_sizes` / `build_blas_ext` / `build_tlas_ext`: binned-SAH BVH2 builders
+//! - `copy_as_bounded` / `serialize_as_bounded` / `deserialize_as_ext`: AS copy & serialization
+//! - `traverse_opaque_only` / `proceed_lane`: single-ray and candidate-yielding BVH2 traversal
+//! - `vrooom_ray_query_*_quad`: 4-lane SIMD JIT runtime entrypoints & unit tests
 
 use core::mem::size_of;
 
@@ -1556,25 +1563,30 @@ pub unsafe fn deserialize_as_ext(
         return;
     }
     let copy_len = copy_len as usize;
+    if hdr.magic == AS_MAGIC_TLAS && hdr.prim_count > 0 {
+        let inst_end = (hdr.prims_offset as usize)
+            .saturating_add((hdr.prim_count as usize).saturating_mul(size_of::<TlasInst>()));
+        if inst_end > copy_len {
+            // V5-16: Reject truncated TLAS before copying so unsanitized `TlasInst.blas_ptr`
+            // bytes can never be left behind in `dst_ptr`.
+            return;
+        }
+    }
     core::ptr::copy(body_src, dst_ptr, copy_len);
     if hdr.magic == AS_MAGIC_TLAS && hdr.prim_count > 0 {
         let handles_ptr = src_ptr.add(AS_SERIALIZED_HEADER_BYTES) as *const u64;
-        let inst_end = (hdr.prims_offset as usize)
-            .saturating_add((hdr.prim_count as usize).saturating_mul(size_of::<TlasInst>()));
-        if inst_end <= copy_len {
-            let dst_insts = dst_ptr.add(hdr.prims_offset as usize) as *mut TlasInst;
-            for i in 0..hdr.prim_count as usize {
-                let mut inst = core::ptr::read_unaligned(dst_insts.add(i));
-                if inst.blas_ptr < blas_count {
-                    inst.blas_ptr =
-                        core::ptr::read_unaligned(handles_ptr.add(inst.blas_ptr as usize));
-                } else {
-                    // Always clear out-of-range/sentinel handle indices so crafted serialized
-                    // blobs can never smuggle raw host addresses into `blas_ptr`.
-                    inst.blas_ptr = 0;
-                }
-                core::ptr::write_unaligned(dst_insts.add(i), inst);
+        let dst_insts = dst_ptr.add(hdr.prims_offset as usize) as *mut TlasInst;
+        for i in 0..hdr.prim_count as usize {
+            let mut inst = core::ptr::read_unaligned(dst_insts.add(i));
+            if inst.blas_ptr < blas_count {
+                inst.blas_ptr =
+                    core::ptr::read_unaligned(handles_ptr.add(inst.blas_ptr as usize));
+            } else {
+                // Always clear out-of-range/sentinel handle indices so crafted serialized
+                // blobs can never smuggle raw host addresses into `blas_ptr`.
+                inst.blas_ptr = 0;
             }
+            core::ptr::write_unaligned(dst_insts.add(i), inst);
         }
     }
 }
@@ -3529,6 +3541,15 @@ mod tests {
                 deser.as_ptr().add(hdr.prims_offset as usize) as *const TlasInst,
             );
             assert_eq!(out_inst.blas_ptr, 0, "forged out-of-range blas_ptr must be zeroed");
+
+            // V5-16: Truncated dst_size must fail BEFORE copying raw TLAS bytes into dst_ptr.
+            let trunc_sz = (hdr.prims_offset as usize + size_of::<TlasInst>() - 4) as u64;
+            let mut deser_trunc = vec![0u8; trunc_sz as usize];
+            deserialize_as(ser_buf.as_ptr(), deser_trunc.as_mut_ptr(), trunc_sz);
+            assert!(
+                deser_trunc.iter().all(|&b| b == 0),
+                "V5-16: truncated deserialize_as must leave dst buffer untouched"
+            );
         }
     }
 

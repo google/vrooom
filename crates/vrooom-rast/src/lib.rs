@@ -21,6 +21,7 @@
 //! - [`setup`]: `ClipVertex`, `TriangleSetup`, portable `fearless_simd` `pretransform_wave_soa`,
 //!   and fixed-size `TriangleSetupPool`.
 //! - [`clip`]: Sutherland–Hodgman clip-space triangle clipper and point/line quad expanders.
+//! - [`wave_interp`]: Portable `fearless_simd` perspective varying pre-evaluation across 2×2 quads.
 
 pub const TILE_SIZE: i32 = 8;
 pub const TILE_SHIFT: u32 = 3;

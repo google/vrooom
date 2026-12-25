@@ -14,6 +14,14 @@
 
 //! Pointer resolution, access chains, descriptor buffer address loading, low-level
 //! masked/raw memory element accessors, FS pull-varying interpolation, and GS inputs.
+//!
+//! ## Sections
+//! - `resolve_ptr` / `clone_ptr_fresh`: pointer lookup & fresh variable cloning
+//! - `emit_access_chain` / `emit_ptr_access_chain` / `apply_access_chain_indices`:
+//!   structured & pointer access chains across Local/Buffer/Workgroup/RawAddr/StageIO
+//! - `load_buffer_base_and_size*` / `emit_ptr_to_raw_addrs_and_bounds`: descriptor address & bounds
+//! - `emit_masked_*` / `emit_raw_*`: branchless bounded SIMD memory element accessors
+//! - `eval_fs_varying_*` / `eval_gs_input_*`: pull-model FS barycentrics & GS vertex loads
 
 use super::*;
 
@@ -1329,6 +1337,12 @@ impl<'a> WaveLowerer<'a> {
                                         "local struct member index out of bounds".into(),
                                     )
                                 })?;
+                                if c >= member_tys.len() {
+                                    return Err(CompileError::Unsupported(format!(
+                                        "OpAccessChain struct member index {c} out of bounds (len {})",
+                                        member_tys.len()
+                                    )));
+                                }
                                 for &m in &member_tys[..c] {
                                     *comp_offset += self.type_component_types(m).len();
                                 }
@@ -1863,13 +1877,7 @@ impl<'a> WaveLowerer<'a> {
                 }
             }
         }
-        if let PtrVal::RawAddr { addrs, .. } = &ptr {
-            let vals: Vec<Value> = addrs.iter().map(|&v| self.fb.use_var(v)).collect();
-            self.define_ssa(res_id, res_ty, SimdVal::Vector(vals));
-        } else {
-            self.ssa_types.insert(res_id, res_ty);
-        }
-        self.ptrs.insert(res_id, ptr);
+        self.define_ptr(res_id, res_ty, ptr);
         Ok(())
     }
 

@@ -14,6 +14,13 @@
 
 //! Generic 1D/2D/3D/Cube/Array texture sampling (`vrooom_sample_2d_quad*`), gather,
 //! LOD/size/sample queries, storage image fetch/write/texel-ptr, and SSBO atomics.
+//!
+//! ## Sections
+//! - Coordinate wrapping, mip/aniso LOD derivation, and cube-face selection helpers
+//! - `vrooom_sample_2d_quad` / `vrooom_sample_2d_quad_nu`: general 4-lane texture sampling
+//! - `vrooom_image_gather_quad*` / `vrooom_image_query_lod_quad*`: gather & LOD queries
+//! - `vrooom_image_fetch_quad*` / `vrooom_image_write_quad*`: storage image & buffer loads/stores
+//! - `vrooom_image_query_size` / `vrooom_image_texel_ptr` / `vrooom_atomic_u{32,64}`
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 

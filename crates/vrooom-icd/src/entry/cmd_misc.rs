@@ -136,8 +136,6 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(query_pool);
-        dev.pools
-            .remove_object_name(sys::VK_OBJECT_TYPE_QUERY_POOL, h.0);
         if h.matches_kind(HandleKind::QueryPool) {
             let qp_opt = dev
                 .pools
@@ -1075,7 +1073,6 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(event);
-        dev.pools.remove_object_name(sys::VK_OBJECT_TYPE_EVENT, h.0);
         if h.matches_kind(HandleKind::Event) {
             let ev_opt = dev
                 .pools
@@ -1098,7 +1095,6 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(event);
-        dev.pools.remove_object_name(sys::VK_OBJECT_TYPE_EVENT, h.0);
         if h.matches_kind(HandleKind::Event) {
             let ev_opt = dev
                 .pools

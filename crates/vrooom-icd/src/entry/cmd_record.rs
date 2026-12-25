@@ -99,8 +99,6 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(command_pool);
-        dev.pools
-            .remove_object_name(sys::VK_OBJECT_TYPE_COMMAND_POOL, h.0);
         if h.matches_kind(HandleKind::CommandPool) {
             let addrs: Vec<usize> = {
                 let pools = dev.pools.command_pools.lock().unpoisoned();

@@ -214,6 +214,11 @@ impl<'a> WaveLowerer<'a> {
         };
 
         let coord = self.eval_val(ops[3])?.as_components();
+        if coord.is_empty() {
+            return Err(CompileError::Unsupported(
+                "image sample coordinate operand has 0 components".into(),
+            ));
+        }
         let (u_v, v_v, w_v, cube_arr_v, proj_q_v) = if is_proj {
             let q_idx = match dim {
                 0 => 1usize,
@@ -3658,7 +3663,7 @@ impl<'a> WaveLowerer<'a> {
         }
         let img_sb4_v = self.emit_sb_i32x4(set, binding, dyn_binding);
         let flags_v = self.fb.ins().iconst(types::I32, flags_u32 as i64);
-        let addrs: [Variable; 4] = std::array::from_fn(|lane| {
+        let addrs_vals: [Value; 4] = std::array::from_fn(|lane| {
             let sb_s = self.fb.ins().extractlane(img_sb4_v, lane as u8);
             let xs = self.fb.ins().extractlane(x_v, lane as u8);
             let ys = self.fb.ins().extractlane(y_v, lane as u8);
@@ -3668,32 +3673,23 @@ impl<'a> WaveLowerer<'a> {
                 self.math.image_texel_ptr,
                 &[self.desc_table_ptr, sb_s, xs, ys, zs, ss, flags_v],
             );
-            let ptr_val = self.fb.inst_results(call)[0];
-            self.new_opt_tracked_var(types::I64, ptr_val)
+            self.fb.inst_results(call)[0]
         });
         let zero_i64 = self.fb.ins().iconst(types::I64, 0);
-        let bound_lo: [Variable; 4] = std::array::from_fn(|lane| {
-            let v = self.fb.use_var(addrs[lane]);
-            self.new_opt_tracked_var(types::I64, v)
-        });
-        let bound_hi: [Variable; 4] = std::array::from_fn(|lane| {
-            let v = self.fb.use_var(addrs[lane]);
+        let bound_lo_vals = addrs_vals;
+        let bound_hi_vals: [Value; 4] = std::array::from_fn(|lane| {
+            let v = addrs_vals[lane];
             let is_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, v, 0);
             let hi_nz = self.fb.ins().iadd_imm_u(v, elem_bytes);
-            let hi = self.fb.ins().select(is_nz, hi_nz, zero_i64);
-            self.new_opt_tracked_var(types::I64, hi)
+            self.fb.ins().select(is_nz, hi_nz, zero_i64)
         });
-        self.ssa_types.insert(rid, rt);
-        self.ptrs.insert(
+        self.define_raw_addr_ptr(
             rid,
-            PtrVal::RawAddr {
-                addrs,
-                bounds: Some((bound_lo, bound_hi)),
-                pointee_ty: elem_ty,
-                matrix_stride: 0,
-                row_major: false,
-                is_image: true,
-            },
+            rt,
+            addrs_vals,
+            Some((bound_lo_vals, bound_hi_vals)),
+            elem_ty,
+            true,
         );
         Ok(())
     }

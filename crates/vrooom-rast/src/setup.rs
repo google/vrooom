@@ -1391,9 +1391,14 @@ struct TriangleSlots<const CAP: usize> {
 
 impl<const CAP: usize> TriangleSlots<CAP> {
     fn new() -> Self {
+        const {
+            assert!(!core::mem::needs_drop::<TriangleSetup>());
+        }
         let align = align_of::<TriangleSetup>();
         let total = size_of::<[TriangleSetup; CAP]>();
-        let bytes = total + align - 1;
+        let bytes = total
+            .checked_add(align - 1)
+            .expect("triangle slot byte size overflow");
         // SAFETY: all byte patterns are valid for MaybeUninit<u8>.
         let backing: Box<[UnsafeCell<core::mem::MaybeUninit<u8>>]> =
             unsafe { Box::new_zeroed_slice(bytes).assume_init() };

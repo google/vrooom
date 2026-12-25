@@ -26,7 +26,7 @@
 //! - [`device`]: Per-device pools, sync, resources, compute/RT arenas, and CP executor.
 //! - [`graphics`]: Screen tile caches, graphics states, `GraphicsArena`, geometry shards,
 //!   inline 1×/4× MSAA fragment waves, transfers, and vertex gather.
-//! - [`wsi`], [`android`], [`sync_file`], [`perfetto`], [`pipeline_bin`], [`stats`].
+//! - [`wsi`], [`android`], [`sync_file`], [`perfetto`], [`pipeline_bin`], [`state_ring`], [`stats`].
 
 pub mod android;
 pub use vrooom_rop::depth_stencil;
@@ -1165,6 +1165,262 @@ mod tests {
             try_view(sys::VK_FORMAT_ASTC_12x12_UNORM_BLOCK, sys::VK_FORMAT_R32G32B32A32_UINT),
             sys::VK_SUCCESS
         );
+
+        // V5-12: Same-format PLANE_0_BIT view on a 2-plane YCbCr image must be rejected
+        // (even though view.format == img.format), whereas R8_UNORM on PLANE_0_BIT succeeds.
+        {
+            let mut ici: sys::VkImageCreateInfo = unsafe { core::mem::zeroed() };
+            ici.sType = sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ici.flags = sys::VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            ici.imageType = sys::VK_IMAGE_TYPE_2D;
+            ici.format = sys::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+            ici.extent = sys::VkExtent3D { width: 16, height: 16, depth: 1 };
+            ici.mipLevels = 1;
+            ici.arrayLayers = 1;
+            ici.samples = sys::VK_SAMPLE_COUNT_1_BIT;
+            ici.usage = sys::VK_IMAGE_USAGE_SAMPLED_BIT;
+            let mut ycbcr_img: sys::VkImage = core::ptr::null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_image(dev, &ici, core::ptr::null(), &mut ycbcr_img) },
+                sys::VK_SUCCESS
+            );
+            let mut vci: sys::VkImageViewCreateInfo = unsafe { core::mem::zeroed() };
+            vci.sType = sys::VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vci.image = ycbcr_img;
+            vci.viewType = sys::VK_IMAGE_VIEW_TYPE_2D;
+            vci.format = sys::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+            vci.subresourceRange = sys::VkImageSubresourceRange {
+                aspectMask: sys::VK_IMAGE_ASPECT_PLANE_0_BIT,
+                baseMipLevel: 0,
+                levelCount: 1,
+                baseArrayLayer: 0,
+                layerCount: 1,
+            };
+            let mut bad_view: sys::VkImageView = core::ptr::null_mut();
+            assert_ne!(
+                unsafe {
+                    VrooomDriver::create_image_view(dev, &vci, core::ptr::null(), &mut bad_view)
+                },
+                sys::VK_SUCCESS,
+                "V5-12: same-format PLANE_0_BIT YCbCr view must be rejected"
+            );
+
+            vci.format = sys::VK_FORMAT_R8_UNORM;
+            let mut ok_view: sys::VkImageView = core::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    VrooomDriver::create_image_view(dev, &vci, core::ptr::null(), &mut ok_view)
+                },
+                sys::VK_SUCCESS
+            );
+            unsafe {
+                VrooomDriver::destroy_image_view(dev, ok_view, core::ptr::null());
+                VrooomDriver::destroy_image(dev, ycbcr_img, core::ptr::null());
+            }
+        }
+
+        // V5-14: reset_query_pool / set_event / reset_event / reset_command_pool must NOT erase
+        // VK_EXT_debug_utils object names on live handles.
+        {
+            let set_name = |obj_type: sys::VkObjectType, handle: u64, label: &[u8]| {
+                let info = sys::VkDebugUtilsObjectNameInfoEXT {
+                    sType: sys::VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT,
+                    pNext: core::ptr::null(),
+                    objectType: obj_type,
+                    objectHandle: handle,
+                    pObjectName: label.as_ptr() as *const core::ffi::c_char,
+                };
+                assert_eq!(
+                    unsafe { VrooomDriver::set_debug_utils_object_name_ext(dev, &info) },
+                    sys::VK_SUCCESS
+                );
+            };
+            let dev_ref = unsafe { &*(dev as *const VrooomDevice) };
+
+            let mut qpci: sys::VkQueryPoolCreateInfo = unsafe { core::mem::zeroed() };
+            qpci.sType = sys::VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            qpci.queryType = sys::VK_QUERY_TYPE_OCCLUSION;
+            qpci.queryCount = 2;
+            let mut qp: sys::VkQueryPool = core::ptr::null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_query_pool(dev, &qpci, core::ptr::null(), &mut qp) },
+                sys::VK_SUCCESS
+            );
+            set_name(sys::VK_OBJECT_TYPE_QUERY_POOL, qp as u64, b"live_qp\0");
+            unsafe { VrooomDriver::reset_query_pool(dev, qp, 0, 2) };
+            assert_eq!(
+                dev_ref
+                    .pools
+                    .object_names
+                    .lock()
+                    .unpoisoned()
+                    .get(&(sys::VK_OBJECT_TYPE_QUERY_POOL as u32, qp as u64))
+                    .map(String::as_str),
+                Some("live_qp")
+            );
+            unsafe { VrooomDriver::destroy_query_pool(dev, qp, core::ptr::null()) };
+            assert!(
+                !dev_ref
+                    .pools
+                    .object_names
+                    .lock()
+                    .unpoisoned()
+                    .contains_key(&(sys::VK_OBJECT_TYPE_QUERY_POOL as u32, qp as u64))
+            );
+
+            let eci = sys::VkEventCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_EVENT_CREATE_INFO,
+                pNext: core::ptr::null(),
+                flags: 0,
+            };
+            let mut ev: sys::VkEvent = core::ptr::null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_event(dev, &eci, core::ptr::null(), &mut ev) },
+                sys::VK_SUCCESS
+            );
+            set_name(sys::VK_OBJECT_TYPE_EVENT, ev as u64, b"live_ev\0");
+            assert_eq!(unsafe { VrooomDriver::set_event(dev, ev) }, sys::VK_SUCCESS);
+            assert_eq!(unsafe { VrooomDriver::reset_event(dev, ev) }, sys::VK_SUCCESS);
+            assert_eq!(
+                dev_ref
+                    .pools
+                    .object_names
+                    .lock()
+                    .unpoisoned()
+                    .get(&(sys::VK_OBJECT_TYPE_EVENT as u32, ev as u64))
+                    .map(String::as_str),
+                Some("live_ev")
+            );
+            unsafe { VrooomDriver::destroy_event(dev, ev, core::ptr::null()) };
+
+            let cpci = sys::VkCommandPoolCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                pNext: core::ptr::null(),
+                flags: 0,
+                queueFamilyIndex: 0,
+            };
+            let mut cp: sys::VkCommandPool = core::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    VrooomDriver::create_command_pool(dev, &cpci, core::ptr::null(), &mut cp)
+                },
+                sys::VK_SUCCESS
+            );
+            set_name(sys::VK_OBJECT_TYPE_COMMAND_POOL, cp as u64, b"live_cp\0");
+            assert_eq!(unsafe { VrooomDriver::reset_command_pool(dev, cp, 0) }, sys::VK_SUCCESS);
+            assert_eq!(
+                dev_ref
+                    .pools
+                    .object_names
+                    .lock()
+                    .unpoisoned()
+                    .get(&(sys::VK_OBJECT_TYPE_COMMAND_POOL as u32, cp as u64))
+                    .map(String::as_str),
+                Some("live_cp")
+            );
+            unsafe { VrooomDriver::destroy_command_pool(dev, cp, core::ptr::null()) };
+        }
+
+        // V5-7: Host TLAS build with null pData.hostAddress and primitiveCount > 0 must not
+        // write NonNull::dangling() (0x8) into g.data and SIGSEGV.
+        {
+            let mut bci: sys::VkBufferCreateInfo = unsafe { core::mem::zeroed() };
+            bci.sType = sys::VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bci.size = 65536;
+            bci.usage = sys::VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+            let mut buf: sys::VkBuffer = core::ptr::null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_buffer(dev, &bci, core::ptr::null(), &mut buf) },
+                sys::VK_SUCCESS
+            );
+            let mut mai: sys::VkMemoryAllocateInfo = unsafe { core::mem::zeroed() };
+            mai.sType = sys::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = 65536;
+            mai.memoryTypeIndex = 0;
+            let mut mem: sys::VkDeviceMemory = core::ptr::null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::allocate_memory(dev, &mai, core::ptr::null(), &mut mem) },
+                sys::VK_SUCCESS
+            );
+            assert_eq!(
+                unsafe { VrooomDriver::bind_buffer_memory(dev, buf, mem, 0) },
+                sys::VK_SUCCESS
+            );
+            let mut asci: sys::VkAccelerationStructureCreateInfoKHR = unsafe { core::mem::zeroed() };
+            asci.sType = sys::VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+            asci.buffer = buf;
+            asci.size = 65536;
+            asci.type_ = sys::VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+            let mut tlas: sys::VkAccelerationStructureKHR = core::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    VrooomDriver::create_acceleration_structure_khr(
+                        dev,
+                        &asci,
+                        core::ptr::null(),
+                        &mut tlas,
+                    )
+                },
+                sys::VK_SUCCESS
+            );
+
+            let mut inst_geom: sys::VkAccelerationStructureGeometryKHR =
+                unsafe { core::mem::zeroed() };
+            inst_geom.sType = sys::VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+            inst_geom.geometryType = sys::VK_GEOMETRY_TYPE_INSTANCES_KHR;
+            inst_geom.geometry.instances = sys::VkAccelerationStructureGeometryInstancesDataKHR {
+                sType: sys::VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+                pNext: core::ptr::null(),
+                arrayOfPointers: sys::VK_FALSE,
+                data: sys::VkDeviceOrHostAddressConstKHR { hostAddress: core::ptr::null() },
+            };
+            let mut bgi: sys::VkAccelerationStructureBuildGeometryInfoKHR =
+                unsafe { core::mem::zeroed() };
+            bgi.sType = sys::VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+            bgi.type_ = sys::VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+            bgi.mode = sys::VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+            bgi.dstAccelerationStructure = tlas;
+            bgi.geometryCount = 1;
+            bgi.pGeometries = &inst_geom;
+            let range = sys::VkAccelerationStructureBuildRangeInfoKHR {
+                primitiveCount: 4,
+                primitiveOffset: 0,
+                firstVertex: 0,
+                transformOffset: 0,
+            };
+            let ranges_ptr: *const sys::VkAccelerationStructureBuildRangeInfoKHR = &range;
+            assert_eq!(
+                unsafe {
+                    VrooomDriver::build_acceleration_structures_khr(
+                        dev,
+                        core::ptr::null_mut(),
+                        1,
+                        &bgi,
+                        &ranges_ptr,
+                    )
+                },
+                sys::VK_SUCCESS
+            );
+
+            // V5-18: allocate_memory rejects out-of-range memoryTypeIndex and oversized allocation.
+            let mut bad_mai: sys::VkMemoryAllocateInfo = unsafe { core::mem::zeroed() };
+            bad_mai.sType = sys::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            bad_mai.allocationSize = 4096;
+            bad_mai.memoryTypeIndex = 2;
+            let mut bad_mem: sys::VkDeviceMemory = core::ptr::null_mut();
+            assert_ne!(
+                unsafe {
+                    VrooomDriver::allocate_memory(dev, &bad_mai, core::ptr::null(), &mut bad_mem)
+                },
+                sys::VK_SUCCESS
+            );
+
+            unsafe {
+                VrooomDriver::destroy_acceleration_structure_khr(dev, tlas, core::ptr::null());
+                VrooomDriver::destroy_buffer(dev, buf, core::ptr::null());
+                VrooomDriver::free_memory(dev, mem, core::ptr::null());
+            }
+        }
 
         unsafe {
             VrooomDriver::destroy_device(dev, core::ptr::null());
