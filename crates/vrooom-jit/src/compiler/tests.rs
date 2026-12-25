@@ -4256,3 +4256,44 @@ void main() {
         unsafe { (cs.entry_fn)(&mut ctx) };
         assert_eq!(out_vals, [0.0, 1.0, 1.0, 0.0]);
     }
+
+#[test]
+fn robust_dynamic_buffer_partial_ranges() {
+    let spv = compile_glsl(
+        "comp",
+        r#"
+        #version 450
+        #extension GL_EXT_nonuniform_qualifier : require
+        layout(local_size_x = 4) in;
+        layout(binding = 0) uniform Src { uvec4 v; } src[4];
+        layout(binding = 4) buffer Dst { uvec4 v; } dst[4];
+        void main() {
+            uint i = nonuniformEXT(gl_LocalInvocationIndex);
+            dst[i].v = src[i].v;
+        }"#,
+    );
+    let cs = compile_compute_shader(&spv, "main").unwrap();
+    let mut desc = Box::new(DescriptorTable::default());
+    let mut src = [[1u32, 2, 3, 4], [5, 6, 7, 8], [9; 4], [10; 4]];
+    let mut dst = [[99u32; 4]; 4];
+    for i in 0..4 {
+        desc.buffers[0][i] = DescriptorBufferBinding {
+            ptr: src[i].as_mut_ptr().cast(),
+            size: [12, 16, 7, 16][i],
+        };
+        desc.buffers[0][4 + i] = DescriptorBufferBinding {
+            ptr: dst[i].as_mut_ptr().cast(),
+            size: [16, 8, 15, 16][i],
+        };
+    }
+    let mut ctx = ComputeWaveContext {
+        wave_width: 4,
+        exec_mask: 0xf,
+        local_size: cs.local_size,
+        num_workgroups: [1; 3],
+        descriptors: &*desc,
+        ..unsafe { core::mem::zeroed() }
+    };
+    unsafe { (cs.entry_fn)(&mut ctx) };
+    assert_eq!(dst, [[1, 2, 3, 0], [5, 6, 99, 99], [9, 0, 0, 99], [10; 4]]);
+}

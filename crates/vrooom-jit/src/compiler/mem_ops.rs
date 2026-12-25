@@ -1221,21 +1221,19 @@ impl<'a> WaveLowerer<'a> {
                 row_major,
                 ..
             } => {
-                if let Some(dv) = dyn_binding {
-                    let access_bytes = self
-                        .typed_mem_byte_extent(res_ty, matrix_stride, row_major)
+                if dyn_binding.is_some() {
+                    // Validate layout arithmetic, then check each element against its lane's range.
+                    self.typed_mem_byte_extent(res_ty, matrix_stride, row_major)
                         .ok_or_else(|| {
                             CompileError::Unsupported(
                                 "unbounded or overflowing dynamic descriptor load extent".into(),
                             )
-                        })?
-                        .max(1) as u64;
-                    let raw_vals =
-                        self.resolve_dyn_buffer_lane_addrs(set, dv, byte_offset, access_bytes);
+                        })?;
+                    let (raw_vals, bounds) = self.emit_ptr_to_raw_addrs_and_bounds(&ptr)?;
                     let mut out = Vec::new();
                     self.emit_load_typed_raw(
                         raw_vals,
-                        None,
+                        bounds,
                         0,
                         res_ty,
                         matrix_stride,
@@ -3585,21 +3583,19 @@ impl<'a> WaveLowerer<'a> {
                 row_major,
                 ..
             } => {
-                if let Some(dv) = dyn_binding {
-                    let access_bytes = self
-                        .typed_mem_byte_extent(pointee_ty, matrix_stride, row_major)
+                if dyn_binding.is_some() {
+                    // Validate layout arithmetic, then check each element against its lane's range.
+                    self.typed_mem_byte_extent(pointee_ty, matrix_stride, row_major)
                         .ok_or_else(|| {
                             CompileError::Unsupported(
                                 "unbounded or overflowing dynamic descriptor store extent".into(),
                             )
-                        })?
-                        .max(1) as u64;
-                    let raw_vals =
-                        self.resolve_dyn_buffer_lane_addrs(set, dv, byte_offset, access_bytes);
+                        })?;
+                    let (raw_vals, bounds) = self.emit_ptr_to_raw_addrs_and_bounds(&ptr)?;
                     let mut cursor = 0usize;
                     self.emit_store_typed_raw(
                         raw_vals,
-                        None,
+                        bounds,
                         0,
                         pointee_ty,
                         matrix_stride,
