@@ -856,6 +856,7 @@ impl<'a> WaveLowerer<'a> {
                         for (var, vty) in hdr_new_vars {
                             let zv = self.zero_vec(vty);
                             self.fb.def_var(var, zv);
+                            self.record_var_def(var);
                         }
                         self.fb.ins().jump(pre_guard_blk, &[]);
                         self.maybe_seal(pre_guard_blk);
@@ -1727,6 +1728,11 @@ impl<'a> WaveLowerer<'a> {
                     let (addrs, in_b, in_e) = if let Some(init_id) = lv.initializer {
                         self.verify_ptr_storage_class(lv.pointee_ty, init_id, "OpVariable")?;
                         let p = self.resolve_ptr(init_id)?;
+                        if self.ptr_is_readonly(&p) {
+                            return Err(CompileError::Unsupported(format!(
+                                "OpVariable cannot initialize mutable pointer local with read-only pointer %{init_id}"
+                            )));
+                        }
                         let (a, b_opt) = self.emit_ptr_to_raw_addrs_and_bounds(&p)?;
                         let (ib, ie) = b_opt.unwrap_or(([z64; 4], [z64; 4]));
                         (a, ib, ie)
@@ -1837,6 +1843,7 @@ impl<'a> WaveLowerer<'a> {
         });
         let saved_callee_early_ret = core::mem::replace(&mut self.callee_early_returned, false);
         let saved_in_hdr_call = core::mem::replace(&mut self.in_loop_hdr_emit, false);
+        let saved_hdr_rec = core::mem::take(&mut self.hdr_var_recording);
         let saved_early_events = self.early_exit_events;
         self.call_depth += 1;
         let emit_res = if let Some(first_blk) = callee.blocks.first() {
@@ -1845,6 +1852,7 @@ impl<'a> WaveLowerer<'a> {
             Ok(())
         };
         self.call_depth -= 1;
+        self.hdr_var_recording = saved_hdr_rec;
         self.in_loop_hdr_emit = saved_in_hdr_call;
         self.callee_early_returned = saved_callee_early_ret;
         self.fn_early_exit_stack.pop();

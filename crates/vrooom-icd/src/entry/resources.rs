@@ -1452,13 +1452,13 @@ impl VrooomDriver {
                 }
                 dev.cp_shared.graphics_arena.bump_track_epoch();
                 if let Some(mh) = img.native_buffer_mem {
-                    if let Some(m) = dev
+                    let removed_m = dev
                         .pools
                         .memories
                         .lock()
                         .unpoisoned()
-                        .remove(mh.slot(), mh.generation())
-                    {
+                        .remove(mh.slot(), mh.generation());
+                    if let Some(m) = removed_m {
                         #[cfg(feature = "hardened")]
                         scrub_freed_memory_range(dev, m.ptr as u64, m.size as u64, Some(mh));
                         vrooom_jit::unregister_device_memory_range(m.ptr as u64, m.size as u64);

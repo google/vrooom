@@ -427,6 +427,11 @@ impl<'a> WaveLowerer<'a> {
 
     pub(super) fn eval_index_i32x4(&mut self, idx_id: u32) -> Result<Value, CompileError> {
         let comps = self.eval_val(idx_id)?.as_components();
+        if comps.is_empty() {
+            return Err(CompileError::Unsupported(
+                "index operand has 0 components".into(),
+            ));
+        }
         if comps.len() >= 4 && self.fb.func.dfg.value_type(comps[0]) == types::I64 {
             let mut v = self.splat_i32(0);
             for lane in 0..4u8 {
@@ -434,8 +439,12 @@ impl<'a> WaveLowerer<'a> {
                 v = self.fb.ins().insertlane(v, r, lane);
             }
             Ok(v)
-        } else {
+        } else if self.fb.func.dfg.value_type(comps[0]) == types::I32X4 {
             Ok(comps[0])
+        } else {
+            Err(CompileError::Unsupported(
+                "index operand must be integer scalar".into(),
+            ))
         }
     }
 
@@ -1379,7 +1388,7 @@ impl<'a> WaveLowerer<'a> {
                             _ => {}
                         }
                     } else {
-                        let idx_v = self.eval_val(idx_id)?.as_scalar()?;
+                        let idx_v = self.eval_index_i32x4(idx_id)?;
                         let (elem_stride, dim_len, next_ty) =
                             match self.spv.types.get(&cur_ty).cloned() {
                                 Some(SpirvType::Vector { elem_ty, count }) => {

@@ -1092,7 +1092,11 @@ impl CpTokenSink<'_> {
                                     im.plane_strides[1] as usize,
                                     im.plane_strides[1] as usize,
                                 ],
-                                [comp_bytes, comp_bytes * 2, comp_bytes * 2],
+                                [
+                                    im.plane_pixel_strides[0].max(comp_bytes as u32) as usize,
+                                    comp_bytes * 2,
+                                    comp_bytes * 2,
+                                ],
                             ))
                         } else {
                             None

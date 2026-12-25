@@ -2222,6 +2222,11 @@ impl SpirvModule {
             let mut block_labels: std::collections::HashSet<u32> =
                 std::collections::HashSet::with_capacity(func.blocks.len());
             let mut val_types: HashMap<u32, u32> = HashMap::new();
+            for (&cid, c) in &self.consts {
+                if let Some(ty) = c.ty_id(None) {
+                    val_types.insert(cid, ty);
+                }
+            }
             for (&gid, gv) in &self.global_vars {
                 val_types.insert(gid, gv.ptr_ty);
             }
@@ -2787,6 +2792,38 @@ mod tests {
                 Err(SpirvValidationError::LocalMemoryTooLarge(_))
             ),
             "OpLoad of depth-40 diamond struct via BDA must be rejected"
+        );
+
+        // OpConstantNull pointer to depth-40 diamond struct in OpCopyMemory must also be
+        // rejected (val_types must include self.consts).
+        let mut w_copy_null = base_header(120);
+        w_copy_null.extend(mk_inst(Op::TypeVoid, &[1]));
+        w_copy_null.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w_copy_null.extend(mk_inst(Op::TypeStruct, &[10]));
+        for lvl in 1..=40u32 {
+            let prev = 10 + lvl - 1;
+            let cur = 10 + lvl;
+            w_copy_null.extend(mk_inst(Op::TypeStruct, &[cur, prev, prev]));
+        }
+        let top_dia = 50u32;
+        w_copy_null.extend(mk_inst(
+            Op::TypePointer,
+            &[60, StorageClass::PhysicalStorageBuffer as u32, top_dia],
+        ));
+        w_copy_null.extend(mk_inst(Op::ConstantNull, &[60, 61]));
+        w_copy_null.extend(mk_inst(Op::Function, &[1, 70, 0, 2]));
+        w_copy_null.extend(mk_inst(Op::Label, &[71]));
+        w_copy_null.extend(mk_inst(Op::CopyMemory, &[61, 61]));
+        w_copy_null.extend(mk_inst(Op::Return, &[]));
+        w_copy_null.extend(mk_inst(Op::FunctionEnd, &[]));
+        let m_copy_null =
+            SpirvModule::from_words(&w_copy_null).expect("parse OpConstantNull diamond OpCopyMemory");
+        assert!(
+            matches!(
+                m_copy_null.validate_for_jit(),
+                Err(SpirvValidationError::LocalMemoryTooLarge(_))
+            ),
+            "OpCopyMemory on OpConstantNull diamond pointer must be rejected"
         );
     }
 }

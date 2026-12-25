@@ -5389,4 +5389,164 @@ fn robustness2_null_descriptor_access() {
                 );
             }
         }
+
+        // 5. Read-only UBO pointer laundered through an OpVariable pointer initializer
+        //    (both Function and Private scopes) must be rejected.
+        for &is_private in &[false, true] {
+            let mut w = hdr(40);
+            w.extend(mk(Op::Capability, &[1]));
+            w.extend(mk(Op::Capability, &[4442])); // VariablePointersStorageBuffer
+            w.extend(mk(Op::MemoryModel, &[0, 1]));
+            w.extend(mk(Op::EntryPoint, &[5, 2, 0x6e69_616d, 0]));
+            w.extend(mk(Op::ExecutionMode, &[2, 17, 4, 1, 1]));
+            w.extend(mk(Op::Decorate, &[10, 2])); // Block (read-only UBO)
+            w.extend(mk(Op::MemberDecorate, &[10, 0, 35, 0]));
+            w.extend(mk(Op::Decorate, &[12, 34, 0]));
+            w.extend(mk(Op::Decorate, &[12, 33, 0]));
+            w.extend(mk(Op::TypeVoid, &[1]));
+            w.extend(mk(Op::TypeFunction, &[3, 1]));
+            w.extend(mk(Op::TypeInt, &[4, 32, 0]));
+            w.extend(mk(Op::Constant, &[4, 7, 0]));
+            w.extend(mk(Op::Constant, &[4, 8, 99]));
+            w.extend(mk(Op::TypeStruct, &[10, 4]));
+            w.extend(mk(Op::TypePointer, &[11, StorageClass::Uniform as u32, 10]));
+            w.extend(mk(Op::Variable, &[11, 12, StorageClass::Uniform as u32]));
+            let var_sc = if is_private {
+                StorageClass::Private as u32
+            } else {
+                StorageClass::Function as u32
+            };
+            w.extend(mk(Op::TypePointer, &[14, var_sc, 11]));
+            if is_private {
+                w.extend(mk(Op::Variable, &[14, 15, var_sc, 12]));
+            }
+            w.extend(mk(Op::Function, &[1, 2, 0, 3]));
+            w.extend(mk(Op::Label, &[20]));
+            if !is_private {
+                w.extend(mk(Op::Variable, &[14, 15, var_sc, 12]));
+            }
+            w.extend(mk(Op::Load, &[11, 21, 15]));
+            w.extend(mk(Op::TypePointer, &[22, StorageClass::Uniform as u32, 4]));
+            w.extend(mk(Op::AccessChain, &[22, 23, 21, 7]));
+            w.extend(mk(Op::Store, &[23, 8]));
+            w.extend(mk(Op::Return, &[]));
+            w.extend(mk(Op::FunctionEnd, &[]));
+            assert!(
+                compile_compute_shader(&w, "main").is_err(),
+                "read-only UBO OpVariable initializer ({}) must be rejected",
+                if is_private { "Private" } else { "Function" }
+            );
+        }
+
+        // 6. Coroutine loop with a non-Phi header SSA instruction + header pointer OpFunctionCall
+        //    + divergent early exit + body OpControlBarrier (verifies pre_init_blk liveness,
+        //    record_var_def/use across barriers, and define_ptr lane-blending preserving exited
+        //    lanes' pointers across iterations).
+        {
+            let mut w = hdr(90);
+            w.extend(mk(Op::Capability, &[1]));
+            w.extend(mk(Op::Capability, &[4442])); // VariablePointersStorageBuffer
+            w.extend(mk(Op::MemoryModel, &[0, 1]));
+            w.extend(mk(Op::EntryPoint, &[5, 2, 0x6e69_616d, 0, 20]));
+            w.extend(mk(Op::ExecutionMode, &[2, 17, 4, 1, 1]));
+            w.extend(mk(Op::Decorate, &[10, 2]));
+            w.extend(mk(Op::MemberDecorate, &[10, 0, 35, 0]));
+            w.extend(mk(Op::Decorate, &[11, 6, 4]));
+            w.extend(mk(Op::Decorate, &[13, 34, 0]));
+            w.extend(mk(Op::Decorate, &[13, 33, 0]));
+            w.extend(mk(Op::Decorate, &[20, 11, 29])); // LocalInvocationIndex
+
+            w.extend(mk(Op::TypeVoid, &[1]));
+            w.extend(mk(Op::TypeFunction, &[3, 1]));
+            w.extend(mk(Op::TypeInt, &[4, 32, 0]));
+            w.extend(mk(Op::TypeBool, &[5]));
+            w.extend(mk(Op::Constant, &[4, 6, 0]));
+            w.extend(mk(Op::Constant, &[4, 7, 1]));
+            w.extend(mk(Op::Constant, &[4, 8, 2])); // Scope::Workgroup
+            w.extend(mk(Op::Constant, &[4, 9, 0x108])); // AcquireRelease | WorkgroupMemory
+            w.extend(mk(Op::TypeRuntimeArray, &[11, 4]));
+            w.extend(mk(Op::TypeStruct, &[10, 11]));
+            w.extend(mk(Op::TypePointer, &[12, StorageClass::StorageBuffer as u32, 10]));
+            w.extend(mk(Op::Variable, &[12, 13, StorageClass::StorageBuffer as u32]));
+            w.extend(mk(Op::TypePointer, &[14, StorageClass::StorageBuffer as u32, 4]));
+            w.extend(mk(Op::TypePointer, &[19, StorageClass::Input as u32, 4]));
+            w.extend(mk(Op::Variable, &[19, 20, StorageClass::Input as u32]));
+            w.extend(mk(Op::TypeFunction, &[25, 14, 4])); // fn(u32) -> sb *u32
+
+            // Helper returning `&out[idx]`
+            w.extend(mk(Op::Function, &[14, 26, 0, 25]));
+            w.extend(mk(Op::FunctionParameter, &[4, 27]));
+            w.extend(mk(Op::Label, &[28]));
+            w.extend(mk(Op::AccessChain, &[14, 29, 13, 6, 27]));
+            w.extend(mk(Op::ReturnValue, &[29]));
+            w.extend(mk(Op::FunctionEnd, &[]));
+
+            // Main: lane `lid` runs `lid + 1` iterations (1..=4); on each iter header calls
+            // `get_ptr(iter)` and computes `hdr_val = iter * 10 + lid`, body executes
+            // `OpControlBarrier`, and after exiting loop `%merge` writes `hdr_val` via `%ptr`!
+            w.extend(mk(Op::Function, &[1, 2, 0, 3]));
+            w.extend(mk(Op::Label, &[30]));
+            w.extend(mk(Op::Load, &[4, 31, 20])); // lid (0..3)
+            w.extend(mk(Op::Branch, &[32]));
+            w.extend(mk(Op::Label, &[32])); // header
+            w.extend(mk(Op::Phi, &[4, 33, 6, 30, 39, 38])); // iter = 0, 1, 2, 3
+            w.extend(mk(Op::FunctionCall, &[14, 34, 26, 33])); // &out[iter] (pointer!)
+            w.extend(mk(Op::IAdd, &[4, 35, 33, 7])); // hdr_val = iter + 1 (header SSA!)
+            w.extend(mk(Op::ULessThan, &[5, 36, 33, 31])); // iter < lid -> stay in body
+            w.extend(mk(Op::LoopMerge, &[40, 38, 0]));
+            w.extend(mk(Op::BranchConditional, &[36, 37, 40]));
+            w.extend(mk(Op::Label, &[37])); // body with OpControlBarrier
+            w.extend(mk(Op::ControlBarrier, &[8, 8, 9]));
+            w.extend(mk(Op::Branch, &[38]));
+            w.extend(mk(Op::Label, &[38])); // continue
+            w.extend(mk(Op::IAdd, &[4, 39, 33, 7])); // iter + 1
+            w.extend(mk(Op::Branch, &[32]));
+            w.extend(mk(Op::Label, &[40])); // merge: store hdr_val through header ptr!
+            w.extend(mk(Op::Store, &[34, 35]));
+            w.extend(mk(Op::Return, &[]));
+            w.extend(mk(Op::FunctionEnd, &[]));
+
+            let spv = SpirvModule::from_words(&w).expect("parse hdr ptr + barrier SPIR-V");
+            assert_eq!(spv.validate_for_jit(), Ok(()));
+            let cs = compile_compute_shader(&w, "main").expect("compile hdr ptr + barrier");
+            let mut out_buf = [0u32; 4];
+            let mut desc = Box::new(DescriptorTable::default());
+            desc.buffers[0][0] = DescriptorBufferBinding {
+                ptr: out_buf.as_mut_ptr() as *mut u8,
+                size: (out_buf.len() * 4) as u64,
+            };
+            let mut spill = vec![0u8; cs.spill_frame_bytes.max(64) * 4];
+            let mut phase = 0u32;
+            for _ in 0..16 {
+                let mut ctx = ComputeWaveContext {
+                    wave_width: 4,
+                    local_linear_base: 0,
+                    exec_mask: 0xF,
+                    workgroup_id: [0, 0, 0],
+                    _pad0: 0,
+                    num_workgroups: [1, 1, 1],
+                    _pad1: 0,
+                    local_size: [4, 1, 1],
+                    _pad2: 0,
+                    descriptors: &*desc,
+                    push_constants: core::ptr::null(),
+                    push_constants_size: 0,
+                    resume_phase: phase,
+                    workgroup_mem: core::ptr::null_mut(),
+                    workgroup_mem_size: 0,
+                    spill_stride: cs.spill_frame_bytes as u32,
+                    spill_ptr: spill.as_mut_ptr(),
+                    sg_scratch_write: core::ptr::null_mut(),
+                    sg_scratch_read: core::ptr::null(),
+                };
+                phase = unsafe { (cs.entry_fn)(&mut ctx) };
+                if phase == 0 {
+                    break;
+                }
+            }
+            assert_eq!(phase, 0);
+            // Lane 0 exited at iter=0 (&out[0], val=1), lane 1 at iter=1 (&out[1], val=2),
+            // lane 2 at iter=2 (&out[2], val=3), lane 3 at iter=3 (&out[3], val=4)!
+            assert_eq!(out_buf, [1, 2, 3, 4]);
+        }
     }

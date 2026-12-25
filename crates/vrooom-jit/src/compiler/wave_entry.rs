@@ -1490,6 +1490,11 @@ impl<'a> WaveLowerer<'a> {
                     if matches!(self.spv.types.get(&pty), Some(SpirvType::Pointer { .. })) {
                         self.verify_ptr_storage_class(pty, init_id, "OpVariable")?;
                         let p = self.resolve_ptr(init_id)?;
+                        if self.ptr_is_readonly(&p) {
+                            return Err(CompileError::Unsupported(format!(
+                                "OpVariable cannot initialize mutable pointer local with read-only pointer %{init_id}"
+                            )));
+                        }
                         let (addrs, bounds_opt) = self.emit_ptr_to_raw_addrs_and_bounds(&p)?;
                         let (in_b, in_e) = bounds_opt.unwrap_or_else(|| {
                             let z = self.fb.ins().iconst(types::I64, 0);
@@ -1555,6 +1560,11 @@ impl<'a> WaveLowerer<'a> {
                     if matches!(self.spv.types.get(&pty), Some(SpirvType::Pointer { .. })) {
                         self.verify_ptr_storage_class(pty, init_id, "OpVariable")?;
                         let p = self.resolve_ptr(init_id)?;
+                        if self.ptr_is_readonly(&p) {
+                            return Err(CompileError::Unsupported(format!(
+                                "OpVariable cannot initialize mutable pointer local with read-only pointer %{init_id}"
+                            )));
+                        }
                         let (addrs, bounds_opt) = self.emit_ptr_to_raw_addrs_and_bounds(&p)?;
                         let (in_b, in_e) = bounds_opt.unwrap_or_else(|| {
                             let z = self.fb.ins().iconst(types::I64, 0);
