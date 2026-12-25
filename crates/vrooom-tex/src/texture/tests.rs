@@ -25,6 +25,26 @@ use crate::abi::{
 };
 
 #[test]
+fn robust_oob_alpha_depends_on_format_components() {
+    let mut img = DescriptorImageBinding::default();
+    img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    assert_eq!(robust_oob_texel(&img, false), [0.0, 0.0, 0.0, 0.0]);
+    img.format = VK_FORMAT_R8_UNORM;
+    assert_eq!(robust_oob_texel(&img, false), [0.0, 0.0, 0.0, 1.0]);
+    img.format = VK_FORMAT_R8G8_UNORM;
+    assert_eq!(robust_oob_texel(&img, false), [0.0, 0.0, 0.0, 1.0]);
+    img.format = VK_FORMAT_A8_UNORM;
+    assert_eq!(robust_oob_texel(&img, false), [0.0, 0.0, 0.0, 0.0]);
+    img.format = VK_FORMAT_R8G8B8A8_UINT;
+    assert_eq!(robust_oob_texel(&img, true), [0.0, 0.0, 0.0, 0.0]);
+    img.format = VK_FORMAT_R8_UINT;
+    assert_eq!(
+        robust_oob_texel(&img, true),
+        [0.0, 0.0, 0.0, f32::from_bits(1)]
+    );
+}
+
+#[test]
 fn simd_srgb_ch_accuracy_and_roundtrip() {
     let mut out = [0.0f32; 256];
     test_srgb_ch_all_256(&mut out);

@@ -255,6 +255,8 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_EXT_host_image_copy",
     "VK_EXT_subgroup_size_control",
     "VK_EXT_image_robustness",
+    "VK_EXT_robustness2",
+    "VK_KHR_robustness2",
     "VK_EXT_pipeline_robustness",
     // Re-enable alongside VK_EXT_transform_feedback in Stage 3 (spec extension dependency):
     "VK_EXT_primitives_generated_query",
@@ -977,6 +979,21 @@ vrooom_vk::delegate_vulkan_driver!(VrooomDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn robustness2_extensions_features_and_properties() {
+        assert!(DEVICE_EXTENSIONS.contains(&"VK_EXT_robustness2"));
+        assert!(DEVICE_EXTENSIONS.contains(&"VK_KHR_robustness2"));
+        let mut feat: sys::VkPhysicalDeviceRobustness2FeaturesKHR = unsafe { core::mem::zeroed() };
+        feat.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_KHR;
+        let end = unsafe {
+            fill_feature_struct_node(&mut feat as *mut _ as *mut sys::VkBaseOutStructure)
+        };
+        assert!(end.is_some());
+        assert_eq!(feat.robustBufferAccess2, sys::VK_TRUE);
+        assert_eq!(feat.robustImageAccess2, sys::VK_TRUE);
+        assert_eq!(feat.nullDescriptor, sys::VK_FALSE);
+    }
 
     #[test]
     fn explicit_layout_sets_luma_stride_of_multiplane_image() {

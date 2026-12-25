@@ -278,6 +278,23 @@ const fn format_channel_count(fmt: u32) -> usize {
     }
 }
 
+/// `robustImageAccess2` out-of-bounds texel: zero in every present component,
+/// with missing components substituted as in conversion to RGBA. Alpha is
+/// therefore 1 only when the format has no alpha component (R/RG/RGB); an
+/// RGBA (or A8) format returns alpha 0. The view swizzle still applies.
+#[inline]
+pub(super) fn robust_oob_texel(img: &DescriptorImageBinding, is_int: bool) -> [f32; 4] {
+    let has_alpha = img.format == VK_FORMAT_A8_UNORM || format_channel_count(img.format) == 4;
+    let alpha = if has_alpha {
+        0.0
+    } else if is_int {
+        f32::from_bits(1)
+    } else {
+        1.0
+    };
+    apply_swizzle([0.0, 0.0, 0.0, alpha], img.swizzle, is_int)
+}
+
 #[cold]
 #[inline(never)]
 pub(super) fn border_color_for_image(
@@ -1473,11 +1490,7 @@ pub(super) unsafe fn read_texel_with_fn_sample(
         }
     }
     let Some(off) = texel_byte_offset_sample(img, mip, layer, sample, x, y, z) else {
-        return if is_int {
-            [0.0, 0.0, 0.0, f32::from_bits(1)]
-        } else {
-            [0.0, 0.0, 0.0, 1.0]
-        };
+        return robust_oob_texel(img, is_int);
     };
     let raw = read_fn(img.ptr.add(off));
     apply_swizzle(raw, img.swizzle, is_int)
@@ -1504,11 +1517,7 @@ pub(super) unsafe fn read_uncached_texel_cached(
     let mw = mip_dim(img.width, abs_mip);
     let mh = mip_dim(img.height, abs_mip);
     if x < 0 || y < 0 || (x as u32) >= mw || (y as u32) >= mh {
-        return Some(if is_int {
-            [0.0, 0.0, 0.0, f32::from_bits(1)]
-        } else {
-            [0.0, 0.0, 0.0, 1.0]
-        });
+        return Some(robust_oob_texel(img, is_int));
     }
     let abs_layer = img.base_layer.saturating_add(layer);
     let slice_off = (abs_layer as u64)
@@ -1559,7 +1568,7 @@ pub(super) unsafe fn read_special_layout_texel(
         1
     };
     if x < 0 || y < 0 || z < 0 || x >= mw || y >= mh || z >= md {
-        return [0.0, 0.0, 0.0, 1.0];
+        return robust_oob_texel(img, is_int);
     }
     let bw = (img.block_w as u32).max(1);
     let bh = (img.block_h as u32).max(1);
@@ -1597,6 +1606,8 @@ pub(super) unsafe fn read_special_layout_texel(
         .saturating_add((by as u64).saturating_mul(stride))
         .saturating_add((bx as u64).saturating_mul(block_bytes));
     if !dims_ok || block_bytes < req_bytes || off.saturating_add(req_bytes) > img.size {
+        // Invalid backing/layout safety fallback (also reached by sampled taps),
+        // not a coordinate out-of-bounds fetch: keep opaque-black expansion.
         return [0.0, 0.0, 0.0, 1.0];
     }
     let ptr = img.ptr.add(off as usize);

@@ -2055,7 +2055,15 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_mem_load_at(&mut self, addr: Value, kind: MemElemKind) -> Value {
-        let mf = MemFlagsData::new();
+        self.emit_mem_load_at_with_flags(addr, kind, MemFlagsData::new())
+    }
+
+    pub(super) fn emit_mem_load_at_with_flags(
+        &mut self,
+        addr: Value,
+        kind: MemElemKind,
+        mf: MemFlagsData,
+    ) -> Value {
         match kind {
             MemElemKind::U8 => {
                 let b = self.fb.ins().load(types::I8, mf, addr, 0);

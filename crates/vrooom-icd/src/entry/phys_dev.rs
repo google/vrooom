@@ -416,6 +416,14 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             f.robustImageAccess = sys::VK_TRUE;
             feat_end!(sys::VkPhysicalDeviceImageRobustnessFeatures, robustImageAccess)
         }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_KHR => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceRobustness2FeaturesKHR>(node);
+            f.robustBufferAccess2 = sys::VK_TRUE;
+            f.robustImageAccess2 = sys::VK_TRUE;
+            // nullDescriptor stays VK_FALSE: null sampler/push-descriptor handling is a
+            // separate follow-up, so device creation requesting it is rejected above.
+            feat_end!(sys::VkPhysicalDeviceRobustness2FeaturesKHR, nullDescriptor)
+        }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceInlineUniformBlockFeatures>(node);
             f.inlineUniformBlock = sys::VK_TRUE;
@@ -2102,6 +2110,13 @@ impl VrooomDriver {
                     }
                     hic.copyDstLayoutCount = n as u32;
                 }
+            }
+            sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_KHR => {
+                let r = zero_out_struct::<sys::VkPhysicalDeviceRobustness2PropertiesKHR>(node);
+                // Bounds checks are per element against the descriptor range, so no
+                // range rounding is needed for either buffer class.
+                r.robustStorageBufferAccessSizeAlignment = 1;
+                r.robustUniformBufferAccessSizeAlignment = 1;
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_PROPERTIES => {
                 let pr = zero_out_struct::<sys::VkPhysicalDevicePipelineRobustnessProperties>(node);

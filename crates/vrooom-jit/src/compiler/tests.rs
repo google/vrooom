@@ -2979,6 +2979,99 @@ void main() {
     }
 
     #[test]
+    fn robust_ubo_partial_oob_keeps_valid_elements() {
+        // robustBufferAccess2: a 12-byte UBO range backing a vec4 load must
+        // return (x, y, z, 0), not zero the whole aggregate.
+        // Raw SPIR-V (no glslangValidator dependency): uniform block { vec4 v; }
+        // at set 0 binding 0, storage block { vec4 out_v; } at binding 1.
+        let mut spv = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 64, 0];
+        spv.extend(spv_inst(Op::Capability, &[1])); // Shader
+        spv.extend(spv_inst(Op::MemoryModel, &[0, 1])); // Logical GLSL450
+        spv.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69_616D, 0, 30, 31]));
+        spv.extend(spv_inst(Op::ExecutionMode, &[10, 17, 1, 1, 1]));
+        spv.extend(spv_inst(Op::Decorate, &[20, 2])); // Block
+        spv.extend(spv_inst(Op::MemberDecorate, &[20, 0, 35, 0])); // Offset 0
+        spv.extend(spv_inst(Op::Decorate, &[21, 2])); // Block
+        spv.extend(spv_inst(Op::MemberDecorate, &[21, 0, 35, 0]));
+        spv.extend(spv_inst(Op::Decorate, &[30, 34, 0])); // DescriptorSet 0
+        spv.extend(spv_inst(Op::Decorate, &[30, 33, 0])); // Binding 0
+        spv.extend(spv_inst(Op::Decorate, &[31, 34, 0]));
+        spv.extend(spv_inst(Op::Decorate, &[31, 33, 1])); // Binding 1
+        spv.extend(spv_inst(Op::TypeVoid, &[1]));
+        spv.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        spv.extend(spv_inst(Op::TypeFloat, &[3, 32]));
+        spv.extend(spv_inst(Op::TypeVector, &[4, 3, 4])); // vec4
+        spv.extend(spv_inst(Op::TypeStruct, &[20, 4]));
+        spv.extend(spv_inst(Op::TypeStruct, &[21, 4]));
+        spv.extend(spv_inst(
+            Op::TypePointer,
+            &[22, StorageClass::Uniform as u32, 20],
+        ));
+        spv.extend(spv_inst(
+            Op::TypePointer,
+            &[23, StorageClass::Uniform as u32, 4],
+        ));
+        spv.extend(spv_inst(
+            Op::TypePointer,
+            &[24, StorageClass::StorageBuffer as u32, 21],
+        ));
+        spv.extend(spv_inst(
+            Op::TypePointer,
+            &[25, StorageClass::StorageBuffer as u32, 4],
+        ));
+        spv.extend(spv_inst(Op::TypeInt, &[5, 32, 0]));
+        spv.extend(spv_inst(Op::Constant, &[5, 6, 0]));
+        spv.extend(spv_inst(Op::Variable, &[22, 30, StorageClass::Uniform as u32]));
+        spv.extend(spv_inst(
+            Op::Variable,
+            &[24, 31, StorageClass::StorageBuffer as u32],
+        ));
+        spv.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        spv.extend(spv_inst(Op::Label, &[40]));
+        spv.extend(spv_inst(Op::AccessChain, &[23, 41, 30, 6]));
+        spv.extend(spv_inst(Op::Load, &[4, 42, 41]));
+        spv.extend(spv_inst(Op::AccessChain, &[25, 43, 31, 6]));
+        spv.extend(spv_inst(Op::Store, &[43, 42]));
+        spv.extend(spv_inst(Op::Return, &[]));
+        spv.extend(spv_inst(Op::FunctionEnd, &[]));
+        let cs = compile_compute_shader(&spv, "main").expect("compile must succeed");
+        let ubo: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+        let mut out = [9.0f32; 4];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: ubo.as_ptr() as *mut u8,
+            size: 12,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 0x1,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: cs.local_size,
+            _pad2: 0,
+            descriptors: &*desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(out, [1.0, 2.0, 3.0, 0.0]);
+    }
+
+    #[test]
     fn simd_dot_accsat_overflow_and_f16_snan_preserve() {
         let spv = compile_glsl(
             "comp",
