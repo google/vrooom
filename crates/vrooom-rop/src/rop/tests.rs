@@ -712,9 +712,9 @@ fn simd_rop_blend_and_resolve_match_scalar() {
         let mut t_op = init;
         unsafe {
             if is_bgra {
-                rt_tile_opaque_full_fast::<true, true>(&mut t_op, u64::MAX, &soa);
+                rt_tile_opaque_fast::<true, true, false>(&mut t_op, u64::MAX, &soa, 0);
             } else {
-                rt_tile_opaque_full_fast::<false, true>(&mut t_op, u64::MAX, &soa);
+                rt_tile_opaque_fast::<false, true, false>(&mut t_op, u64::MAX, &soa, 0);
             }
         }
         for i in 0..64 {
@@ -749,14 +749,14 @@ fn simd_rop_blend_and_resolve_match_scalar() {
                 rt_tile_alpha_over_fast::<true, true, true>(&mut t_aos, u64::MAX, &soa);
                 rt_tile_premul_over_fast::<true, true>(&mut t_pm, u64::MAX, &soa);
                 rt_tile_additive_fast::<true, true>(&mut t_add, u64::MAX, &soa);
-                rt_tile_opaque_full_fast::<true, false>(&mut t_part_op, part_mask, &soa);
+                rt_tile_opaque_fast::<true, false, false>(&mut t_part_op, part_mask, &soa, 0);
                 rt_tile_alpha_over_fast::<true, false, false>(&mut t_part_ao, part_mask, &soa);
             } else {
                 rt_tile_alpha_over_fast::<false, false, true>(&mut t_ao, u64::MAX, &soa);
                 rt_tile_alpha_over_fast::<false, true, true>(&mut t_aos, u64::MAX, &soa);
                 rt_tile_premul_over_fast::<false, true>(&mut t_pm, u64::MAX, &soa);
                 rt_tile_additive_fast::<false, true>(&mut t_add, u64::MAX, &soa);
-                rt_tile_opaque_full_fast::<false, false>(&mut t_part_op, part_mask, &soa);
+                rt_tile_opaque_fast::<false, false, false>(&mut t_part_op, part_mask, &soa, 0);
                 rt_tile_alpha_over_fast::<false, false, false>(&mut t_part_ao, part_mask, &soa);
             }
         }
@@ -934,7 +934,8 @@ fn tile_opaque_masked_all_write_masks_match_byte_select() {
     }
     for format in [sys::VK_FORMAT_R8G8B8A8_UNORM, sys::VK_FORMAT_B8G8R8A8_UNORM] {
         let is_bgra = format == sys::VK_FORMAT_B8G8R8A8_UNORM;
-        for surviving in [u64::MAX, 0xAAAA_AAAA_AAAA_AAAAu64] {
+        // Include a mixed mask hitting mc == 0, mc == chunk_bits, and partial mc across 4/8/16-wide SIMD.
+        for surviving in [u64::MAX, 0xAAAA_AAAA_AAAA_AAAAu64, 0xFFFF_0000_000F_0F0Au64] {
             // Reference: opaque-full result on a clone.
             let mut orig = TileU32::zeroed();
             for i in 0..64usize {
@@ -943,15 +944,63 @@ fn tile_opaque_masked_all_write_masks_match_byte_select() {
             let mut full = orig;
             let full_blend = ColorBlendState { write_mask: 0xF, ..Default::default() };
             unsafe {
-                write_rt_tile_u32(&mut full, format, 0, 0, 16, 16, true, 0, surviving,
-                    &soa.0, &full_blend, [0.0; 4], false, sys::VK_LOGIC_OP_COPY);
+                write_rt_tile_u32(
+                    &mut full,
+                    format,
+                    0,
+                    0,
+                    16,
+                    16,
+                    true,
+                    0,
+                    surviving,
+                    &soa.0,
+                    &full_blend,
+                    [0.0; 4],
+                    false,
+                    sys::VK_LOGIC_OP_COPY,
+                );
             }
             for write_mask in 0..16u32 {
                 let mut tile = orig;
                 let blend = ColorBlendState { write_mask, ..Default::default() };
                 unsafe {
-                    write_rt_tile_u32(&mut tile, format, 0, 0, 16, 16, true, 0, surviving,
-                        &soa.0, &blend, [0.0; 4], false, sys::VK_LOGIC_OP_COPY);
+                    write_rt_tile_u32(
+                        &mut tile,
+                        format,
+                        0,
+                        0,
+                        16,
+                        16,
+                        true,
+                        0,
+                        surviving,
+                        &soa.0,
+                        &blend,
+                        [0.0; 4],
+                        false,
+                        sys::VK_LOGIC_OP_COPY,
+                    );
+                }
+                // Cross-check SIMD path against interior=false scalar fallback on an in-bounds tile.
+                let mut scalar_tile = orig;
+                unsafe {
+                    write_rt_tile_u32(
+                        &mut scalar_tile,
+                        format,
+                        0,
+                        0,
+                        16,
+                        16,
+                        false,
+                        0,
+                        surviving,
+                        &soa.0,
+                        &blend,
+                        [0.0; 4],
+                        false,
+                        sys::VK_LOGIC_OP_COPY,
+                    );
                 }
                 // Byte position of channel c in the packed u32.
                 let byte_of = |c: u32| -> u32 {
@@ -973,8 +1022,14 @@ fn tile_opaque_masked_all_write_masks_match_byte_select() {
                     } else {
                         orig.0[i]
                     };
-                    assert_eq!(tile.0[i], expected,
-                        "format={format} mask={write_mask:#x} surviving={surviving:#x} lane={i}");
+                    assert_eq!(
+                        tile.0[i], expected,
+                        "format={format} mask={write_mask:#x} surviving={surviving:#x} lane={i}"
+                    );
+                    assert_eq!(
+                        scalar_tile.0[i], expected,
+                        "scalar format={format} mask={write_mask:#x} surviving={surviving:#x} lane={i}"
+                    );
                 }
             }
         }
@@ -1005,20 +1060,50 @@ fn bench_opaque_masked_vs_full() {
         // Warmup.
         for _ in 0..2_000 {
             unsafe {
-                write_rt_tile_u32(&mut tile, sys::VK_FORMAT_R8G8B8A8_UNORM, 0, 0, 16, 16,
-                    true, 0, surviving, &soa.0, &blend, [0.0; 4], false, sys::VK_LOGIC_OP_COPY);
+                write_rt_tile_u32(
+                    &mut tile,
+                    sys::VK_FORMAT_R8G8B8A8_UNORM,
+                    0,
+                    0,
+                    16,
+                    16,
+                    true,
+                    0,
+                    surviving,
+                    &soa.0,
+                    &blend,
+                    [0.0; 4],
+                    false,
+                    sys::VK_LOGIC_OP_COPY,
+                );
             }
         }
         let t0 = std::time::Instant::now();
         for _ in 0..iters {
             unsafe {
-                write_rt_tile_u32(&mut tile, sys::VK_FORMAT_R8G8B8A8_UNORM, 0, 0, 16, 16,
-                    true, 0, surviving, std::hint::black_box(&soa.0), &blend, [0.0; 4],
-                    false, sys::VK_LOGIC_OP_COPY);
+                write_rt_tile_u32(
+                    &mut tile,
+                    sys::VK_FORMAT_R8G8B8A8_UNORM,
+                    0,
+                    0,
+                    16,
+                    16,
+                    true,
+                    0,
+                    surviving,
+                    std::hint::black_box(&soa.0),
+                    &blend,
+                    [0.0; 4],
+                    false,
+                    sys::VK_LOGIC_OP_COPY,
+                );
             }
             std::hint::black_box(&tile);
         }
         let ns = t0.elapsed().as_nanos() as f64 / iters as f64;
-        println!("{name}: {ns:.1} ns/tile checksum={:#010x}", tile.0[0] ^ tile.0[63]);
+        println!(
+            "{name}: {ns:.1} ns/tile checksum={:#010x}",
+            tile.0[0] ^ tile.0[63]
+        );
     }
 }
