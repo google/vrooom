@@ -5550,3 +5550,163 @@ fn robustness2_null_descriptor_access() {
             assert_eq!(out_buf, [1, 2, 3, 4]);
         }
     }
+
+    #[test]
+    fn strided_linear_plane_view_static_image_fetch_write_gather_and_lod() {
+        // Static (set=0, binding<16) descriptors with `plane_pixel_strides[0] > bpp`
+        // (e.g. interleaved Cb/Cr plane views from multi-plane YCbCr / AHB) must bypass
+        // JIT inline 2D fast paths so `imageLoad`, `imageStore`, `textureGather`, and
+        // `textureLod` (RG16F) step by `plane_pixel_strides[0]` without touching sibling bytes.
+        let spv = compile_glsl(
+            "comp",
+            r#"
+            #version 450
+            layout(local_size_x = 4) in;
+            layout(set = 0, binding = 0, r8) uniform readonly image2D src_r8;
+            layout(set = 0, binding = 1, r8) uniform writeonly image2D dst_r8;
+            layout(set = 0, binding = 2) uniform sampler2D samp_r8;
+            layout(set = 0, binding = 3) uniform sampler2D samp_rg16f;
+            layout(set = 0, binding = 4) buffer Out {
+                float loaded[4];
+                vec4 gathered;
+                vec2 rg16f_vals[4];
+            };
+            void main() {
+                uint i = gl_LocalInvocationIndex;
+                ivec2 p = ivec2(int(i & 1u), int(i >> 1u));
+                float v = imageLoad(src_r8, p).r;
+                loaded[i] = v;
+                imageStore(dst_r8, p, vec4(v, 0.0, 0.0, 1.0));
+                if (i == 0u) {
+                    gathered = textureGather(samp_r8, vec2(0.5, 0.5), 0);
+                }
+                vec2 uv = (vec2(p) + vec2(0.5)) / vec2(2.0);
+                rg16f_vals[i] = textureLod(samp_rg16f, uv, 0.0).rg;
+            }
+            "#,
+        );
+        let cs = compile_compute_shader(&spv, "main").expect("compile strided inline image test");
+
+        // 2x2 R8_UNORM plane view with pixel_stride=2 (interleaved Cb at even, Cr sentinels at odd).
+        let mut src_r8_buf = [20u8, 0xE1, 40, 0xE2, 60, 0xE3, 80, 0xE4];
+        let mut dst_r8_buf = [0u8, 0xAA, 0, 0xBB, 0, 0xCC, 0, 0xDD];
+        // 2x2 R16G16_SFLOAT (bpp=4) with pixel_stride=8 (interleaved sentinel f16 pair at +4).
+        let f16_1 = 0x3C00u16; // 1.0
+        let f16_2 = 0x4000u16; // 2.0
+        let f16_3 = 0x4200u16; // 3.0
+        let f16_4 = 0x4400u16; // 4.0
+        let f16_bad = 0x5640u16; // 100.0 sentinel
+        let mut rg16f_words = [
+            f16_1, f16_2, f16_bad, f16_bad, // (0,0)
+            f16_2, f16_3, f16_bad, f16_bad, // (1,0)
+            f16_3, f16_4, f16_bad, f16_bad, // (0,1)
+            f16_4, f16_1, f16_bad, f16_bad, // (1,1)
+        ];
+
+        #[repr(C)]
+        struct OutBuf {
+            loaded: [f32; 4],
+            gathered: [f32; 4],
+            rg16f_vals: [[f32; 2]; 4],
+        }
+        let mut out_buf = OutBuf {
+            loaded: [0.0; 4],
+            gathered: [0.0; 4],
+            rg16f_vals: [[0.0; 2]; 4],
+        };
+
+        let make_r8_strided = |ptr: *mut u8| DescriptorImageBinding {
+            ptr,
+            size: 8,
+            width: 2,
+            height: 2,
+            depth: 1,
+            format: 9, // VK_FORMAT_R8_UNORM
+            bpp: 1,
+            view_type: 1, // 2D
+            mip_count: 1,
+            layer_count: 1,
+            layer_stride: 8,
+            mip_strides: {
+                let mut s = [0u32; 16];
+                s[0] = 4; // 2 texels * pixel_stride 2
+                s
+            },
+            plane_pixel_strides: [2, 0, 0, 0],
+            ..Default::default()
+        };
+
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.images[0][0] = make_r8_strided(src_r8_buf.as_mut_ptr());
+        desc.images[0][1] = make_r8_strided(dst_r8_buf.as_mut_ptr());
+        desc.images[0][2] = make_r8_strided(src_r8_buf.as_mut_ptr());
+        desc.images[0][3] = DescriptorImageBinding {
+            ptr: rg16f_words.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&rg16f_words) as u64,
+            width: 2,
+            height: 2,
+            depth: 1,
+            format: 83, // VK_FORMAT_R16G16_SFLOAT
+            bpp: 4,
+            view_type: 1,
+            mip_count: 1,
+            layer_count: 1,
+            layer_stride: core::mem::size_of_val(&rg16f_words) as u64,
+            mip_strides: {
+                let mut s = [0u32; 16];
+                s[0] = 16; // 2 texels * pixel_stride 8
+                s
+            },
+            plane_pixel_strides: [8, 0, 0, 0],
+            ..Default::default()
+        };
+        let nearest_clamp = DescriptorSamplerBinding {
+            mag_filter: 0, // NEAREST
+            min_filter: 0, // NEAREST
+            mipmap_mode: 0,
+            address_u: 2, // CLAMP_TO_EDGE
+            address_v: 2,
+            address_w: 2,
+            ..Default::default()
+        };
+        desc.samplers[0][2] = nearest_clamp;
+        desc.samplers[0][3] = nearest_clamp;
+        desc.buffers[0][4] = DescriptorBufferBinding {
+            ptr: (&mut out_buf as *mut OutBuf).cast(),
+            size: core::mem::size_of::<OutBuf>() as u64,
+        };
+
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 0xF,
+            local_size: [4, 1, 1],
+            num_workgroups: [1, 1, 1],
+            descriptors: &*desc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+
+        // 1. imageLoad read even bytes only (20, 40, 60, 80)
+        for (i, exp) in [20u8, 40, 60, 80].into_iter().enumerate() {
+            assert!(
+                (out_buf.loaded[i] - (exp as f32 / 255.0)).abs() < 1e-5,
+                "imageLoad[{i}] got {}, expected {exp}/255",
+                out_buf.loaded[i]
+            );
+        }
+        // 2. imageStore wrote even bytes (20, 40, 60, 80) and preserved odd Cr sentinels!
+        assert_eq!(dst_r8_buf, [20, 0xAA, 40, 0xBB, 60, 0xCC, 80, 0xDD]);
+        // 3. textureGather(0.5, 0.5) returned the four even texels (0,1),(1,1),(1,0),(0,0)
+        for (i, exp) in [60u8, 80, 40, 20].into_iter().enumerate() {
+            assert!(
+                (out_buf.gathered[i] - (exp as f32 / 255.0)).abs() < 1e-5,
+                "textureGather[{i}] got {}, expected {exp}/255",
+                out_buf.gathered[i]
+            );
+        }
+        // 4. textureLod on RG16F with pixel_stride=8 bypassed emit_inline_sample_lod_rg16f_2d
+        assert_eq!(
+            out_buf.rg16f_vals,
+            [[1.0, 2.0], [2.0, 3.0], [3.0, 4.0], [4.0, 1.0]]
+        );
+    }

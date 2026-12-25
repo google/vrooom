@@ -1605,6 +1605,13 @@ impl<'a> WaveLowerer<'a> {
             img_ptr,
             offset_of!(DescriptorImageBinding, chroma_flags) as i32,
         );
+        let pixel_stride_u8 = self.fb.ins().load(
+            types::I8,
+            ro,
+            img_ptr,
+            offset_of!(DescriptorImageBinding, plane_pixel_strides) as i32,
+        );
+        let pixel_stride_i32 = self.fb.ins().uextend(types::I32, pixel_stride_u8);
 
         let c15 = self.fb.ins().iconst(types::I32, 15);
         let base_mip = self.fb.ins().umin(base_mip_raw, c15);
@@ -1653,6 +1660,11 @@ impl<'a> WaveLowerer<'a> {
 
         let ptr_ok = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ptr, 0);
         let layout_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, layout_kind, 0);
+        let pixel_stride_ok = self.fb.ins().icmp(
+            IntCC::UnsignedLessThanOrEqual,
+            pixel_stride_i32,
+            bpp_i32,
+        );
         let uncached_bit = self.fb.ins().band_imm_u(chroma_flags, 0x80u8 as i64);
         let cached_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, uncached_bit, 0);
         let vt_2d = self.fb.ins().icmp_imm_u(IntCC::Equal, view_type, 1); // VK_IMAGE_VIEW_TYPE_2D
@@ -1675,6 +1687,7 @@ impl<'a> WaveLowerer<'a> {
 
         let mut ok = self.fb.ins().band(valid, ptr_ok);
         ok = self.fb.ins().band(ok, layout_ok);
+        ok = self.fb.ins().band(ok, pixel_stride_ok);
         ok = self.fb.ins().band(ok, cached_ok);
         ok = self.fb.ins().band(ok, vt_ok);
         ok = self.fb.ins().band(ok, w_ok);
@@ -2846,6 +2859,13 @@ impl<'a> WaveLowerer<'a> {
             img_ptr,
             offset_of!(DescriptorImageBinding, chroma_flags) as i32,
         );
+        let pixel_stride_u8 = self.fb.ins().load(
+            types::I8,
+            ro,
+            img_ptr,
+            offset_of!(DescriptorImageBinding, plane_pixel_strides) as i32,
+        );
+        let pixel_stride_i32 = self.fb.ins().uextend(types::I32, pixel_stride_u8);
 
         let min_f = self.fb.ins().load(
             types::I32,
@@ -2907,6 +2927,12 @@ impl<'a> WaveLowerer<'a> {
         ok = self.fb.ins().band(ok, c_ptr);
         let c_lay = self.fb.ins().icmp_imm_u(IntCC::Equal, layout_kind, 0);
         ok = self.fb.ins().band(ok, c_lay);
+        let c_pstride = self.fb.ins().icmp(
+            IntCC::UnsignedLessThanOrEqual,
+            pixel_stride_i32,
+            bpp_i32,
+        );
+        ok = self.fb.ins().band(ok, c_pstride);
         let unc = self.fb.ins().band_imm_u(chroma_flags, 0x80u8 as i64);
         let c_unc = self.fb.ins().icmp_imm_u(IntCC::Equal, unc, 0);
         ok = self.fb.ins().band(ok, c_unc);
