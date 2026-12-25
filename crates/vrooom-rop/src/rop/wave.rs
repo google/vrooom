@@ -811,6 +811,73 @@ fn rt_tile_opaque_full_simd<S: Simd, const IS_BGRA: bool, const FULL: bool>(
     }
 }
 
+
+/// Byte mask for a Vulkan color write mask in packed RGBA8/BGRA8 order.
+#[inline]
+fn write_mask_byte_mask<const IS_BGRA: bool>(write_mask: u32) -> u32 {
+    let mut px_mask = 0u32;
+    if write_mask & 1 != 0 {
+        px_mask |= if IS_BGRA { 0x00FF_0000 } else { 0x0000_00FF };
+    }
+    if write_mask & 2 != 0 {
+        px_mask |= 0x0000_FF00;
+    }
+    if write_mask & 4 != 0 {
+        px_mask |= if IS_BGRA { 0x0000_00FF } else { 0x00FF_0000 };
+    }
+    if write_mask & 8 != 0 {
+        px_mask |= 0xFF00_0000;
+    }
+    px_mask
+}
+
+/// Opaque write honoring a partial color write mask: identical conversion to
+/// `rt_tile_opaque_full_simd`, then a per-byte select against the destination
+/// so masked-out channels keep their previous values.
+#[inline(always)]
+fn rt_tile_opaque_masked_simd<S: Simd, const IS_BGRA: bool, const FULL: bool>(
+    simd: S,
+    tile: &mut TileU32,
+    surviving_mask: u64,
+    soa: &[f32; 256],
+    byte_mask: u32,
+) {
+    let c255 = S::f32s::splat(simd, 255.0);
+    let half = S::f32s::splat(simd, 0.5);
+    let bm = S::u32s::splat(simd, byte_mask);
+    let nbm = S::u32s::splat(simd, !byte_mask);
+    let w = S::f32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
+    let mut lane = 0usize;
+    while lane < 64 {
+        let mc = if FULL {
+            chunk_bits
+        } else {
+            (surviving_mask >> lane) & chunk_bits
+        };
+        if FULL || mc != 0 {
+            let r = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
+            let g = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
+            let b = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
+            let a = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
+            let ri = S::i32s::truncate_from(r.mul_add(c255, half)).bitcast::<S::u32s>();
+            let gi = S::i32s::truncate_from(g.mul_add(c255, half)).bitcast::<S::u32s>();
+            let bi = S::i32s::truncate_from(b.mul_add(c255, half)).bitcast::<S::u32s>();
+            let ai = S::i32s::truncate_from(a.mul_add(c255, half)).bitcast::<S::u32s>();
+            let packed = pack_unorm8_vec::<S, IS_BGRA>(ri, gi, bi, ai);
+            let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
+            let merged = (packed & bm) | (d & nbm);
+            if FULL || mc == chunk_bits {
+                merged.store_slice(&mut tile.0[lane..lane + w]);
+            } else {
+                let lm = S::mask32s::from_bitmask(simd, mc);
+                lm.select(merged, d).store_slice(&mut tile.0[lane..lane + w]);
+            }
+        }
+        lane += w;
+    }
+}
+
 /// Native-width portable SIMD f32-FMA alpha-over blend operating directly on quad-linear `TileU32`.
 #[inline(always)]
 fn rt_tile_alpha_over_simd<S: Simd, const IS_BGRA: bool, const SAME_ALPHA: bool, const FULL: bool>(
@@ -1102,6 +1169,9 @@ crate::define_simd_dispatch! {
     pub(super) unsafe fn rt_tile_opaque_full_fast<const IS_BGRA: bool, const FULL: bool>(tile: &mut TileU32, surviving_mask: u64, soa: &[f32; 256]) => rt_tile_opaque_full_simd
 }
 crate::define_simd_dispatch! {
+    pub(super) unsafe fn rt_tile_opaque_masked_fast<const IS_BGRA: bool, const FULL: bool>(tile: &mut TileU32, surviving_mask: u64, soa: &[f32; 256], byte_mask: u32) => rt_tile_opaque_masked_simd
+}
+crate::define_simd_dispatch! {
     pub(super) unsafe fn rt_tile_alpha_over_fast<const IS_BGRA: bool, const SAME_ALPHA: bool, const FULL: bool>(tile: &mut TileU32, surviving_mask: u64, soa: &[f32; 256]) => rt_tile_alpha_over_simd
 }
 crate::define_simd_dispatch! {
@@ -1279,6 +1349,16 @@ unsafe fn write_rt_tile_unorm8<const IS_BGRA: bool>(
                     rt_tile_opaque_full_fast::<IS_BGRA, true>(tile, surviving_mask, soa);
                     return;
                 }
+                MODE_OPAQUE_MASKED => {
+                    let byte_mask = write_mask_byte_mask::<IS_BGRA>(blend.write_mask);
+                    rt_tile_opaque_masked_fast::<IS_BGRA, true>(
+                        tile,
+                        surviving_mask,
+                        soa,
+                        byte_mask,
+                    );
+                    return;
+                }
                 MODE_ALPHA_OVER => {
                     rt_tile_alpha_over_fast::<IS_BGRA, false, true>(tile, surviving_mask, soa);
                     return;
@@ -1333,6 +1413,16 @@ unsafe fn write_rt_tile_unorm8<const IS_BGRA: bool>(
             match mode {
                 MODE_OPAQUE_FULL => {
                     rt_tile_opaque_full_fast::<IS_BGRA, false>(tile, surviving_mask, soa);
+                    return;
+                }
+                MODE_OPAQUE_MASKED => {
+                    let byte_mask = write_mask_byte_mask::<IS_BGRA>(blend.write_mask);
+                    rt_tile_opaque_masked_fast::<IS_BGRA, false>(
+                        tile,
+                        surviving_mask,
+                        soa,
+                        byte_mask,
+                    );
                     return;
                 }
                 MODE_ALPHA_OVER => {
