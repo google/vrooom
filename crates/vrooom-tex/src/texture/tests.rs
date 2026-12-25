@@ -886,3 +886,55 @@ fn cubearray_dref_explicit_lod_preserves_layer_and_lod() {
         }
     }
 }
+
+#[test]
+fn robust_image_fetch_quad() {
+    let mut table = crate::abi::DescriptorTable::default();
+    let mut data = [0xffu8; 8];
+    let fetch = |table: &crate::abi::DescriptorTable, flags, extra: [i32; 4]| {
+        let mut out = [f32::NAN; 16];
+        vrooom_image_fetch_quad(
+            table,
+            0,
+            [0, -1, 1, 0].as_ptr(),
+            [0, 0, 0, 1].as_ptr(),
+            extra.as_ptr(),
+            flags,
+            out.as_mut_ptr(),
+        );
+        out
+    };
+    for (format, bpp) in [
+        (VK_FORMAT_R8G8B8A8_UNORM, 4),
+        (VK_FORMAT_A8B8G8R8_UNORM_PACK32, 4),
+        (VK_FORMAT_B8G8R8A8_UNORM, 4),
+        (VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4),
+        (VK_FORMAT_R16G16B16A16_SFLOAT, 8),
+    ] {
+        let img = &mut table.images[0][0];
+        img.ptr = data.as_mut_ptr();
+        img.size = data.len() as u64;
+        img.width = 1;
+        img.height = 1;
+        img.depth = 1;
+        img.view_type = 1;
+        img.format = format;
+        img.bpp = bpp;
+        img.mip_strides[0] = bpp;
+        if bpp == 8 {
+            data[6..].copy_from_slice(&0x3c00u16.to_ne_bytes());
+        }
+        let out = fetch(&table, 0, [0; 4]);
+        assert_eq!(&out[12..], &[1.0, 0.0, 0.0, 0.0], "format {format}");
+    }
+    for flags in [
+        SAMPLE_FLAG_EXPLICIT_LOD,
+        SAMPLE_FLAG_ARRAYED,
+        SAMPLE_FLAG_HAS_SAMPLE,
+    ] {
+        table.images[0][0].swizzle = [2, 0, 0, 0]; // ONE, G, B, A
+        let out = fetch(&table, flags, [-1, 1, 1, -1]);
+        assert_eq!(out[..4], [1.0; 4]);
+        assert_eq!(out[4..], [0.0; 12]);
+    }
+}

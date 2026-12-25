@@ -2105,7 +2105,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
                                 *out_rgba4.add(lane) = 0.0;
                                 *out_rgba4.add(4 + lane) = 0.0;
                                 *out_rgba4.add(8 + lane) = 0.0;
-                                *out_rgba4.add(12 + lane) = 1.0;
+                                *out_rgba4.add(12 + lane) = 0.0;
                             }
                         }
                         return;
@@ -2305,7 +2305,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
                                         *out_rgba4.add(lane) = 0.0;
                                         *out_rgba4.add(4 + lane) = 0.0;
                                         *out_rgba4.add(8 + lane) = 0.0;
-                                        *out_rgba4.add(12 + lane) = 1.0;
+                                        *out_rgba4.add(12 + lane) = 0.0;
                                     }
                                 }
                             }
@@ -2323,7 +2323,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
                                         *out_rgba4.add(lane) = 0.0;
                                         *out_rgba4.add(4 + lane) = 0.0;
                                         *out_rgba4.add(8 + lane) = 0.0;
-                                        *out_rgba4.add(12 + lane) = 1.0;
+                                        *out_rgba4.add(12 + lane) = 0.0;
                                     }
                                 }
                             }
@@ -2342,7 +2342,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
                                         *out_rgba4.add(lane) = 0.0;
                                         *out_rgba4.add(4 + lane) = 0.0;
                                         *out_rgba4.add(8 + lane) = 0.0;
-                                        *out_rgba4.add(12 + lane) = 1.0;
+                                        *out_rgba4.add(12 + lane) = 0.0;
                                     }
                                 }
                             }
@@ -2374,7 +2374,6 @@ pub extern "C" fn vrooom_image_fetch_quad(
 
     let read_fn = get_texel_read_fn(img);
     let is_int = is_integer_image(img);
-    let oob_a = if is_int { f32::from_bits(1) } else { 1.0 };
     let mip_limit = img.mip_count.max(1);
     let layer_limit = img.layer_count.max(1);
 
@@ -2447,17 +2446,12 @@ pub extern "C" fn vrooom_image_fetch_quad(
             };
             (ys[lane], lyr, 0)
         };
-        if oob {
+        let c = if oob {
+            robust_oob_texel(img, is_int)
+        } else {
             unsafe {
-                *out_rgba4.add(0 * 4 + lane) = 0.0;
-                *out_rgba4.add(1 * 4 + lane) = 0.0;
-                *out_rgba4.add(2 * 4 + lane) = 0.0;
-                *out_rgba4.add(3 * 4 + lane) = oob_a;
+                read_texel_with_fn_sample(img, read_fn, is_int, mip, layer, sample, xs[lane], y, z)
             }
-            continue;
-        }
-        let c = unsafe {
-            read_texel_with_fn_sample(img, read_fn, is_int, mip, layer, sample, xs[lane], y, z)
         };
         unsafe {
             *out_rgba4.add(0 * 4 + lane) = c[0];
