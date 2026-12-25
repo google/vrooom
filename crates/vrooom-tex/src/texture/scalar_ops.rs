@@ -546,7 +546,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
     let mut ox4 = [const_ox; 4];
     let mut oy4 = [const_oy; 4];
     let mut oz4 = [0i32; 4];
-    let mut dref_bias = [0.0f32; 4];
+    let mut dref_aux = [0.0f32; 4];
 
     let mut w_coord = [0.0f32; 4];
     let mut aux_lod_or_layer = [0.0f32; 4];
@@ -573,9 +573,9 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 min_lod_op[l] = *out_rgba4.add(8 + l);
             }
         }
-        if is_dref && has_bias {
+        if is_dref && (has_bias || (is_explicit && !has_grad && is_cube && is_arrayed)) {
             for l in 0..4 {
-                dref_bias[l] = *out_rgba4.add(12 + l);
+                dref_aux[l] = *out_rgba4.add(12 + l);
             }
         }
         if has_grad {
@@ -1179,7 +1179,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         let (ox, oy, oz) = (ox4[lane], oy4[lane], oz4[lane]);
         let lane_bias = if has_bias {
             if is_dref {
-                dref_bias[lane]
+                dref_aux[lane]
             } else {
                 extra[lane]
             }
@@ -1190,7 +1190,11 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         let mut aniso_axis = (0.0f32, 0.0f32);
         let raw_lod = if is_explicit && !has_grad {
             let explicit_lod = if is_dref {
-                aux_lod_or_layer[lane]
+                if is_cube && is_arrayed {
+                    dref_aux[lane]
+                } else {
+                    aux_lod_or_layer[lane]
+                }
             } else {
                 extra[lane]
             };

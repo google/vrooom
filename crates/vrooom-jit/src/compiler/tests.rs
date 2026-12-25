@@ -4010,3 +4010,156 @@ void main() {
             assert_eq!(bf_out[b + 7], (s << 12) >> 20);
         }
     }
+
+    #[test]
+    fn cubearray_dref_explicit_lod_jit_abi() {
+        // Self-contained SPIR-V 1.3 compute shader exercising OpImageSampleDrefExplicitLod on a
+        // sampled CubeArray depth image (Dim=Cube, Depth=1, Arrayed=1) with per-lane (layer, lod, dref).
+        let mut spv = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 120, 0];
+        spv.extend(spv_inst(Op::Capability, &[1])); // Shader
+        spv.extend(spv_inst(Op::Capability, &[22])); // SampledCubeArray
+        spv.extend(spv_inst(Op::MemoryModel, &[0, 1])); // Logical GLSL450
+        spv.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69_616D, 0, 40]));
+        spv.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1])); // LocalSize 4,1,1
+        spv.extend(spv_inst(Op::Decorate, &[20, 2])); // Block
+        spv.extend(spv_inst(Op::Decorate, &[21, 6, 4])); // ArrayStride 4
+        spv.extend(spv_inst(Op::MemberDecorate, &[20, 0, 35, 0])); // Offset 0
+        spv.extend(spv_inst(Op::Decorate, &[30, 34, 0])); // set 0, binding 0 (samplerCubeArrayShadow)
+        spv.extend(spv_inst(Op::Decorate, &[30, 33, 0]));
+        spv.extend(spv_inst(Op::Decorate, &[31, 34, 0])); // set 0, binding 1 (InParams f32[])
+        spv.extend(spv_inst(Op::Decorate, &[31, 33, 1]));
+        spv.extend(spv_inst(Op::Decorate, &[32, 34, 0])); // set 0, binding 2 (Out f32[])
+        spv.extend(spv_inst(Op::Decorate, &[32, 33, 2]));
+        spv.extend(spv_inst(Op::Decorate, &[40, 11, 28])); // BuiltIn GlobalInvocationId
+        // Types
+        spv.extend(spv_inst(Op::TypeVoid, &[1]));
+        spv.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        spv.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        spv.extend(spv_inst(Op::TypeFloat, &[4, 32])); // f32
+        spv.extend(spv_inst(Op::TypeVector, &[5, 3, 3])); // uvec3
+        spv.extend(spv_inst(Op::TypeVector, &[6, 4, 4])); // vec4
+        spv.extend(spv_inst(Op::TypePointer, &[7, StorageClass::Input as u32, 5]));
+        spv.extend(spv_inst(Op::TypePointer, &[8, StorageClass::Input as u32, 3]));
+        spv.extend(spv_inst(Op::TypeImage, &[11, 4, 3, 1, 1, 0, 1, 0])); // Cube, Depth=1, Arrayed=1
+        spv.extend(spv_inst(Op::TypeSampledImage, &[12, 11]));
+        spv.extend(spv_inst(Op::TypePointer, &[13, StorageClass::UniformConstant as u32, 12]));
+        spv.extend(spv_inst(Op::TypeRuntimeArray, &[21, 4]));
+        spv.extend(spv_inst(Op::TypeStruct, &[20, 21]));
+        spv.extend(spv_inst(Op::TypePointer, &[22, StorageClass::StorageBuffer as u32, 20]));
+        spv.extend(spv_inst(Op::TypePointer, &[23, StorageClass::StorageBuffer as u32, 4]));
+        // Constants
+        spv.extend(spv_inst(Op::Constant, &[3, 50, 0])); // 0u
+        spv.extend(spv_inst(Op::Constant, &[3, 51, 1])); // 1u
+        spv.extend(spv_inst(Op::Constant, &[3, 52, 2])); // 2u
+        spv.extend(spv_inst(Op::Constant, &[3, 53, 3])); // 3u
+        spv.extend(spv_inst(Op::Constant, &[4, 54, 0.0f32.to_bits()]));
+        spv.extend(spv_inst(Op::Constant, &[4, 55, 1.0f32.to_bits()]));
+        // Variables
+        spv.extend(spv_inst(Op::Variable, &[13, 30, StorageClass::UniformConstant as u32]));
+        spv.extend(spv_inst(Op::Variable, &[22, 31, StorageClass::StorageBuffer as u32]));
+        spv.extend(spv_inst(Op::Variable, &[22, 32, StorageClass::StorageBuffer as u32]));
+        spv.extend(spv_inst(Op::Variable, &[7, 40, StorageClass::Input as u32]));
+        // Function main()
+        spv.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        spv.extend(spv_inst(Op::Label, &[70]));
+        spv.extend(spv_inst(Op::AccessChain, &[8, 71, 40, 50]));
+        spv.extend(spv_inst(Op::Load, &[3, 72, 71])); // tid
+        spv.extend(spv_inst(Op::IMul, &[3, 73, 72, 53])); // base = tid * 3
+        spv.extend(spv_inst(Op::IAdd, &[3, 74, 73, 51])); // base + 1
+        spv.extend(spv_inst(Op::IAdd, &[3, 75, 73, 52])); // base + 2
+        spv.extend(spv_inst(Op::AccessChain, &[23, 76, 31, 50, 73]));
+        spv.extend(spv_inst(Op::Load, &[4, 77, 76])); // layer
+        spv.extend(spv_inst(Op::AccessChain, &[23, 78, 31, 50, 74]));
+        spv.extend(spv_inst(Op::Load, &[4, 79, 78])); // lod
+        spv.extend(spv_inst(Op::AccessChain, &[23, 80, 31, 50, 75]));
+        spv.extend(spv_inst(Op::Load, &[4, 81, 80])); // dref
+        spv.extend(spv_inst(Op::CompositeConstruct, &[6, 82, 55, 54, 54, 77])); // vec4(1, 0, 0, layer)
+        spv.extend(spv_inst(Op::Load, &[12, 83, 30])); // sampled image
+        spv.extend(spv_inst(Op::ImageSampleDrefExplicitLod, &[4, 84, 83, 82, 81, 0x02, 79]));
+        spv.extend(spv_inst(Op::AccessChain, &[23, 85, 32, 50, 72]));
+        spv.extend(spv_inst(Op::Store, &[85, 84]));
+        spv.extend(spv_inst(Op::Return, &[]));
+        spv.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&spv, "main").expect("compile cubearray dref lod shader");
+
+        // 2 cube layers (12 faces), 2 mip levels (2x2 + 1x1) of D32_SFLOAT.
+        let layer_stride_f32 = 5usize;
+        let mut tex_data = vec![0.0f32; 12 * layer_stride_f32];
+        for face in 0..6 {
+            let b0 = face * layer_stride_f32;
+            tex_data[b0..b0 + 4].fill(0.75);
+            tex_data[b0 + 4] = 0.25;
+            let b1 = (6 + face) * layer_stride_f32;
+            tex_data[b1..b1 + 4].fill(0.85);
+            tex_data[b1 + 4] = 0.15;
+        }
+        let mut img = DescriptorImageBinding::default();
+        img.ptr = tex_data.as_ptr() as *mut u8;
+        img.size = (tex_data.len() * 4) as u64;
+        img.width = 2;
+        img.height = 2;
+        img.depth = 1;
+        img.format = 126; // VK_FORMAT_D32_SFLOAT
+        img.bpp = 4;
+        img.mip_count = 2;
+        img.layer_count = 12;
+        img.view_type = 6; // VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
+        img.mip_offsets[0] = 0;
+        img.mip_offsets[1] = 16;
+        img.mip_strides[0] = 8;
+        img.mip_strides[1] = 4;
+        img.layer_stride = (layer_stride_f32 * 4) as u64;
+
+        let mut samp = DescriptorSamplerBinding::default();
+        samp.address_u = 2;
+        samp.address_v = 2;
+        samp.address_w = 2;
+        samp.compare_enable = 1;
+        samp.compare_op = 1; // VK_COMPARE_OP_LESS
+        samp.max_lod = 1.0;
+
+        // Lanes: (layer, lod, dref) -> expected compare result
+        let in_params: [f32; 12] = [
+            0.0, 0.0, 0.80, // cube 0 mip 0 (0.75) -> 0.0
+            1.0, 0.0, 0.80, // cube 1 mip 0 (0.85) -> 1.0
+            0.0, 1.0, 0.20, // cube 0 mip 1 (0.25) -> 1.0
+            1.0, 1.0, 0.20, // cube 1 mip 1 (0.15) -> 0.0
+        ];
+        let mut out_vals = [-1.0f32; 4];
+
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.images[0][0] = img;
+        desc.samplers[0][0] = samp;
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: in_params.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&in_params) as u64,
+        };
+        desc.buffers[0][2] = DescriptorBufferBinding {
+            ptr: out_vals.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out_vals) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 0xF,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: [4, 1, 1],
+            _pad2: 0,
+            descriptors: &*desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(out_vals, [0.0, 1.0, 1.0, 0.0]);
+    }

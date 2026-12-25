@@ -435,6 +435,15 @@ impl<'a> WaveLowerer<'a> {
             if let Some(bid) = bias_id {
                 let bv = self.eval_val(bid)?.as_scalar()?;
                 self.fb.ins().store(MemFlagsData::new(), bv, out_ptr, 48);
+            } else if cube_arr_v.is_some() && is_explicit && grad_ids.is_none() {
+                // `out_ptr + 16` holds the cube-array layer; explicit LOD is mutually exclusive
+                // with `Bias`, so reuse `out_ptr + 48`.
+                let lod_v = if let Some(lid) = lod_id {
+                    self.eval_val(lid)?.as_scalar()?
+                } else {
+                    self.splat_f32(0.0)
+                };
+                self.fb.ins().store(MemFlagsData::new(), lod_v, out_ptr, 48);
             }
         }
         if let Some((dx_id, dy_id)) = grad_ids {

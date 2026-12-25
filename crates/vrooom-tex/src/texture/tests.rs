@@ -783,3 +783,86 @@ fn wave_cached_rgba8_simd_matches_scalar_single_and_straddling_tiles() {
         }
     }
 }
+
+#[test]
+fn cubearray_dref_explicit_lod_preserves_layer_and_lod() {
+    // 2 cube layers (12 faces), 2 mip levels (2x2 + 1x1) of D32_SFLOAT.
+    // Mip 0 holds 0.75 for cube 0 and 0.85 for cube 1; mip 1 holds 0.25 for cube 0 and 0.15 for cube 1.
+    // With dref = 0.5 and VK_COMPARE_OP_LESS (dref < texel): mip 0 => 1.0, mip 1 => 0.0.
+    // Distinguish cube 0 vs cube 1 with dref = 0.80 on mip 0 (0.75 => 0.0, 0.85 => 1.0)
+    // and dref = 0.20 on mip 1 (0.25 => 1.0, 0.15 => 0.0).
+    let layer_stride_f32 = 5usize; // 4 texels mip 0 + 1 texel mip 1
+    let mut data = vec![0.0f32; 12 * layer_stride_f32];
+    for face in 0..6 {
+        let base0 = face * layer_stride_f32;
+        data[base0..base0 + 4].fill(0.75);
+        data[base0 + 4] = 0.25;
+        let base1 = (6 + face) * layer_stride_f32;
+        data[base1..base1 + 4].fill(0.85);
+        data[base1 + 4] = 0.15;
+    }
+
+    let mut img = DescriptorImageBinding::default();
+    img.ptr = data.as_ptr() as *mut u8;
+    img.size = (data.len() * 4) as u64;
+    img.width = 2;
+    img.height = 2;
+    img.depth = 1;
+    img.format = VK_FORMAT_D32_SFLOAT;
+    img.bpp = 4;
+    img.mip_count = 2;
+    img.layer_count = 12;
+    img.view_type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    img.mip_offsets[0] = 0;
+    img.mip_offsets[1] = 16;
+    img.mip_strides[0] = 8;
+    img.mip_strides[1] = 4;
+    img.layer_stride = (layer_stride_f32 * 4) as u64;
+
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.address_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.compare_enable = 1;
+    samp.compare_op = 1; // VK_COMPARE_OP_LESS
+    samp.max_lod = 1.0;
+
+    let mut desc = Box::new(crate::DescriptorTable::default());
+    desc.images[0][0] = img;
+    desc.samplers[0][0] = samp;
+
+    let flags =
+        SAMPLE_FLAG_EXPLICIT_LOD | SAMPLE_FLAG_DREF | SAMPLE_FLAG_ARRAYED | SAMPLE_FLAG_DIM_CUBE;
+    let u4 = [1.0f32; 4];
+    let v4 = [0.0f32; 4];
+    let cases = [
+        // (cube_layer, lod, dref, expected_compare)
+        (0.0f32, 0.0f32, 0.80f32, 0.0f32), // cube 0 mip 0 = 0.75: 0.80 < 0.75 -> 0
+        (1.0f32, 0.0f32, 0.80f32, 1.0f32), // cube 1 mip 0 = 0.85: 0.80 < 0.85 -> 1
+        (0.0f32, 1.0f32, 0.20f32, 1.0f32), // cube 0 mip 1 = 0.25: 0.20 < 0.25 -> 1
+        (1.0f32, 1.0f32, 0.20f32, 0.0f32), // cube 1 mip 1 = 0.15: 0.20 < 0.15 -> 0
+    ];
+    for (layer, lod, dref, expected) in cases {
+        let extra4 = [dref; 4];
+        let mut out = [0.0f32; 64];
+        // out[0..4] = w, out[4..8] = cube_layer, out[12..16] = explicit_lod
+        out[4..8].fill(layer);
+        out[12..16].fill(lod);
+        vrooom_sample_2d_quad(
+            &*desc,
+            0,
+            0,
+            u4.as_ptr(),
+            v4.as_ptr(),
+            extra4.as_ptr(),
+            flags,
+            out.as_mut_ptr(),
+        );
+        for lane in 0..4 {
+            assert_eq!(
+                out[lane], expected,
+                "layer={layer} lod={lod} dref={dref} lane={lane}"
+            );
+        }
+    }
+}
