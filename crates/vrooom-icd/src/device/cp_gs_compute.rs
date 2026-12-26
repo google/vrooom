@@ -379,13 +379,15 @@ impl CpTokenSink<'_> {
         target_slot: usize,
         clip_poly: &mut [ClipVertex],
         stats_on: bool,
+        eff_polygon_mode: sys::VkPolygonMode,
+        eff_depth_clamp_enable: bool,
     ) {
         if stats_on {
             crate::stats::STATS.tris_in.fetch_add(1, Ordering::Relaxed);
         }
-        let oc0 = clip_outcode_opts(tv0.pos, pipe.depth_clamp_enable, viewport.negative_one_to_one);
-        let oc1 = clip_outcode_opts(tv1.pos, pipe.depth_clamp_enable, viewport.negative_one_to_one);
-        let oc2 = clip_outcode_opts(tv2.pos, pipe.depth_clamp_enable, viewport.negative_one_to_one);
+        let oc0 = clip_outcode_opts(tv0.pos, eff_depth_clamp_enable, viewport.negative_one_to_one);
+        let oc1 = clip_outcode_opts(tv1.pos, eff_depth_clamp_enable, viewport.negative_one_to_one);
+        let oc2 = clip_outcode_opts(tv2.pos, eff_depth_clamp_enable, viewport.negative_one_to_one);
         let trivially_out = (oc0 & oc1 & oc2) != 0
             || (0..cull_dist_count).any(|k| {
                 tv0.cull_dist[k] < 0.0 && tv1.cull_dist[k] < 0.0 && tv2.cull_dist[k] < 0.0
@@ -402,7 +404,7 @@ impl CpTokenSink<'_> {
             && (0..clip_dist_count).all(|k| {
                 tv0.clip_dist[k] >= 0.0 && tv1.clip_dist[k] >= 0.0 && tv2.clip_dist[k] >= 0.0
             })
-            && pipe.polygon_mode == sys::VK_POLYGON_MODE_FILL
+            && eff_polygon_mode == sys::VK_POLYGON_MODE_FILL
         {
             if let Some(pre) = precheck_triangle(
                 tv0.pos,
@@ -452,7 +454,7 @@ impl CpTokenSink<'_> {
             tv1,
             tv2,
             active_varyings,
-            pipe.depth_clamp_enable,
+            eff_depth_clamp_enable,
             viewport.negative_one_to_one,
             clip_dist_count,
             cull_dist_count,
@@ -468,7 +470,7 @@ impl CpTokenSink<'_> {
             }
             return;
         }
-        if pipe.polygon_mode == sys::VK_POLYGON_MODE_FILL {
+        if eff_polygon_mode == sys::VK_POLYGON_MODE_FILL {
             for fi in 1..(poly_n - 1) {
                 if let Some(pre) = precheck_triangle(
                     clip_poly[0].pos,
@@ -587,7 +589,7 @@ impl CpTokenSink<'_> {
                 } else {
                     (tv1, tv2)
                 };
-                if pipe.polygon_mode == sys::VK_POLYGON_MODE_LINE {
+                if eff_polygon_mode == sys::VK_POLYGON_MODE_LINE {
                     for (ea, eb) in [(tv0, v1_poly), (v1_poly, v2_poly), (v2_poly, tv0)] {
                         if let Some((mut q, _)) = clip_and_expand_line_vulkan_with_interp(
                             ea,
@@ -595,7 +597,7 @@ impl CpTokenSink<'_> {
                             active_varyings,
                             viewport,
                             eff_line_width,
-                            pipe.depth_clamp_enable,
+                            eff_depth_clamp_enable,
                             clip_dist_count,
                             cull_dist_count,
                             pipe.line_rasterization_mode,
@@ -624,7 +626,7 @@ impl CpTokenSink<'_> {
                         if let Some(mut q) = expand_point_vulkan(
                             pv,
                             viewport,
-                            pipe.depth_clamp_enable,
+                            eff_depth_clamp_enable,
                             clip_dist_count,
                             cull_dist_count,
                         ) {
@@ -664,6 +666,8 @@ impl CpTokenSink<'_> {
         layer_slots: &mut [usize; 64],
         extra_layer_slots: &mut HashMap<u32, usize>,
         eff_rasterizer_discard: bool,
+        eff_polygon_mode: sys::VkPolygonMode,
+        eff_depth_clamp_enable: bool,
         eff_line_width: f32,
         eff_depth_bias_enable: bool,
         eff_bias_const: f32,
@@ -688,7 +692,7 @@ impl CpTokenSink<'_> {
         stats_on: bool,
     ) {
         let fb_layers = self.state.active_fb_layers.max(1);
-        let is_line_draw = pipe.polygon_mode == sys::VK_POLYGON_MODE_LINE
+        let is_line_draw = eff_polygon_mode == sys::VK_POLYGON_MODE_LINE
             || matches!(gs.output_topology, GeomOutputTopology::LineStrip);
         let invocations = gs.invocations.max(1);
         let mut gs_ctx = GeometryWaveContext::default();
@@ -791,7 +795,7 @@ impl CpTokenSink<'_> {
                                     cull_dist_count,
                                 );
                                 let rast_opts = RasterOptions {
-                                    depth_clamp: pipe.depth_clamp_enable,
+                                    depth_clamp: eff_depth_clamp_enable,
                                     depth_bias_enable: false,
                                     depth_bias_constant: 0.0,
                                     depth_bias_slope: 0.0,
@@ -804,7 +808,7 @@ impl CpTokenSink<'_> {
                                 if let Some(q) = expand_point_vulkan(
                                     &cv,
                                     vp,
-                                    pipe.depth_clamp_enable,
+                                    eff_depth_clamp_enable,
                                     clip_dist_count,
                                     cull_dist_count,
                                 ) {
@@ -875,7 +879,7 @@ impl CpTokenSink<'_> {
                                         cull_dist_count,
                                     );
                                     let rast_opts = RasterOptions {
-                                        depth_clamp: pipe.depth_clamp_enable,
+                                        depth_clamp: eff_depth_clamp_enable,
                                         depth_bias_enable: false,
                                         depth_bias_constant: 0.0,
                                         depth_bias_slope: 0.0,
@@ -908,7 +912,7 @@ impl CpTokenSink<'_> {
                                             active_varyings,
                                             vp,
                                             eff_line_width,
-                                            pipe.depth_clamp_enable,
+                                            eff_depth_clamp_enable,
                                             clip_dist_count,
                                             cull_dist_count,
                                             pipe.line_rasterization_mode,
@@ -1008,7 +1012,7 @@ impl CpTokenSink<'_> {
                                         cull_dist_count,
                                     );
                                     let rast_opts = RasterOptions {
-                                        depth_clamp: pipe.depth_clamp_enable,
+                                        depth_clamp: eff_depth_clamp_enable,
                                         depth_bias_enable: eff_depth_bias_enable,
                                         depth_bias_constant: eff_bias_const,
                                         depth_bias_slope: eff_bias_slope,
@@ -1035,6 +1039,8 @@ impl CpTokenSink<'_> {
                                         target_slot,
                                         clip_poly,
                                         stats_on,
+                                    eff_polygon_mode,
+                                        eff_depth_clamp_enable,
                                     );
                                 }
                             }
@@ -1092,6 +1098,8 @@ impl CpTokenSink<'_> {
         eff_topology: sys::VkPrimitiveTopology,
         eff_prim_restart: bool,
         eff_rasterizer_discard: bool,
+        eff_polygon_mode: sys::VkPolygonMode,
+        eff_depth_clamp_enable: bool,
         eff_line_width: f32,
         eff_depth_bias_enable: bool,
         eff_bias_const: f32,
@@ -1194,6 +1202,8 @@ impl CpTokenSink<'_> {
                                     &mut layer_slots,
                                     &mut extra_layer_slots,
                                     eff_rasterizer_discard,
+                                    eff_polygon_mode,
+                                    eff_depth_clamp_enable,
                                     eff_line_width,
                                     eff_depth_bias_enable,
                                     eff_bias_const,
@@ -1234,6 +1244,8 @@ impl CpTokenSink<'_> {
                                     &mut layer_slots,
                                     &mut extra_layer_slots,
                                     eff_rasterizer_discard,
+                                    eff_polygon_mode,
+                                    eff_depth_clamp_enable,
                                     eff_line_width,
                                     eff_depth_bias_enable,
                                     eff_bias_const,
@@ -1274,6 +1286,8 @@ impl CpTokenSink<'_> {
                                     &mut layer_slots,
                                     &mut extra_layer_slots,
                                     eff_rasterizer_discard,
+                                    eff_polygon_mode,
+                                    eff_depth_clamp_enable,
                                     eff_line_width,
                                     eff_depth_bias_enable,
                                     eff_bias_const,
@@ -1319,6 +1333,8 @@ impl CpTokenSink<'_> {
                                     &mut layer_slots,
                                     &mut extra_layer_slots,
                                     eff_rasterizer_discard,
+                                    eff_polygon_mode,
+                                    eff_depth_clamp_enable,
                                     eff_line_width,
                                     eff_depth_bias_enable,
                                     eff_bias_const,
@@ -1364,6 +1380,8 @@ impl CpTokenSink<'_> {
                                     &mut layer_slots,
                                     &mut extra_layer_slots,
                                     eff_rasterizer_discard,
+                                    eff_polygon_mode,
+                                    eff_depth_clamp_enable,
                                     eff_line_width,
                                     eff_depth_bias_enable,
                                     eff_bias_const,
@@ -1404,6 +1422,8 @@ impl CpTokenSink<'_> {
                                     &mut layer_slots,
                                     &mut extra_layer_slots,
                                     eff_rasterizer_discard,
+                                    eff_polygon_mode,
+                                    eff_depth_clamp_enable,
                                     eff_line_width,
                                     eff_depth_bias_enable,
                                     eff_bias_const,
@@ -1449,6 +1469,8 @@ impl CpTokenSink<'_> {
                                     &mut layer_slots,
                                     &mut extra_layer_slots,
                                     eff_rasterizer_discard,
+                                    eff_polygon_mode,
+                                    eff_depth_clamp_enable,
                                     eff_line_width,
                                     eff_depth_bias_enable,
                                     eff_bias_const,
@@ -1489,6 +1511,8 @@ impl CpTokenSink<'_> {
                                     &mut layer_slots,
                                     &mut extra_layer_slots,
                                     eff_rasterizer_discard,
+                                    eff_polygon_mode,
+                                    eff_depth_clamp_enable,
                                     eff_line_width,
                                     eff_depth_bias_enable,
                                     eff_bias_const,
@@ -1536,6 +1560,8 @@ impl CpTokenSink<'_> {
                                     &mut layer_slots,
                                     &mut extra_layer_slots,
                                     eff_rasterizer_discard,
+                                    eff_polygon_mode,
+                                    eff_depth_clamp_enable,
                                     eff_line_width,
                                     eff_depth_bias_enable,
                                     eff_bias_const,
@@ -1604,6 +1630,8 @@ impl CpTokenSink<'_> {
                                         &mut layer_slots,
                                         &mut extra_layer_slots,
                                         eff_rasterizer_discard,
+                                        eff_polygon_mode,
+                                        eff_depth_clamp_enable,
                                         eff_line_width,
                                         eff_depth_bias_enable,
                                         eff_bias_const,

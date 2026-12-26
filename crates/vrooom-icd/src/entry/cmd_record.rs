@@ -1923,6 +1923,34 @@ impl VrooomDriver {
         );
     }
 
+    pub(crate) unsafe fn cmd_set_depth_clamp_enable_ext(
+        command_buffer: sys::VkCommandBuffer,
+        depth_clamp_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetDepthClampEnableEXT,
+            0,
+            &depth_clamp_enable,
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_polygon_mode_ext(
+        command_buffer: sys::VkCommandBuffer,
+        polygon_mode: sys::VkPolygonMode,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetPolygonModeEXT, 0, &polygon_mode);
+    }
+
     pub(crate) unsafe fn cmd_set_depth_bias_enable(
         command_buffer: sys::VkCommandBuffer,
         depth_bias_enable: sys::VkBool32,

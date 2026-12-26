@@ -420,6 +420,8 @@ pub(super) struct CpState {
     pub(super) dynamic_stencil_op_front: Option<(sys::VkStencilOp, sys::VkStencilOp, sys::VkStencilOp, sys::VkCompareOp)>,
     pub(super) dynamic_stencil_op_back: Option<(sys::VkStencilOp, sys::VkStencilOp, sys::VkStencilOp, sys::VkCompareOp)>,
     pub(super) dynamic_rasterizer_discard_enable: Option<bool>,
+    pub(super) dynamic_depth_clamp_enable: Option<bool>,
+    pub(super) dynamic_polygon_mode: Option<sys::VkPolygonMode>,
     pub(super) dynamic_depth_bias_enable: Option<bool>,
     pub(super) dynamic_primitive_restart_enable: Option<bool>,
     pub(super) dynamic_logic_op: Option<sys::VkLogicOp>,
@@ -497,6 +499,10 @@ impl CpState {
                 *ds = DescriptorSetState::default();
             }
         }
+        // EDS3 dynamic state is command-buffer scoped: a fresh primary CB
+        // that never sets it falls back to the static pipeline state.
+        self.dynamic_depth_clamp_enable = None;
+        self.dynamic_polygon_mode = None;
         self.xfb_active = false;
         self.xfb_ptrs = [core::ptr::null_mut(); 4];
         self.xfb_sizes = [0; 4];
@@ -1905,6 +1911,16 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::SetDepthBiasEnable => {
                 if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
                     self.state.dynamic_depth_bias_enable = Some(raw != 0);
+                }
+            }
+            CmdOpcode::SetDepthClampEnableEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.state.dynamic_depth_clamp_enable = Some(raw != 0);
+                }
+            }
+            CmdOpcode::SetPolygonModeEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.state.dynamic_polygon_mode = Some(raw as sys::VkPolygonMode);
                 }
             }
             CmdOpcode::SetPrimitiveRestartEnable => {

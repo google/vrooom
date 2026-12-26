@@ -581,6 +581,16 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
                 extendedDynamicState2PatchControlPoints
             )
         }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceExtendedDynamicState3FeaturesEXT>(node);
+            // Only the wired subset is advertised; every other EDS3 bit stays FALSE.
+            f.extendedDynamicState3DepthClampEnable = sys::VK_TRUE;
+            f.extendedDynamicState3PolygonMode = sys::VK_TRUE;
+            feat_end!(
+                sys::VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
+                extendedDynamicState3ShadingRateImageEnable
+            )
+        }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT>(
                 node,
