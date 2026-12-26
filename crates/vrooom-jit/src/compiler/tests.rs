@@ -5710,3 +5710,121 @@ fn robustness2_null_descriptor_access() {
             [[1.0, 2.0], [2.0, 3.0], [3.0, 4.0], [4.0, 1.0]]
         );
     }
+
+    #[test]
+    fn empty_struct_return_self_continuing_loop_and_const_oob_non_ptr_local() {
+        // 1. Empty struct OpTypeStruct {} returned from helper function via OpReturnValue.
+        let mut w_empty = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 64, 0];
+        w_empty.extend(spv_inst(Op::Capability, &[1]));
+        w_empty.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w_empty.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6e69_616d, 0]));
+        w_empty.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+        w_empty.extend(spv_inst(Op::TypeVoid, &[1]));
+        w_empty.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w_empty.extend(spv_inst(Op::TypeStruct, &[3])); // empty struct {}
+        w_empty.extend(spv_inst(Op::TypeFunction, &[4, 3])); // fn() -> {}
+        w_empty.extend(spv_inst(Op::TypePointer, &[5, 7, 3])); // Function *{}
+        // Helper fn %11 returns loaded local empty struct
+        w_empty.extend(spv_inst(Op::Function, &[3, 11, 0, 4]));
+        w_empty.extend(spv_inst(Op::Label, &[12]));
+        w_empty.extend(spv_inst(Op::Variable, &[5, 13, 7]));
+        w_empty.extend(spv_inst(Op::Load, &[3, 14, 13]));
+        w_empty.extend(spv_inst(Op::ReturnValue, &[14]));
+        w_empty.extend(spv_inst(Op::FunctionEnd, &[]));
+        // main calls %11
+        w_empty.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w_empty.extend(spv_inst(Op::Label, &[20]));
+        w_empty.extend(spv_inst(Op::FunctionCall, &[3, 21, 11]));
+        w_empty.extend(spv_inst(Op::Return, &[]));
+        w_empty.extend(spv_inst(Op::FunctionEnd, &[]));
+        compile_compute_shader(&w_empty, "main").expect("empty struct OpReturnValue must compile");
+
+        // 2. Single-block self-continuing loop (OpLoopMerge %merge %hdr; OpBranchConditional %c %hdr %merge)
+        //    plus constant OOB load/store on plain non-pointer local [u32; 2].
+        //    Output SSBO: out[0] = loop sum (0+1+2+3+4 = 10), out[1] = oob_load (0),
+        //                 out[2] = arr[0] (42, uncorrupted by oob store), out[3] = arr[1] (99).
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 96, 0];
+        w.extend(spv_inst(Op::Capability, &[1]));
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6e69_616d, 0]));
+        w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+        w.extend(spv_inst(Op::Decorate, &[13, 34, 0])); // set 0
+        w.extend(spv_inst(Op::Decorate, &[13, 33, 0])); // binding 0
+        w.extend(spv_inst(Op::Decorate, &[11, 2])); // Block
+        w.extend(spv_inst(Op::Decorate, &[14, 6, 4])); // ArrayStride 4
+        w.extend(spv_inst(Op::MemberDecorate, &[11, 0, 35, 0]));
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::TypeBool, &[4]));
+        w.extend(spv_inst(Op::Constant, &[3, 5, 0])); // 0
+        w.extend(spv_inst(Op::Constant, &[3, 6, 1])); // 1
+        w.extend(spv_inst(Op::Constant, &[3, 7, 2])); // 2
+        w.extend(spv_inst(Op::Constant, &[3, 8, 3])); // 3
+        w.extend(spv_inst(Op::Constant, &[3, 9, 5])); // 5 (loop bound & OOB idx)
+        w.extend(spv_inst(Op::Constant, &[3, 15, 42])); // 42
+        w.extend(spv_inst(Op::Constant, &[3, 16, 99])); // 99
+        w.extend(spv_inst(Op::Constant, &[3, 17, 0xDEAD])); // OOB store poison
+        w.extend(spv_inst(Op::TypeArray, &[18, 3, 7])); // [u32; 2]
+        w.extend(spv_inst(Op::TypePointer, &[19, 7, 18])); // Function *[u32; 2]
+        w.extend(spv_inst(Op::TypePointer, &[20, 7, 3])); // Function *u32
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[14, 3]));
+        w.extend(spv_inst(Op::TypeStruct, &[11, 14]));
+        w.extend(spv_inst(Op::TypePointer, &[12, 12, 11])); // StorageBuffer *Block
+        w.extend(spv_inst(Op::TypePointer, &[21, 12, 3])); // StorageBuffer *u32
+        w.extend(spv_inst(Op::Variable, &[12, 13, 12]));
+        w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        // %30 entry
+        w.extend(spv_inst(Op::Label, &[30]));
+        w.extend(spv_inst(Op::Variable, &[19, 31, 7])); // local arr: [u32; 2]
+        w.extend(spv_inst(Op::AccessChain, &[20, 32, 31, 5])); // &arr[0]
+        w.extend(spv_inst(Op::Store, &[32, 15])); // arr[0] = 42
+        w.extend(spv_inst(Op::AccessChain, &[20, 33, 31, 6])); // &arr[1]
+        w.extend(spv_inst(Op::Store, &[33, 16])); // arr[1] = 99
+        w.extend(spv_inst(Op::AccessChain, &[20, 34, 31, 9])); // &arr[5] (const OOB!)
+        w.extend(spv_inst(Op::Store, &[34, 17])); // OOB store -> must NOT clobber arr[0]!
+        w.extend(spv_inst(Op::Load, &[3, 35, 34])); // OOB load -> must return 0!
+        w.extend(spv_inst(Op::Branch, &[40]));
+        // %40 single-block self-continuing loop: sum += i; i += 1; if i < 5 goto %40 else %50
+        w.extend(spv_inst(Op::Label, &[40]));
+        w.extend(spv_inst(Op::Phi, &[3, 41, 5, 30, 44, 40])); // i
+        w.extend(spv_inst(Op::Phi, &[3, 42, 5, 30, 43, 40])); // sum
+        w.extend(spv_inst(Op::IAdd, &[3, 43, 42, 41])); // sum' = sum + i
+        w.extend(spv_inst(Op::IAdd, &[3, 44, 41, 6])); // i' = i + 1
+        w.extend(spv_inst(Op::ULessThan, &[4, 45, 44, 9])); // i' < 5
+        w.extend(spv_inst(Op::LoopMerge, &[50, 40, 0]));
+        w.extend(spv_inst(Op::BranchConditional, &[45, 40, 50]));
+        // %50 merge
+        w.extend(spv_inst(Op::Label, &[50]));
+        w.extend(spv_inst(Op::Load, &[3, 51, 32])); // arr[0]
+        w.extend(spv_inst(Op::Load, &[3, 52, 33])); // arr[1]
+        w.extend(spv_inst(Op::AccessChain, &[21, 53, 13, 5, 5]));
+        w.extend(spv_inst(Op::Store, &[53, 43])); // out[0] = sum (10)
+        w.extend(spv_inst(Op::AccessChain, &[21, 54, 13, 5, 6]));
+        w.extend(spv_inst(Op::Store, &[54, 35])); // out[1] = oob_load (0)
+        w.extend(spv_inst(Op::AccessChain, &[21, 55, 13, 5, 7]));
+        w.extend(spv_inst(Op::Store, &[55, 51])); // out[2] = arr[0] (42)
+        w.extend(spv_inst(Op::AccessChain, &[21, 56, 13, 5, 8]));
+        w.extend(spv_inst(Op::Store, &[56, 52])); // out[3] = arr[1] (99)
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&w, "main")
+            .expect("self-continuing loop and const OOB non-ptr local must compile");
+        let mut out = [0xFFFF_FFFFu32; 4];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 0xF,
+            local_size: [4, 1, 1],
+            num_workgroups: [1, 1, 1],
+            descriptors: &*desc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(out, [10, 0, 42, 99]);
+    }

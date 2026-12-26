@@ -260,26 +260,42 @@ impl<'a> WaveLowerer<'a> {
                         SimdVal::Vector(out)
                     }
                 } else if comp_count == 1 {
-                    let v = if comp_offset < vars.len() {
+                    let vty = comp_tys.first().copied().unwrap_or(types::I32X4);
+                    let mut v = if comp_offset < vars.len() {
                         self.fb.use_var(vars[comp_offset])
                     } else {
-                        self.zero_vec(comp_tys.first().copied().unwrap_or(types::I32X4))
+                        self.zero_vec(vty)
                     };
+                    if let Some(oob_var) = dyn_oob {
+                        let oob_m = self.fb.use_var(oob_var);
+                        let in_b = self.fb.ins().bnot(oob_m);
+                        let z = self.zero_vec(vty);
+                        v = self.masked_select(in_b, v, z);
+                    }
                     SimdVal::Scalar(v)
                 } else {
-                    SimdVal::Vector(
-                        (0..comp_count)
+                    let mut out: Vec<Value> = (0..comp_count)
+                        .map(|i| {
+                            if comp_offset + i < vars.len() {
+                                self.fb.use_var(vars[comp_offset + i])
+                            } else {
+                                self.zero_vec(
+                                    comp_tys.get(i).copied().unwrap_or(types::I32X4),
+                                )
+                            }
+                        })
+                        .collect();
+                    if let Some(oob_var) = dyn_oob {
+                        let oob_m = self.fb.use_var(oob_var);
+                        let in_b = self.fb.ins().bnot(oob_m);
+                        let zeros: Vec<Value> = (0..comp_count)
                             .map(|i| {
-                                if comp_offset + i < vars.len() {
-                                    self.fb.use_var(vars[comp_offset + i])
-                                } else {
-                                    self.zero_vec(
-                                        comp_tys.get(i).copied().unwrap_or(types::I32X4),
-                                    )
-                                }
+                                self.zero_vec(comp_tys.get(i).copied().unwrap_or(types::I32X4))
                             })
-                            .collect(),
-                    )
+                            .collect();
+                        out = self.masked_select_slice(in_b, &out, &zeros);
+                    }
+                    SimdVal::Vector(out)
                 }
             }
             PtrVal::StageBlock {

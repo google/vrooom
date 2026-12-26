@@ -1333,6 +1333,7 @@ impl<'a> WaveLowerer<'a> {
                     dyn_stride,
                     dyn_max_offset,
                     pointee_ty,
+                    ptr_bounds,
                     ..
                 } => {
                     let cur_ty = *pointee_ty;
@@ -1341,21 +1342,31 @@ impl<'a> WaveLowerer<'a> {
                         match self.spv.types.get(&cur_ty).cloned() {
                             Some(SpirvType::Vector { elem_ty, count }) => {
                                 if c >= count as usize {
-                                    return Err(CompileError::Unsupported(format!(
-                                        "local vector index {c} out of bounds (len {count})"
-                                    )));
+                                    if ptr_bounds.is_some() {
+                                        return Err(CompileError::Unsupported(format!(
+                                            "local vector index {c} out of bounds (len {count})"
+                                        )));
+                                    }
+                                    let all_true = self.splat_i32(-1);
+                                    *dyn_oob = Some(self.new_opt_tracked_var(types::I32X4, all_true));
+                                } else {
+                                    *comp_offset += c;
                                 }
-                                *comp_offset += c;
                                 *pointee_ty = elem_ty;
                             }
                             Some(SpirvType::Matrix { col_ty, col_count }) => {
                                 if c >= col_count as usize {
-                                    return Err(CompileError::Unsupported(format!(
-                                        "local matrix column index {c} out of bounds (len {col_count})"
-                                    )));
+                                    if ptr_bounds.is_some() {
+                                        return Err(CompileError::Unsupported(format!(
+                                            "local matrix column index {c} out of bounds (len {col_count})"
+                                        )));
+                                    }
+                                    let all_true = self.splat_i32(-1);
+                                    *dyn_oob = Some(self.new_opt_tracked_var(types::I32X4, all_true));
+                                } else {
+                                    let col_len = self.type_component_types(col_ty).len();
+                                    *comp_offset += c * col_len;
                                 }
-                                let col_len = self.type_component_types(col_ty).len();
-                                *comp_offset += c * col_len;
                                 *pointee_ty = col_ty;
                             }
                             Some(SpirvType::Array {
@@ -1365,12 +1376,17 @@ impl<'a> WaveLowerer<'a> {
                             }) => {
                                 let len = self.spv.const_as_u32(len_const_id).unwrap_or(0) as usize;
                                 if c >= len {
-                                    return Err(CompileError::Unsupported(format!(
-                                        "local array index {c} out of bounds (len {len})"
-                                    )));
+                                    if ptr_bounds.is_some() {
+                                        return Err(CompileError::Unsupported(format!(
+                                            "local array index {c} out of bounds (len {len})"
+                                        )));
+                                    }
+                                    let all_true = self.splat_i32(-1);
+                                    *dyn_oob = Some(self.new_opt_tracked_var(types::I32X4, all_true));
+                                } else {
+                                    let elem_len = self.type_component_types(elem_ty).len();
+                                    *comp_offset += c * elem_len;
                                 }
-                                let elem_len = self.type_component_types(elem_ty).len();
-                                *comp_offset += c * elem_len;
                                 *pointee_ty = elem_ty;
                             }
                             Some(SpirvType::Struct { member_tys, .. }) => {

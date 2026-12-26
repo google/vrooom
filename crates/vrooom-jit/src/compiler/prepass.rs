@@ -1767,6 +1767,12 @@ pub(super) fn inline_single_exit_helpers(spv: &mut SpirvModule, entry_id: u32) {
         }
         let mut found_call: Option<(usize, usize, u32)> = None;
         'outer: for (b_idx, blk) in entry.blocks.iter().enumerate() {
+            // Never split a `MergeInfo::Loop` header block: moving `OpLoopMerge` into the
+            // post-call `after_blk` breaks the loop back-edge targeting `caller_lbl` (and
+            // `structured_cf::emit_function_call` inlines helper calls directly inside `clif_body`).
+            if matches!(blk.merge, Some(MergeInfo::Loop { .. })) {
+                continue;
+            }
             for (i_idx, inst) in blk.instructions.iter().enumerate() {
                 if inst.op == Op::FunctionCall {
                     if let Some(&cid) = inst.operands.get(2) {

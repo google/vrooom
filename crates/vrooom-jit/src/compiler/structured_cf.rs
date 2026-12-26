@@ -78,6 +78,14 @@ impl<'a> WaveLowerer<'a> {
                         (self.eval_val(val_id)?.as_components(), None)
                     };
                     let old_vals: Vec<Value> = vars.iter().map(|&v| self.fb.use_var(v)).collect();
+                    if old_vals.is_empty()
+                        && self
+                            .ssa_types
+                            .get(&res_id)
+                            .is_some_and(|&ty| self.type_component_types(ty).is_empty())
+                    {
+                        break;
+                    }
                     if incoming.len() != old_vals.len() {
                         return Err(CompileError::Unsupported(format!(
                             "OpPhi %{res_id} component count mismatch ({} vs {})",
@@ -326,10 +334,10 @@ impl<'a> WaveLowerer<'a> {
         loop_ctx: Option<LoopCtx>,
         switch_ctx: Option<&SwitchCtx>,
     ) -> Result<(), CompileError> {
-        const MAX_REGION_DEPTH: u32 = 64;
+        const MAX_REGION_DEPTH: u32 = 256;
         if self.region_depth >= MAX_REGION_DEPTH {
             return Err(CompileError::Unsupported(
-                "control-flow region nesting exceeds maximum depth (64)".into(),
+                "control-flow region nesting exceeds maximum depth (256)".into(),
             ));
         }
         self.region_depth += 1;
@@ -1056,11 +1064,13 @@ impl<'a> WaveLowerer<'a> {
                     self.fb.def_var(self.exec_mask_var, ca_val);
                     let z_cont = self.splat_i32(0);
                     self.fb.def_var(loop_cont_var, z_cont);
-                    self.cf_boundary_labels.truncate(saved_blen);
-                    self.cf_boundary_labels.push(merge_block);
-                    self.cf_boundary_labels.push(cur_label);
-                    self.emit_region(continue_block, Some(cur_label), Some(inner_ctx), None)?;
-                    self.cf_boundary_labels.truncate(saved_blen);
+                    if continue_block != cur_label {
+                        self.cf_boundary_labels.truncate(saved_blen);
+                        self.cf_boundary_labels.push(merge_block);
+                        self.cf_boundary_labels.push(cur_label);
+                        self.emit_region(continue_block, Some(cur_label), Some(inner_ctx), None)?;
+                        self.cf_boundary_labels.truncate(saved_blen);
+                    }
                     self.cf_depth = saved_cf;
                     self.fb.ins().jump(clif_hdr, &[]);
                     self.maybe_seal(clif_hdr);
@@ -1396,33 +1406,37 @@ impl<'a> WaveLowerer<'a> {
                             (self.eval_val(*val_id)?.as_components(), None)
                         };
                         let ret_vars = &ret_slot.vars;
-                        if ret_comps.len() != ret_vars.len() {
-                            return Err(CompileError::Unsupported(format!(
-                                "OpReturnValue %{val_id} component count mismatch ({} vs {})",
-                                ret_comps.len(),
-                                ret_vars.len()
-                            )));
-                        }
-                        if self.is_uncond_local_lane() {
-                            for (&var, &val) in ret_vars.iter().zip(ret_comps.iter()) {
-                                self.fb.def_var(var, val);
+                        let is_empty_struct_ret = ret_vars.is_empty()
+                            && self.type_component_types(ret_slot.ret_ty).is_empty();
+                        if !is_empty_struct_ret {
+                            if ret_comps.len() != ret_vars.len() {
+                                return Err(CompileError::Unsupported(format!(
+                                    "OpReturnValue %{val_id} component count mismatch ({} vs {})",
+                                    ret_comps.len(),
+                                    ret_vars.len()
+                                )));
                             }
-                        } else {
-                            let old_vals: Vec<Value> =
-                                ret_vars.iter().map(|&v| self.fb.use_var(v)).collect();
-                            for (ci, (&rv, &ov)) in ret_comps.iter().zip(old_vals.iter()).enumerate()
-                            {
-                                let rt = self.fb.func.dfg.value_type(rv);
-                                let ot = self.fb.func.dfg.value_type(ov);
-                                if rt != ot {
-                                    return Err(CompileError::Unsupported(format!(
-                                        "OpReturnValue %{val_id} comp {ci} type mismatch: ret_var={ot} vs val={rt}"
-                                    )));
+                            if self.is_uncond_local_lane() {
+                                for (&var, &val) in ret_vars.iter().zip(ret_comps.iter()) {
+                                    self.fb.def_var(var, val);
                                 }
-                            }
-                            let blended = self.masked_select_slice(em, &ret_comps, &old_vals);
-                            for (&var, &val) in ret_vars.iter().zip(blended.iter()) {
-                                self.fb.def_var(var, val);
+                            } else {
+                                let old_vals: Vec<Value> =
+                                    ret_vars.iter().map(|&v| self.fb.use_var(v)).collect();
+                                for (ci, (&rv, &ov)) in ret_comps.iter().zip(old_vals.iter()).enumerate()
+                                {
+                                    let rt = self.fb.func.dfg.value_type(rv);
+                                    let ot = self.fb.func.dfg.value_type(ov);
+                                    if rt != ot {
+                                        return Err(CompileError::Unsupported(format!(
+                                            "OpReturnValue %{val_id} comp {ci} type mismatch: ret_var={ot} vs val={rt}"
+                                        )));
+                                    }
+                                }
+                                let blended = self.masked_select_slice(em, &ret_comps, &old_vals);
+                                for (&var, &val) in ret_vars.iter().zip(blended.iter()) {
+                                    self.fb.def_var(var, val);
+                                }
                             }
                         }
                         if let Some((b_vars, e_vars)) = ret_slot.ptr_bounds {
