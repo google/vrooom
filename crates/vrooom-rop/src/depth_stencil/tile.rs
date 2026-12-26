@@ -106,7 +106,10 @@ fn clamp_f32_fast<S: Simd>(z: S::f32s, lo: S::f32s, hi: S::f32s) -> S::f32s {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        z.max_precise(lo).min_precise(hi)
+        // Sanitize NaN (including signaling NaN, which NEON `FMAXNM` quiets to qNaN before
+        // `FMINNM` would map it to `hi`) to `lo` first, then single-op `.max(lo).min(hi)`.
+        let z_n = z.simd_eq(z).select(z, lo);
+        z_n.max(lo).min(hi)
     }
 }
 

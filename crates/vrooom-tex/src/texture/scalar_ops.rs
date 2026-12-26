@@ -503,7 +503,11 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
         && img.format == VK_FORMAT_R16G16_SFLOAT
         && img.bpp == 4
+        && img.samples <= 1
+        && img.width > 0
+        && img.height > 0
         && samp.unnormalized == 0
+        && samp.ycbcr_enable == 0
         && samp.min_filter != VK_FILTER_LINEAR
         && samp.mag_filter != VK_FILTER_LINEAR
         && samp.mipmap_mode != VK_SAMPLER_MIPMAP_MODE_LINEAR

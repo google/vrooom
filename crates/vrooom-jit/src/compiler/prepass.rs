@@ -2558,17 +2558,17 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
         }
         if gv.storage_class == StorageClass::UniformConstant {
             let dec = spv.decorations.get(&gv.id);
-            let set = dec
-                .and_then(|d| d.descriptor_set)
-                .unwrap_or(0)
-                .min((MAX_DESCRIPTOR_SETS - 1) as u32) as u8;
+            let set_raw = dec.and_then(|d| d.descriptor_set).unwrap_or(0);
             let binding_raw = dec.and_then(|d| d.binding).unwrap_or(0);
             let is_arr = matches!(
                 spv.types.get(&gv.pointee_ty),
                 Some(SpirvType::Array { .. } | SpirvType::RuntimeArray { .. })
             );
-            if !is_arr && (binding_raw as usize) < MAX_BINDINGS_PER_SET {
-                uc_var_binding.insert(gv.id, (set, binding_raw as u8, gv.pointee_ty));
+            if !is_arr
+                && (set_raw as usize) < MAX_DESCRIPTOR_SETS
+                && (binding_raw as usize) < MAX_BINDINGS_PER_SET
+            {
+                uc_var_binding.insert(gv.id, (set_raw as u8, binding_raw as u8, gv.pointee_ty));
             }
         }
     }

@@ -373,9 +373,13 @@ static int test_physical_device_queries(const Ctx* c) {
                    p12.driverID == VK_DRIVER_ID_MESA_LLVMPIPE,
                "v12 driver properties populated");
     CHECK_EQ(sfmp.filterMinmaxSingleComponentFormats, VK_FALSE, "sentinel-zeroed SamplerFilterMinmaxProperties");
+#if defined(VK_KHR_maintenance5) && defined(VK_VERSION_1_4)
     CHECK_EQ(m5p.nonStrictWideLinesUseParallelogram, p14.nonStrictWideLinesUseParallelogram,
              "Maintenance5 matches Vulkan14Properties");
+#endif
+#ifdef VK_VERSION_1_4
     CHECK_TRUE(p14.copySrcLayoutCount >= 1u, "Vulkan14 copySrcLayoutCount");
+#endif
 
     // Supported TimelineSemaphoreFeatures + sentinel-filled unsupported feature struct zeroing.
     VkPhysicalDeviceTimelineSemaphoreFeatures tsf;

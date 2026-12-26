@@ -1746,7 +1746,7 @@ use super::*;
         crate::runtime::register_as_range(blas_ptr as u64, blas_sz);
         unsafe {
             build_blas(blas_ptr, blas_sz, 0, &geoms);
-            finalize_as_aabb_flag(blas_ptr);
+            finalize_as_aabb_flag(blas_ptr, blas_sz);
         }
 
         let inst = VkAsInstanceRaw {
@@ -1773,7 +1773,7 @@ use super::*;
         crate::runtime::register_device_memory_range(tlas_ptr as u64, tlas_sz);
         unsafe {
             build_tlas(tlas_ptr, tlas_sz, 0, &tlas_in);
-            finalize_as_aabb_flag(tlas_ptr);
+            finalize_as_aabb_flag(tlas_ptr, tlas_sz);
         }
 
         // Shader exercises:

@@ -517,7 +517,9 @@ impl<'a> WaveLowerer<'a> {
                 flags_v,
                 out_ptr,
             ];
-            let site_opt = if (img_binding as usize) < MAX_BINDINGS_PER_SET
+            let site_opt = if (img_set as usize) < MAX_DESCRIPTOR_SETS
+                && (samp_set as usize) < MAX_DESCRIPTOR_SETS
+                && (img_binding as usize) < MAX_BINDINGS_PER_SET
                 && (samp_binding as usize) < MAX_BINDINGS_PER_SET
             {
                 let site_desc = SampleSiteDesc {

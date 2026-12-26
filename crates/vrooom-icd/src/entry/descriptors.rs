@@ -1678,31 +1678,35 @@ impl VrooomDriver {
                             };
                             let bi = &*(base.add(step)
                                 as *const sys::VkDescriptorBufferInfo);
-                            if bi.buffer.is_null() {
+                            let mut wrote = false;
+                            if !bi.buffer.is_null() {
+                                if let Some(buf_h) = typed_handle(bi.buffer, HandleKind::Buffer) {
+                                    if let Some(buf) = pools
+                                        .buffers
+                                        .get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                                    {
+                                        if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
+                                            let avail = buf.bound_size - bi.offset;
+                                            let whole = bi.range == u64::MAX;
+                                            let range =
+                                                if whole { avail } else { bi.range.min(avail) };
+                                            ds.buffers[idx] = DescriptorBufferBinding {
+                                                ptr: buf.bound_ptr.add(bi.offset as usize),
+                                                size: range,
+                                            };
+                                            ds.buffer_avail_sizes[idx] = avail;
+                                            ds.buffer_whole_size[idx] = whole;
+                                            ds.buffers_mask |= 1u16 << idx;
+                                            wrote = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !wrote {
                                 ds.buffers[idx] = DescriptorBufferBinding::default();
                                 ds.buffer_avail_sizes[idx] = 0;
                                 ds.buffer_whole_size[idx] = false;
                                 ds.buffers_mask &= !(1u16 << idx);
-                                continue;
-                            }
-                            let Some(buf_h) = typed_handle(bi.buffer, HandleKind::Buffer) else {
-                                continue;
-                            };
-                            if let Some(buf) =
-                                pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
-                            {
-                                if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
-                                    let avail = buf.bound_size - bi.offset;
-                                    let whole = bi.range == u64::MAX;
-                                    let range = if whole { avail } else { bi.range.min(avail) };
-                                    ds.buffers[idx] = DescriptorBufferBinding {
-                                        ptr: buf.bound_ptr.add(bi.offset as usize),
-                                        size: range,
-                                    };
-                                    ds.buffer_avail_sizes[idx] = avail;
-                                    ds.buffer_whole_size[idx] = whole;
-                                    ds.buffers_mask |= 1u16 << idx;
-                                }
                             }
                         }
                     } else {
@@ -1719,35 +1723,39 @@ impl VrooomDriver {
                             };
                             let bi = &*(base.add(step)
                                 as *const sys::VkDescriptorBufferInfo);
-                            if bi.buffer.is_null() {
+                            let mut wrote = false;
+                            if !bi.buffer.is_null() {
+                                if let Some(buf_h) = typed_handle(bi.buffer, HandleKind::Buffer) {
+                                    if let Some(buf) = pools
+                                        .buffers
+                                        .get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                                    {
+                                        if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
+                                            let avail = buf.bound_size - bi.offset;
+                                            let whole = bi.range == u64::MAX;
+                                            let range =
+                                                if whole { avail } else { bi.range.min(avail) };
+                                            ds.write_buffer(
+                                                binding_idx,
+                                                DescriptorBufferBinding {
+                                                    ptr: buf.bound_ptr.add(bi.offset as usize),
+                                                    size: range,
+                                                },
+                                                avail,
+                                                whole,
+                                            );
+                                            wrote = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !wrote {
                                 ds.write_buffer(
                                     binding_idx,
                                     DescriptorBufferBinding::default(),
                                     0,
                                     false,
                                 );
-                                continue;
-                            }
-                            let Some(buf_h) = typed_handle(bi.buffer, HandleKind::Buffer) else {
-                                continue;
-                            };
-                            if let Some(buf) =
-                                pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
-                            {
-                                if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
-                                    let avail = buf.bound_size - bi.offset;
-                                    let whole = bi.range == u64::MAX;
-                                    let range = if whole { avail } else { bi.range.min(avail) };
-                                    ds.write_buffer(
-                                        binding_idx,
-                                        DescriptorBufferBinding {
-                                            ptr: buf.bound_ptr.add(bi.offset as usize),
-                                            size: range,
-                                        },
-                                        avail,
-                                        whole,
-                                    );
-                                }
                             }
                         }
                     }
@@ -1772,50 +1780,65 @@ impl VrooomDriver {
                             let ii = &*(base.add(step)
                                 as *const sys::VkDescriptorImageInfo);
                             if wants_img {
-                                if ii.imageView.is_null() {
-                                    ds.images[idx] = DescriptorImageBinding::default();
-                                    ds.images_mask &= !(1u16 << idx);
-                                } else if let Some(vh) =
-                                    typed_handle(ii.imageView, HandleKind::ImageView)
-                                {
-                                    if let Some(view) = pools
-                                        .image_views
-                                        .get_ref_lockfree(vh.slot(), vh.generation())
+                                let mut wrote_img = false;
+                                if !ii.imageView.is_null() {
+                                    if let Some(vh) =
+                                        typed_handle(ii.imageView, HandleKind::ImageView)
                                     {
-                                        if let Some(ref binding) = view.cached_desc_binding {
-                                            ds.images[idx] = *binding;
-                                            if !binding.ptr.is_null() {
-                                                ds.images_mask |= 1u16 << idx;
-                                            } else {
-                                                ds.images_mask &= !(1u16 << idx);
-                                            }
-                                        } else {
-                                            let imgs = pools.images.lock().unpoisoned();
-                                            if let Some(img) = imgs
-                                                .get(view.image.slot(), view.image.generation())
-                                            {
-                                                let b = img.to_descriptor_binding(view);
-                                                ds.images[idx] = b;
-                                                if !b.ptr.is_null() {
+                                        if let Some(view) = pools
+                                            .image_views
+                                            .get_ref_lockfree(vh.slot(), vh.generation())
+                                        {
+                                            if let Some(ref binding) = view.cached_desc_binding {
+                                                ds.images[idx] = *binding;
+                                                if !binding.ptr.is_null() {
                                                     ds.images_mask |= 1u16 << idx;
                                                 } else {
                                                     ds.images_mask &= !(1u16 << idx);
+                                                }
+                                                wrote_img = true;
+                                            } else {
+                                                let imgs = pools.images.lock().unpoisoned();
+                                                if let Some(img) = imgs
+                                                    .get(view.image.slot(), view.image.generation())
+                                                {
+                                                    let b = img.to_descriptor_binding(view);
+                                                    ds.images[idx] = b;
+                                                    if !b.ptr.is_null() {
+                                                        ds.images_mask |= 1u16 << idx;
+                                                    } else {
+                                                        ds.images_mask &= !(1u16 << idx);
+                                                    }
+                                                    wrote_img = true;
                                                 }
                                             }
                                         }
                                     }
                                 }
+                                if !wrote_img {
+                                    ds.images[idx] = DescriptorImageBinding::default();
+                                    ds.images_mask &= !(1u16 << idx);
+                                }
                             }
-                            if wants_samp && !ii.sampler.is_null() && !ds.has_immutable_sampler[idx]
-                            {
-                                if let Some(sh) = typed_handle(ii.sampler, HandleKind::Sampler) {
-                                    if let Some(samp) = pools
-                                        .samplers
-                                        .get_ref_lockfree(sh.slot(), sh.generation())
+                            if wants_samp && !ds.has_immutable_sampler[idx] {
+                                let mut wrote_samp = false;
+                                if !ii.sampler.is_null() {
+                                    if let Some(sh) =
+                                        typed_handle(ii.sampler, HandleKind::Sampler)
                                     {
-                                        ds.samplers[idx] = samp.0;
-                                        ds.samplers_mask |= 1u16 << idx;
+                                        if let Some(samp) = pools
+                                            .samplers
+                                            .get_ref_lockfree(sh.slot(), sh.generation())
+                                        {
+                                            ds.samplers[idx] = samp.0;
+                                            ds.samplers_mask |= 1u16 << idx;
+                                            wrote_samp = true;
+                                        }
                                     }
+                                }
+                                if !wrote_samp {
+                                    ds.samplers[idx] = DescriptorSamplerBinding::default();
+                                    ds.samplers_mask &= !(1u16 << idx);
                                 }
                             }
                         }
@@ -1834,40 +1857,58 @@ impl VrooomDriver {
                             let ii = &*(base.add(step)
                                 as *const sys::VkDescriptorImageInfo);
                             if wants_img {
-                                if ii.imageView.is_null() {
-                                    ds.write_image_ref(
-                                        binding_idx,
-                                        &DescriptorImageBinding::default(),
-                                    );
-                                } else if let Some(vh) =
-                                    typed_handle(ii.imageView, HandleKind::ImageView)
-                                {
-                                    if let Some(view) = pools
-                                        .image_views
-                                        .get_ref_lockfree(vh.slot(), vh.generation())
+                                let mut wrote_img = false;
+                                if !ii.imageView.is_null() {
+                                    if let Some(vh) =
+                                        typed_handle(ii.imageView, HandleKind::ImageView)
                                     {
-                                        if let Some(ref binding) = view.cached_desc_binding {
-                                            ds.write_image_ref(binding_idx, binding);
-                                        } else {
-                                            let imgs = pools.images.lock().unpoisoned();
-                                            if let Some(img) = imgs
-                                                .get(view.image.slot(), view.image.generation())
-                                            {
-                                                let b = img.to_descriptor_binding(view);
-                                                ds.write_image_ref(binding_idx, &b);
+                                        if let Some(view) = pools
+                                            .image_views
+                                            .get_ref_lockfree(vh.slot(), vh.generation())
+                                        {
+                                            if let Some(ref binding) = view.cached_desc_binding {
+                                                ds.write_image_ref(binding_idx, binding);
+                                                wrote_img = true;
+                                            } else {
+                                                let imgs = pools.images.lock().unpoisoned();
+                                                if let Some(img) = imgs
+                                                    .get(view.image.slot(), view.image.generation())
+                                                {
+                                                    let b = img.to_descriptor_binding(view);
+                                                    ds.write_image_ref(binding_idx, &b);
+                                                    wrote_img = true;
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                if !wrote_img {
+                                    ds.write_image_ref(
+                                        binding_idx,
+                                        &DescriptorImageBinding::default(),
+                                    );
+                                }
                             }
-                            if wants_samp && !ii.sampler.is_null() {
-                                if let Some(sh) = typed_handle(ii.sampler, HandleKind::Sampler) {
-                                    if let Some(samp) = pools
-                                        .samplers
-                                        .get_ref_lockfree(sh.slot(), sh.generation())
+                            if wants_samp {
+                                let mut wrote_samp = false;
+                                if !ii.sampler.is_null() {
+                                    if let Some(sh) =
+                                        typed_handle(ii.sampler, HandleKind::Sampler)
                                     {
-                                        ds.write_sampler_ref(binding_idx, &samp.0);
+                                        if let Some(samp) = pools
+                                            .samplers
+                                            .get_ref_lockfree(sh.slot(), sh.generation())
+                                        {
+                                            ds.write_sampler_ref(binding_idx, &samp.0);
+                                            wrote_samp = true;
+                                        }
                                     }
+                                }
+                                if !wrote_samp {
+                                    ds.write_sampler_ref(
+                                        binding_idx,
+                                        &DescriptorSamplerBinding::default(),
+                                    );
                                 }
                             }
                         }
@@ -1893,26 +1934,29 @@ impl VrooomDriver {
                             break;
                         };
                         let bv_raw = *(base.add(step) as *const sys::VkBufferView);
-                        if bv_raw.is_null() {
-                            ds.write_image_ref(binding_idx, &DescriptorImageBinding::default());
-                            continue;
-                        }
-                        let Some(bvh) = typed_handle(bv_raw, HandleKind::BufferView) else {
-                            continue;
-                        };
-                        if let Some(bv) = pools
-                            .buffer_views
-                            .get_ref_lockfree(bvh.slot(), bvh.generation())
-                        {
-                            if let Some(ref binding) = bv.cached_desc_binding {
-                                ds.write_image_ref(binding_idx, binding);
-                            } else if let Some(buf) = pools
-                                .buffers
-                                .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
-                            {
-                                let b = bv.to_descriptor_binding(buf);
-                                ds.write_image_ref(binding_idx, &b);
+                        let mut wrote_bv = false;
+                        if !bv_raw.is_null() {
+                            if let Some(bvh) = typed_handle(bv_raw, HandleKind::BufferView) {
+                                if let Some(bv) = pools
+                                    .buffer_views
+                                    .get_ref_lockfree(bvh.slot(), bvh.generation())
+                                {
+                                    if let Some(ref binding) = bv.cached_desc_binding {
+                                        ds.write_image_ref(binding_idx, binding);
+                                        wrote_bv = true;
+                                    } else if let Some(buf) = pools
+                                        .buffers
+                                        .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                                    {
+                                        let b = bv.to_descriptor_binding(buf);
+                                        ds.write_image_ref(binding_idx, &b);
+                                        wrote_bv = true;
+                                    }
+                                }
                             }
+                        }
+                        if !wrote_bv {
+                            ds.write_image_ref(binding_idx, &DescriptorImageBinding::default());
                         }
                     }
                 }

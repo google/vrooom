@@ -2715,7 +2715,7 @@ unsafe fn sample_wave_cached_rgba8_inner<
                 let (uv, vv) = load_uv_chunk(simd, out_r, out_g, base, bits, full);
                 let ix = wrap_vec::<S, ADDR, POW2>(
                     simd,
-                    S::i32s::truncate_from((uv * mw_v).floor()),
+                    floor_to_i32_sat(simd, (uv * mw_v).floor()),
                     mw,
                     au,
                     zero_i,
@@ -2723,7 +2723,7 @@ unsafe fn sample_wave_cached_rgba8_inner<
                 );
                 let iy = wrap_vec::<S, ADDR, POW2>(
                     simd,
-                    S::i32s::truncate_from((vv * mh_v).floor()),
+                    floor_to_i32_sat(simd, (vv * mh_v).floor()),
                     mh,
                     av,
                     zero_i,

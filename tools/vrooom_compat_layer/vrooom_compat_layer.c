@@ -280,15 +280,17 @@ static void clamp_features_pnext(void* pNext) {
                 f->textureCompressionASTC_HDR = VK_FALSE;
                 break;
             }
+#ifdef VK_VERSION_1_4
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES: {
                 VkPhysicalDeviceVulkan14Features* f = (VkPhysicalDeviceVulkan14Features*)s;
                 f->smoothLines = VK_FALSE;
                 f->stippledSmoothLines = VK_FALSE;
                 break;
             }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES: {
-                VkPhysicalDeviceLineRasterizationFeatures* f =
-                    (VkPhysicalDeviceLineRasterizationFeatures*)s;
+#endif
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT: {
+                VkPhysicalDeviceLineRasterizationFeaturesEXT* f =
+                    (VkPhysicalDeviceLineRasterizationFeaturesEXT*)s;
                 f->smoothLines = VK_FALSE;
                 f->stippledSmoothLines = VK_FALSE;
                 break;
@@ -645,6 +647,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL compat_GetPhysicalDeviceImageFormatPropert
         physicalDevice, format, type, tiling, usage, flags, pImageFormatProperties);
     if (res == VK_SUCCESS && pImageFormatProperties) {
         pImageFormatProperties->sampleCounts &= (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT);
+        if (tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+            tiling == VK_IMAGE_TILING_LINEAR) {
+            pImageFormatProperties->sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
+        }
         if (tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
             pImageFormatProperties->maxMipLevels > 1) {
             pImageFormatProperties->maxMipLevels = 1;
@@ -663,6 +669,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL compat_GetPhysicalDeviceImageFormatPropert
     if (res == VK_SUCCESS && pImageFormatProperties) {
         pImageFormatProperties->imageFormatProperties.sampleCounts &=
             (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT);
+        if (pImageFormatInfo &&
+            (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+             pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR)) {
+            pImageFormatProperties->imageFormatProperties.sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
+        }
         if (pImageFormatInfo &&
             pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
             pImageFormatProperties->imageFormatProperties.maxMipLevels > 1) {
@@ -684,6 +695,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL compat_GetPhysicalDeviceImageFormatPropert
     if (res == VK_SUCCESS && pImageFormatProperties) {
         pImageFormatProperties->imageFormatProperties.sampleCounts &=
             (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT);
+        if (pImageFormatInfo &&
+            (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+             pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR)) {
+            pImageFormatProperties->imageFormatProperties.sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
+        }
         if (pImageFormatInfo &&
             pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
             pImageFormatProperties->imageFormatProperties.maxMipLevels > 1) {

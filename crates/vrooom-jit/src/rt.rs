@@ -1570,6 +1570,14 @@ pub unsafe fn deserialize_as_ext(
         return;
     }
     let copy_len = copy_len as usize;
+    if hdr.magic == AS_MAGIC_BLAS && hdr.prim_count > 0 {
+        let prims_off = hdr.prims_offset as usize;
+        let prim_end = prims_off
+            .saturating_add((hdr.prim_count as usize).saturating_mul(size_of::<BlasPrim>()));
+        if prims_off < size_of::<AsHeader>() || prim_end > copy_len {
+            return;
+        }
+    }
     let blas_handles: Vec<u64> = if hdr.magic == AS_MAGIC_TLAS && hdr.prim_count > 0 {
         let prims_off = hdr.prims_offset as usize;
         let inst_end = prims_off
@@ -1614,7 +1622,7 @@ pub unsafe fn deserialize_as_ext(
             core::ptr::write_unaligned(dst_insts.add(i), inst);
         }
     }
-    finalize_as_aabb_flag(dst_ptr);
+    finalize_as_aabb_flag(dst_ptr, copy_len as u64);
 }
 
 pub unsafe fn deserialize_as(src_ptr: *const u8, dst_ptr: *mut u8, dst_size: u64) {
@@ -2817,25 +2825,34 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
 pub const AS_INTERNAL_FLAG_HAS_AABBS: u32 = 1 << 31;
 
 /// Propagate `AS_INTERNAL_FLAG_HAS_AABBS` onto `dst_ptr` after building BLAS/TLAS.
-pub unsafe fn finalize_as_aabb_flag(dst_ptr: *mut u8) {
-    if dst_ptr.is_null() {
+pub unsafe fn finalize_as_aabb_flag(dst_ptr: *mut u8, dst_size: u64) {
+    if dst_ptr.is_null() || (dst_size as usize) < size_of::<AsHeader>() {
         return;
     }
     #[cfg(feature = "hardened")]
-    let Some(reg_size) = crate::runtime::validate_as_ptr(dst_ptr as u64) else {
-        return;
+    let eff_size = {
+        let Some(reg_size) = crate::runtime::validate_as_ptr(dst_ptr as u64) else {
+            return;
+        };
+        dst_size.min(reg_size)
     };
-    #[cfg(feature = "hardened")]
-    if (reg_size as usize) < size_of::<AsHeader>() {
+    #[cfg(not(feature = "hardened"))]
+    let eff_size = dst_size;
+    if (eff_size as usize) < size_of::<AsHeader>() {
         return;
     }
     let mut hdr = core::ptr::read_unaligned(dst_ptr as *const AsHeader);
     if hdr.magic == AS_MAGIC_BLAS {
-        #[cfg(feature = "hardened")]
-        {
-            let prims_end = (hdr.prims_offset as u64)
-                .saturating_add((hdr.prim_count as u64).saturating_mul(size_of::<BlasPrim>() as u64));
-            if prims_end > reg_size {
+        let prims_off = hdr.prims_offset as u64;
+        if hdr.prim_count > 0 {
+            let Some(prims_bytes) = (hdr.prim_count as u64).checked_mul(size_of::<BlasPrim>() as u64)
+            else {
+                return;
+            };
+            let Some(prims_end) = prims_off.checked_add(prims_bytes) else {
+                return;
+            };
+            if (prims_off as usize) < size_of::<AsHeader>() || prims_end > eff_size {
                 return;
             }
         }
@@ -2855,11 +2872,16 @@ pub unsafe fn finalize_as_aabb_flag(dst_ptr: *mut u8) {
         }
         core::ptr::write_unaligned(dst_ptr as *mut AsHeader, hdr);
     } else if hdr.magic == AS_MAGIC_TLAS {
-        #[cfg(feature = "hardened")]
-        {
-            let insts_end = (hdr.prims_offset as u64)
-                .saturating_add((hdr.prim_count as u64).saturating_mul(size_of::<TlasInst>() as u64));
-            if insts_end > reg_size {
+        let insts_off = hdr.prims_offset as u64;
+        if hdr.prim_count > 0 {
+            let Some(insts_bytes) = (hdr.prim_count as u64).checked_mul(size_of::<TlasInst>() as u64)
+            else {
+                return;
+            };
+            let Some(insts_end) = insts_off.checked_add(insts_bytes) else {
+                return;
+            };
+            if (insts_off as usize) < size_of::<AsHeader>() || insts_end > eff_size {
                 return;
             }
         }
@@ -3385,7 +3407,7 @@ mod tests {
         crate::runtime::register_as_range(blas_buf.as_ptr() as u64, blas_sz);
         unsafe {
             build_blas(blas_buf.as_mut_ptr(), blas_sz, 0, &geoms);
-            finalize_as_aabb_flag(blas_buf.as_mut_ptr());
+            finalize_as_aabb_flag(blas_buf.as_mut_ptr(), blas_sz);
         }
 
         // Translate instance by (+10, 0, 0).
@@ -3410,7 +3432,7 @@ mod tests {
         }];
         unsafe {
             build_tlas(tlas_buf.as_mut_ptr(), tlas_sz, 0, &tgeoms);
-            finalize_as_aabb_flag(tlas_buf.as_mut_ptr());
+            finalize_as_aabb_flag(tlas_buf.as_mut_ptr(), tlas_sz);
         }
 
         // Test serialize/deserialize roundtrip.
@@ -3690,6 +3712,11 @@ mod tests {
                 deser_bad_off.iter().all(|&b| b == 0),
                 "prims_offset < size_of::<AsHeader>() must be rejected before copy"
             );
+
+            // finalize_as_aabb_flag must enforce dst_size in all builds (default + hardened).
+            let mut tiny = [0xA5u8; 16];
+            finalize_as_aabb_flag(tiny.as_mut_ptr(), tiny.len() as u64);
+            assert!(tiny.iter().all(|&b| b == 0xA5));
         }
     }
 
@@ -3788,9 +3815,9 @@ mod tests {
         }];
         unsafe {
             build_blas(blas_buf.as_mut_ptr(), blas_sz, 0, &tri_geoms);
-            finalize_as_aabb_flag(blas_buf.as_mut_ptr());
+            finalize_as_aabb_flag(blas_buf.as_mut_ptr(), blas_sz);
             build_tlas(tlas_buf.as_mut_ptr(), tlas_sz, 0, &tgeoms);
-            finalize_as_aabb_flag(tlas_buf.as_mut_ptr());
+            finalize_as_aabb_flag(tlas_buf.as_mut_ptr(), tlas_sz);
 
             // 2. Rebuild the BLAS in place with an AABB geometry without rebuilding the TLAS.
             let aabb_geoms = [BlasGeomInput::Aabbs {
@@ -3802,7 +3829,7 @@ mod tests {
                 primitive_offset: 0,
             }];
             build_blas(blas_buf.as_mut_ptr(), blas_sz, 0, &aabb_geoms);
-            finalize_as_aabb_flag(blas_buf.as_mut_ptr());
+            finalize_as_aabb_flag(blas_buf.as_mut_ptr(), blas_sz);
 
             // 3. RAY_FLAG_OPAQUE (without SKIP_AABBS) must bail out of traverse_opaque_only
             //    and yield the procedural AABB candidate.

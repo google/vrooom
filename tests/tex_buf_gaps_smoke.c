@@ -217,7 +217,9 @@ typedef struct __attribute__((packed)) {
 
 _Static_assert(sizeof(HostBdaNode) == 24, "HostBdaNode size must be 24 bytes");
 
-int main(void) {
+int main(int argc, char** argv) {
+    const char* spv_dir = argc > 1 ? argv[1] : getenv("VROOOM_SPV_DIR");
+    if (!spv_dir || !spv_dir[0]) spv_dir = "/tmp";
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "vrooom-tex-buf-gaps-smoke",
@@ -610,8 +612,6 @@ int main(void) {
     vkUpdateDescriptorSets(dev, 15, writes, 0, NULL);
 
     // Pipelines
-    const char* spv_dir = getenv("VROOOM_SPV_DIR");
-    if (!spv_dir || !spv_dir[0]) spv_dir = "/tmp";
     char spv_path[512];
     size_t cs_sz = 0, vs_sz = 0, fs_sz = 0;
     snprintf(spv_path, sizeof(spv_path), "%s/tex_buf_gaps.comp.spv", spv_dir);

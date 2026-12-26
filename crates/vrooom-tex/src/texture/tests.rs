@@ -1434,10 +1434,13 @@ fn wave_simd_large_inf_nan_coords_and_d24_exactness_and_oob_alpha_parity() {
             req
         };
         let mut req_fast = make_req();
+        let mut req_cached = make_req();
         let mut req_ref = make_req();
         let fast_fn = super::select_wave_2d_single(false, false, linear, 1);
+        let cached_fn = super::select_wave_cached_rgba8(false, false, linear, 1);
         unsafe {
             fast_fn(&mut req_fast);
+            cached_fn(&mut req_cached);
             quad_fast::vrooom_sample_wave_fallback(&mut req_ref);
         }
         for l in 0..8 {
@@ -1446,13 +1449,19 @@ fn wave_simd_large_inf_nan_coords_and_d24_exactness_and_oob_alpha_parity() {
             let is_nonfinite_bilinear = linear && matches!(l, 0 | 1 | 4 | 5);
             for c in 0..4 {
                 let a = req_fast.data[c][l];
+                let ac = req_cached.data[c][l];
                 let b = req_ref.data[c][l];
                 if is_nonfinite_bilinear {
                     assert_eq!(a.is_nan(), b.is_nan(), "NaN mismatch linear={linear} lane={l} ch={c}: {a} vs {b}");
+                    assert_eq!(ac.is_nan(), b.is_nan(), "cached NaN mismatch linear={linear} lane={l} ch={c}: {ac} vs {b}");
                 } else {
                     assert!(
                         (a - b).abs() < 1e-4,
                         "large/inf coord mismatch linear={linear} lane={l} ch={c}: fast={a} ref={b}"
+                    );
+                    assert!(
+                        (ac - b).abs() < 1e-4,
+                        "cached large/inf coord mismatch linear={linear} lane={l} ch={c}: cached={ac} ref={b}"
                     );
                 }
             }

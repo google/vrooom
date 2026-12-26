@@ -1144,16 +1144,51 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
         || src.format == sys::VK_FORMAT_B8G8R8A8_UNORM)
         && (dst.format == sys::VK_FORMAT_R8G8B8A8_UNORM
             || dst.format == sys::VK_FORMAT_B8G8R8A8_UNORM);
-    // Reject self-overlapping 2×2 blits on the same backing buffer & mip/layer so
-    // `downsample_2x2_row_unorm8` never creates aliasing `&[u8]`/`&mut [u8]` slices.
-    let self_overlap_1b = src.bound_ptr == dst.bound_ptr
-        && src_mip == dst_mip
-        && p.src_base_layer < p.dst_base_layer.saturating_add(layers)
-        && p.dst_base_layer < p.src_base_layer.saturating_add(layers)
-        && p.src_offsets[0][0] < d_max_x
-        && d_min_x < p.src_offsets[1][0]
-        && p.src_offsets[0][1] < d_max_y
-        && d_min_y < p.src_offsets[1][1];
+    // Reject overlapping 2×2 blits (including distinct `VkImage`s aliased onto overlapping
+    // backing memory ranges) so `downsample_2x2_row_unorm8` never aliases `&[u8]`/`&mut [u8]`.
+    let s_addr_lo = src.bound_ptr as usize;
+    let s_addr_hi = s_addr_lo.saturating_add(src.bound_size as usize);
+    let d_addr_lo = dst.bound_ptr as usize;
+    let d_addr_hi = d_addr_lo.saturating_add(dst.bound_size as usize);
+    let backing_overlaps = s_addr_lo < d_addr_hi && d_addr_lo < s_addr_hi;
+    let self_overlap_1b = if !backing_overlaps {
+        false
+    } else if layers == 0 {
+        false
+    } else {
+        let mut ranges_overlap = false;
+        let last_l = layers - 1;
+        let s_lo = s_addr_lo
+            .saturating_add(src.subresource_offset(src_mip, p.src_base_layer) as usize);
+        let s_hi_off = (src.subresource_offset(src_mip, p.src_base_layer + last_l) as usize)
+            .saturating_add(
+                (p.src_offsets[1][1].max(0) as usize)
+                    .saturating_mul(s_stride),
+            );
+        let s_hi = s_addr_lo.saturating_add(s_hi_off).min(s_addr_hi);
+        let d_lo = d_addr_lo
+            .saturating_add(dst.subresource_offset(dst_mip, p.dst_base_layer) as usize);
+        let d_hi_off = (dst.subresource_offset(dst_mip, p.dst_base_layer + last_l) as usize)
+            .saturating_add((d_max_y.max(0) as usize).saturating_mul(d_stride));
+        let d_hi = d_addr_lo.saturating_add(d_hi_off).min(d_addr_hi);
+        if s_lo < d_hi && d_lo < s_hi {
+            // Same backing pointer & identical mip layout with disjoint layers or XY rects
+            // is still safe; any other byte-range overlap (including aliased distinct images)
+            // falls back to the generic blit path.
+            let same_layout_disjoint = src.bound_ptr == dst.bound_ptr
+                && src.bound_size == dst.bound_size
+                && src_mip == dst_mip
+                && s_stride == d_stride
+                && (p.src_base_layer >= p.dst_base_layer.saturating_add(layers)
+                    || p.dst_base_layer >= p.src_base_layer.saturating_add(layers)
+                    || p.src_offsets[0][0] >= d_max_x
+                    || d_min_x >= p.src_offsets[1][0]
+                    || p.src_offsets[0][1] >= d_max_y
+                    || d_min_y >= p.src_offsets[1][1]);
+            ranges_overlap = !same_layout_disjoint;
+        }
+        ranges_overlap
+    };
     if !is_3d
         && linear
         && fast_unorm8

@@ -752,22 +752,23 @@ pub(super) fn pack_unorm8_vec<S: Simd, const IS_BGRA: bool>(
 
 /// Clamp a float SIMD vector to `[0, 1]` with Vulkan NaN -> 0 semantics on all backends.
 #[inline(always)]
-fn clamp_unit_f32<S: Simd>(simd: S, x: S::f32s) -> S::f32s {
+pub(super) fn clamp_unit_f32<S: Simd>(simd: S, x: S::f32s) -> S::f32s {
     let zero = S::f32s::splat(simd, 0.0);
     let one = S::f32s::splat(simd, 1.0);
     #[cfg(target_arch = "x86_64")]
     {
         // All x86_64 SIMD backends implement max/min with `MAXPS`/`MINPS`, which return
         // the second operand when a lane is NaN, so with non-NaN bounds `x.max(0).min(1)`
-        // maps NaN and -Inf to 0.0 and +Inf to 1.0. The scalar `Fallback` backend uses
-        // `f32::max`/`f32::min` (returning the non-NaN operand), which gives the same
-        // result. This avoids the compare+blend sequence emitted by `max_precise` on AVX2.
+        // maps NaN (including sNaN) and -Inf to 0.0 and +Inf to 1.0.
         x.max(zero).min(one)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        // NEON's non-precise vmax/vmin propagate NaN, so use vmaxnm/vminnm there.
-        x.max_precise(zero).min_precise(one)
+        // On AArch64 NEON, `FMAXNM(sNaN, 0.0)` quiets `sNaN` to `qNaN`, after which
+        // `FMINNM(qNaN, 1.0)` would return `1.0`. Canonicalize NaN lanes to `0.0` first
+        // so both qNaN and sNaN map to `0.0` identically to scalar and x86_64.
+        let x_n = x.simd_eq(x).select(x, zero);
+        x_n.max(zero).min(one)
     }
 }
 
@@ -2340,9 +2341,11 @@ pub fn resolve_rt_tile_fn(
 mod tests {
     use fearless_simd::{prelude::*, Level};
 
-    const CLAMP_INPUTS: [f32; 9] = [
+    const CLAMP_INPUTS: [f32; 11] = [
         f32::NAN,
         -f32::NAN,
+        f32::from_bits(0x7F80_0001), // +sNaN
+        f32::from_bits(0xFF80_0001), // -sNaN
         f32::INFINITY,
         f32::NEG_INFINITY,
         -0.0,
@@ -2351,7 +2354,7 @@ mod tests {
         0.5,
         1.5,
     ];
-    const CLAMP_EXPECTED: [f32; 9] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0];
+    const CLAMP_EXPECTED: [f32; 11] = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0];
 
     fn check_clamp_unit_simd<S: Simd>(simd: S) {
         let w = S::f32s::LEN;

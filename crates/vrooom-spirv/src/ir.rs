@@ -579,6 +579,8 @@ impl SpirvModule {
         let mut spec_const_ids: Vec<u32> = Vec::new();
         let mut spec_ops: Vec<(u32, u32, u32, Vec<u32>)> = Vec::new();
         let mut raw_decorations: HashMap<u32, Vec<Vec<u32>>> = HashMap::new();
+        const MAX_GROUP_DECORATE_APPS: usize = 262_144;
+        let mut group_decorate_apps: usize = 0;
         let mut val_types: HashMap<u32, u32> = HashMap::new();
         let mut cur_func: Option<SpirvFunction> = None;
         let mut cur_block: Option<SpirvBlock> = None;
@@ -710,6 +712,13 @@ impl SpirvModule {
                 Op::GroupDecorate => {
                     if ops.len() >= 2 {
                         if let Some(decs) = raw_decorations.get(&ops[0]) {
+                            let n_apps = ops[1..].len().saturating_mul(decs.len());
+                            group_decorate_apps = group_decorate_apps.saturating_add(n_apps);
+                            if group_decorate_apps > MAX_GROUP_DECORATE_APPS {
+                                return Err(SpirvDecodeError::DecorationBudgetExceeded {
+                                    offset: inst.offset,
+                                });
+                            }
                             for &target in &ops[1..] {
                                 for dec_args in decs {
                                     module.apply_decorate(target, dec_args);
@@ -721,6 +730,14 @@ impl SpirvModule {
                 Op::GroupMemberDecorate => {
                     if ops.len() >= 3 {
                         if let Some(decs) = raw_decorations.get(&ops[0]) {
+                            let n_pairs = ops[1..].len() / 2;
+                            let n_apps = n_pairs.saturating_mul(decs.len());
+                            group_decorate_apps = group_decorate_apps.saturating_add(n_apps);
+                            if group_decorate_apps > MAX_GROUP_DECORATE_APPS {
+                                return Err(SpirvDecodeError::DecorationBudgetExceeded {
+                                    offset: inst.offset,
+                                });
+                            }
                             for pair in ops[1..].chunks_exact(2) {
                                 for dec_args in decs {
                                     module.apply_member_decorate(pair[0], pair[1], dec_args);
@@ -2940,6 +2957,21 @@ mod tests {
         assert!(matches!(
             m_wg_nb.validate_for_jit(),
             Err(SpirvValidationError::WorkgroupMemoryTooLarge(_))
+        ));
+
+        // 3. Quadratic OpGroupDecorate fan-out exceeding MAX_GROUP_DECORATE_APPS must error fast.
+        let mut w_dos = base_header(1024);
+        w_dos.extend(mk_inst(Op::DecorationGroup, &[1]));
+        for _ in 0..1024 {
+            w_dos.extend(mk_inst(Op::Decorate, &[1, Decoration::NonWritable as u32]));
+        }
+        let mut grp_ops = vec![1u32];
+        grp_ops.extend(2u32..300u32); // 1024 * 298 = 305,152 > 262,144
+        w_dos.extend(mk_inst(Op::GroupDecorate, &grp_ops));
+        let res_dos = SpirvModule::from_words(&w_dos);
+        assert!(matches!(
+            res_dos,
+            Err(SpirvDecodeError::DecorationBudgetExceeded { .. })
         ));
     }
 }
