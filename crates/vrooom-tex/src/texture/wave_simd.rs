@@ -141,15 +141,17 @@ fn bilerp_rgba<S: Simd>(
 #[cold]
 #[inline(never)]
 fn wrap_vec_slow<S: Simd>(simd: S, c: S::i32s, size: i32, mode: u32) -> S::i32s {
-    let pow2 = (size & (size - 1)) == 0;
-    let w = S::i32s::LEN;
-    let mut raw = [0i32; 16];
-    let mut out = [0i32; 16];
-    c.store_slice(&mut raw[..w]);
-    for l in 0..w {
-        out[l] = wrap_fast_2d(raw[l], size, pow2, mode);
-    }
-    S::i32s::from_slice(simd, &out[..w])
+    simd.vectorize(#[inline(always)] move || {
+        let pow2 = (size & (size - 1)) == 0;
+        let w = S::i32s::LEN;
+        let mut raw = [0i32; 16];
+        let mut out = [0i32; 16];
+        c.store_slice(&mut raw[..w]);
+        for l in 0..w {
+            out[l] = wrap_fast_2d(raw[l], size, pow2, mode);
+        }
+        S::i32s::from_slice(simd, &out[..w])
+    })
 }
 
 #[inline(always)]
@@ -288,35 +290,37 @@ unsafe fn gather_bilinear_u32_slow<S: Simd>(
     y0_v: S::i32s,
     y1_v: S::i32s,
 ) -> (S::u32s, S::u32s, S::u32s, S::u32s) {
-    let w = S::i32s::LEN;
-    let mut x0 = [0i32; 16];
-    let mut x1 = [0i32; 16];
-    let mut y0 = [0i32; 16];
-    let mut y1 = [0i32; 16];
-    x0_v.store_slice(&mut x0[..w]);
-    x1_v.store_slice(&mut x1[..w]);
-    y0_v.store_slice(&mut y0[..w]);
-    y1_v.store_slice(&mut y1[..w]);
-    let mut p00 = [0u32; 16];
-    let mut p10 = [0u32; 16];
-    let mut p01 = [0u32; 16];
-    let mut p11 = [0u32; 16];
-    for l in 0..w {
-        let r0 = base_ptr.add((y0[l] as usize) * stride);
-        let r1 = base_ptr.add((y1[l] as usize) * stride);
-        let xo0 = (x0[l] as usize) * 4;
-        let xo1 = (x1[l] as usize) * 4;
-        p00[l] = core::ptr::read_unaligned(r0.add(xo0) as *const u32);
-        p10[l] = core::ptr::read_unaligned(r0.add(xo1) as *const u32);
-        p01[l] = core::ptr::read_unaligned(r1.add(xo0) as *const u32);
-        p11[l] = core::ptr::read_unaligned(r1.add(xo1) as *const u32);
-    }
-    (
-        S::u32s::from_slice(simd, &p00[..w]),
-        S::u32s::from_slice(simd, &p10[..w]),
-        S::u32s::from_slice(simd, &p01[..w]),
-        S::u32s::from_slice(simd, &p11[..w]),
-    )
+    simd.vectorize(#[inline(always)] move || {
+        let w = S::i32s::LEN;
+        let mut x0 = [0i32; 16];
+        let mut x1 = [0i32; 16];
+        let mut y0 = [0i32; 16];
+        let mut y1 = [0i32; 16];
+        x0_v.store_slice(&mut x0[..w]);
+        x1_v.store_slice(&mut x1[..w]);
+        y0_v.store_slice(&mut y0[..w]);
+        y1_v.store_slice(&mut y1[..w]);
+        let mut p00 = [0u32; 16];
+        let mut p10 = [0u32; 16];
+        let mut p01 = [0u32; 16];
+        let mut p11 = [0u32; 16];
+        for l in 0..w {
+            let r0 = base_ptr.add((y0[l] as usize) * stride);
+            let r1 = base_ptr.add((y1[l] as usize) * stride);
+            let xo0 = (x0[l] as usize) * 4;
+            let xo1 = (x1[l] as usize) * 4;
+            p00[l] = core::ptr::read_unaligned(r0.add(xo0) as *const u32);
+            p10[l] = core::ptr::read_unaligned(r0.add(xo1) as *const u32);
+            p01[l] = core::ptr::read_unaligned(r1.add(xo0) as *const u32);
+            p11[l] = core::ptr::read_unaligned(r1.add(xo1) as *const u32);
+        }
+        (
+            S::u32s::from_slice(simd, &p00[..w]),
+            S::u32s::from_slice(simd, &p10[..w]),
+            S::u32s::from_slice(simd, &p01[..w]),
+            S::u32s::from_slice(simd, &p11[..w]),
+        )
+    })
 }
 
 /// Fast 4B/texel bilinear gather with 64-bit adjacent pair load optimization (`x0 + 1 == x1`).
@@ -807,34 +811,36 @@ unsafe fn sample_quad4_rgba8_unorm<
             y0_v: i32x4<S>,
             y1_v: i32x4<S>,
         ) -> (u32x4<S>, u32x4<S>, u32x4<S>, u32x4<S>) {
-            let mut x0 = [0i32; 4];
-            let mut x1 = [0i32; 4];
-            let mut y0 = [0i32; 4];
-            let mut y1 = [0i32; 4];
-            x0_v.store_slice(&mut x0);
-            x1_v.store_slice(&mut x1);
-            y0_v.store_slice(&mut y0);
-            y1_v.store_slice(&mut y1);
-            let mut v00 = [0u32; 4];
-            let mut v10 = [0u32; 4];
-            let mut v01 = [0u32; 4];
-            let mut v11 = [0u32; 4];
-            for l in 0..4 {
-                let r0 = base_ptr.add((y0[l] as usize) * stride);
-                let r1 = base_ptr.add((y1[l] as usize) * stride);
-                let xo0 = (x0[l] as usize) * 4;
-                let xo1 = (x1[l] as usize) * 4;
-                v00[l] = core::ptr::read_unaligned(r0.add(xo0) as *const u32);
-                v10[l] = core::ptr::read_unaligned(r0.add(xo1) as *const u32);
-                v01[l] = core::ptr::read_unaligned(r1.add(xo0) as *const u32);
-                v11[l] = core::ptr::read_unaligned(r1.add(xo1) as *const u32);
-            }
-            (
-                u32x4::from_slice(simd, &v00),
-                u32x4::from_slice(simd, &v10),
-                u32x4::from_slice(simd, &v01),
-                u32x4::from_slice(simd, &v11),
-            )
+            simd.vectorize(#[inline(always)] move || {
+                let mut x0 = [0i32; 4];
+                let mut x1 = [0i32; 4];
+                let mut y0 = [0i32; 4];
+                let mut y1 = [0i32; 4];
+                x0_v.store_slice(&mut x0);
+                x1_v.store_slice(&mut x1);
+                y0_v.store_slice(&mut y0);
+                y1_v.store_slice(&mut y1);
+                let mut v00 = [0u32; 4];
+                let mut v10 = [0u32; 4];
+                let mut v01 = [0u32; 4];
+                let mut v11 = [0u32; 4];
+                for l in 0..4 {
+                    let r0 = base_ptr.add((y0[l] as usize) * stride);
+                    let r1 = base_ptr.add((y1[l] as usize) * stride);
+                    let xo0 = (x0[l] as usize) * 4;
+                    let xo1 = (x1[l] as usize) * 4;
+                    v00[l] = core::ptr::read_unaligned(r0.add(xo0) as *const u32);
+                    v10[l] = core::ptr::read_unaligned(r0.add(xo1) as *const u32);
+                    v01[l] = core::ptr::read_unaligned(r1.add(xo0) as *const u32);
+                    v11[l] = core::ptr::read_unaligned(r1.add(xo1) as *const u32);
+                }
+                (
+                    u32x4::from_slice(simd, &v00),
+                    u32x4::from_slice(simd, &v10),
+                    u32x4::from_slice(simd, &v01),
+                    u32x4::from_slice(simd, &v11),
+                )
+            })
         }
         gather_quad4_slow(simd, base_ptr, stride, x0_v, x1_v, y0_v, y1_v)
     };
@@ -2200,7 +2206,6 @@ unsafe fn sample_mip_wave_impl<
     );
 }
 
-#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn sample_mip_wave_general<
@@ -2222,32 +2227,36 @@ unsafe fn sample_mip_wave_general<
     mag_lin: bool,
     min_lin: bool,
 ) {
-    let r = &*req;
-    let plan = match resolve_wave_lod_for_req(
-        img,
-        samp,
-        r.flags,
-        r.lod_offset,
-        out_r,
-        out_g,
-        out_a,
-        n_lanes,
-        qmask,
-        MIP_LINEAR,
-        mag_lin,
-        min_lin,
-    ) {
-        Ok(Some(p)) => p,
-        Ok(None) => return,
-        Err(()) => {
-            sample_wave_fallback_nonuniform(req);
-            return;
-        }
-    };
-    run_mipmapped_wave::<S, F, MIP_LINEAR, ADDR>(
-        simd, img, samp, 0, out_r, out_g, out_r, out_g, out_b, out_a, n_lanes, qmask, &plan,
-    );
-    crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveSimd);
+    // Re-enter target-feature vectorization across the `#[inline(never)]` boundary so
+    // trilinear and general mipmapped waves compile with full AVX2/FMA/NEON codegen.
+    simd.vectorize(#[inline(always)] move || {
+        let r = &*req;
+        let plan = match resolve_wave_lod_for_req(
+            img,
+            samp,
+            r.flags,
+            r.lod_offset,
+            out_r,
+            out_g,
+            out_a,
+            n_lanes,
+            qmask,
+            MIP_LINEAR,
+            mag_lin,
+            min_lin,
+        ) {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(()) => {
+                sample_wave_fallback_nonuniform(req);
+                return;
+            }
+        };
+        run_mipmapped_wave::<S, F, MIP_LINEAR, ADDR>(
+            simd, img, samp, 0, out_r, out_g, out_r, out_g, out_b, out_a, n_lanes, qmask, &plan,
+        );
+        crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveSimd);
+    });
 }
 
 #[inline(always)]
