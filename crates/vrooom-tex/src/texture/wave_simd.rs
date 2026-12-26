@@ -145,11 +145,12 @@ fn floor_to_i32_sat<S: Simd>(simd: S, fl: S::f32s) -> S::i32s {
     // Map NaN -> 0.0 (matching `fast_floor_i32` / `fcvt_to_sint_sat`) and clamp floored
     // coords strictly inside `[i32::MIN + 128, i32::MAX - 255]` so `truncate_from` never
     // yields x86 `0x8000_0000` on `+Inf`/large values and subsequent `x0 + 1` never wraps.
+    // `fl_n` is guaranteed non-NaN, so plain `.min/.max` emits single `vminps`/`vmaxps` ops.
     let zero = S::f32s::splat(simd, 0.0);
     let fl_n = fl.simd_eq(fl).select(fl, zero);
     let lo = S::f32s::splat(simd, -2_147_483_520.0);
     let hi = S::f32s::splat(simd, 2_147_483_392.0);
-    S::i32s::truncate_from(fl_n.min_precise(hi).max_precise(lo))
+    S::i32s::truncate_from(fl_n.min(hi).max(lo))
 }
 
 #[inline(always)]
@@ -158,7 +159,7 @@ fn floor_to_i32x4_sat<S: Simd>(simd: S, fl: f32x4<S>) -> i32x4<S> {
     let fl_n = fl.simd_eq(fl).select(fl, zero);
     let lo = f32x4::splat(simd, -2_147_483_520.0);
     let hi = f32x4::splat(simd, 2_147_483_392.0);
-    i32x4::truncate_from(fl_n.min_precise(hi).max_precise(lo))
+    i32x4::truncate_from(fl_n.min(hi).max(lo))
 }
 
 #[cold]
