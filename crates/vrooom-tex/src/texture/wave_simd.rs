@@ -53,7 +53,8 @@ use super::{
     VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
     VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R5G6B5_UNORM_PACK16,
     VK_FORMAT_R8G8_UNORM, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
-    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_REPEAT,
+    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
+    VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_REPEAT,
 };
 
 pub(super) const ADDR_REPEAT: u8 = 0;
@@ -138,6 +139,28 @@ fn bilerp_rgba<S: Simd>(
     ]
 }
 
+/// Fold a mirrored address in either a native-width wave or a four-lane quad.
+#[inline(always)]
+fn wrap_mirror<S: Simd, V: SimdInt<S, Element = i32>>(
+    c: V,
+    size: i32,
+    mode: u32,
+    max_i: V,
+) -> Option<V> {
+    if mode == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT && size > 0 && (size & (size - 1)) == 0 {
+        // Form 2*size - 1 without overflowing, then fold the second half of the period.
+        let mask = V::splat(c.token(), ((size - 1) << 1) | 1);
+        let r = c & mask;
+        return Some(r.min(mask - r));
+    }
+    if mode == VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE && size > 0 {
+        // Negative coordinates map to !c = -(c + 1), including i32::MIN.
+        let mirrored = c ^ (c >> 31);
+        return Some(mirrored.max(0).min(max_i));
+    }
+    None
+}
+
 #[cold]
 #[inline(never)]
 fn wrap_vec_slow<S: Simd>(simd: S, c: S::i32s, size: i32, mode: u32) -> S::i32s {
@@ -172,6 +195,9 @@ fn wrap_vec<S: Simd, const ADDR: u8, const POW2: bool>(
     }
     if mode == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE {
         return c.max(zero_i).min(max_i);
+    }
+    if let Some(wrapped) = wrap_mirror::<S, _>(c, size, mode, max_i) {
+        return wrapped;
     }
     let in_range = c.simd_ge(zero_i) & c.simd_le(max_i);
     if in_range.all_true() {
@@ -635,6 +661,9 @@ unsafe fn sample_quad4_rgba8_unorm<
         }
         if mode == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE {
             return c.max(zero_i).min(max_i);
+        }
+        if let Some(wrapped) = wrap_mirror::<S, _>(c, size, mode, max_i) {
+            return wrapped;
         }
         let in_r = c.simd_ge(zero_i) & c.simd_le(max_i);
         if in_r.all_true() {
@@ -2964,6 +2993,8 @@ fn wrap_quad4<S: Simd>(
         (c & max_i).store_slice(&mut out);
     } else if mode == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE {
         c.max(zero_i).min(max_i).store_slice(&mut out);
+    } else if let Some(wrapped) = wrap_mirror::<S, _>(c, size, mode, max_i) {
+        wrapped.store_slice(&mut out);
     } else {
         let mut raw = [0i32; 4];
         c.store_slice(&mut raw);
@@ -3752,4 +3783,106 @@ pub(super) fn test_srgb_ch_all_256(out: &mut [f32; 256]) {
         }
     }
     fearless_simd::dispatch!(crate::simd_level(), simd => run(simd, out));
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use super::super::{
+        VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT as REPEAT,
+        VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE as CLAMP,
+    };
+    use super::*;
+
+    #[inline(always)]
+    fn check_coords<S: Simd, const QUAD: bool>(simd: S, mode: u32, size: i32, coords: &[i32]) {
+        let width = if QUAD { 4 } else { S::i32s::LEN };
+        let pow2 = size > 0 && (size & (size - 1)) == 0;
+        for chunk in coords.chunks(width) {
+            let mut input = [0; 16];
+            let mut output = [0; 16];
+            input[..chunk.len()].copy_from_slice(chunk);
+            if QUAD {
+                output[..4].copy_from_slice(&wrap_quad4(
+                    i32x4::from_slice(simd, &input[..4]),
+                    size,
+                    pow2,
+                    mode,
+                    i32x4::splat(simd, 0),
+                    i32x4::splat(simd, size - 1),
+                ));
+            } else {
+                wrap_vec::<S, ADDR_GENERAL, false>(
+                    simd,
+                    S::i32s::from_slice(simd, &input[..width]),
+                    size,
+                    mode,
+                    S::i32s::splat(simd, 0),
+                    S::i32s::splat(simd, size - 1),
+                )
+                .store_slice(&mut output[..width]);
+            }
+            for (&c, actual) in chunk.iter().zip(output) {
+                let expected = wrap_fast_2d(c, size, pow2, mode);
+                assert_eq!(
+                    actual, expected,
+                    "quad={QUAD} mode={mode} size={size} c={c}"
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn parity<S: Simd, const QUAD: bool>(simd: S) {
+        for size in [
+            4, 1, 2, 8, 16, 64, 256, 1024, 16384, 3, 5, 7, 100, 999, 16383,
+        ] {
+            let mut coords = vec![-2, -1, 0, 1, i32::MIN, i32::MIN + 1, i32::MAX - 1, i32::MAX];
+            coords.extend(-3 * size - 2..=3 * size + 2);
+            for mode in [REPEAT, CLAMP] {
+                check_coords::<S, QUAD>(simd, mode, size, &coords);
+            }
+        }
+    }
+
+    #[test]
+    fn mirror_wave_parity() {
+        fearless_simd::dispatch!(crate::simd_level(), simd => parity::<_, false>(simd));
+    }
+
+    #[test]
+    fn mirror_quad_parity() {
+        fearless_simd::dispatch!(crate::simd_level(), simd => parity::<_, true>(simd));
+    }
+
+    #[test]
+    fn mirror_zero_size() {
+        fearless_simd::dispatch!(crate::simd_level(), simd => {
+            for mode in [REPEAT, CLAMP] {
+                check_coords::<_, false>(simd, mode, 0, &[-2, -1, 0, 1]);
+                check_coords::<_, true>(simd, mode, 0, &[-2, -1, 0, 1]);
+            }
+        });
+    }
+
+    #[test]
+    fn mirror_bilinear_quad() {
+        // Hit the partial-wave quad kernel at exact texel centers.
+        let texels = [0u32, 85, 170, 255];
+        let coords = [-2, -1, 4, 6];
+        let u = coords.map(|c| (c as f32 + 0.5) / 4.0);
+        fearless_simd::dispatch!(crate::simd_level(), simd => {
+            for mode in [REPEAT, CLAMP] {
+                let rgba = unsafe {
+                    sample_quad4_rgba8_unorm::<_, false, true, ADDR_GENERAL, false>(
+                        simd, texels.as_ptr().cast(), 4, 1, 16, mode, mode, 0,
+                        f32x4::from_slice(simd, &u), f32x4::splat(simd, 0.5),
+                    )
+                };
+                for (lane, c) in coords.into_iter().enumerate() {
+                    let ix = wrap_fast_2d(c, 4, true, mode);
+                    assert_eq!((rgba[0][lane] * 255.0).round() as u32, texels[ix as usize]);
+                }
+            }
+        });
+    }
 }

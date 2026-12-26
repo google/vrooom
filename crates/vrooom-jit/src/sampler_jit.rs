@@ -74,6 +74,7 @@ const VK_SAMPLER_ADDRESS_MODE_REPEAT: u32 = 0;
 const VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT: u32 = 1;
 const VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: u32 = 2;
 const VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER: u32 = 3;
+const VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE: u32 = 4;
 
 /// Static description of one texture sample site inside a compiled shader.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1273,6 +1274,15 @@ fn emit_wrap_coord(
             let clamped = fb.ins().smax(zero, min_c);
             (clamped, Some(in_b))
         }
+        VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE => {
+            // addr_ok currently excludes mode 4. Keep its reflection explicit in case
+            // inline specialization is enabled for mirror-clamp in the future.
+            let sign = fb.ins().sshr_imm_u(coord, 31);
+            let mirrored = fb.ins().bxor(coord, sign);
+            let min_c = fb.ins().smin(mirrored, max_i);
+            let clamped = fb.ins().smax(zero, min_c);
+            (clamped, None)
+        }
         _ => {
             // CLAMP_TO_EDGE
             let min_c = fb.ins().smin(coord, max_i);
@@ -1517,14 +1527,11 @@ mod tests {
         assert_eq!(cache.live_entry_count(), 0);
     }
 
-    #[test]
-    fn sampler_cache_cranelift_jit_arena_and_reclaim() {
-        let arena = JitArenaPool::new();
-        let cache = SamplerHelperCache::new_with_arena(Arc::clone(&arena));
-        let shader_refs = Mutex::new(HashMap::new());
-
-        let mut tex_px = [1.0f32, 2.0, 3.0, 4.0];
-        let mut desc = DescriptorTable::default();
+    fn r32_linear_key(
+        desc: &mut DescriptorTable,
+        tex_px: &mut [f32; 4],
+        address: u32,
+    ) -> SamplerCacheKey {
         desc.images[0][0] = DescriptorImageBinding {
             ptr: tex_px.as_mut_ptr() as *mut u8,
             size: (tex_px.len() * 4) as u64,
@@ -1549,8 +1556,8 @@ mod tests {
             mag_filter: VK_FILTER_LINEAR,
             min_filter: VK_FILTER_LINEAR,
             mipmap_mode: 0,
-            address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
-            address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+            address_u: address,
+            address_v: address,
             border_color: 2, // OPAQUE_BLACK
             ..Default::default()
         };
@@ -1568,7 +1575,53 @@ mod tests {
             has_min_lod: false,
             dim_kind: 0,
         };
-        let key = SamplerCacheKey::from_bindings(&desc.images[0][0], &desc.samplers[0][0], &site);
+        SamplerCacheKey::from_bindings(&desc.images[0][0], &desc.samplers[0][0], &site)
+    }
+
+    #[test]
+    fn mirror_clamp_jit_kernel() {
+        let arena = JitArenaPool::new();
+        let mut tex_px = [1.0f32, 2.0, 3.0, 4.0];
+        let mut desc = DescriptorTable::default();
+        let key = r32_linear_key(
+            &mut desc,
+            &mut tex_px,
+            VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE,
+        );
+        // Exercise the emitter directly while the production selector excludes this mode.
+        assert!(!can_jit_specialize_inline(&key));
+        let (_lease, sample) = build_cranelift_sampler_kernel(&arena, key).unwrap();
+        let u = [-0.75f32, -0.25, 1.25, -2.25];
+        let v = [0.25f32; 4];
+        let mut out = [0.0; 16];
+        unsafe {
+            sample(
+                &desc,
+                0,
+                0,
+                u.as_ptr(),
+                v.as_ptr(),
+                core::ptr::null(),
+                0,
+                out.as_mut_ptr(),
+            );
+        }
+        assert_eq!(&out[..4], &[2.0, 1.0, 2.0, 2.0]);
+    }
+
+    #[test]
+    fn sampler_cache_cranelift_jit_arena_and_reclaim() {
+        let arena = JitArenaPool::new();
+        let cache = SamplerHelperCache::new_with_arena(Arc::clone(&arena));
+        let shader_refs = Mutex::new(HashMap::new());
+
+        let mut tex_px = [1.0f32, 2.0, 3.0, 4.0];
+        let mut desc = DescriptorTable::default();
+        let key = r32_linear_key(
+            &mut desc,
+            &mut tex_px,
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+        );
         let h = cache.get_or_compile_for_shader(key, &shader_refs);
         assert!(h.is_jit_specialized, "expected Cranelift JIT kernel for R32F CLAMP_TO_BORDER");
         assert!(arena.stats().total_live_allocs >= 1);
@@ -1632,6 +1685,20 @@ mod tests {
             address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
             address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
             ..Default::default()
+        };
+        let site = SampleSiteDesc {
+            img_set: 0,
+            img_binding: 0,
+            samp_set: 0,
+            samp_binding: 0,
+            is_explicit_lod: false,
+            is_dref: false,
+            is_arrayed: false,
+            has_bias: false,
+            has_offset: false,
+            has_grad: false,
+            has_min_lod: false,
+            dim_kind: 0,
         };
         let key_s =
             SamplerCacheKey::from_bindings(&desc_s.images[0][0], &desc_s.samplers[0][0], &site);
