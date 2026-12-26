@@ -16,6 +16,7 @@
 // polygonMode are advertised and wired. Dynamic values must override the
 // static pipeline state on the next draw, and a fresh command buffer that
 // never sets them must fall back to the static state (no stale leak).
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -148,6 +149,7 @@ static VkDevice dev;
 static VkQueue queue;
 static VkCommandBuffer cb;
 static VkPipeline pipeline;
+static VkPipeline pipeline_static;
 static VkPipelineLayout pipe_layout;
 static BufAlloc vb;
 static BufAlloc readback;
@@ -196,7 +198,8 @@ static int draw_case(int set_polygon, int set_clamp, float z, const char* name,
     VK_CHECK(vkBeginCommandBuffer(
         cb, &(VkCommandBufferBeginInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
     vkCmdBeginRendering(cb, &ri);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                      set_polygon == -2 ? pipeline_static : pipeline);
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
     vkCmdBindVertexBuffers(cb, 0, 1, &vb.buf, &vb_off);
@@ -238,6 +241,81 @@ static int draw_case(int set_polygon, int set_clamp, float z, const char* name,
     if (center_lit != expect_center_lit || (lit > 0) != expect_any_lit) {
         fprintf(stderr, "FAIL: %s center_lit=%d (want %d) lit=%ld (want any=%d)\n", name,
                 center_lit, expect_center_lit, lit, expect_any_lit);
+        return 1;
+    }
+    return 0;
+}
+
+// Same render pass, same pipeline: LINE then FILL. A stale GraphicsDrawState
+// slot (missing gfx_state_dirty on SetPolygonModeEXT) leaves center empty.
+static int draw_toggle_case(void) {
+    VkRenderingAttachmentInfo color_att = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = color_img.view,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue = {.color = {.float32 = {0.0f, 0.0f, 0.0f, 1.0f}}},
+    };
+    VkRenderingAttachmentInfo depth_att = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = depth_img.view,
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue = {.depthStencil = {.depth = 1.0f, .stencil = 0}},
+    };
+    VkRenderingInfo ri = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, {W, H}},
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &color_att,
+        .pDepthAttachment = &depth_att,
+    };
+    VkBufferImageCopy region = {
+        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .imageExtent = {W, H, 1},
+    };
+    VkViewport vp = {0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f};
+    VkRect2D sc = {{0, 0}, {W, H}};
+    VkDeviceSize vb_off = 0;
+    float z = 0.5f;
+    VK_CHECK(vkResetCommandBuffer(cb, 0));
+    VK_CHECK(vkBeginCommandBuffer(
+        cb, &(VkCommandBufferBeginInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
+    vkCmdBeginRendering(cb, &ri);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdBindVertexBuffers(cb, 0, 1, &vb.buf, &vb_off);
+    vkCmdPushConstants(cb, pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(float), &z);
+    pfn_set_depth_clamp(cb, VK_FALSE);
+    pfn_set_polygon_mode(cb, VK_POLYGON_MODE_LINE);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    pfn_set_polygon_mode(cb, VK_POLYGON_MODE_FILL);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRendering(cb);
+    vkCmdCopyImageToBuffer(cb, color_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           readback.buf, 1, &region);
+    VK_CHECK(vkEndCommandBuffer(cb));
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateFence(dev, &fci, NULL, &fence));
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cb,
+    };
+    VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
+    VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+    vkDestroyFence(dev, fence, NULL);
+    const uint8_t* rgba = (const uint8_t*)readback.mapped;
+    const uint8_t* center = rgba + ((size_t)(H / 2) * W + W / 2) * 4;
+    int center_lit = (center[0] + center[1] + center[2]) > 0;
+    printf("case %-28s center_lit=%d\n", "toggle_line_to_fill_same_rp", center_lit);
+    if (!center_lit) {
+        fprintf(stderr, "FAIL: toggle_line_to_fill_same_rp center empty (stale slot)\n");
         return 1;
     }
     return 0;
@@ -291,19 +369,46 @@ int main(int argc, char** argv) {
     const VkBool32* bits = (const VkBool32*)((const char*)&eds3 + offsetof(
         VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
         extendedDynamicState3TessellationDomainOrigin));
-    size_t nbits = (sizeof(eds3) - offsetof(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
-                                             extendedDynamicState3TessellationDomainOrigin)) /
-                   sizeof(VkBool32);
+    size_t nbits =
+        (offsetof(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
+                  extendedDynamicState3ShadingRateImageEnable) +
+         sizeof(VkBool32) -
+         offsetof(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
+                  extendedDynamicState3TessellationDomainOrigin)) /
+        sizeof(VkBool32);
     size_t ntrue = 0;
     for (size_t i = 0; i < nbits; i++) {
         ntrue += bits[i] == VK_TRUE;
     }
+    VkPhysicalDeviceProperties pd_props;
+    vkGetPhysicalDeviceProperties(pd, &pd_props);
+    int is_vrooom = strstr(pd_props.deviceName, "VROOOM") != NULL;
     if (eds3.extendedDynamicState3DepthClampEnable != VK_TRUE ||
-        eds3.extendedDynamicState3PolygonMode != VK_TRUE || ntrue != 2) {
+        eds3.extendedDynamicState3PolygonMode != VK_TRUE || (is_vrooom && ntrue != 2)) {
         fprintf(stderr,
                 "FAIL: EDS3 features depthClamp=%u polygonMode=%u true_bits=%zu (want 1/1/2)\n",
                 eds3.extendedDynamicState3DepthClampEnable,
                 eds3.extendedDynamicState3PolygonMode, ntrue);
+        return 1;
+    }
+
+    VkPhysicalDeviceExtendedDynamicState3PropertiesEXT eds3_props = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT,
+        .dynamicPrimitiveTopologyUnrestricted = (VkBool32)0x5a5a5a5a,
+    };
+    VkPhysicalDeviceProperties2 props2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = &eds3_props,
+    };
+    vkGetPhysicalDeviceProperties2(pd, &props2);
+    if (eds3_props.dynamicPrimitiveTopologyUnrestricted != VK_TRUE &&
+        eds3_props.dynamicPrimitiveTopologyUnrestricted != VK_FALSE) {
+        fprintf(stderr, "FAIL: EDS3 properties sentinel retained %u\n",
+                eds3_props.dynamicPrimitiveTopologyUnrestricted);
+        return 1;
+    }
+    if (is_vrooom && eds3_props.dynamicPrimitiveTopologyUnrestricted != VK_FALSE) {
+        fprintf(stderr, "FAIL: VROOOM EDS3 dynamicPrimitiveTopologyUnrestricted want FALSE\n");
         return 1;
     }
 
@@ -485,6 +590,16 @@ int main(int argc, char** argv) {
         .layout = pipe_layout,
     };
     VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipeline));
+    // Second pipeline with only viewport/scissor dynamic: CB isolation is
+    // tested spec-validly (no unset EDS3 dynamic draw, VUID 07620/07621).
+    VkDynamicState dyn_static[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn2 = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = 2,
+        .pDynamicStates = dyn_static,
+    };
+    gpci.pDynamicState = &dyn2;
+    VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipeline_static));
 
     VkCommandPoolCreateInfo cpci = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -512,11 +627,32 @@ int main(int argc, char** argv) {
     // Stale/unset: previous command buffer set LINE + clamp on; a fresh one
     // that sets neither must use the static FILL + clamp off.
     rc |= draw_case(VK_POLYGON_MODE_LINE, 1, 0.5f, "set_line_clamp_on", 0, 1);
-    rc |= draw_case(-1, -1, 0.5f, "unset_uses_static_fill", 1, 1);
-    rc |= draw_case(-1, -1, 1.5f, "unset_uses_static_noclamp", 0, 0);
+    rc |= draw_toggle_case();
+    rc |= draw_case(-2, -1, 0.5f, "static_pipe_after_dynamic", 1, 1);
+    rc |= draw_case(-2, -1, 1.5f, "static_pipe_noclamp", 0, 0);
     if (rc != 0) {
         return 1;
     }
+    vkDestroyPipeline(dev, pipeline, NULL);
+    vkDestroyPipeline(dev, pipeline_static, NULL);
+    vkDestroyPipelineLayout(dev, pipe_layout, NULL);
+    vkDestroyShaderModule(dev, vs_mod, NULL);
+    vkDestroyShaderModule(dev, fs_mod, NULL);
+    vkDestroyCommandPool(dev, cmd_pool, NULL);
+    vkDestroyImageView(dev, color_img.view, NULL);
+    vkDestroyImage(dev, color_img.image, NULL);
+    vkFreeMemory(dev, color_img.mem, NULL);
+    vkDestroyImageView(dev, depth_img.view, NULL);
+    vkDestroyImage(dev, depth_img.image, NULL);
+    vkFreeMemory(dev, depth_img.mem, NULL);
+    vkUnmapMemory(dev, vb.mem);
+    vkDestroyBuffer(dev, vb.buf, NULL);
+    vkFreeMemory(dev, vb.mem, NULL);
+    vkUnmapMemory(dev, readback.mem);
+    vkDestroyBuffer(dev, readback.buf, NULL);
+    vkFreeMemory(dev, readback.mem, NULL);
+    vkDestroyDevice(dev, NULL);
+    vkDestroyInstance(inst, NULL);
     printf("PASS: EDS3 depthClampEnable + polygonMode dynamic state\n");
     return 0;
 }

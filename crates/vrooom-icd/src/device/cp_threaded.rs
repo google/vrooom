@@ -410,7 +410,7 @@ pub(super) unsafe fn cp_cmd_set_polygon_mode_ext(
 ) -> *const u8 {
     let next_pc = cp_next_pc(pc);
     let raw = cp_read_pod::<u32>(pc);
-    sink.state.dynamic_polygon_mode = Some(raw as sys::VkPolygonMode);
+    sink.exec_set_polygon_mode_ext(raw);
     cp_tail_next(sink, next_pc, budget)
 }
 

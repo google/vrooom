@@ -502,7 +502,9 @@ impl CpState {
         // EDS3 dynamic state is command-buffer scoped: a fresh primary CB
         // that never sets it falls back to the static pipeline state.
         self.dynamic_depth_clamp_enable = None;
-        self.dynamic_polygon_mode = None;
+        if self.dynamic_polygon_mode.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
         self.xfb_active = false;
         self.xfb_ptrs = [core::ptr::null_mut(); 4];
         self.xfb_sizes = [0; 4];
@@ -990,6 +992,15 @@ impl CpTokenSink<'_> {
         let nv = Some(raw as sys::VkPrimitiveTopology);
         if self.state.dynamic_topology != nv {
             self.state.dynamic_topology = nv;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_polygon_mode_ext(&mut self, raw: u32) {
+        let nv = Some(raw as sys::VkPolygonMode);
+        if self.state.dynamic_polygon_mode != nv {
+            self.state.dynamic_polygon_mode = nv;
             self.state.gfx_state_dirty = true;
         }
     }
@@ -1920,7 +1931,7 @@ impl TokenSink for CpTokenSink<'_> {
             }
             CmdOpcode::SetPolygonModeEXT => {
                 if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
-                    self.state.dynamic_polygon_mode = Some(raw as sys::VkPolygonMode);
+                    self.exec_set_polygon_mode_ext(raw);
                 }
             }
             CmdOpcode::SetPrimitiveRestartEnable => {

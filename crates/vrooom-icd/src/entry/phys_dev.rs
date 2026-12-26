@@ -1877,6 +1877,12 @@ impl VrooomDriver {
                 mp.maxMultiviewViewCount = 6;
                 mp.maxMultiviewInstanceIndex = (1u32 << 27) - 1;
             }
+            sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT => {
+                let p = zero_out_struct::<
+                    sys::VkPhysicalDeviceExtendedDynamicState3PropertiesEXT,
+                >(node);
+                p.dynamicPrimitiveTopologyUnrestricted = sys::VK_FALSE;
+            }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES => {
                 let _ = zero_out_struct::<sys::VkPhysicalDeviceProtectedMemoryProperties>(node);
             }

@@ -1039,7 +1039,7 @@ impl CpTokenSink<'_> {
                                         target_slot,
                                         clip_poly,
                                         stats_on,
-                                    eff_polygon_mode,
+                                        eff_polygon_mode,
                                         eff_depth_clamp_enable,
                                     );
                                 }
