@@ -2000,4 +2000,71 @@ mod tests {
             VrooomDriver::destroy_instance(dev_inst, core::ptr::null());
         }
     }
+
+    #[test]
+    fn r10x6_single_sample_and_ahb_buffer_not_dedicated_only() {
+        let mut inst: sys::VkInstance = core::ptr::null_mut();
+        let ici = sys::VkInstanceCreateInfo::default();
+        assert_eq!(
+            unsafe { VrooomDriver::create_instance(&ici, core::ptr::null(), &mut inst) },
+            sys::VK_SUCCESS
+        );
+        let mut pd_count = 1u32;
+        let mut pd: sys::VkPhysicalDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut pd_count, &mut pd) },
+            sys::VK_SUCCESS
+        );
+        for fmt in [
+            sys::VK_FORMAT_R10X6_UNORM_PACK16,
+            sys::VK_FORMAT_R10X6G10X6_UNORM_2PACK16,
+        ] {
+            let mut props = sys::VkImageFormatProperties::default();
+            assert_eq!(
+                unsafe {
+                    VrooomDriver::get_physical_device_image_format_properties(
+                        pd,
+                        fmt,
+                        sys::VK_IMAGE_TYPE_2D,
+                        sys::VK_IMAGE_TILING_OPTIMAL,
+                        sys::VK_IMAGE_USAGE_SAMPLED_BIT,
+                        0,
+                        &mut props,
+                    )
+                },
+                sys::VK_SUCCESS
+            );
+            assert_eq!(
+                props.sampleCounts,
+                sys::VK_SAMPLE_COUNT_1_BIT,
+                "R10X6 format {fmt:?} must only report 1x sample count"
+            );
+        }
+        #[cfg(target_os = "android")]
+        {
+            let ebi = sys::VkPhysicalDeviceExternalBufferInfo {
+                sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+                pNext: core::ptr::null(),
+                flags: 0,
+                usage: sys::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                handleType: sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
+            };
+            let mut ebp = sys::VkExternalBufferProperties {
+                sType: sys::VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
+                ..Default::default()
+            };
+            unsafe {
+                VrooomDriver::get_physical_device_external_buffer_properties(pd, &ebi, &mut ebp);
+            }
+            assert_eq!(
+                ebp.externalMemoryProperties.externalMemoryFeatures
+                    & sys::VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT,
+                0,
+                "AHB external buffers must not require dedicated allocation"
+            );
+        }
+        unsafe {
+            VrooomDriver::destroy_instance(inst, core::ptr::null());
+        }
+    }
 }

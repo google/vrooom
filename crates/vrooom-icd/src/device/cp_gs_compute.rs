@@ -1089,6 +1089,9 @@ impl CpTokenSink<'_> {
             is_u16: bool,
             is_u8: bool,
         ) -> u32 {
+            if ib_ptr.is_null() {
+                return 0;
+            }
             if is_u16 {
                 let off = elem_idx.saturating_mul(2);
                 if off.checked_add(2).is_some_and(|end| end <= ib_size) {

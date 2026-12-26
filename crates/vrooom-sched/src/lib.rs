@@ -2065,6 +2065,7 @@ mod tests {
         assert_ne!(rg1, g1);
     }
 
+    #[cfg(panic = "unwind")]
     #[test]
     fn slot_pool_and_concurrent_slab_do_not_double_drop_on_drop_panic() {
         use std::sync::atomic::AtomicUsize;

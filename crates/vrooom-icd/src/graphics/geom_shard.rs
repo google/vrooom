@@ -17,30 +17,30 @@
 use super::*;
 
 #[inline(always)]
-fn read_shard_index_raw(params: &GeomBatchParams, elem_idx: u64) -> Option<(u32, bool)> {
+fn read_shard_index_raw(params: &GeomBatchParams, elem_idx: u64) -> (u32, bool) {
     if params.ib_ptr.is_null() {
-        return None;
+        return (0, false);
     }
     if params.ib_type == sys::VK_INDEX_TYPE_UINT8 as u32 {
         if elem_idx >= params.ib_size {
-            return None;
+            return (0, false);
         }
         let v = unsafe { *params.ib_ptr.add(elem_idx as usize) };
-        Some((v as u32, params.prim_restart && v == u8::MAX))
+        (v as u32, params.prim_restart && v == u8::MAX)
     } else if params.ib_type == sys::VK_INDEX_TYPE_UINT16 as u32 {
         let off = elem_idx.saturating_mul(2);
         if !off.checked_add(2).is_some_and(|e| e <= params.ib_size) {
-            return None;
+            return (0, false);
         }
         let v = unsafe { core::ptr::read_unaligned(params.ib_ptr.add(off as usize) as *const u16) };
-        Some((v as u32, params.prim_restart && v == u16::MAX))
+        (v as u32, params.prim_restart && v == u16::MAX)
     } else {
         let off = elem_idx.saturating_mul(4);
         if !off.checked_add(4).is_some_and(|e| e <= params.ib_size) {
-            return None;
+            return (0, false);
         }
         let v = unsafe { core::ptr::read_unaligned(params.ib_ptr.add(off as usize) as *const u32) };
-        Some((v, params.prim_restart && v == u32::MAX))
+        (v, params.prim_restart && v == u32::MAX)
     }
 }
 
@@ -49,7 +49,7 @@ fn read_shard_vidx(params: &GeomBatchParams, elem_idx: u64) -> i32 {
     if !params.indexed {
         return elem_idx as i32;
     }
-    let raw = read_shard_index_raw(params, elem_idx).map_or(0, |(v, _)| v);
+    let (raw, _) = read_shard_index_raw(params, elem_idx);
     (raw as i32).wrapping_add(params.base_vertex)
 }
 
@@ -1064,14 +1064,9 @@ impl GraphicsArena {
                     let mut miss_count = 0usize;
 
                     while elem_cursor + 3 <= elem_limit && chunk_tri_count < 256 {
-                        let (Some((r0, rst0)), Some((r1, rst1)), Some((r2, rst2))) = (
-                            read_shard_index_raw(params, elem_cursor),
-                            read_shard_index_raw(params, elem_cursor + 1),
-                            read_shard_index_raw(params, elem_cursor + 2),
-                        ) else {
-                            elem_cursor = elem_limit;
-                            break;
-                        };
+                        let (r0, rst0) = read_shard_index_raw(params, elem_cursor);
+                        let (r1, rst1) = read_shard_index_raw(params, elem_cursor + 1);
+                        let (r2, rst2) = read_shard_index_raw(params, elem_cursor + 2);
                         if rst0 || rst1 || rst2 {
                             elem_cursor += 3;
                             cur_prim_id = cur_prim_id.wrapping_add(1);

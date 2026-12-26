@@ -442,16 +442,10 @@ impl CpTokenSink<'_> {
             }
         }
         let vbs = self.state.cached_vbs;
+        // Under VK_KHR_robustness2 (nullDescriptor) + VK_KHR_maintenance6, binding a
+        // VK_NULL_HANDLE index buffer is valid and reads index 0 for every element.
         let ib_ptr: *const u8 = if indexed { self.state.cached_ib.ptr } else { core::ptr::null() };
-        let ib_size: u64 = if indexed { self.state.cached_ib.size } else { 0 };
-        if indexed && ib_ptr.is_null() {
-            if stats_on {
-                crate::stats::STATS
-                    .draws_skipped_ib
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            return;
-        }
+        let ib_size: u64 = if indexed && !ib_ptr.is_null() { self.state.cached_ib.size } else { 0 };
 
         // Resolve static vs dynamic pipeline state (up to MAX_VIEWPORTS = 16).
         let dm = pipe.dynamic_state_mask;
@@ -1605,6 +1599,9 @@ impl CpTokenSink<'_> {
             ib_is_u16: bool,
             ib_is_u8: bool,
         ) -> u32 {
+            if ib_ptr.is_null() {
+                return 0;
+            }
             if ib_is_u16 {
                 let byte_off = e.saturating_mul(2);
                 if byte_off.checked_add(2).is_some_and(|end| end <= ib_size) {

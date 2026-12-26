@@ -2730,6 +2730,8 @@ impl VrooomDriver {
             && !is_compressed
             && !is_ycbcr
             && format != sys::VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
+            && format != sys::VK_FORMAT_R10X6_UNORM_PACK16
+            && format != sys::VK_FORMAT_R10X6G10X6_UNORM_2PACK16
             && tiling != sys::VK_IMAGE_TILING_LINEAR
             && tiling != sys::VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
             && (flags & sys::VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) == 0;
@@ -2959,11 +2961,6 @@ impl VrooomDriver {
                 externalMemoryFeatures: sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
                     | if can_export {
                         sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
-                    } else {
-                        0
-                    }
-                    | if is_ahb {
-                        sys::VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT
                     } else {
                         0
                     },

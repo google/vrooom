@@ -458,9 +458,7 @@ impl VrooomDriver {
     ) {
         if !device.is_null() {
             let dev = Box::from_raw(device as *mut VrooomDevice);
-            stats::dump_now(&dev.pools);
-            drop(dev);
-            perfetto::sync_writer();
+            VrooomDevice::destroy_and_quarantine(dev);
         }
     }
 
