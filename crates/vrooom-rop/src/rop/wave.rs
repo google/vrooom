@@ -1753,17 +1753,17 @@ unsafe fn write_rt_tile_a2b10g10r10(
             MODE_ALPHA_OVER_RGB => {
                 if src[3] > 0.0 {
                     let prev = tile.0[tlane];
-                    let sa = src[3].clamp(0.0, 1.0);
+                    let sa = src[3].max(0.0).min(1.0);
                     let inv_sa = 1.0 - sa;
-                    let sr = src[0].clamp(0.0, 1.0);
-                    let sg = src[1].clamp(0.0, 1.0);
-                    let sb = src[2].clamp(0.0, 1.0);
+                    let sr = src[0].max(0.0).min(1.0);
+                    let sg = src[1].max(0.0).min(1.0);
+                    let sb = src[2].max(0.0).min(1.0);
                     let dr = (prev & 0x3FF) as f32 * (1.0 / 1023.0);
                     let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                     let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
-                    let ri = ((sr * sa + dr * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                    let gi = ((sg * sa + dg * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                    let bi = ((sb * sa + db * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
+                    let ri = ((sr * sa + dr * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                    let gi = ((sg * sa + dg * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                    let bi = ((sb * sa + db * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
                     tile.0[tlane] = (prev & 0xC000_0000) | ri | (gi << 10) | (bi << 20);
                 }
             }

@@ -420,7 +420,11 @@ pub(super) fn wrap_texel_coord(i: i32, size: i32, mode: u32) -> Option<i32> {
 
 #[inline]
 pub(super) fn mip_dim(base: u32, mip: u32) -> u32 {
-    (base >> mip).max(1)
+    if mip >= 32 {
+        1
+    } else {
+        (base >> mip).max(1)
+    }
 }
 
 /// Exact Vulkan Spec Section 16.5.4 Cube Map face selection + normalized `(u, v)`.

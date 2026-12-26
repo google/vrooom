@@ -1536,3 +1536,36 @@ fn wave_simd_large_inf_nan_coords_and_d24_exactness_and_oob_alpha_parity() {
     assert_eq!(out[0].to_bits(), expected.to_bits(), "D24 fetch double-rounded: {}", out[0]);
     assert!(out[0] < 1.0);
 }
+
+#[test]
+fn mip_dim_overflow_and_query_size_lod_oob() {
+    assert_eq!(mip_dim(1024, 0), 1024);
+    assert_eq!(mip_dim(1024, 31), 1);
+    assert_eq!(mip_dim(1024, 32), 1);
+    assert_eq!(mip_dim(1024, 255), 1);
+
+    let mut img = DescriptorImageBinding::default();
+    img.ptr = 0x1000 as *mut u8;
+    img.size = 4096;
+    img.width = 16;
+    img.height = 8;
+    img.depth = 1;
+    img.base_mip = 0;
+    img.mip_count = 2;
+    img.layer_count = 1;
+    img.view_type = 1; // 2D
+    let mut dt = Box::new(crate::abi::DescriptorTable::default());
+    dt.images[0][0] = img;
+
+    let mut whdl = [-1i32; 4];
+    super::vrooom_image_query_size(&*dt, 0, 0, whdl.as_mut_ptr());
+    assert_eq!(whdl[0..2], [16, 8]);
+    super::vrooom_image_query_size(&*dt, 0, 1, whdl.as_mut_ptr());
+    assert_eq!(whdl[0..2], [8, 4]);
+    super::vrooom_image_query_size(&*dt, 0, -1, whdl.as_mut_ptr());
+    assert_eq!(whdl[0..3], [0, 0, 0], "negative LOD size must return 0");
+    assert_eq!(whdl[3], 2, "mip_count slot remains intact");
+    super::vrooom_image_query_size(&*dt, 0, 2, whdl.as_mut_ptr());
+    assert_eq!(whdl[0..3], [0, 0, 0], "LOD >= mip_count size must return 0");
+    assert_eq!(whdl[3], 2, "mip_count slot remains intact");
+}

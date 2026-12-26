@@ -509,16 +509,35 @@ impl CpTokenSink<'_> {
                 }
             }
         } else {
+            // Compute polygon signed area across the full clipped fan (`clip_poly[0..poly_n]`)
+            // so degenerate clipped corners never misclassify facing.
             let p0 = &clip_poly[0];
-            let p1 = &clip_poly[1];
-            let p2 = &clip_poly[2];
             let sx0 = viewport.x + (p0.pos[0] / p0.pos[3] * 0.5 + 0.5) * viewport.width;
             let sy0 = viewport.y + (p0.pos[1] / p0.pos[3] * 0.5 + 0.5) * viewport.height;
+            let mut det = 0.0f32;
+            let mut best_fi = 1usize;
+            let mut best_abs_det = -1.0f32;
+            for fi in 1..(poly_n - 1) {
+                let pa = &clip_poly[fi];
+                let pb = &clip_poly[fi + 1];
+                let sxa = viewport.x + (pa.pos[0] / pa.pos[3] * 0.5 + 0.5) * viewport.width;
+                let sya = viewport.y + (pa.pos[1] / pa.pos[3] * 0.5 + 0.5) * viewport.height;
+                let sxb = viewport.x + (pb.pos[0] / pb.pos[3] * 0.5 + 0.5) * viewport.width;
+                let syb = viewport.y + (pb.pos[1] / pb.pos[3] * 0.5 + 0.5) * viewport.height;
+                let d_sub = (sxa - sx0) * (syb - sy0) - (sya - sy0) * (sxb - sx0);
+                det += d_sub;
+                if d_sub.abs() > best_abs_det {
+                    best_abs_det = d_sub.abs();
+                    best_fi = fi;
+                }
+            }
+            let p1 = &clip_poly[best_fi];
+            let p2 = &clip_poly[best_fi + 1];
             let sx1 = viewport.x + (p1.pos[0] / p1.pos[3] * 0.5 + 0.5) * viewport.width;
             let sy1 = viewport.y + (p1.pos[1] / p1.pos[3] * 0.5 + 0.5) * viewport.height;
             let sx2 = viewport.x + (p2.pos[0] / p2.pos[3] * 0.5 + 0.5) * viewport.width;
             let sy2 = viewport.y + (p2.pos[1] / p2.pos[3] * 0.5 + 0.5) * viewport.height;
-            let det = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
+            let bias_det = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
             let is_front = match front_face {
                 FrontFace::CounterClockwise => det < 0.0,
                 FrontFace::Clockwise => det > 0.0,
@@ -530,12 +549,12 @@ impl CpTokenSink<'_> {
                 CullMode::FrontAndBack => true,
             };
             if !culled {
-                let poly_bias = if rast_opts.depth_bias_enable && det.abs() > 1e-20 {
+                let poly_bias = if rast_opts.depth_bias_enable && bias_det.abs() > 1e-20 {
                     let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
                     let sz0 = z_bias + (p0.pos[2] / p0.pos[3]) * z_scale;
                     let sz1 = z_bias + (p1.pos[2] / p1.pos[3]) * z_scale;
                     let sz2 = z_bias + (p2.pos[2] / p2.pos[3]) * z_scale;
-                    let inv_det = 1.0 / det;
+                    let inv_det = 1.0 / bias_det;
                     let db1_dx = (sy2 - sy0) * inv_det;
                     let db1_dy = -(sx2 - sx0) * inv_det;
                     let db2_dx = -(sy1 - sy0) * inv_det;
@@ -586,6 +605,7 @@ impl CpTokenSink<'_> {
                             flat_mask,
                             nopersp_mask,
                         ) {
+                            q.is_front_facing = is_front;
                             if poly_bias != 0.0 {
                                 for c in &mut q.corners {
                                     c[2] += poly_bias;
@@ -610,6 +630,7 @@ impl CpTokenSink<'_> {
                             clip_dist_count,
                             cull_dist_count,
                         ) {
+                            q.is_front_facing = is_front;
                             if poly_bias != 0.0 {
                                 for c in &mut q.corners {
                                     c[2] += poly_bias;

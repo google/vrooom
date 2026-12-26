@@ -1884,7 +1884,7 @@ impl VrooomDriver {
         let Some(img) = img_opt else {
             return sys::VK_SUCCESS;
         };
-        if img.bound_ptr.is_null() || info.pRegions.is_null() {
+        if info.pRegions.is_null() {
             return sys::VK_SUCCESS;
         }
         let is_memcpy = (info.flags & sys::VK_HOST_IMAGE_COPY_MEMCPY_BIT) != 0;
@@ -1908,17 +1908,40 @@ impl VrooomDriver {
                 let subres_bytes = img
                     .subresource_layout_for(mip, base_layer, r.imageSubresource.aspectMask)
                     .size;
+                let (base_ptr, base_size, multi_plane_idx) = if img.plane_count > 1 {
+                    let p = ImageState::memory_plane_index_from_aspect(
+                        r.imageSubresource.aspectMask,
+                    )
+                    .unwrap_or(0)
+                    .min((img.plane_count - 1) as usize);
+                    (img.plane_ptrs[p], img.plane_sizes[p], Some(p))
+                } else {
+                    (img.bound_ptr, img.bound_size, None)
+                };
+                if base_ptr.is_null() {
+                    continue;
+                }
                 for l in 0..layer_count {
                     let layer = base_layer.saturating_add(l);
                     if layer >= img.array_layers {
                         break;
                     }
-                    let dst_off = img.subresource_offset(mip, layer);
-                    if dst_off.saturating_add(subres_bytes) <= img.bound_size {
+                    let Some(host_off) = (l as u64).checked_mul(subres_bytes) else {
+                        break;
+                    };
+                    let Some(dst_off) = (match multi_plane_idx {
+                        Some(p) => (layer as u64).checked_mul(img.plane_layer_strides[p]),
+                        None => Some(img.subresource_offset(mip, layer)),
+                    }) else {
+                        break;
+                    };
+                    if dst_off
+                        .checked_add(subres_bytes)
+                        .is_some_and(|e| e <= base_size)
+                    {
                         core::ptr::copy_nonoverlapping(
-                            (r.pHostPointer as *const u8)
-                                .add((l as u64 * subres_bytes) as usize),
-                            img.bound_ptr.add(dst_off as usize),
+                            (r.pHostPointer as *const u8).add(host_off as usize),
+                            base_ptr.add(dst_off as usize),
                             subres_bytes as usize,
                         );
                     }
@@ -1974,7 +1997,7 @@ impl VrooomDriver {
         let Some(img) = img_opt else {
             return sys::VK_SUCCESS;
         };
-        if img.bound_ptr.is_null() || info.pRegions.is_null() {
+        if info.pRegions.is_null() {
             return sys::VK_SUCCESS;
         }
         let is_memcpy = (info.flags & sys::VK_HOST_IMAGE_COPY_MEMCPY_BIT) != 0;
@@ -1998,16 +2021,40 @@ impl VrooomDriver {
                 let subres_bytes = img
                     .subresource_layout_for(mip, base_layer, r.imageSubresource.aspectMask)
                     .size;
+                let (base_ptr, base_size, multi_plane_idx) = if img.plane_count > 1 {
+                    let p = ImageState::memory_plane_index_from_aspect(
+                        r.imageSubresource.aspectMask,
+                    )
+                    .unwrap_or(0)
+                    .min((img.plane_count - 1) as usize);
+                    (img.plane_ptrs[p], img.plane_sizes[p], Some(p))
+                } else {
+                    (img.bound_ptr, img.bound_size, None)
+                };
+                if base_ptr.is_null() {
+                    continue;
+                }
                 for l in 0..layer_count {
                     let layer = base_layer.saturating_add(l);
                     if layer >= img.array_layers {
                         break;
                     }
-                    let src_off = img.subresource_offset(mip, layer);
-                    if src_off.saturating_add(subres_bytes) <= img.bound_size {
+                    let Some(host_off) = (l as u64).checked_mul(subres_bytes) else {
+                        break;
+                    };
+                    let Some(src_off) = (match multi_plane_idx {
+                        Some(p) => (layer as u64).checked_mul(img.plane_layer_strides[p]),
+                        None => Some(img.subresource_offset(mip, layer)),
+                    }) else {
+                        break;
+                    };
+                    if src_off
+                        .checked_add(subres_bytes)
+                        .is_some_and(|e| e <= base_size)
+                    {
                         core::ptr::copy_nonoverlapping(
-                            img.bound_ptr.add(src_off as usize),
-                            (r.pHostPointer as *mut u8).add((l as u64 * subres_bytes) as usize),
+                            base_ptr.add(src_off as usize),
+                            (r.pHostPointer as *mut u8).add(host_off as usize),
                             subres_bytes as usize,
                         );
                     }

@@ -298,13 +298,19 @@ impl VrooomDriver {
                         next_dense = next_dense.saturating_add(1);
                     }
                 }
+                // Cap descriptor-set slot tables at 1M slots per set (matching advertised
+                // update-after-bind limits) so untrusted u32::MAX descriptorCount values cannot
+                // hang loops or abort via multi-GiB Vec allocation.
+                const MAX_DESC_SET_SLOTS: usize = 1_048_576;
                 // Pass 2: assign dense slots for all non-inline bindings in ascending `vk_binding` order.
                 for (idx_i, &(b, _)) in sorted_bindings.iter().enumerate() {
                     let is_inline =
                         b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
                     if !is_inline {
                         dense_bases[idx_i] = next_dense;
-                        next_dense = next_dense.saturating_add(b.descriptorCount as usize);
+                        let capped = (b.descriptorCount as usize)
+                            .min(MAX_DESC_SET_SLOTS.saturating_sub(next_dense));
+                        next_dense = next_dense.saturating_add(capped);
                     }
                 }
                 let samplers_guard = dev.pools.samplers.lock().unpoisoned();
@@ -313,6 +319,7 @@ impl VrooomDriver {
                         b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
                     let is_var =
                         (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0;
+                    let base_slot = dense_bases[idx_i];
                     let slot_count = if is_inline {
                         if b.descriptorCount > 0 || is_var {
                             1usize
@@ -320,9 +327,9 @@ impl VrooomDriver {
                             0usize
                         }
                     } else {
-                        b.descriptorCount as usize
+                        (b.descriptorCount as usize)
+                            .min(MAX_DESC_SET_SLOTS.saturating_sub(base_slot))
                     };
-                    let base_slot = dense_bases[idx_i];
                     if is_var {
                         state.has_variable_count = true;
                         state.variable_binding = b.binding;
@@ -820,11 +827,10 @@ impl VrooomDriver {
             None
         };
         let prev_pool_len = pool_opt.as_ref().map_or(0, |p| p.allocated_sets.len());
-        let mut fallback_handles: Vec<GenHandle> = if pool_opt.is_none() && count > 1 {
-            Vec::with_capacity(count)
-        } else {
-            Vec::new()
-        };
+        let mut fallback_handles: Vec<GenHandle> = Vec::new();
+        if pool_opt.is_none() && count > 1 && fallback_handles.try_reserve(count).is_err() {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
 
         for i in 0..count {
             let lh = if !info.pSetLayouts.is_null() {
@@ -884,16 +890,19 @@ impl VrooomDriver {
                             ds.ext_bindings = layout.ext_bindings.clone();
                             layout.total_slots
                         } else {
+                            const MAX_DESC_SET_SLOTS_U32: u32 = 1_048_576;
+                            let capped_var = var_cnt
+                                .min(MAX_DESC_SET_SLOTS_U32.saturating_sub(layout.variable_base_slot));
                             if let Some(ref ext_b) = layout.ext_bindings {
                                 let mut adj = (**ext_b).clone();
                                 for entry in &mut adj {
                                     if entry.0 == layout.variable_binding {
-                                        entry.2 = var_cnt;
+                                        entry.2 = capped_var;
                                     }
                                 }
                                 ds.ext_bindings = Some(Arc::new(adj));
                             }
-                            layout.variable_base_slot.saturating_add(var_cnt)
+                            layout.variable_base_slot.saturating_add(capped_var)
                         }
                     } else {
                         if layout.ext_bindings.is_some() {
@@ -1066,6 +1075,7 @@ impl VrooomDriver {
                                 continue;
                             }
                             let buf_h = GenHandle::from_raw_handle(bi.buffer);
+                            let mut wrote = false;
                             if let Some(buf) =
                                 pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
                             {
@@ -1080,7 +1090,14 @@ impl VrooomDriver {
                                     ds.buffer_avail_sizes[idx] = avail;
                                     ds.buffer_whole_size[idx] = whole;
                                     ds.buffers_mask |= 1u16 << idx;
+                                    wrote = true;
                                 }
+                            }
+                            if !wrote {
+                                ds.buffers[idx] = DescriptorBufferBinding::default();
+                                ds.buffer_avail_sizes[idx] = 0;
+                                ds.buffer_whole_size[idx] = false;
+                                ds.buffers_mask &= !(1u16 << idx);
                             }
                         }
                     } else {
@@ -1105,6 +1122,7 @@ impl VrooomDriver {
                                 continue;
                             }
                             let buf_h = GenHandle::from_raw_handle(bi.buffer);
+                            let mut wrote = false;
                             if let Some(buf) =
                                 pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
                             {
@@ -1121,7 +1139,16 @@ impl VrooomDriver {
                                         avail,
                                         whole,
                                     );
+                                    wrote = true;
                                 }
+                            }
+                            if !wrote {
+                                ds.write_buffer(
+                                    binding_idx,
+                                    DescriptorBufferBinding::default(),
+                                    0,
+                                    false,
+                                );
                             }
                         }
                     }
@@ -1143,10 +1170,8 @@ impl VrooomDriver {
                         for idx in base..end {
                             let ii = &*w.pImageInfo.add(idx - base);
                             if wants_img {
-                                if ii.imageView.is_null() {
-                                    ds.images[idx] = DescriptorImageBinding::default();
-                                    ds.images_mask &= !(1u16 << idx);
-                                } else {
+                                let mut wrote_img = false;
+                                if !ii.imageView.is_null() {
                                     let vh = GenHandle::from_raw_handle(ii.imageView);
                                     if let Some(view) = pools
                                         .image_views
@@ -1159,6 +1184,7 @@ impl VrooomDriver {
                                             } else {
                                                 ds.images_mask &= !(1u16 << idx);
                                             }
+                                            wrote_img = true;
                                         } else {
                                             let imgs = pools.images.lock().unpoisoned();
                                             if let Some(img) = imgs
@@ -1171,20 +1197,32 @@ impl VrooomDriver {
                                                 } else {
                                                     ds.images_mask &= !(1u16 << idx);
                                                 }
+                                                wrote_img = true;
                                             }
                                         }
                                     }
                                 }
+                                if !wrote_img {
+                                    ds.images[idx] = DescriptorImageBinding::default();
+                                    ds.images_mask &= !(1u16 << idx);
+                                }
                             }
-                            if wants_samp && !ii.sampler.is_null() && !ds.has_immutable_sampler[idx]
-                            {
-                                let sh = GenHandle::from_raw_handle(ii.sampler);
-                                if let Some(samp) = pools
-                                    .samplers
-                                    .get_ref_lockfree(sh.slot(), sh.generation())
-                                {
-                                    ds.samplers[idx] = samp.0;
-                                    ds.samplers_mask |= 1u16 << idx;
+                            if wants_samp && !ds.has_immutable_sampler[idx] {
+                                let mut wrote_samp = false;
+                                if !ii.sampler.is_null() {
+                                    let sh = GenHandle::from_raw_handle(ii.sampler);
+                                    if let Some(samp) = pools
+                                        .samplers
+                                        .get_ref_lockfree(sh.slot(), sh.generation())
+                                    {
+                                        ds.samplers[idx] = samp.0;
+                                        ds.samplers_mask |= 1u16 << idx;
+                                        wrote_samp = true;
+                                    }
+                                }
+                                if !wrote_samp {
+                                    ds.samplers[idx] = DescriptorSamplerBinding::default();
+                                    ds.samplers_mask &= !(1u16 << idx);
                                 }
                             }
                         }
@@ -1201,12 +1239,8 @@ impl VrooomDriver {
                             }
                             let ii = &*w.pImageInfo.add(d);
                             if wants_img {
-                                if ii.imageView.is_null() {
-                                    ds.write_image_ref(
-                                        binding_idx,
-                                        &DescriptorImageBinding::default(),
-                                    );
-                                } else {
+                                let mut wrote_img = false;
+                                if !ii.imageView.is_null() {
                                     let vh = GenHandle::from_raw_handle(ii.imageView);
                                     if let Some(view) = pools
                                         .image_views
@@ -1214,6 +1248,7 @@ impl VrooomDriver {
                                     {
                                         if let Some(ref binding) = view.cached_desc_binding {
                                             ds.write_image_ref(binding_idx, binding);
+                                            wrote_img = true;
                                         } else {
                                             let imgs = pools.images.lock().unpoisoned();
                                             if let Some(img) = imgs
@@ -1221,18 +1256,35 @@ impl VrooomDriver {
                                             {
                                                 let b = img.to_descriptor_binding(view);
                                                 ds.write_image_ref(binding_idx, &b);
+                                                wrote_img = true;
                                             }
                                         }
                                     }
                                 }
+                                if !wrote_img {
+                                    ds.write_image_ref(
+                                        binding_idx,
+                                        &DescriptorImageBinding::default(),
+                                    );
+                                }
                             }
-                            if wants_samp && !ii.sampler.is_null() {
-                                let sh = GenHandle::from_raw_handle(ii.sampler);
-                                if let Some(samp) = pools
-                                    .samplers
-                                    .get_ref_lockfree(sh.slot(), sh.generation())
-                                {
-                                    ds.write_sampler_ref(binding_idx, &samp.0);
+                            if wants_samp {
+                                let mut wrote_samp = false;
+                                if !ii.sampler.is_null() {
+                                    let sh = GenHandle::from_raw_handle(ii.sampler);
+                                    if let Some(samp) = pools
+                                        .samplers
+                                        .get_ref_lockfree(sh.slot(), sh.generation())
+                                    {
+                                        ds.write_sampler_ref(binding_idx, &samp.0);
+                                        wrote_samp = true;
+                                    }
+                                }
+                                if !wrote_samp {
+                                    ds.write_sampler_ref(
+                                        binding_idx,
+                                        &DescriptorSamplerBinding::default(),
+                                    );
                                 }
                             }
                         }
@@ -1259,24 +1311,28 @@ impl VrooomDriver {
                             break;
                         }
                         let bv_raw = *w.pTexelBufferView.add(d);
-                        if bv_raw.is_null() {
-                            ds.write_image_ref(binding_idx, &DescriptorImageBinding::default());
-                            continue;
-                        }
-                        let bvh = GenHandle::from_raw_handle(bv_raw);
-                        if let Some(bv) = pools
-                            .buffer_views
-                            .get_ref_lockfree(bvh.slot(), bvh.generation())
-                        {
-                            if let Some(ref binding) = bv.cached_desc_binding {
-                                ds.write_image_ref(binding_idx, binding);
-                            } else if let Some(buf) = pools
-                                .buffers
-                                .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                        let mut wrote_bv = false;
+                        if !bv_raw.is_null() {
+                            let bvh = GenHandle::from_raw_handle(bv_raw);
+                            if let Some(bv) = pools
+                                .buffer_views
+                                .get_ref_lockfree(bvh.slot(), bvh.generation())
                             {
-                                let b = bv.to_descriptor_binding(buf);
-                                ds.write_image_ref(binding_idx, &b);
+                                if let Some(ref binding) = bv.cached_desc_binding {
+                                    ds.write_image_ref(binding_idx, binding);
+                                    wrote_bv = true;
+                                } else if let Some(buf) = pools
+                                    .buffers
+                                    .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                                {
+                                    let b = bv.to_descriptor_binding(buf);
+                                    ds.write_image_ref(binding_idx, &b);
+                                    wrote_bv = true;
+                                }
                             }
+                        }
+                        if !wrote_bv {
+                            ds.write_image_ref(binding_idx, &DescriptorImageBinding::default());
                         }
                     }
                 }

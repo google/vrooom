@@ -551,8 +551,8 @@ impl VrooomDriver {
         {
             let fences = dev.pools.fences.lock().unpoisoned();
             let n = fence_count as usize;
-            if n > 8 {
-                heap_list.reserve(n);
+            if n > 8 && heap_list.try_reserve(n).is_err() {
+                return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
             }
             for i in 0..n {
                 let h = GenHandle::from_raw_handle(*p_fences.add(i));

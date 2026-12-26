@@ -1242,10 +1242,12 @@ impl VrooomDriver {
                     }
                     if cnt > 16 {
                         extra_override_attachments.clear();
-                        extra_override_attachments.reserve(cnt - 16);
-                        for k in 16..cnt {
-                            extra_override_attachments
-                                .push(GenHandle::from_raw_handle(*abi.pAttachments.add(k)).0);
+                        let extra = (cnt - 16).min(1024);
+                        if extra_override_attachments.try_reserve(extra).is_ok() {
+                            for k in 16..(16 + extra) {
+                                extra_override_attachments
+                                    .push(GenHandle::from_raw_handle(*abi.pAttachments.add(k)).0);
+                            }
                         }
                     }
                 }
@@ -1270,17 +1272,21 @@ impl VrooomDriver {
             subpass_sample_locs,
         };
         if total_clear_count > 16 || !extra_override_attachments.is_empty() {
-            let extra_cv = total_clear_count.saturating_sub(16);
-            let mut extra_bytes =
-                Vec::with_capacity(extra_cv * 16 + extra_override_attachments.len() * 8);
-            for i in 16..total_clear_count {
-                let u = (*bi.pClearValues.add(i)).color.uint32;
-                for word in u {
-                    extra_bytes.extend_from_slice(&word.to_ne_bytes());
+            let extra_cv = total_clear_count.saturating_sub(16).min(1024);
+            let req_bytes = extra_cv
+                .saturating_mul(16)
+                .saturating_add(extra_override_attachments.len().saturating_mul(8));
+            let mut extra_bytes = Vec::new();
+            if extra_bytes.try_reserve(req_bytes).is_ok() {
+                for i in 16..(16 + extra_cv) {
+                    let u = (*bi.pClearValues.add(i)).color.uint32;
+                    for word in u {
+                        extra_bytes.extend_from_slice(&word.to_ne_bytes());
+                    }
                 }
-            }
-            for h in &extra_override_attachments {
-                extra_bytes.extend_from_slice(&h.to_ne_bytes());
+                for h in &extra_override_attachments {
+                    extra_bytes.extend_from_slice(&h.to_ne_bytes());
+                }
             }
             let _ = cb
                 .tokens

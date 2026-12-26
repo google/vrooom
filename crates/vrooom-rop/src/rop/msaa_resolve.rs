@@ -152,17 +152,17 @@ pub(super) unsafe fn apply_rop_word_32(
         sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32 => match mode {
             MODE_ALPHA_OVER | MODE_ALPHA_OVER_SAME | MODE_ALPHA_OVER_RGB => {
                 let prev = *dst_word;
-                let sa = src[3].clamp(0.0, 1.0);
+                let sa = src[3].max(0.0).min(1.0);
                 let inv_sa = 1.0 - sa;
-                let sr = src[0].clamp(0.0, 1.0);
-                let sg = src[1].clamp(0.0, 1.0);
-                let sb = src[2].clamp(0.0, 1.0);
+                let sr = src[0].max(0.0).min(1.0);
+                let sg = src[1].max(0.0).min(1.0);
+                let sb = src[2].max(0.0).min(1.0);
                 let dr = (prev & 0x3FF) as f32 * (1.0 / 1023.0);
                 let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
-                let ri = ((sr * sa + dr * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let gi = ((sg * sa + dg * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let bi = ((sb * sa + db * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
+                let ri = ((sr * sa + dr * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let gi = ((sg * sa + dg * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let bi = ((sb * sa + db * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
                 let ai_bits = if mode == MODE_ALPHA_OVER_RGB {
                     prev & 0xC000_0000
                 } else {
@@ -172,43 +172,43 @@ pub(super) unsafe fn apply_rop_word_32(
                     } else {
                         sa * sa + da * inv_sa
                     };
-                    (((oa.clamp(0.0, 1.0) * 3.0 + 0.5) as u32) & 3) << 30
+                    (((oa.max(0.0).min(1.0) * 3.0 + 0.5) as u32) & 3) << 30
                 };
                 *dst_word = ri | (gi << 10) | (bi << 20) | ai_bits;
                 return;
             }
             MODE_PREMUL_OVER => {
                 let prev = *dst_word;
-                let sa = src[3].clamp(0.0, 1.0);
+                let sa = src[3].max(0.0).min(1.0);
                 let inv_sa = 1.0 - sa;
-                let sr = src[0].clamp(0.0, 1.0);
-                let sg = src[1].clamp(0.0, 1.0);
-                let sb = src[2].clamp(0.0, 1.0);
+                let sr = src[0].max(0.0).min(1.0);
+                let sg = src[1].max(0.0).min(1.0);
+                let sb = src[2].max(0.0).min(1.0);
                 let dr = (prev & 0x3FF) as f32 * (1.0 / 1023.0);
                 let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let da = (prev >> 30) as f32 * (1.0 / 3.0);
-                let ri = ((sr + dr * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let gi = ((sg + dg * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let bi = ((sb + db * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let ai = (((sa + da * inv_sa).clamp(0.0, 1.0) * 3.0 + 0.5) as u32) & 3;
+                let ri = ((sr + dr * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let gi = ((sg + dg * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let bi = ((sb + db * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let ai = (((sa + da * inv_sa).max(0.0).min(1.0) * 3.0 + 0.5) as u32) & 3;
                 *dst_word = ri | (gi << 10) | (bi << 20) | (ai << 30);
                 return;
             }
             MODE_ADDITIVE => {
                 let prev = *dst_word;
-                let sr = src[0].clamp(0.0, 1.0);
-                let sg = src[1].clamp(0.0, 1.0);
-                let sb = src[2].clamp(0.0, 1.0);
-                let sa = src[3].clamp(0.0, 1.0);
+                let sr = src[0].max(0.0).min(1.0);
+                let sg = src[1].max(0.0).min(1.0);
+                let sb = src[2].max(0.0).min(1.0);
+                let sa = src[3].max(0.0).min(1.0);
                 let dr = (prev & 0x3FF) as f32 * (1.0 / 1023.0);
                 let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let da = (prev >> 30) as f32 * (1.0 / 3.0);
-                let ri = ((sr + dr).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let gi = ((sg + dg).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let bi = ((sb + db).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let ai = (((sa + da).clamp(0.0, 1.0) * 3.0 + 0.5) as u32) & 3;
+                let ri = ((sr + dr).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let gi = ((sg + dg).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let bi = ((sb + db).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let ai = (((sa + da).max(0.0).min(1.0) * 3.0 + 0.5) as u32) & 3;
                 *dst_word = ri | (gi << 10) | (bi << 20) | (ai << 30);
                 return;
             }

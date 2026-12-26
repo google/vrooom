@@ -1144,9 +1144,20 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
         || src.format == sys::VK_FORMAT_B8G8R8A8_UNORM)
         && (dst.format == sys::VK_FORMAT_R8G8B8A8_UNORM
             || dst.format == sys::VK_FORMAT_B8G8R8A8_UNORM);
+    // Reject self-overlapping 2×2 blits on the same backing buffer & mip/layer so
+    // `downsample_2x2_row_unorm8` never creates aliasing `&[u8]`/`&mut [u8]` slices.
+    let self_overlap_1b = src.bound_ptr == dst.bound_ptr
+        && src_mip == dst_mip
+        && p.src_base_layer < p.dst_base_layer.saturating_add(layers)
+        && p.dst_base_layer < p.src_base_layer.saturating_add(layers)
+        && p.src_offsets[0][0] < d_max_x
+        && d_min_x < p.src_offsets[1][0]
+        && p.src_offsets[0][1] < d_max_y
+        && d_min_y < p.src_offsets[1][1];
     if !is_3d
         && linear
         && fast_unorm8
+        && !self_overlap_1b
         && src.layout_kind == IMG_LAYOUT_LINEAR
         && dst.layout_kind == IMG_LAYOUT_LINEAR
         && dst_dx > 0
@@ -1409,9 +1420,9 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                         let fy = v - (y0 as f32);
                         let sample_slice = |iz: i32| -> [f32; 4] {
                             let c00 = read_src(x0, y0, iz);
-                            let c10 = read_src(x0 + 1, y0, iz);
-                            let c01 = read_src(x0, y0 + 1, iz);
-                            let c11 = read_src(x0 + 1, y0 + 1, iz);
+                            let c10 = read_src(x0.saturating_add(1), y0, iz);
+                            let c01 = read_src(x0, y0.saturating_add(1), iz);
+                            let c11 = read_src(x0.saturating_add(1), y0.saturating_add(1), iz);
                             let w00 = (1.0 - fx) * (1.0 - fy);
                             let w10 = fx * (1.0 - fy);
                             let w01 = (1.0 - fx) * fy;
@@ -1430,7 +1441,7 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                             let z0 = w.floor() as i32;
                             let fz = w - (z0 as f32);
                             let s0 = sample_slice(z0);
-                            let s1 = sample_slice(z0 + 1);
+                            let s1 = sample_slice(z0.saturating_add(1));
                             let om = 1.0 - fz;
                             [
                                 s0[0] * om + s1[0] * fz,

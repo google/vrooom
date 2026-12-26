@@ -169,30 +169,33 @@ impl CpTokenSink<'_> {
                     if binding_idx >= cap {
                         continue;
                     }
-                    if e.handle_a == 0 {
-                        ds.write_buffer(binding_idx, DescriptorBufferBinding::default(), 0, false);
-                        continue;
-                    }
-                    let buf_h = GenHandle(e.handle_a);
-                    if let Some(buf) = unsafe {
-                        pools
-                            .buffers
-                            .get_ref_lockfree(buf_h.slot(), buf_h.generation())
-                    } {
-                        if !buf.bound_ptr.is_null() && e.offset <= buf.bound_size {
-                            let avail = buf.bound_size - e.offset;
-                            let whole = e.range == u64::MAX;
-                            let range = if whole { avail } else { e.range.min(avail) };
-                            ds.write_buffer(
-                                binding_idx,
-                                DescriptorBufferBinding {
-                                    ptr: unsafe { buf.bound_ptr.add(e.offset as usize) },
-                                    size: range,
-                                },
-                                avail,
-                                whole,
-                            );
+                    let mut wrote = false;
+                    if e.handle_a != 0 {
+                        let buf_h = GenHandle(e.handle_a);
+                        if let Some(buf) = unsafe {
+                            pools
+                                .buffers
+                                .get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                        } {
+                            if !buf.bound_ptr.is_null() && e.offset <= buf.bound_size {
+                                let avail = buf.bound_size - e.offset;
+                                let whole = e.range == u64::MAX;
+                                let range = if whole { avail } else { e.range.min(avail) };
+                                ds.write_buffer(
+                                    binding_idx,
+                                    DescriptorBufferBinding {
+                                        ptr: unsafe { buf.bound_ptr.add(e.offset as usize) },
+                                        size: range,
+                                    },
+                                    avail,
+                                    whole,
+                                );
+                                wrote = true;
+                            }
                         }
+                    }
+                    if !wrote {
+                        ds.write_buffer(binding_idx, DescriptorBufferBinding::default(), 0, false);
                     }
                 }
                 1 => {
@@ -205,36 +208,50 @@ impl CpTokenSink<'_> {
                     let wants_img = dt != sys::VK_DESCRIPTOR_TYPE_SAMPLER;
                     let wants_samp = dt == sys::VK_DESCRIPTOR_TYPE_SAMPLER
                         || dt == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                    // A null view replaces the previous image even when the layout is
-                    // unchanged. A combined descriptor can still supply a new sampler.
-                    if wants_img && e.handle_a == 0 {
-                        ds.write_image(binding_idx, DescriptorImageBinding::default());
-                    } else if wants_img {
-                        let vh = GenHandle(e.handle_a);
-                        if let Some(view) = unsafe {
-                            pools
-                                .image_views
-                                .get_ref_lockfree(vh.slot(), vh.generation())
-                        } {
-                            if let Some(ref binding) = view.cached_desc_binding {
-                                ds.write_image_ref(binding_idx, binding);
-                            } else {
-                                let imgs = pools.images.lock().unpoisoned();
-                                if let Some(img) =
-                                    imgs.get(view.image.slot(), view.image.generation())
-                                {
-                                    let b = img.to_descriptor_binding(view);
-                                    ds.write_image_ref(binding_idx, &b);
+                    if wants_img {
+                        let mut wrote_img = false;
+                        if e.handle_a != 0 {
+                            let vh = GenHandle(e.handle_a);
+                            if let Some(view) = unsafe {
+                                pools
+                                    .image_views
+                                    .get_ref_lockfree(vh.slot(), vh.generation())
+                            } {
+                                if let Some(ref binding) = view.cached_desc_binding {
+                                    ds.write_image_ref(binding_idx, binding);
+                                    wrote_img = true;
+                                } else {
+                                    let imgs = pools.images.lock().unpoisoned();
+                                    if let Some(img) =
+                                        imgs.get(view.image.slot(), view.image.generation())
+                                    {
+                                        let b = img.to_descriptor_binding(view);
+                                        ds.write_image_ref(binding_idx, &b);
+                                        wrote_img = true;
+                                    }
                                 }
                             }
                         }
+                        if !wrote_img {
+                            ds.write_image(binding_idx, DescriptorImageBinding::default());
+                        }
                     }
-                    if wants_samp && e.handle_b != 0 {
-                        let sh = GenHandle(e.handle_b);
-                        if let Some(samp) = unsafe {
-                            pools.samplers.get_ref_lockfree(sh.slot(), sh.generation())
-                        } {
-                            ds.write_sampler_ref(binding_idx, &samp.0);
+                    if wants_samp {
+                        let mut wrote_samp = false;
+                        if e.handle_b != 0 {
+                            let sh = GenHandle(e.handle_b);
+                            if let Some(samp) = unsafe {
+                                pools.samplers.get_ref_lockfree(sh.slot(), sh.generation())
+                            } {
+                                ds.write_sampler_ref(binding_idx, &samp.0);
+                                wrote_samp = true;
+                            }
+                        }
+                        if !wrote_samp {
+                            ds.write_sampler_ref(
+                                binding_idx,
+                                &DescriptorSamplerBinding::default(),
+                            );
                         }
                     }
                 }
@@ -244,26 +261,30 @@ impl CpTokenSink<'_> {
                     if binding_idx >= cap {
                         continue;
                     }
-                    if e.handle_a == 0 {
-                        ds.write_image(binding_idx, DescriptorImageBinding::default());
-                        continue;
-                    }
-                    let bvh = GenHandle(e.handle_a);
-                    if let Some(bv) = unsafe {
-                        pools
-                            .buffer_views
-                            .get_ref_lockfree(bvh.slot(), bvh.generation())
-                    } {
-                        if let Some(ref binding) = bv.cached_desc_binding {
-                            ds.write_image_ref(binding_idx, binding);
-                        } else if let Some(buf) = unsafe {
+                    let mut wrote_bv = false;
+                    if e.handle_a != 0 {
+                        let bvh = GenHandle(e.handle_a);
+                        if let Some(bv) = unsafe {
                             pools
-                                .buffers
-                                .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                                .buffer_views
+                                .get_ref_lockfree(bvh.slot(), bvh.generation())
                         } {
-                            let b = bv.to_descriptor_binding(buf);
-                            ds.write_image_ref(binding_idx, &b);
+                            if let Some(ref binding) = bv.cached_desc_binding {
+                                ds.write_image_ref(binding_idx, binding);
+                                wrote_bv = true;
+                            } else if let Some(buf) = unsafe {
+                                pools
+                                    .buffers
+                                    .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                            } {
+                                let b = bv.to_descriptor_binding(buf);
+                                ds.write_image_ref(binding_idx, &b);
+                                wrote_bv = true;
+                            }
                         }
+                    }
+                    if !wrote_bv {
+                        ds.write_image(binding_idx, DescriptorImageBinding::default());
                     }
                 }
                 3 => {
@@ -1219,6 +1240,7 @@ impl CpTokenSink<'_> {
                         active_varyings,
                         rast_opts,
                         q.is_point,
+                        q.is_front_facing,
                         q.point_min_x,
                         q.point_min_y,
                         q.point_inv_size,

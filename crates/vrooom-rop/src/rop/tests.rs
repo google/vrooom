@@ -1130,3 +1130,33 @@ fn read_color_pixel_fast_r10x6_and_unknown_safe() {
     let cu = read_color_pixel_fast(one_byte.as_ptr(), sys::VK_FORMAT_UNDEFINED);
     assert_eq!(cu, [0.0, 0.0, 0.0, 1.0]);
 }
+
+#[test]
+fn nan_blend_clamp_and_a2b10g10r10_scalar_simd_parity() {
+    // NaN inputs to UNORM/SRGB blend clamps must map to 0.0 (matching SIMD `.max(0.0).min(1.0)`),
+    // never 1.0.
+    let c_unorm = clamp_blend_rgba::<{ sys::VK_FORMAT_R8G8B8A8_UNORM }>([
+        f32::NAN,
+        -0.5,
+        1.5,
+        f32::NAN,
+    ]);
+    assert_eq!(c_unorm, [0.0, 0.0, 1.0, 0.0]);
+
+    let c_snorm = clamp_blend_rgba::<{ sys::VK_FORMAT_R8G8B8A8_SNORM }>([
+        f32::NAN,
+        -2.0,
+        2.0,
+        0.5,
+    ]);
+    assert_eq!(c_snorm, [0.0, -1.0, 1.0, 0.5]);
+
+    // A2B10G10R10_UNORM_PACK32 scalar write must also clamp NaN channels to 0, not max.
+    let mut px = [0xFFu8; 4];
+    write_color_pixel_fast(
+        px.as_mut_ptr(),
+        sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+        [f32::NAN, f32::NAN, f32::NAN, f32::NAN],
+    );
+    assert_eq!(u32::from_le_bytes(px), 0);
+}

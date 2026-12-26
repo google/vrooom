@@ -610,10 +610,16 @@ int main(void) {
     vkUpdateDescriptorSets(dev, 15, writes, 0, NULL);
 
     // Pipelines
+    const char* spv_dir = getenv("VROOOM_SPV_DIR");
+    if (!spv_dir || !spv_dir[0]) spv_dir = "/tmp";
+    char spv_path[512];
     size_t cs_sz = 0, vs_sz = 0, fs_sz = 0;
-    uint32_t* cs_spv = read_spv("/tmp/tex_buf_gaps.comp.spv", &cs_sz);
-    uint32_t* vs_spv = read_spv("/tmp/indirect_tri.vert.spv", &vs_sz);
-    uint32_t* fs_spv = read_spv("/tmp/indirect_tri.frag.spv", &fs_sz);
+    snprintf(spv_path, sizeof(spv_path), "%s/tex_buf_gaps.comp.spv", spv_dir);
+    uint32_t* cs_spv = read_spv(spv_path, &cs_sz);
+    snprintf(spv_path, sizeof(spv_path), "%s/indirect_tri.vert.spv", spv_dir);
+    uint32_t* vs_spv = read_spv(spv_path, &vs_sz);
+    snprintf(spv_path, sizeof(spv_path), "%s/indirect_tri.frag.spv", spv_dir);
+    uint32_t* fs_spv = read_spv(spv_path, &fs_sz);
 
     VkShaderModule cs_mod, vs_mod, fs_mod;
     VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };

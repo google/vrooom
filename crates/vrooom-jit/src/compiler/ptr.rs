@@ -1514,7 +1514,8 @@ impl<'a> WaveLowerer<'a> {
                                     let all_true = self.splat_i32(-1);
                                     *dyn_oob = Some(self.new_opt_tracked_var(types::I32X4, all_true));
                                 } else {
-                                    *comp_offset += c;
+                                    let elem_len = self.type_component_types(elem_ty).len().max(1);
+                                    *comp_offset += c * elem_len;
                                 }
                                 *pointee_ty = elem_ty;
                             }
@@ -1571,9 +1572,11 @@ impl<'a> WaveLowerer<'a> {
                         let idx_v = self.eval_index_i32x4(idx_id)?;
                         let (elem_stride, dim_len, next_ty) =
                             match self.spv.types.get(&cur_ty).cloned() {
-                                Some(SpirvType::Vector { elem_ty, count }) => {
-                                    (1usize, count as usize, elem_ty)
-                                }
+                                Some(SpirvType::Vector { elem_ty, count }) => (
+                                    self.type_component_types(elem_ty).len().max(1),
+                                    count as usize,
+                                    elem_ty,
+                                ),
                                 Some(SpirvType::Matrix { col_ty, col_count }) => (
                                     self.type_component_types(col_ty).len(),
                                     col_count as usize,
@@ -1663,12 +1666,14 @@ impl<'a> WaveLowerer<'a> {
                         Some(SpirvType::Array { elem_ty, .. })
                         | Some(SpirvType::RuntimeArray { elem_ty, .. }) => {
                             if let Some(idx) = self.const_u32(idx_id) {
-                                *binding += idx;
+                                *binding = binding.saturating_add(idx);
                             } else {
                                 let idx_v = self.eval_index_i32x4(idx_id)?;
                                 let base_v = self.splat_i32(*binding as i32);
                                 let sum = self.fb.ins().iadd(base_v, idx_v);
-                                *dyn_binding = Some(self.new_tracked_var(types::I32X4, sum));
+                                let ovf = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, base_v);
+                                let sat = self.fb.ins().bor(sum, ovf);
+                                *dyn_binding = Some(self.new_tracked_var(types::I32X4, sat));
                             }
                             *is_desc_array = false;
                             *pointee_ty = elem_ty;
@@ -2032,21 +2037,28 @@ impl<'a> WaveLowerer<'a> {
                                 if let Some(dv) = *dyn_binding {
                                     let cur = self.fb.use_var(dv);
                                     let idx_v = self.splat_i32(idx as i32);
-                                    let next = self.fb.ins().iadd(cur, idx_v);
+                                    let sum = self.fb.ins().iadd(cur, idx_v);
+                                    let ovf = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, cur);
+                                    let next = self.fb.ins().bor(sum, ovf);
                                     self.fb.def_var(dv, next);
                                 } else {
-                                    *binding += idx;
+                                    *binding = binding.saturating_add(idx);
                                 }
                             } else {
                                 let idx_v = self.eval_index_i32x4(idx_id)?;
                                 if let Some(dv) = *dyn_binding {
                                     let cur = self.fb.use_var(dv);
-                                    let next = self.fb.ins().iadd(cur, idx_v);
+                                    let sum = self.fb.ins().iadd(cur, idx_v);
+                                    let ovf = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, cur);
+                                    let next = self.fb.ins().bor(sum, ovf);
                                     self.fb.def_var(dv, next);
                                 } else {
                                     let base_v = self.splat_i32(*binding as i32);
                                     let sum = self.fb.ins().iadd(base_v, idx_v);
-                                    *dyn_binding = Some(self.new_tracked_var(types::I32X4, sum));
+                                    let ovf =
+                                        self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, base_v);
+                                    let sat = self.fb.ins().bor(sum, ovf);
+                                    *dyn_binding = Some(self.new_tracked_var(types::I32X4, sat));
                                 }
                             }
                             *pointee_ty = elem_ty;
@@ -2098,8 +2110,14 @@ impl<'a> WaveLowerer<'a> {
         set: u32,
         b_idx_i32: Value,
     ) -> (Value, Value) {
+        if (set as usize) >= MAX_DESCRIPTOR_SETS {
+            return (
+                self.fb.ins().iconst(self.ptr_ty, 0),
+                self.fb.ins().iconst(types::I64, 0),
+            );
+        }
         let flags = MemFlagsData::trusted().with_readonly().with_can_move();
-        let set_clamped = (set as usize).min(MAX_DESCRIPTOR_SETS - 1);
+        let set_clamped = set as usize;
         let ext_base_off = (offset_of!(DescriptorTable, set_ext)
             + set_clamped * core::mem::size_of::<DescriptorSetExt>()) as i32;
         let ext_ptr = self.fb.ins().load(
@@ -2186,6 +2204,12 @@ impl<'a> WaveLowerer<'a> {
         binding: u32,
         dyn_binding: Option<Variable>,
     ) -> (Value, Value) {
+        if (set as usize) >= MAX_DESCRIPTOR_SETS {
+            return (
+                self.fb.ins().iconst(self.ptr_ty, 0),
+                self.fb.ins().iconst(types::I64, 0),
+            );
+        }
         let flags = MemFlagsData::trusted().with_readonly().with_can_move();
         if let Some(dv) = dyn_binding {
             let b_v = self.fb.use_var(dv);
@@ -2196,8 +2220,7 @@ impl<'a> WaveLowerer<'a> {
             let b_c = self.fb.ins().iconst(types::I32, binding as i64);
             return self.load_buffer_base_and_size_for_idx(set, b_c);
         }
-        let idx = (set as usize).min(MAX_DESCRIPTOR_SETS - 1) * MAX_BINDINGS_PER_SET
-            + (binding as usize);
+        let idx = (set as usize) * MAX_BINDINGS_PER_SET + (binding as usize);
         let entry_off = (idx * core::mem::size_of::<DescriptorBufferBinding>()) as i32;
         let ptr_off = entry_off + (offset_of!(DescriptorBufferBinding, ptr) as i32);
         let size_off = entry_off + (offset_of!(DescriptorBufferBinding, size) as i32);
@@ -2218,30 +2241,38 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_sb_i32(&mut self, set: u32, binding: u32, dyn_binding: Option<Variable>) -> Value {
+        if (set as usize) >= MAX_DESCRIPTOR_SETS {
+            let oob = (((MAX_DESCRIPTOR_SETS as u32) << 24) | 0x00FF_FFFF) as i64;
+            return self.fb.ins().iconst(types::I32, oob);
+        }
         if let Some(dv) = dyn_binding {
             let b_v = self.fb.use_var(dv);
             let b_raw = self.fb.ins().extractlane(b_v, 0);
-            let b_masked = self.fb.ins().band_imm_u(b_raw, 0x00FF_FFFF);
-            let set_hi = self
-                .fb
-                .ins()
-                .iconst(types::I32, (((set & 0xFF) << 24) as u32) as i64);
-            self.fb.ins().bor(set_hi, b_masked)
+            // Saturate out-of-range / negative dynamic indices to the OOB sentinel `0x00FF_FFFF`
+            // instead of masking high bits (which would wrap back onto low valid bindings).
+            let oob_b = self.fb.ins().iconst(types::I32, 0x00FF_FFFF);
+            let b_clamped = self.fb.ins().umin(b_raw, oob_b);
+            let set_hi = self.fb.ins().iconst(types::I32, ((set << 24) as u32) as i64);
+            self.fb.ins().bor(set_hi, b_clamped)
         } else {
-            let sb = (((set & 0xFF) << 24) | (binding & 0x00FF_FFFF)) as i64;
+            let sb = ((set << 24) | binding.min(0x00FF_FFFF)) as i64;
             self.fb.ins().iconst(types::I32, sb)
         }
     }
 
     pub(super) fn emit_sb_i32x4(&mut self, set: u32, binding: u32, dyn_binding: Option<Variable>) -> Value {
+        if (set as usize) >= MAX_DESCRIPTOR_SETS {
+            let oob = (((MAX_DESCRIPTOR_SETS as u32) << 24) | 0x00FF_FFFF) as i32;
+            return self.splat_i32(oob);
+        }
         if let Some(dv) = dyn_binding {
             let b_v = self.fb.use_var(dv);
-            let mask_v = self.splat_i32(0x00FF_FFFF);
-            let b_masked = self.fb.ins().band(b_v, mask_v);
-            let set_hi = self.splat_i32(((set & 0xFF) << 24) as i32);
-            self.fb.ins().bor(set_hi, b_masked)
+            let oob_v = self.splat_i32(0x00FF_FFFF);
+            let b_clamped = self.fb.ins().umin(b_v, oob_v);
+            let set_hi = self.splat_i32((set << 24) as i32);
+            self.fb.ins().bor(set_hi, b_clamped)
         } else {
-            let sb = (((set & 0xFF) << 24) | (binding & 0x00FF_FFFF)) as i32;
+            let sb = ((set << 24) | binding.min(0x00FF_FFFF)) as i32;
             self.splat_i32(sb)
         }
     }

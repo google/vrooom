@@ -3480,7 +3480,15 @@ impl<'a> WaveLowerer<'a> {
                 self.define_ssa(rid, rt, SimdVal::Scalar(mips_v));
                 return Ok(());
             }
-            let lod_c = const_lod_opt.unwrap_or(0).max(0) as u32;
+            let lod_raw = const_lod_opt.unwrap_or(0);
+            let lod_ok = if lod_raw < 0 {
+                self.fb.ins().iconst(types::I8, 0)
+            } else {
+                let lod_v = self.fb.ins().iconst(types::I32, lod_raw as i64);
+                self.fb.ins().icmp(IntCC::UnsignedLessThan, lod_v, mip_cnt)
+            };
+            let eff_valid = self.fb.ins().band(valid, lod_ok);
+            let lod_c = lod_raw.max(0) as u32;
             let lod_v = self.fb.ins().iconst(types::I32, lod_c as i64);
             let max_mip_idx = self.fb.ins().iadd_imm_u(mip_cnt, -1);
             let clamped_lod = self.fb.ins().umin(lod_v, max_mip_idx);
@@ -3498,7 +3506,7 @@ impl<'a> WaveLowerer<'a> {
                 offset_of!(DescriptorImageBinding, width) as i32,
             );
             let w_dim = self.emit_mip_dim_i32(width, abs_mip);
-            let w = self.fb.ins().select(valid, w_dim, zero);
+            let w = self.fb.ins().select(eff_valid, w_dim, zero);
             let n = self.type_component_types(rt).len();
             if n == 1 {
                 let w_v = self.fb.ins().splat(types::I32X4, w);
@@ -3527,7 +3535,7 @@ impl<'a> WaveLowerer<'a> {
             let h_mip = self.emit_mip_dim_i32(height, abs_mip);
             let is_1d_arr = self.fb.ins().icmp_imm_u(IntCC::Equal, view_type, 4);
             let h_raw = self.fb.ins().select(is_1d_arr, layer_cnt, h_mip);
-            let h = self.fb.ins().select(valid, h_raw, zero);
+            let h = self.fb.ins().select(eff_valid, h_raw, zero);
             let w_v = self.fb.ins().splat(types::I32X4, w);
             let h_v = self.fb.ins().splat(types::I32X4, h);
             if n == 2 {
@@ -3548,7 +3556,7 @@ impl<'a> WaveLowerer<'a> {
             let cube_cnt = self.fb.ins().umax(cube_cnt_raw, one);
             let non_3d = self.fb.ins().select(is_cube_arr, cube_cnt, layer_cnt);
             let d_raw = self.fb.ins().select(is_3d, d_mip, non_3d);
-            let d = self.fb.ins().select(valid, d_raw, zero);
+            let d = self.fb.ins().select(eff_valid, d_raw, zero);
             let l_v = self.fb.ins().splat(types::I32X4, d);
             self.define_ssa(rid, rt, SimdVal::Vector(vec![w_v, h_v, l_v]));
             return Ok(());

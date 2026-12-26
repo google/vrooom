@@ -1132,6 +1132,7 @@ impl TriangleSetup {
         active_varying_count: usize,
         opts: &RasterOptions,
         is_point: bool,
+        is_front_facing: bool,
         point_min_x: f32,
         point_min_y: f32,
         point_inv_size: f32,
@@ -1230,7 +1231,7 @@ impl TriangleSetup {
             EdgeEquation::from_points(fx2, fy2, fx0, fy0),
         ];
         self.bbox = bbox;
-        self.is_front_facing = 1;
+        self.is_front_facing = u32::from(is_front_facing);
         self.prim_id = opts.prim_id;
         self.layer = opts.layer;
         self.viewport_index = opts.viewport_index;

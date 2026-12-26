@@ -351,9 +351,12 @@ pub(super) fn lookup_img_samp(
         return None;
     }
     let dt = unsafe { &*desc };
-    let iset = ((img_sb >> 24) as usize).min(MAX_DESCRIPTOR_SETS - 1);
+    let iset = (img_sb >> 24) as usize;
+    if iset >= MAX_DESCRIPTOR_SETS {
+        return None;
+    }
     let ibind = (img_sb & 0x00FF_FFFF) as usize;
-    let sset = ((samp_sb >> 24) as usize).min(MAX_DESCRIPTOR_SETS - 1);
+    let sset = (samp_sb >> 24) as usize;
     let sbind = (samp_sb & 0x00FF_FFFF) as usize;
 
     let img_ext = &dt.set_ext[iset];
@@ -374,17 +377,21 @@ pub(super) fn lookup_img_samp(
     if img.ptr.is_null() {
         return None;
     }
-    let samp_ext = &dt.set_ext[sset];
-    let samp: &'static DescriptorSamplerBinding = if samp_ext.samplers_ptr.is_null() {
-        if sbind < MAX_BINDINGS_PER_SET {
-            &dt.samplers[sset][sbind]
+    let samp: &'static DescriptorSamplerBinding = if sset >= MAX_DESCRIPTOR_SETS {
+        &DEFAULT_SAMPLER_BINDING
+    } else {
+        let samp_ext = &dt.set_ext[sset];
+        if samp_ext.samplers_ptr.is_null() {
+            if sbind < MAX_BINDINGS_PER_SET {
+                &dt.samplers[sset][sbind]
+            } else {
+                &DEFAULT_SAMPLER_BINDING
+            }
+        } else if sbind < samp_ext.samplers_len as usize {
+            unsafe { &*samp_ext.samplers_ptr.add(sbind) }
         } else {
             &DEFAULT_SAMPLER_BINDING
         }
-    } else if sbind < samp_ext.samplers_len as usize {
-        unsafe { &*samp_ext.samplers_ptr.add(sbind) }
-    } else {
-        &DEFAULT_SAMPLER_BINDING
     };
 
     Some((img, samp))
@@ -2761,8 +2768,17 @@ pub extern "C" fn vrooom_image_query_size(
         }
         return;
     };
-    let clamped_lod = (lod.max(0) as u32).min(img.mip_count.max(1) - 1);
-    let abs_mip = img.base_mip + clamped_lod;
+    let mip_count = img.mip_count.max(1);
+    if lod < 0 || (lod as u32) >= mip_count {
+        unsafe {
+            *out_whdl.add(0) = 0;
+            *out_whdl.add(1) = 0;
+            *out_whdl.add(2) = 0;
+            *out_whdl.add(3) = mip_count as i32;
+        }
+        return;
+    }
+    let abs_mip = img.base_mip.saturating_add(lod as u32);
     let third = if img.view_type == VK_IMAGE_VIEW_TYPE_3D {
         mip_dim(img.depth, abs_mip) as i32
     } else if img.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY {

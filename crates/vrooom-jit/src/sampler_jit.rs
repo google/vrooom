@@ -941,15 +941,26 @@ fn build_cranelift_sampler_kernel(
 
         let flags = MemFlagsData::trusted();
 
-        // Compute `&desc.images[iset][ibind]`
+        // Validate `iset < MAX_DESCRIPTOR_SETS` and `ibind < MAX_BINDINGS_PER_SET` before
+        // indexing `&desc.images[iset][ibind]` so OOB descriptors never alias slot 15 / set 7.
         let iset = fb.ins().ushr_imm_u(img_sb, 24);
         let ibind = fb.ins().band_imm_u(img_sb, 0x00FF_FFFF);
-        let max_set = fb.ins().iconst(types::I32, (MAX_DESCRIPTOR_SETS - 1) as i64);
-        let iset_c = fb.ins().umin(iset, max_set);
-        let max_bind = fb.ins().iconst(types::I32, (MAX_BINDINGS_PER_SET - 1) as i64);
-        let ibind_c = fb.ins().umin(ibind, max_bind);
-        let idx = fb.ins().imul_imm_u(iset_c, MAX_BINDINGS_PER_SET as i64);
-        let flat_idx = fb.ins().iadd(idx, ibind_c);
+        let set_ok = fb
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, iset, MAX_DESCRIPTOR_SETS as i64);
+        let bind_ok = fb
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, ibind, MAX_BINDINGS_PER_SET as i64);
+        let sb_ok = fb.ins().band(set_ok, bind_ok);
+        let null_blk = fb.create_block();
+        let lookup_blk = fb.create_block();
+        let body_blk = fb.create_block();
+        fb.ins().brif(sb_ok, lookup_blk, &[], null_blk, &[]);
+
+        fb.switch_to_block(lookup_blk);
+        fb.seal_block(lookup_blk);
+        let idx = fb.ins().imul_imm_u(iset, MAX_BINDINGS_PER_SET as i64);
+        let flat_idx = fb.ins().iadd(idx, ibind);
         let flat_idx64 = fb.ins().uextend(types::I64, flat_idx);
         let img_entry_off = fb
             .ins()
@@ -965,8 +976,6 @@ fn build_cranelift_sampler_kernel(
             img_ptr,
             offset_of!(DescriptorImageBinding, ptr) as i32,
         );
-        let null_blk = fb.create_block();
-        let body_blk = fb.create_block();
         let non_null = fb.ins().icmp_imm_u(IntCC::NotEqual, data_ptr, 0);
         fb.ins().brif(non_null, body_blk, &[], null_blk, &[]);
 

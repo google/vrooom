@@ -1550,18 +1550,20 @@ const fn rt_fmt_is_snorm<const FMT: u32>() -> bool {
 #[inline(always)]
 pub(super) fn clamp_blend_rgba<const FMT: u32>(c: [f32; 4]) -> [f32; 4] {
     if rt_fmt_is_unorm::<FMT>() {
+        // Match SIMD tile / fx16 paths: `.max(0.0).min(1.0)` maps `NaN -> 0.0` so
+        // `src.rgb = NaN, src.a = 0.0` preserves `dst` identically on edge/scalar tiles.
         [
-            c[0].clamp(0.0, 1.0),
-            c[1].clamp(0.0, 1.0),
-            c[2].clamp(0.0, 1.0),
-            c[3].clamp(0.0, 1.0),
+            c[0].max(0.0).min(1.0),
+            c[1].max(0.0).min(1.0),
+            c[2].max(0.0).min(1.0),
+            c[3].max(0.0).min(1.0),
         ]
     } else if rt_fmt_is_snorm::<FMT>() {
         [
-            c[0].clamp(-1.0, 1.0),
-            c[1].clamp(-1.0, 1.0),
-            c[2].clamp(-1.0, 1.0),
-            c[3].clamp(-1.0, 1.0),
+            if c[0].is_nan() { 0.0 } else { c[0].clamp(-1.0, 1.0) },
+            if c[1].is_nan() { 0.0 } else { c[1].clamp(-1.0, 1.0) },
+            if c[2].is_nan() { 0.0 } else { c[2].clamp(-1.0, 1.0) },
+            if c[3].is_nan() { 0.0 } else { c[3].clamp(-1.0, 1.0) },
         ]
     } else {
         c

@@ -870,6 +870,13 @@ impl DescriptorSetState {
                         return;
                     }
                     let new_len = slot + 1;
+                    let add = new_len - ext.buffers.len();
+                    if ext.buffers.try_reserve(add).is_err()
+                        || ext.buffer_avail_sizes.try_reserve(add).is_err()
+                        || ext.buffer_whole_size.try_reserve(add).is_err()
+                    {
+                        return;
+                    }
                     ext.buffers.resize(new_len, DescriptorBufferBinding::default());
                     ext.buffer_avail_sizes.resize(new_len, 0);
                     ext.buffer_whole_size.resize(new_len, false);
@@ -903,6 +910,10 @@ impl DescriptorSetState {
                 let ext = Arc::make_mut(ext_arc);
                 if slot >= ext.images.len() {
                     if binding.ptr.is_null() {
+                        return;
+                    }
+                    let add = (slot + 1) - ext.images.len();
+                    if ext.images.try_reserve(add).is_err() {
                         return;
                     }
                     ext.images.resize(slot + 1, DescriptorImageBinding::default());
@@ -941,6 +952,10 @@ impl DescriptorSetState {
             if slot < self.total_slots as usize {
                 let ext = Arc::make_mut(ext_arc);
                 if slot >= ext.samplers.len() {
+                    let add = (slot + 1) - ext.samplers.len();
+                    if ext.samplers.try_reserve(add).is_err() {
+                        return;
+                    }
                     ext.samplers
                         .resize(slot + 1, DescriptorSamplerBinding::default());
                 }

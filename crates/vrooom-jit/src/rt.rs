@@ -1367,7 +1367,7 @@ pub unsafe fn query_compacted_size(as_ptr: *const u8) -> u64 {
 /// (preserving duplicates so serialized header handleCount matches per-instance BLAS addresses).
 unsafe fn collect_tlas_blas_handles(as_ptr: *const u8, max_bytes: u64, hdr: &AsHeader) -> Vec<u64> {
     let mut handles: Vec<u64> = Vec::new();
-    if hdr.magic != AS_MAGIC_TLAS || hdr.prim_count == 0 {
+    if hdr.magic != AS_MAGIC_TLAS || hdr.prim_count == 0 || hdr.prim_count > (1 << 24) {
         return handles;
     }
     let inst_end = (hdr.prims_offset as u64)
@@ -1375,10 +1375,17 @@ unsafe fn collect_tlas_blas_handles(as_ptr: *const u8, max_bytes: u64, hdr: &AsH
     if inst_end > max_bytes {
         return handles;
     }
+    let count = hdr.prim_count as usize;
+    if handles.try_reserve(count.min(4096)).is_err() {
+        return handles;
+    }
     let insts = as_ptr.add(hdr.prims_offset as usize) as *const TlasInst;
-    for i in 0..hdr.prim_count as usize {
+    for i in 0..count {
         let inst = core::ptr::read_unaligned(insts.add(i));
         if inst.blas_ptr != 0 {
+            if handles.len() == handles.capacity() && handles.try_reserve(1024).is_err() {
+                break;
+            }
             handles.push(inst.blas_ptr);
         }
     }
@@ -1607,6 +1614,7 @@ pub unsafe fn deserialize_as_ext(
             core::ptr::write_unaligned(dst_insts.add(i), inst);
         }
     }
+    finalize_as_aabb_flag(dst_ptr);
 }
 
 pub unsafe fn deserialize_as(src_ptr: *const u8, dst_ptr: *mut u8, dst_size: u64) {
@@ -1740,7 +1748,7 @@ fn intersect_aabb(
     t_min: f32,
     t_max: f32,
 ) -> f32 {
-    if !t_min.is_finite() || !t_max.is_finite() || t_min > t_max {
+    if !t_min.is_finite() || t_max.is_nan() || t_min > t_max {
         return f32::INFINITY;
     }
     let mut tmin = t_min;
@@ -1950,22 +1958,22 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
     let tlas_ptr = lane.tlas_ptr as *const u8;
     if tlas_ptr.is_null() {
         lane.state_flags |= RQ_STATE_DONE;
-        return false;
+        return true;
     }
     #[cfg(feature = "hardened")]
     let Some(tlas_reg_size) = crate::runtime::validate_as_ptr(tlas_ptr as u64) else {
         lane.state_flags |= RQ_STATE_DONE;
-        return false;
+        return true;
     };
     #[cfg(feature = "hardened")]
     if (tlas_reg_size as usize) < size_of::<AsHeader>() {
         lane.state_flags |= RQ_STATE_DONE;
-        return false;
+        return true;
     }
     let tlas_hdr = core::ptr::read_unaligned(tlas_ptr as *const AsHeader);
     if tlas_hdr.magic != AS_MAGIC_TLAS || tlas_hdr.node_count == 0 || tlas_hdr.prim_count == 0 {
         lane.state_flags |= RQ_STATE_DONE;
-        return false;
+        return true;
     }
     #[cfg(feature = "hardened")]
     {
@@ -1975,7 +1983,7 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
             .saturating_add((tlas_hdr.prim_count as u64).saturating_mul(size_of::<TlasInst>() as u64));
         if nodes_end > tlas_reg_size || prims_end > tlas_reg_size {
             lane.state_flags |= RQ_STATE_DONE;
-            return false;
+            return true;
         }
     }
     let tlas_nodes = tlas_ptr.add(tlas_hdr.nodes_offset as usize) as *const BvhNode;
@@ -1990,10 +1998,14 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
     let cull_mask = lane.cull_mask;
     let terminate_first = (ray_flags & RAY_FLAG_TERMINATE_ON_FIRST_HIT) != 0;
     let skip_tris = (ray_flags & RAY_FLAG_SKIP_TRIANGLES) != 0;
+    let skip_aabbs = (ray_flags & RAY_FLAG_SKIP_AABBS) != 0;
 
     if skip_tris {
+        if !skip_aabbs {
+            return false;
+        }
         lane.state_flags |= RQ_STATE_DONE;
-        return false;
+        return true;
     }
 
     let root = core::ptr::read_unaligned(tlas_nodes);
@@ -2007,8 +2019,23 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
     ) == f32::INFINITY
     {
         lane.state_flags |= RQ_STATE_DONE;
-        return false;
+        return true;
     }
+
+    struct OpaqueHit {
+        t: f32,
+        bary: [f32; 2],
+        inst_ptr: u64,
+        geom_idx: u32,
+        prim_idx: u32,
+        front_face: u32,
+        obj_origin: [f32; 3],
+        obj_dir: [f32; 3],
+        v0: [f32; 3],
+        v1: [f32; 3],
+        v2: [f32; 3],
+    }
+    let mut best: Option<OpaqueHit> = None;
 
     let mut t_stack = [0u32; BVH_STACK_CAP];
     let mut t_sp = 0usize;
@@ -2083,6 +2110,13 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
         let first_i = tn.left_or_first as usize;
         let end_i = first_i.saturating_add(tn.count as usize).min(tlas_hdr.prim_count as usize);
         for ii in first_i..end_i {
+            #[cfg(feature = "hardened")]
+            {
+                bvh_steps += 1;
+                if bvh_steps > MAX_BVH_STEPS {
+                    break 'tlas_loop;
+                }
+            }
             let inst = core::ptr::read_unaligned(tlas_insts.add(ii));
             let inst_mask = inst.custom_index_and_mask >> 24;
             if (inst_mask & cull_mask) == 0 {
@@ -2105,6 +2139,11 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
             let blas_hdr = core::ptr::read_unaligned(blas_ptr as *const AsHeader);
             if blas_hdr.magic != AS_MAGIC_BLAS || blas_hdr.node_count == 0 {
                 continue;
+            }
+            // If an in-place BLAS rebuild added AABBs without rebuilding the TLAS, bail cleanly
+            // to the general resumable traversal without mutating `lane`.
+            if !skip_aabbs && (blas_hdr.build_flags & AS_INTERNAL_FLAG_HAS_AABBS) != 0 {
+                return false;
             }
             #[cfg(feature = "hardened")]
             {
@@ -2205,8 +2244,18 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
                 let p0 = bn.left_or_first as usize;
                 let p1 = p0.saturating_add(bn.count as usize).min(blas_hdr.prim_count as usize);
                 for pi in p0..p1 {
+                    #[cfg(feature = "hardened")]
+                    {
+                        bvh_steps += 1;
+                        if bvh_steps > MAX_BVH_STEPS {
+                            break 'tlas_loop;
+                        }
+                    }
                     let prim = core::ptr::read_unaligned(b_prims.add(pi));
                     if (prim.flags & PRIM_FLAG_AABB) != 0 {
+                        if !skip_aabbs {
+                            return false;
+                        }
                         continue;
                     }
                     let opaque = resolve_opaque(prim.flags, inst_flags, ray_flags);
@@ -2222,27 +2271,27 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
                         obj_wbw,
                         t_min,
                         t_max,
-                        lane.comm_type != COMMITTED_NONE,
+                        best.is_some() || lane.comm_type != COMMITTED_NONE,
                         ray_flags,
                         inst_flags,
                         inst_neg_det,
                     ) {
                         t_max = t;
-                        lane.comm_type = COMMITTED_TRIANGLE;
-                        lane.comm_t = t;
-                        lane.comm_bary = [u, v];
-                        lane.comm_inst_ptr = tlas_insts.add(ii) as u64;
-                        lane.comm_geom_idx = prim.geometry_index;
-                        lane.comm_prim_idx = prim.primitive_index;
-                        lane.comm_front_face = u32::from(front_face);
-                        lane.comm_obj_origin = obj_orig;
-                        lane.comm_obj_dir = obj_dir;
-                        lane.comm_tri_v0 = prim.v0;
-                        lane.comm_tri_v1 = prim.v1;
-                        lane.comm_tri_v2 = prim.v2;
+                        best = Some(OpaqueHit {
+                            t,
+                            bary: [u, v],
+                            inst_ptr: tlas_insts.add(ii) as u64,
+                            geom_idx: prim.geometry_index,
+                            prim_idx: prim.primitive_index,
+                            front_face: u32::from(front_face),
+                            obj_origin: obj_orig,
+                            obj_dir,
+                            v0: prim.v0,
+                            v1: prim.v1,
+                            v2: prim.v2,
+                        });
                         if terminate_first {
-                            lane.state_flags |= RQ_STATE_DONE;
-                            return false;
+                            break 'tlas_loop;
                         }
                     }
                 }
@@ -2262,8 +2311,22 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
         cur_t = t_stack[t_sp];
     }
 
+    if let Some(h) = best {
+        lane.comm_type = COMMITTED_TRIANGLE;
+        lane.comm_t = h.t;
+        lane.comm_bary = h.bary;
+        lane.comm_inst_ptr = h.inst_ptr;
+        lane.comm_geom_idx = h.geom_idx;
+        lane.comm_prim_idx = h.prim_idx;
+        lane.comm_front_face = h.front_face;
+        lane.comm_obj_origin = h.obj_origin;
+        lane.comm_obj_dir = h.obj_dir;
+        lane.comm_tri_v0 = h.v0;
+        lane.comm_tri_v1 = h.v1;
+        lane.comm_tri_v2 = h.v2;
+    }
     lane.state_flags |= RQ_STATE_DONE;
-    false
+    true
 }
 
 /// General resumable traversal supporting non-opaque triangles, procedural AABBs,
@@ -2281,7 +2344,9 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
         && (lane.ray_flags & (RAY_FLAG_OPAQUE | RAY_FLAG_CULL_NON_OPAQUE)) != 0
         && (lane.ray_flags & RAY_FLAG_SKIP_AABBS) != 0
     {
-        return traverse_opaque_only(lane);
+        if traverse_opaque_only(lane) {
+            return false;
+        }
     }
     // Also detect the common `gl_RayFlagsOpaqueEXT` (without explicit `SkipAABBs`) when the TLAS
     // is built with triangles-only — check first by trying fast path ONLY if `SkipAABBs` OR if we
@@ -2327,7 +2392,9 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
         && (lane.ray_flags & (RAY_FLAG_OPAQUE | RAY_FLAG_CULL_NON_OPAQUE)) != 0
         && (tlas_hdr.build_flags & AS_INTERNAL_FLAG_HAS_AABBS) == 0
     {
-        return traverse_opaque_only(lane);
+        if traverse_opaque_only(lane) {
+            return false;
+        }
     }
 
     let tlas_nodes = tlas_ptr.add(tlas_hdr.nodes_offset as usize) as *const BvhNode;
@@ -2419,6 +2486,14 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
                 }
                 // Drain current BLAS leaf primitives first.
                 while lane.cur_blas_prim_cursor < lane.cur_blas_prim_end {
+                    #[cfg(feature = "hardened")]
+                    {
+                        bvh_steps += 1;
+                        if bvh_steps > MAX_BVH_STEPS {
+                            lane.state_flags |= RQ_STATE_DONE;
+                            return false;
+                        }
+                    }
                     let pi = lane.cur_blas_prim_cursor as usize;
                     lane.cur_blas_prim_cursor += 1;
                     let prim = core::ptr::read_unaligned(b_prims.add(pi));
@@ -2591,6 +2666,14 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
         lane.cur_tlas_inst_end = lane.cur_tlas_inst_end.min(tlas_hdr.prim_count);
         lane.cur_tlas_inst_cursor = lane.cur_tlas_inst_cursor.min(lane.cur_tlas_inst_end);
         while lane.cur_tlas_inst_cursor < lane.cur_tlas_inst_end {
+            #[cfg(feature = "hardened")]
+            {
+                bvh_steps += 1;
+                if bvh_steps > MAX_BVH_STEPS {
+                    lane.state_flags |= RQ_STATE_DONE;
+                    return false;
+                }
+            }
             let ii = lane.cur_tlas_inst_cursor as usize;
             lane.cur_tlas_inst_cursor += 1;
             let inst_raw_ptr = tlas_insts.add(ii);
@@ -3650,5 +3733,100 @@ mod tests {
         // Axis-aligned ray outside X slab must miss cleanly.
         let t_miss = intersect_aabb(bmin, bmax, [-0.01, 1.0, 0.0], inv_pos, 0.0, 10.0);
         assert_eq!(t_miss, f32::INFINITY);
+
+        // Ray with t_max == +Inf must still intersect AABB cleanly.
+        let t_inf = intersect_aabb(bmin, bmax, [0.5, 1.0, 0.0], inv_pos, 0.0, f32::INFINITY);
+        assert!((t_inf - 1.0).abs() < 1e-5, "expected +Inf t_max hit at t=1.0, got {t_inf}");
+    }
+
+    #[test]
+    fn opaque_fastpath_bails_when_blas_rebuilt_in_place_with_aabbs() {
+        let verts: [[f32; 3]; 3] = [
+            [-1.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let aabbs: [[f32; 6]; 1] = [[-1.0, -1.0, -0.5, 1.0, 1.0, 0.5]];
+        let (blas_sz, _, _) = calc_build_sizes(false, 2);
+        let (tlas_sz, _, _) = calc_build_sizes(true, 1);
+        let mut blas_buf = vec![0u8; blas_sz as usize];
+        let mut tlas_buf = vec![0u8; tlas_sz as usize];
+
+        // 1. Build triangle-only BLAS + TLAS (so TLAS AS_INTERNAL_FLAG_HAS_AABBS == 0).
+        let tri_geoms = [BlasGeomInput::Triangles {
+            geometry_index: 0,
+            geometry_flags: GEOM_FLAG_OPAQUE,
+            vertex_format: 106,
+            vertex_data: verts.as_ptr() as u64,
+            vertex_stride: 12,
+            max_vertex: 2,
+            index_type: 1000165000,
+            index_data: 0,
+            transform_data: 0,
+            primitive_count: 1,
+            primitive_offset: 0,
+            first_vertex: 0,
+            transform_offset: 0,
+        }];
+        crate::runtime::register_as_range(blas_buf.as_ptr() as u64, blas_sz);
+        crate::runtime::register_as_range(tlas_buf.as_ptr() as u64, tlas_sz);
+        let raw_inst = VkAsInstanceRaw {
+            transform: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            custom_index_and_mask: 0xFF << 24,
+            sbt_offset_and_flags: 0,
+            acceleration_structure_reference: blas_buf.as_ptr() as u64,
+        };
+        let tgeoms = [TlasGeomInput {
+            data: (&raw_inst as *const VkAsInstanceRaw) as u64,
+            array_of_pointers: false,
+            primitive_count: 1,
+            primitive_offset: 0,
+        }];
+        unsafe {
+            build_blas(blas_buf.as_mut_ptr(), blas_sz, 0, &tri_geoms);
+            finalize_as_aabb_flag(blas_buf.as_mut_ptr());
+            build_tlas(tlas_buf.as_mut_ptr(), tlas_sz, 0, &tgeoms);
+            finalize_as_aabb_flag(tlas_buf.as_mut_ptr());
+
+            // 2. Rebuild the BLAS in place with an AABB geometry without rebuilding the TLAS.
+            let aabb_geoms = [BlasGeomInput::Aabbs {
+                geometry_index: 0,
+                geometry_flags: GEOM_FLAG_OPAQUE,
+                data: aabbs.as_ptr() as u64,
+                stride: 24,
+                primitive_count: 1,
+                primitive_offset: 0,
+            }];
+            build_blas(blas_buf.as_mut_ptr(), blas_sz, 0, &aabb_geoms);
+            finalize_as_aabb_flag(blas_buf.as_mut_ptr());
+
+            // 3. RAY_FLAG_OPAQUE (without SKIP_AABBS) must bail out of traverse_opaque_only
+            //    and yield the procedural AABB candidate.
+            let mut rq_mem = vec![0u8; RAY_QUERY_QUAD_BYTES];
+            let args = RayQueryInitArgs {
+                tlas: [tlas_buf.as_ptr() as u64; 4],
+                ray_flags: [RAY_FLAG_OPAQUE; 4],
+                cull_mask: [0xFF; 4],
+                origin_x: [0.0; 4],
+                origin_y: [0.0; 4],
+                origin_z: [2.0; 4],
+                t_min: [0.001; 4],
+                dir_x: [0.0; 4],
+                dir_y: [0.0; 4],
+                dir_z: [-1.0; 4],
+                t_max: [10.0; 4],
+            };
+            vrooom_ray_query_init_quad(rq_mem.as_mut_ptr(), &args, 0b0001);
+            let proceed = vrooom_ray_query_proceed_quad(rq_mem.as_mut_ptr(), 0b0001);
+            assert_eq!(proceed & 1, 1, "expected procedural AABB candidate after bailout");
+            let lane = &*(rq_mem.as_ptr() as *const RayQueryLane);
+            assert_eq!(lane.cand_type, CANDIDATE_AABB);
+        }
+        crate::runtime::unregister_as_range(tlas_buf.as_ptr() as u64);
+        crate::runtime::unregister_as_range(blas_buf.as_ptr() as u64);
     }
 }

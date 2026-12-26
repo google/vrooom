@@ -425,6 +425,7 @@ pub struct ExpandedQuadVerts {
     pub var_idx: [usize; 4],
     pub endpoint_varyings: [[f32; MAX_VARYING_SCALARS]; 2],
     pub is_point: bool,
+    pub is_front_facing: bool,
     pub point_min_x: f32,
     pub point_min_y: f32,
     pub point_inv_size: f32,
@@ -438,6 +439,14 @@ pub fn expand_point_vulkan(
     clip_dist_count: usize,
     cull_dist_count: usize,
 ) -> Option<ExpandedQuadVerts> {
+    if !v.pos[0].is_finite()
+        || !v.pos[1].is_finite()
+        || !v.pos[2].is_finite()
+        || !v.pos[3].is_finite()
+        || !v.point_size.is_finite()
+    {
+        return None;
+    }
     let w = v.pos[3];
     let z_min = if viewport.negative_one_to_one { -w } else { 0.0 };
     if w <= 0.0
@@ -493,6 +502,7 @@ pub fn expand_point_vulkan(
         var_idx: [0, 0, 0, 0],
         endpoint_varyings: [pt_vars, pt_vars],
         is_point: true,
+        is_front_facing: true,
         point_min_x: min_x,
         point_min_y: min_y,
         point_inv_size: 1.0 / size,
@@ -552,6 +562,9 @@ pub fn clip_and_expand_line_vulkan_with_interp(
     flat_mask: u128,
     nopersp_mask: u128,
 ) -> Option<(ExpandedQuadVerts, f32)> {
+    if !v0.pos.iter().all(|c| c.is_finite()) || !v1.pos.iter().all(|c| c.is_finite()) {
+        return None;
+    }
     let n_cull = cull_dist_count.min(MAX_CULL_DISTANCES);
     for k in 0..n_cull {
         if v0.cull_dist[k] < 0.0 && v1.cull_dist[k] < 0.0 {
@@ -582,6 +595,9 @@ pub fn clip_and_expand_line_vulkan_with_interp(
     for plane in 0..total_planes {
         let d0 = plane_dist(v0, plane);
         let d1 = plane_dist(v1, plane);
+        if d0.is_nan() || d1.is_nan() {
+            return None;
+        }
         if d0 < 0.0 && d1 < 0.0 {
             return None;
         }
@@ -754,6 +770,7 @@ pub fn clip_and_expand_line_vulkan_with_interp(
             var_idx: [0, 1, 1, 0],
             endpoint_varyings: [var0, var1],
             is_point: false,
+            is_front_facing: true,
             point_min_x: stip_ax,
             point_min_y: stip_ay,
             point_inv_size: stip_c,

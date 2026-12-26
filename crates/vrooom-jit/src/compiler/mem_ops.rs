@@ -2538,17 +2538,22 @@ impl<'a> WaveLowerer<'a> {
                 for c in 0..cols {
                     for r in 0..rows {
                         let elem_delta = if row_major {
-                            r * stride + c * (esz as usize)
+                            (r as u64)
+                                .saturating_mul(stride as u64)
+                                .saturating_add((c as u64).saturating_mul(esz as u64))
                         } else {
-                            c * stride + r * (esz as usize)
+                            (c as u64)
+                                .saturating_mul(stride as u64)
+                                .saturating_add((r as u64).saturating_mul(esz as u64))
                         };
-                        self.emit_raw_load_elem(
-                            addrs,
-                            bounds,
-                            base_delta + elem_delta as u32,
-                            kind,
-                            out,
-                        );
+                        let delta = u32::try_from(elem_delta)
+                            .ok()
+                            .and_then(|d| base_delta.checked_add(d));
+                        if let Some(d) = delta {
+                            self.emit_raw_load_elem(addrs, bounds, d, kind, out);
+                        } else {
+                            self.push_zero_mem_elem(kind, out);
+                        }
                     }
                 }
             }
@@ -2564,15 +2569,28 @@ impl<'a> WaveLowerer<'a> {
                     self.spv.type_byte_size(elem_ty)
                 };
                 for i in 0..len {
-                    self.emit_load_typed_raw(
-                        addrs,
-                        bounds,
-                        base_delta + (i as u32) * actual_stride,
-                        elem_ty,
-                        matrix_stride,
-                        row_major,
-                        out,
-                    );
+                    let next_delta = (i as u32)
+                        .checked_mul(actual_stride)
+                        .and_then(|d| base_delta.checked_add(d));
+                    if let Some(d) = next_delta {
+                        self.emit_load_typed_raw(
+                            addrs,
+                            bounds,
+                            d,
+                            elem_ty,
+                            matrix_stride,
+                            row_major,
+                            out,
+                        );
+                    } else {
+                        for t in self.type_component_types(elem_ty) {
+                            if t == types::I64 {
+                                out.push(self.fb.ins().iconst(types::I64, 0));
+                            } else {
+                                out.push(self.zero_vec(t));
+                            }
+                        }
+                    }
                 }
             }
             Some(SpirvType::Vector { elem_ty, count }) => {
@@ -2583,13 +2601,28 @@ impl<'a> WaveLowerer<'a> {
                     esz
                 };
                 for i in 0..count {
-                    self.emit_raw_load_elem(addrs, bounds, base_delta + i * step, kind, out);
+                    if let Some(d) = i.checked_mul(step).and_then(|o| base_delta.checked_add(o)) {
+                        self.emit_raw_load_elem(addrs, bounds, d, kind, out);
+                    } else {
+                        self.push_zero_mem_elem(kind, out);
+                    }
                 }
             }
             _ => {
                 let (kind, _) = self.mem_elem_kind(ty_id);
                 self.emit_raw_load_elem(addrs, bounds, base_delta, kind, out);
             }
+        }
+    }
+
+    fn push_zero_mem_elem(&mut self, kind: MemElemKind, out: &mut Vec<Value>) {
+        match kind {
+            MemElemKind::F16 | MemElemKind::F32 => out.push(self.zero_vec(types::F32X4)),
+            MemElemKind::I64 => {
+                let z = self.fb.ins().iconst(types::I64, 0);
+                out.extend_from_slice(&[z; 4]);
+            }
+            _ => out.push(self.zero_vec(types::I32X4)),
         }
     }
 
@@ -2624,16 +2657,20 @@ impl<'a> WaveLowerer<'a> {
                         .get(&(ty_id, m as u32))
                         .copied()
                         .unwrap_or(false);
-                    self.emit_store_typed_raw(
-                        addrs,
-                        bounds,
-                        base_delta + moff,
-                        mty,
-                        ms,
-                        rm,
-                        comps,
-                        cursor,
-                    );
+                    if let Some(d) = base_delta.checked_add(moff) {
+                        self.emit_store_typed_raw(
+                            addrs,
+                            bounds,
+                            d,
+                            mty,
+                            ms,
+                            rm,
+                            comps,
+                            cursor,
+                        );
+                    } else {
+                        *cursor = cursor.saturating_add(self.type_component_types(mty).len());
+                    }
                 }
             }
             Some(SpirvType::Matrix { col_ty, col_count }) => {
@@ -2657,17 +2694,26 @@ impl<'a> WaveLowerer<'a> {
                             return;
                         }
                         let elem_delta = if row_major {
-                            r * stride + c * (esz as usize)
+                            (r as u64)
+                                .saturating_mul(stride as u64)
+                                .saturating_add((c as u64).saturating_mul(esz as u64))
                         } else {
-                            c * stride + r * (esz as usize)
+                            (c as u64)
+                                .saturating_mul(stride as u64)
+                                .saturating_add((r as u64).saturating_mul(esz as u64))
                         };
-                        self.emit_raw_store_elem(
-                            addrs,
-                            bounds,
-                            base_delta + elem_delta as u32,
-                            kind,
-                            &comps[*cursor..*cursor + step],
-                        );
+                        if let Some(d) = u32::try_from(elem_delta)
+                            .ok()
+                            .and_then(|o| base_delta.checked_add(o))
+                        {
+                            self.emit_raw_store_elem(
+                                addrs,
+                                bounds,
+                                d,
+                                kind,
+                                &comps[*cursor..*cursor + step],
+                            );
+                        }
                         *cursor += step;
                     }
                 }
@@ -2684,16 +2730,23 @@ impl<'a> WaveLowerer<'a> {
                     self.spv.type_byte_size(elem_ty)
                 };
                 for i in 0..len {
-                    self.emit_store_typed_raw(
-                        addrs,
-                        bounds,
-                        base_delta + (i as u32) * actual_stride,
-                        elem_ty,
-                        matrix_stride,
-                        row_major,
-                        comps,
-                        cursor,
-                    );
+                    if let Some(d) = (i as u32)
+                        .checked_mul(actual_stride)
+                        .and_then(|o| base_delta.checked_add(o))
+                    {
+                        self.emit_store_typed_raw(
+                            addrs,
+                            bounds,
+                            d,
+                            elem_ty,
+                            matrix_stride,
+                            row_major,
+                            comps,
+                            cursor,
+                        );
+                    } else {
+                        *cursor = cursor.saturating_add(self.type_component_types(elem_ty).len());
+                    }
                 }
             }
             Some(SpirvType::Vector { elem_ty, count }) => {
@@ -2708,13 +2761,18 @@ impl<'a> WaveLowerer<'a> {
                     if cursor.saturating_add(step) > comps.len() {
                         return;
                     }
-                    self.emit_raw_store_elem(
-                        addrs,
-                        bounds,
-                        base_delta + i * elem_step,
-                        kind,
-                        &comps[*cursor..*cursor + step],
-                    );
+                    if let Some(d) = i
+                        .checked_mul(elem_step)
+                        .and_then(|o| base_delta.checked_add(o))
+                    {
+                        self.emit_raw_store_elem(
+                            addrs,
+                            bounds,
+                            d,
+                            kind,
+                            &comps[*cursor..*cursor + step],
+                        );
+                    }
                     *cursor += step;
                 }
             }
@@ -2923,12 +2981,6 @@ impl<'a> WaveLowerer<'a> {
                         }
                         k += step;
                     }
-                } else if self.is_uncond_local_lane() && dyn_oob.is_none() {
-                    for (i, &cv) in comps.iter().enumerate() {
-                        if comp_offset + i < vars.len() {
-                            self.fb.def_var(vars[comp_offset + i], cv);
-                        }
-                    }
                 } else {
                     let avail = vars.len().saturating_sub(comp_offset).min(comps.len());
                     let old_vals: Vec<Value> = vars[comp_offset..comp_offset + avail]
@@ -2939,12 +2991,20 @@ impl<'a> WaveLowerer<'a> {
                         let ct = self.fb.func.dfg.value_type(cv);
                         let ot = self.fb.func.dfg.value_type(ov);
                         if ct != ot {
-                            eprintln!("[vrooom-jit] emit_store_to_ptr(Local) comp {ci} (off={comp_offset}): var={ot} vs val={ct}");
+                            return Err(CompileError::Unsupported(format!(
+                                "local OpStore type mismatch at component {ci} (off={comp_offset}): var={ot} vs val={ct}"
+                            )));
                         }
                     }
-                    let blended = self.masked_select_slice(mask, &comps[..avail], &old_vals);
-                    for (i, &bv) in blended.iter().enumerate() {
-                        self.fb.def_var(vars[comp_offset + i], bv);
+                    if self.is_uncond_local_lane() && dyn_oob.is_none() {
+                        for (i, &cv) in comps[..avail].iter().enumerate() {
+                            self.fb.def_var(vars[comp_offset + i], cv);
+                        }
+                    } else {
+                        let blended = self.masked_select_slice(mask, &comps[..avail], &old_vals);
+                        for (i, &bv) in blended.iter().enumerate() {
+                            self.fb.def_var(vars[comp_offset + i], bv);
+                        }
                     }
                 }
             }
