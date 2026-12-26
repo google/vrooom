@@ -6316,3 +6316,708 @@ fn robustness2_null_descriptor_access() {
         unsafe { (qcs.entry_fn)(&mut qctx) };
         assert_eq!(qout, [16, 8, 0, 0], "inline OpImageQuerySizeLod OOB must return 0");
     }
+
+    #[test]
+    fn ptr_access_chain_checked_offset_and_sticky_sentinel() {
+        // Exercises OpPtrAccessChain on StorageBuffer:
+        //   out[0] = valid negative step: (&in[2])[-1] == 20
+        //   out[1] = negative underflow: (&in[0])[-1] == 0 (OOB, must not wrap)
+        //   out[2] = wrapping mul attempt: (&in[0])[0x4000_0000] == 0 (must not alias in[0])
+        //   out[3] = sticky u32::MAX sentinel: ((&in[0])[0x4000_0000])[-1] == 0
+        //   out[4] = 64-bit step (1u64 << 32): (&in[0])[1<<32] == 0 (must not truncate to 0)
+        //   out[5] = VariablePointers OpSelect merge on a u32::MAX-sized buffer where OOB sentinel
+        //            must resolve to null RawAddr and stay 0 even after a negative step.
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0500, 0, 120, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::Capability, &[11])); // Int64
+        w.extend(spv_inst(Op::Capability, &[4441])); // VariablePointersStorageBuffer
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 30, 0x6e69_616d, 0]));
+        w.extend(spv_inst(Op::ExecutionMode, &[30, 17, 4, 1, 1]));
+        w.extend(spv_inst(Op::Decorate, &[12, 6, 4])); // RuntimeArray ArrayStride 4
+        w.extend(spv_inst(Op::Decorate, &[13, 2])); // Block
+        w.extend(spv_inst(Op::MemberDecorate, &[13, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[15, 6, 4])); // StorageBuffer *u32 ArrayStride 4
+        w.extend(spv_inst(Op::Decorate, &[16, 34, 0])); // in: set 0 binding 0
+        w.extend(spv_inst(Op::Decorate, &[16, 33, 0]));
+        w.extend(spv_inst(Op::Decorate, &[17, 34, 0])); // out: set 0 binding 1
+        w.extend(spv_inst(Op::Decorate, &[17, 33, 1]));
+        w.extend(spv_inst(Op::Decorate, &[18, 34, 0])); // steps: set 0 binding 2
+        w.extend(spv_inst(Op::Decorate, &[18, 33, 2]));
+        w.extend(spv_inst(Op::Decorate, &[19, 34, 0])); // big_in: set 0 binding 3
+        w.extend(spv_inst(Op::Decorate, &[19, 33, 3]));
+        w.extend(spv_inst(Op::Decorate, &[20, 6, 8])); // RuntimeArray<u64> ArrayStride 8
+        w.extend(spv_inst(Op::Decorate, &[21, 2])); // Block
+        w.extend(spv_inst(Op::MemberDecorate, &[21, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[24, 34, 0])); // steps64: set 0 binding 4
+        w.extend(spv_inst(Op::Decorate, &[24, 33, 4]));
+
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::TypeInt, &[4, 32, 1])); // i32
+        w.extend(spv_inst(Op::TypeInt, &[5, 64, 0])); // u64
+        w.extend(spv_inst(Op::TypeBool, &[6]));
+        w.extend(spv_inst(Op::Constant, &[3, 7, 0])); // 0u
+        w.extend(spv_inst(Op::Constant, &[3, 8, 1])); // 1u
+        w.extend(spv_inst(Op::Constant, &[3, 9, 2])); // 2u
+        w.extend(spv_inst(Op::Constant, &[3, 10, 3])); // 3u
+        w.extend(spv_inst(Op::Constant, &[3, 11, 4])); // 4u
+        w.extend(spv_inst(Op::Constant, &[3, 25, 5])); // 5u
+        w.extend(spv_inst(Op::Constant, &[4, 26, (-1i32) as u32])); // -1i
+        w.extend(spv_inst(Op::ConstantTrue, &[6, 27]));
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[12, 3]));
+        w.extend(spv_inst(Op::TypeStruct, &[13, 12]));
+        w.extend(spv_inst(Op::TypePointer, &[14, 12, 13])); // StorageBuffer *Block
+        w.extend(spv_inst(Op::TypePointer, &[15, 12, 3])); // StorageBuffer *u32
+        w.extend(spv_inst(Op::TypePointer, &[28, 12, 4])); // StorageBuffer *i32
+        w.extend(spv_inst(Op::Variable, &[14, 16, 12])); // in
+        w.extend(spv_inst(Op::Variable, &[14, 17, 12])); // out
+        w.extend(spv_inst(Op::Variable, &[14, 18, 12])); // steps (i32 values in u32 array)
+        w.extend(spv_inst(Op::Variable, &[14, 19, 12])); // big_in (size == u32::MAX)
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[20, 5]));
+        w.extend(spv_inst(Op::TypeStruct, &[21, 20]));
+        w.extend(spv_inst(Op::TypePointer, &[22, 12, 21]));
+        w.extend(spv_inst(Op::TypePointer, &[23, 12, 5]));
+        w.extend(spv_inst(Op::Variable, &[22, 24, 12])); // steps64
+
+        w.extend(spv_inst(Op::Function, &[1, 30, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[31]));
+        // Load dynamic step values so the compiler cannot constant-fold them away.
+        w.extend(spv_inst(Op::AccessChain, &[15, 32, 18, 7, 7])); // &steps[0] = -1
+        w.extend(spv_inst(Op::Load, &[3, 33, 32]));
+        w.extend(spv_inst(Op::Bitcast, &[4, 34, 33])); // step_neg1 (i32)
+        w.extend(spv_inst(Op::AccessChain, &[15, 35, 18, 7, 8])); // &steps[1] = 0x4000_0000
+        w.extend(spv_inst(Op::Load, &[3, 36, 35])); // step_wrap (u32)
+        w.extend(spv_inst(Op::AccessChain, &[23, 37, 24, 7, 7])); // &steps64[0] = 1<<32
+        w.extend(spv_inst(Op::Load, &[5, 38, 37])); // step_1shl32 (u64)
+
+        // Base pointers into `in`
+        w.extend(spv_inst(Op::AccessChain, &[15, 40, 16, 7, 7])); // &in[0]
+        w.extend(spv_inst(Op::AccessChain, &[15, 41, 16, 7, 9])); // &in[2]
+
+        // 0: valid negative step (&in[2])[-1] -> 20
+        w.extend(spv_inst(Op::PtrAccessChain, &[15, 42, 41, 34]));
+        w.extend(spv_inst(Op::Load, &[3, 43, 42]));
+        w.extend(spv_inst(Op::AccessChain, &[15, 44, 17, 7, 7]));
+        w.extend(spv_inst(Op::Store, &[44, 43]));
+
+        // 1: underflow (&in[0])[-1] -> 0
+        w.extend(spv_inst(Op::PtrAccessChain, &[15, 45, 40, 34]));
+        w.extend(spv_inst(Op::Load, &[3, 46, 45]));
+        w.extend(spv_inst(Op::AccessChain, &[15, 47, 17, 7, 8]));
+        w.extend(spv_inst(Op::Store, &[47, 46]));
+
+        // 2: mul-wrap attempt (&in[0])[0x4000_0000] -> 0
+        w.extend(spv_inst(Op::PtrAccessChain, &[15, 48, 40, 36]));
+        w.extend(spv_inst(Op::Load, &[3, 49, 48]));
+        w.extend(spv_inst(Op::AccessChain, &[15, 50, 17, 7, 9]));
+        w.extend(spv_inst(Op::Store, &[50, 49]));
+
+        // 3: sticky sentinel ((&in[0])[0x4000_0000])[-1] -> 0
+        w.extend(spv_inst(Op::PtrAccessChain, &[15, 51, 48, 34]));
+        w.extend(spv_inst(Op::Load, &[3, 52, 51]));
+        w.extend(spv_inst(Op::AccessChain, &[15, 53, 17, 7, 10]));
+        w.extend(spv_inst(Op::Store, &[53, 52]));
+
+        // 4: 64-bit step (1<<32) (&in[0])[1<<32] -> 0
+        w.extend(spv_inst(Op::PtrAccessChain, &[15, 54, 40, 38]));
+        w.extend(spv_inst(Op::Load, &[3, 55, 54]));
+        w.extend(spv_inst(Op::AccessChain, &[15, 56, 17, 7, 11]));
+        w.extend(spv_inst(Op::Store, &[56, 55]));
+
+        // 5: OpSelect (VariablePointers -> resolve_ptr_raw_addrs) on big_in (size == u32::MAX)
+        // with sticky u32::MAX sentinel, then negative step -1 must still stay null -> 0.
+        w.extend(spv_inst(Op::AccessChain, &[15, 57, 19, 7, 7])); // &big_in[0]
+        w.extend(spv_inst(Op::PtrAccessChain, &[15, 58, 57, 36])); // sticky u32::MAX
+        w.extend(spv_inst(Op::Select, &[15, 59, 27, 58, 40])); // forces RawAddr materialization
+        w.extend(spv_inst(Op::PtrAccessChain, &[15, 60, 59, 26])); // constant -1 on RawAddr
+        w.extend(spv_inst(Op::Load, &[3, 61, 60]));
+        w.extend(spv_inst(Op::AccessChain, &[15, 62, 17, 7, 25]));
+        w.extend(spv_inst(Op::Store, &[62, 61]));
+
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&w, "main").expect("compile OpPtrAccessChain safety test");
+        let in_buf = [10u32, 20, 30, 40];
+        let mut out_buf = [999u32; 6];
+        let steps_buf = [(-1i32) as u32, 0x4000_0000u32];
+        let steps64_buf = [1u64 << 32];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: in_buf.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&in_buf) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: out_buf.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out_buf) as u64,
+        };
+        desc.buffers[0][2] = DescriptorBufferBinding {
+            ptr: steps_buf.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&steps_buf) as u64,
+        };
+        // Synthetic u32::MAX-sized binding: resolve_ptr_raw_addrs must still reject off32 == u32::MAX
+        // without ever dereferencing near end_ptr.
+        desc.buffers[0][3] = DescriptorBufferBinding {
+            ptr: in_buf.as_ptr() as *mut u8,
+            size: u32::MAX as u64,
+        };
+        desc.buffers[0][4] = DescriptorBufferBinding {
+            ptr: steps64_buf.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&steps64_buf) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 0b1,
+            num_workgroups: [1, 1, 1],
+            local_size: [4, 1, 1],
+            descriptors: &*desc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(
+            out_buf,
+            [20, 0, 0, 0, 0, 0],
+            "OpPtrAccessChain checked-offset / sticky sentinel regression"
+        );
+    }
+
+    #[test]
+    fn zero_len_local_array_const_oob_rejected_without_panic() {
+        // struct { a: [f32; 0], b: u32 } with constant OpAccessChain &s.a[0] must fail
+        // cleanly with Err(...) instead of panicking in Cranelift bitselect with type mismatch.
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 48, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 20, 0x6e69_616d, 0]));
+        w.extend(spv_inst(Op::ExecutionMode, &[20, 17, 4, 1, 1]));
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::TypeFloat, &[4, 32])); // f32
+        w.extend(spv_inst(Op::Constant, &[3, 5, 0])); // 0u
+        w.extend(spv_inst(Op::TypeArray, &[6, 4, 5])); // [f32; 0]
+        w.extend(spv_inst(Op::TypeStruct, &[7, 6, 3])); // struct { [f32; 0], u32 }
+        w.extend(spv_inst(Op::TypePointer, &[8, 7, 7])); // Function *struct
+        w.extend(spv_inst(Op::TypePointer, &[9, 7, 4])); // Function *f32
+        w.extend(spv_inst(Op::Function, &[1, 20, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[21]));
+        w.extend(spv_inst(Op::Variable, &[8, 22, 7]));
+        w.extend(spv_inst(Op::AccessChain, &[9, 23, 22, 5, 5])); // &s.a[0]
+        w.extend(spv_inst(Op::Load, &[4, 24, 23]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let res = compile_compute_shader(&w, "main");
+        assert!(
+            res.is_err(),
+            "zero-length local array access must return Err instead of panicking"
+        );
+    }
+
+    #[test]
+    fn raw_addr_struct_overflow_and_u64_index_truncation_safety() {
+        // 1. RawAddr struct load with base_delta + moff overflowing u32 must return 0
+        //    (no debug overflow panic or release wrap-around into offset 0).
+        // 2. Function-local u32[4] indexed by 64-bit constant & dynamic (1u64 << 32)
+        //    must saturate OOB and return 0, never truncating to slot 0.
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0500, 0, 120, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::Capability, &[11])); // Int64
+        w.extend(spv_inst(Op::Capability, &[5347])); // PhysicalStorageBufferAddresses
+        w.extend(spv_inst(Op::MemoryModel, &[2, 1])); // PhysicalStorageBuffer64 GLSL450
+        w.extend(spv_inst(Op::EntryPoint, &[5, 40, 0x6e69_616d, 0]));
+        w.extend(spv_inst(Op::ExecutionMode, &[40, 17, 4, 1, 1]));
+        // Outer struct { inner @ Offset 32 }; Inner struct { x @ Offset 0xFFFF_FFF0 } -> 32 + 0xFFFF_FFF0 wraps!
+        w.extend(spv_inst(Op::Decorate, &[10, 2])); // Inner Block
+        w.extend(spv_inst(Op::MemberDecorate, &[10, 0, 35, 0xFFFF_FFF0]));
+        w.extend(spv_inst(Op::Decorate, &[11, 2])); // Outer Block
+        w.extend(spv_inst(Op::MemberDecorate, &[11, 0, 35, 32]));
+        w.extend(spv_inst(Op::Decorate, &[15, 6, 4])); // out RuntimeArray stride 4
+        w.extend(spv_inst(Op::Decorate, &[16, 2])); // out Block
+        w.extend(spv_inst(Op::MemberDecorate, &[16, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[19, 34, 0])); // out: set 0 binding 0
+        w.extend(spv_inst(Op::Decorate, &[19, 33, 0]));
+        w.extend(spv_inst(Op::Decorate, &[20, 6, 8])); // params64 RuntimeArray stride 8
+        w.extend(spv_inst(Op::Decorate, &[21, 2])); // params64 Block
+        w.extend(spv_inst(Op::MemberDecorate, &[21, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[24, 34, 0])); // params64: set 0 binding 1
+        w.extend(spv_inst(Op::Decorate, &[24, 33, 1]));
+
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::TypeInt, &[4, 64, 0])); // u64
+        w.extend(spv_inst(Op::Constant, &[3, 5, 0])); // 0u
+        w.extend(spv_inst(Op::Constant, &[3, 6, 1])); // 1u
+        w.extend(spv_inst(Op::Constant, &[3, 7, 2])); // 2u
+        w.extend(spv_inst(Op::Constant, &[3, 8, 4])); // 4u
+        w.extend(spv_inst(Op::Constant, &[3, 9, 0xCAFE_BABE])); // sentinel local[0]
+        w.extend(spv_inst(Op::Constant, &[4, 25, 0, 1])); // 1u64 << 32
+        w.extend(spv_inst(Op::TypeStruct, &[10, 3])); // Inner { u32 @ 0xFFFF_FFF0 }
+        w.extend(spv_inst(Op::TypeStruct, &[11, 10])); // Outer { Inner @ 32 }
+        w.extend(spv_inst(Op::TypePointer, &[12, 5349, 11])); // PhysicalStorageBuffer *Outer
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[15, 3]));
+        w.extend(spv_inst(Op::TypeStruct, &[16, 15]));
+        w.extend(spv_inst(Op::TypePointer, &[17, 12, 16]));
+        w.extend(spv_inst(Op::TypePointer, &[18, 12, 3]));
+        w.extend(spv_inst(Op::Variable, &[17, 19, 12])); // out
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[20, 4]));
+        w.extend(spv_inst(Op::TypeStruct, &[21, 20]));
+        w.extend(spv_inst(Op::TypePointer, &[22, 12, 21]));
+        w.extend(spv_inst(Op::TypePointer, &[23, 12, 4]));
+        w.extend(spv_inst(Op::Variable, &[22, 24, 12])); // params64: [bda_addr, 1u64 << 32]
+        w.extend(spv_inst(Op::TypeArray, &[26, 3, 8])); // [u32; 4]
+        w.extend(spv_inst(Op::TypePointer, &[27, 7, 26])); // Function *[u32; 4]
+        w.extend(spv_inst(Op::TypePointer, &[28, 7, 3])); // Function *u32
+
+        w.extend(spv_inst(Op::Function, &[1, 40, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[41]));
+        // Load BDA address -> PhysicalStorageBuffer *Outer -> whole-struct OpLoad (hits Struct in emit_load_typed_raw)
+        w.extend(spv_inst(Op::AccessChain, &[23, 42, 24, 5, 5]));
+        w.extend(spv_inst(Op::Load, &[4, 43, 42]));
+        w.extend(spv_inst(Op::ConvertUToPtr, &[12, 44, 43]));
+        w.extend(spv_inst(Op::Load, &[11, 45, 44, 2, 4])); // Aligned 4
+        w.extend(spv_inst(Op::CompositeExtract, &[3, 46, 45, 0, 0]));
+        w.extend(spv_inst(Op::AccessChain, &[18, 47, 19, 5, 5]));
+        w.extend(spv_inst(Op::Store, &[47, 46])); // out[0] = 0
+
+        // Function-local array: local[0] = 0xCAFE_BABE; load with const 1<<32 & dyn 1<<32 -> both 0
+        w.extend(spv_inst(Op::Variable, &[27, 48, 7]));
+        w.extend(spv_inst(Op::AccessChain, &[28, 49, 48, 5]));
+        w.extend(spv_inst(Op::Store, &[49, 9]));
+        w.extend(spv_inst(Op::AccessChain, &[28, 50, 48, 25])); // const u64 (1<<32)
+        w.extend(spv_inst(Op::Load, &[3, 51, 50]));
+        w.extend(spv_inst(Op::AccessChain, &[18, 52, 19, 5, 6]));
+        w.extend(spv_inst(Op::Store, &[52, 51])); // out[1] = 0
+
+        w.extend(spv_inst(Op::AccessChain, &[23, 53, 24, 5, 6]));
+        w.extend(spv_inst(Op::Load, &[4, 54, 53])); // dyn u64 (1<<32)
+        w.extend(spv_inst(Op::AccessChain, &[28, 55, 48, 54]));
+        w.extend(spv_inst(Op::Load, &[3, 56, 55]));
+        w.extend(spv_inst(Op::AccessChain, &[18, 57, 19, 5, 7]));
+        w.extend(spv_inst(Op::Store, &[57, 56])); // out[2] = 0
+
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&w, "main")
+            .expect("compile RawAddr struct overflow & u64 local index test");
+        let bda_mem = [0xDEAD_BEEFu32; 32];
+        crate::runtime::register_device_memory_range(
+            bda_mem.as_ptr() as u64,
+            core::mem::size_of_val(&bda_mem) as u64,
+        );
+        let mut out = [777u32; 3];
+        let params64 = [bda_mem.as_ptr() as u64, 1u64 << 32];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: params64.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&params64) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 0b1,
+            num_workgroups: [1, 1, 1],
+            local_size: [4, 1, 1],
+            descriptors: &*desc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        crate::runtime::unregister_device_memory_range(
+            bda_mem.as_ptr() as u64,
+            core::mem::size_of_val(&bda_mem) as u64,
+        );
+        assert_eq!(
+            out,
+            [0, 0, 0],
+            "RawAddr struct offset overflow or u64 local index truncated into bounds"
+        );
+    }
+
+    #[test]
+    fn push_constant_oob_ptr_diff_and_const_sentinel_non_resurrection_and_bad_idx() {
+        // 1. PushConstant OOB pointer vs valid pointer OpPtrDiff must return 0 (no host ASLR leak).
+        // 2. StorageBuffer struct member at Offset 0xFFFF_FFFF (sticky u32::MAX) followed by
+        //    constant negative OpPtrAccessChain steps must NOT resurrect const_offset to Some(0).
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0500, 0, 120, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::Capability, &[11])); // Int64
+        w.extend(spv_inst(Op::Capability, &[39])); // Int8
+        w.extend(spv_inst(Op::Capability, &[4441])); // VariablePointersStorageBuffer
+        w.extend(spv_inst(Op::Capability, &[4442])); // VariablePointers
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 40, 0x6e69_616d, 0]));
+        w.extend(spv_inst(Op::ExecutionMode, &[40, 17, 4, 1, 1]));
+        // PushConstant Block { u32 @ 0 }
+        w.extend(spv_inst(Op::Decorate, &[10, 2])); // Block
+        w.extend(spv_inst(Op::MemberDecorate, &[10, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[12, 6, 4])); // PushConstant *u32 ArrayStride 4
+        // Sentinel StorageBuffer Block { u8 @ 0xFFFF_FFFF }
+        w.extend(spv_inst(Op::Decorate, &[14, 2])); // Block
+        w.extend(spv_inst(Op::MemberDecorate, &[14, 0, 35, 0xFFFF_FFFF]));
+        w.extend(spv_inst(Op::Decorate, &[16, 6, 1])); // StorageBuffer *u8 ArrayStride 1
+        w.extend(spv_inst(Op::Decorate, &[17, 34, 0])); // set 0 binding 0
+        w.extend(spv_inst(Op::Decorate, &[17, 33, 0]));
+        // Out StorageBuffer Block { u64[] }
+        w.extend(spv_inst(Op::Decorate, &[18, 6, 8]));
+        w.extend(spv_inst(Op::Decorate, &[19, 2]));
+        w.extend(spv_inst(Op::MemberDecorate, &[19, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[22, 34, 0])); // set 0 binding 1
+        w.extend(spv_inst(Op::Decorate, &[22, 33, 1]));
+
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::TypeInt, &[4, 32, 1])); // i32
+        w.extend(spv_inst(Op::TypeInt, &[5, 64, 0])); // u64
+        w.extend(spv_inst(Op::TypeInt, &[6, 8, 0])); // u8
+        w.extend(spv_inst(Op::Constant, &[3, 7, 0])); // 0u
+        w.extend(spv_inst(Op::Constant, &[3, 8, 1])); // 1u
+        w.extend(spv_inst(Op::Constant, &[4, 9, (-1i32) as u32])); // -1i
+        w.extend(spv_inst(Op::Constant, &[4, 25, (-0x7FFF_FFFFi32) as u32]));
+        w.extend(spv_inst(Op::Constant, &[4, 26, i32::MIN as u32]));
+
+        w.extend(spv_inst(Op::TypeStruct, &[10, 3]));
+        w.extend(spv_inst(Op::TypePointer, &[11, 9, 10])); // PushConstant *Block
+        w.extend(spv_inst(Op::TypePointer, &[12, 9, 3])); // PushConstant *u32
+        w.extend(spv_inst(Op::Variable, &[11, 13, 9])); // pc
+
+        w.extend(spv_inst(Op::TypeStruct, &[14, 6]));
+        w.extend(spv_inst(Op::TypePointer, &[15, 12, 14])); // StorageBuffer *SentinelBlock
+        w.extend(spv_inst(Op::TypePointer, &[16, 12, 6])); // StorageBuffer *u8
+        w.extend(spv_inst(Op::Variable, &[15, 17, 12])); // sentinel_ssbo
+
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[18, 5]));
+        w.extend(spv_inst(Op::TypeStruct, &[19, 18]));
+        w.extend(spv_inst(Op::TypePointer, &[20, 12, 19]));
+        w.extend(spv_inst(Op::TypePointer, &[21, 12, 5]));
+        w.extend(spv_inst(Op::Variable, &[20, 22, 12])); // out
+
+        w.extend(spv_inst(Op::Function, &[1, 40, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[41]));
+        // 1. PushConstant valid vs OOB OpPtrDiff -> must be 0
+        w.extend(spv_inst(Op::AccessChain, &[12, 42, 13, 7])); // &pc.x (offset 0)
+        w.extend(spv_inst(Op::PtrAccessChain, &[12, 43, 42, 9])); // OOB (-1 -> u32::MAX)
+        w.extend(spv_inst(Op::PtrDiff, &[5, 44, 42, 43]));
+        w.extend(spv_inst(Op::AccessChain, &[21, 45, 22, 7, 7]));
+        w.extend(spv_inst(Op::Store, &[45, 44])); // out[0] = diff
+
+        // 2. Sticky u32::MAX const_offset must not resurrect to offset 0 via constant negative steps
+        w.extend(spv_inst(Op::AccessChain, &[16, 46, 17, 7])); // offset = 0xFFFF_FFFF
+        w.extend(spv_inst(Op::PtrAccessChain, &[16, 47, 46, 25])); // -0x7FFF_FFFF
+        w.extend(spv_inst(Op::PtrAccessChain, &[16, 48, 47, 26])); // -0x8000_0000
+        w.extend(spv_inst(Op::Load, &[6, 49, 48]));
+        w.extend(spv_inst(Op::UConvert, &[5, 50, 49]));
+        w.extend(spv_inst(Op::AccessChain, &[21, 51, 22, 7, 8]));
+        w.extend(spv_inst(Op::Store, &[51, 50])); // out[1] = 0
+
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&w, "main")
+            .expect("compile PushConstant OpPtrDiff & const u32::MAX test");
+        let pc_data = [0x1234_5678u32; 4];
+        let ssbo_data = [0xAAu8; 16];
+        let mut out = [999u64; 2];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: ssbo_data.as_ptr() as *mut u8,
+            size: ssbo_data.len() as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 0b1,
+            num_workgroups: [1, 1, 1],
+            local_size: [4, 1, 1],
+            descriptors: &*desc,
+            push_constants: pc_data.as_ptr() as *const u8,
+            push_constants_size: core::mem::size_of_val(&pc_data) as u32,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(out[1], 0, "sticky u32::MAX const_offset must not resurrect to offset 0");
+        #[cfg(feature = "hardened")]
+        assert_eq!(out[0], 0, "hardened PushConstant OOB OpPtrDiff must not leak host pointer");
+
+        // 3. Dynamic float Element operand to OpPtrAccessChain must return Err, never panic Cranelift.
+        let mut bad = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0500, 0, 64, 0];
+        bad.extend(spv_inst(Op::Capability, &[1])); // Shader
+        bad.extend(spv_inst(Op::Capability, &[4441])); // VariablePointersStorageBuffer
+        bad.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        bad.extend(spv_inst(Op::EntryPoint, &[5, 30, 0x6e69_616d, 0]));
+        bad.extend(spv_inst(Op::ExecutionMode, &[30, 17, 4, 1, 1]));
+        bad.extend(spv_inst(Op::Decorate, &[10, 2]));
+        bad.extend(spv_inst(Op::MemberDecorate, &[10, 0, 35, 0]));
+        bad.extend(spv_inst(Op::Decorate, &[12, 6, 4]));
+        bad.extend(spv_inst(Op::Decorate, &[13, 34, 0]));
+        bad.extend(spv_inst(Op::Decorate, &[13, 33, 0]));
+        bad.extend(spv_inst(Op::TypeVoid, &[1]));
+        bad.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        bad.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+        bad.extend(spv_inst(Op::TypeFloat, &[4, 32]));
+        bad.extend(spv_inst(Op::Constant, &[3, 5, 0]));
+        bad.extend(spv_inst(Op::TypeStruct, &[10, 4]));
+        bad.extend(spv_inst(Op::TypePointer, &[11, 12, 10]));
+        bad.extend(spv_inst(Op::TypePointer, &[12, 12, 4]));
+        bad.extend(spv_inst(Op::Variable, &[11, 13, 12]));
+        bad.extend(spv_inst(Op::Function, &[1, 30, 0, 2]));
+        bad.extend(spv_inst(Op::Label, &[31]));
+        bad.extend(spv_inst(Op::AccessChain, &[12, 32, 13, 5]));
+        bad.extend(spv_inst(Op::Load, &[4, 33, 32])); // dynamic f32
+        bad.extend(spv_inst(Op::PtrAccessChain, &[12, 34, 32, 33])); // invalid f32 Element!
+        bad.extend(spv_inst(Op::Return, &[]));
+        bad.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(
+            compile_compute_shader(&bad, "main").is_err(),
+            "dynamic float Element to OpPtrAccessChain must return Err, not panic"
+        );
+    }
+
+    #[test]
+    fn ptr_access_chain_unsigned_neg_element_narrow_int_and_empty_struct_local() {
+        // 1. SPIR-V §3.42.19: OpPtrAccessChain Element is always signed even when Signedness=0.
+        //    Tests constant u32 0xFFFF_FFFF, dynamic u32 0xFFFF_FFFF on StorageBuffer & BDA RawAddr,
+        //    and dynamic u8 OpNot(0u8) == -1 (dirty upper bits in I32X4).
+        // 2. Dynamic u8 OpNot(254u8) == 1 (dirty upper bits 0xFFFF_FF01 in I32X4) indexing a
+        //    Local [u32; 4] must normalize to 1 and read local[1] == 222.
+        // 3. struct Empty {} inside struct S { a: [Empty; 1], b: f32 } with OOB &s.a[1] load
+        //    must compile & run cleanly without Cranelift type-mismatch panic.
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0500, 0, 160, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::Capability, &[11])); // Int64
+        w.extend(spv_inst(Op::Capability, &[39])); // Int8
+        w.extend(spv_inst(Op::Capability, &[4441])); // VariablePointersStorageBuffer
+        w.extend(spv_inst(Op::Capability, &[5347])); // PhysicalStorageBufferAddresses
+        w.extend(spv_inst(Op::MemoryModel, &[2, 1])); // PhysicalStorageBuffer64 GLSL450
+        w.extend(spv_inst(Op::EntryPoint, &[5, 50, 0x6e69_616d, 0]));
+        w.extend(spv_inst(Op::ExecutionMode, &[50, 17, 4, 1, 1]));
+
+        w.extend(spv_inst(Op::Decorate, &[12, 6, 4])); // RuntimeArray<u32> stride 4
+        w.extend(spv_inst(Op::Decorate, &[13, 2])); // Block
+        w.extend(spv_inst(Op::MemberDecorate, &[13, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[15, 6, 4])); // StorageBuffer *u32 stride 4
+        w.extend(spv_inst(Op::Decorate, &[16, 34, 0])); // in: set 0 binding 0
+        w.extend(spv_inst(Op::Decorate, &[16, 33, 0]));
+        w.extend(spv_inst(Op::Decorate, &[17, 34, 0])); // out: set 0 binding 1
+        w.extend(spv_inst(Op::Decorate, &[17, 33, 1]));
+        w.extend(spv_inst(Op::Decorate, &[18, 34, 0])); // dyn_params: set 0 binding 2
+        w.extend(spv_inst(Op::Decorate, &[18, 33, 2]));
+        w.extend(spv_inst(Op::Decorate, &[19, 6, 8])); // RuntimeArray<u64> stride 8
+        w.extend(spv_inst(Op::Decorate, &[20, 2])); // Block
+        w.extend(spv_inst(Op::MemberDecorate, &[20, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[23, 34, 0])); // bda_addr: set 0 binding 3
+        w.extend(spv_inst(Op::Decorate, &[23, 33, 3]));
+        w.extend(spv_inst(Op::Decorate, &[24, 6, 4])); // PhysicalStorageBuffer *u32 stride 4
+
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32 (Signedness=0)
+        w.extend(spv_inst(Op::TypeInt, &[4, 8, 0])); // u8 (Signedness=0)
+        w.extend(spv_inst(Op::TypeInt, &[5, 64, 0])); // u64
+        w.extend(spv_inst(Op::TypeFloat, &[6, 32])); // f32
+        w.extend(spv_inst(Op::Constant, &[3, 7, 0])); // 0u
+        w.extend(spv_inst(Op::Constant, &[3, 8, 1])); // 1u
+        w.extend(spv_inst(Op::Constant, &[3, 9, 2])); // 2u
+        w.extend(spv_inst(Op::Constant, &[3, 10, 3])); // 3u
+        w.extend(spv_inst(Op::Constant, &[3, 11, 4])); // 4u
+        w.extend(spv_inst(Op::Constant, &[3, 25, 5])); // 5u
+        w.extend(spv_inst(Op::Constant, &[3, 26, 0xFFFF_FFFF])); // const u32(-1)
+        w.extend(spv_inst(Op::Constant, &[3, 27, 222]));
+        w.extend(spv_inst(Op::Constant, &[6, 28, 42.0f32.to_bits()]));
+
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[12, 3]));
+        w.extend(spv_inst(Op::TypeStruct, &[13, 12]));
+        w.extend(spv_inst(Op::TypePointer, &[14, 12, 13]));
+        w.extend(spv_inst(Op::TypePointer, &[15, 12, 3]));
+        w.extend(spv_inst(Op::Variable, &[14, 16, 12])); // in
+        w.extend(spv_inst(Op::Variable, &[14, 17, 12])); // out
+        w.extend(spv_inst(Op::Variable, &[14, 18, 12])); // dyn_params: [0xFFFF_FFFF, 0, 254]
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[19, 5]));
+        w.extend(spv_inst(Op::TypeStruct, &[20, 19]));
+        w.extend(spv_inst(Op::TypePointer, &[21, 12, 20]));
+        w.extend(spv_inst(Op::TypePointer, &[22, 12, 5]));
+        w.extend(spv_inst(Op::Variable, &[21, 23, 12])); // bda_addr
+        w.extend(spv_inst(Op::TypePointer, &[24, 5349, 3])); // PhysicalStorageBuffer *u32
+
+        // Local [u32; 4]
+        w.extend(spv_inst(Op::TypeArray, &[30, 3, 11]));
+        w.extend(spv_inst(Op::TypePointer, &[31, 7, 30]));
+        w.extend(spv_inst(Op::TypePointer, &[32, 7, 3]));
+
+        // struct Empty {} ; struct S { a: [Empty; 1], b: f32 }
+        w.extend(spv_inst(Op::TypeStruct, &[33])); // Empty
+        w.extend(spv_inst(Op::TypeArray, &[34, 33, 8])); // [Empty; 1]
+        w.extend(spv_inst(Op::TypeStruct, &[35, 34, 6])); // S
+        w.extend(spv_inst(Op::TypePointer, &[36, 7, 35])); // Function *S
+        w.extend(spv_inst(Op::TypePointer, &[37, 7, 33])); // Function *Empty
+        w.extend(spv_inst(Op::TypePointer, &[38, 7, 6])); // Function *f32
+
+        w.extend(spv_inst(Op::Function, &[1, 50, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[51]));
+        w.extend(spv_inst(Op::Variable, &[31, 52, 7])); // local_arr: [u32; 4]
+        w.extend(spv_inst(Op::Variable, &[36, 53, 7])); // local_s: S
+
+        // Dynamic params
+        w.extend(spv_inst(Op::AccessChain, &[15, 54, 18, 7, 7]));
+        w.extend(spv_inst(Op::Load, &[3, 55, 54])); // dyn u32 0xFFFF_FFFF
+        w.extend(spv_inst(Op::AccessChain, &[15, 56, 18, 7, 8]));
+        w.extend(spv_inst(Op::Load, &[3, 57, 56])); // 0u32
+        w.extend(spv_inst(Op::UConvert, &[4, 58, 57])); // 0u8
+        w.extend(spv_inst(Op::Not, &[4, 59, 58])); // u8 0xFF (dirty upper bits in I32X4!)
+        w.extend(spv_inst(Op::AccessChain, &[15, 60, 18, 7, 9]));
+        w.extend(spv_inst(Op::Load, &[3, 61, 60])); // 254u32
+        w.extend(spv_inst(Op::UConvert, &[4, 62, 61])); // 254u8
+        w.extend(spv_inst(Op::Not, &[4, 63, 62])); // u8 1 (dirty upper bits 0xFFFF_FF01 in I32X4!)
+
+        // Base &in[2]
+        w.extend(spv_inst(Op::AccessChain, &[15, 64, 16, 7, 9]));
+
+        // out[0]: const u32 0xFFFF_FFFF on StorageBuffer &in[2] -> in[1] == 20
+        w.extend(spv_inst(Op::PtrAccessChain, &[15, 65, 64, 26]));
+        w.extend(spv_inst(Op::Load, &[3, 66, 65]));
+        w.extend(spv_inst(Op::AccessChain, &[15, 67, 17, 7, 7]));
+        w.extend(spv_inst(Op::Store, &[67, 66]));
+
+        // out[1]: dyn u32 0xFFFF_FFFF on StorageBuffer &in[2] -> in[1] == 20
+        w.extend(spv_inst(Op::PtrAccessChain, &[15, 68, 64, 55]));
+        w.extend(spv_inst(Op::Load, &[3, 69, 68]));
+        w.extend(spv_inst(Op::AccessChain, &[15, 70, 17, 7, 8]));
+        w.extend(spv_inst(Op::Store, &[70, 69]));
+
+        // out[2]: dyn u32 0xFFFF_FFFF on PhysicalStorageBuffer &bda[2] -> bda[1] == 200
+        w.extend(spv_inst(Op::AccessChain, &[22, 71, 23, 7, 7]));
+        w.extend(spv_inst(Op::Load, &[5, 72, 71])); // &bda[2]
+        w.extend(spv_inst(Op::ConvertUToPtr, &[24, 73, 72]));
+        w.extend(spv_inst(Op::PtrAccessChain, &[24, 74, 73, 55]));
+        w.extend(spv_inst(Op::Load, &[3, 75, 74, 2, 4])); // Aligned 4
+        w.extend(spv_inst(Op::AccessChain, &[15, 76, 17, 7, 9]));
+        w.extend(spv_inst(Op::Store, &[76, 75]));
+
+        // out[3]: dyn u8 OpNot(0u8) (0xFF -> -1) on StorageBuffer &in[2] -> in[1] == 20
+        w.extend(spv_inst(Op::PtrAccessChain, &[15, 77, 64, 59]));
+        w.extend(spv_inst(Op::Load, &[3, 78, 77]));
+        w.extend(spv_inst(Op::AccessChain, &[15, 79, 17, 7, 10]));
+        w.extend(spv_inst(Op::Store, &[79, 78]));
+
+        // out[4]: dyn u8 OpNot(254u8) (1 with dirty upper bits) indexing Local [u32; 4] -> 222
+        w.extend(spv_inst(Op::AccessChain, &[32, 80, 52, 8]));
+        w.extend(spv_inst(Op::Store, &[80, 27]));
+        w.extend(spv_inst(Op::AccessChain, &[32, 81, 52, 63]));
+        w.extend(spv_inst(Op::Load, &[3, 82, 81]));
+        w.extend(spv_inst(Op::AccessChain, &[15, 83, 17, 7, 11]));
+        w.extend(spv_inst(Op::Store, &[83, 82]));
+
+        // out[5]: struct S { a: [Empty; 1], b: f32 } -> OOB &s.a[1] load must not panic, s.b == 42
+        w.extend(spv_inst(Op::AccessChain, &[38, 84, 53, 8])); // &s.b
+        w.extend(spv_inst(Op::Store, &[84, 28])); // s.b = 42.0
+        w.extend(spv_inst(Op::AccessChain, &[37, 85, 53, 7, 8])); // &s.a[1] (OOB!)
+        w.extend(spv_inst(Op::Load, &[33, 86, 85])); // load Empty (0 components)
+        w.extend(spv_inst(Op::Load, &[6, 87, 84])); // load s.b
+        w.extend(spv_inst(Op::ConvertFToU, &[3, 88, 87])); // 42u
+        w.extend(spv_inst(Op::AccessChain, &[15, 89, 17, 7, 25]));
+        w.extend(spv_inst(Op::Store, &[89, 88]));
+
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&w, "main")
+            .expect("compile unsigned neg OpPtrAccessChain, narrow int & empty struct local test");
+        let in_buf = [10u32, 20, 30, 40];
+        let bda_buf = [100u32, 200, 300, 400];
+        crate::runtime::register_device_memory_range(
+            bda_buf.as_ptr() as u64,
+            core::mem::size_of_val(&bda_buf) as u64,
+        );
+        let dyn_params = [0xFFFF_FFFFu32, 0u32, 254u32];
+        let bda_ptr_2 = [unsafe { bda_buf.as_ptr().add(2) } as u64];
+        let mut out_buf = [0u32; 6];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: in_buf.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&in_buf) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: out_buf.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out_buf) as u64,
+        };
+        desc.buffers[0][2] = DescriptorBufferBinding {
+            ptr: dyn_params.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&dyn_params) as u64,
+        };
+        desc.buffers[0][3] = DescriptorBufferBinding {
+            ptr: bda_ptr_2.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&bda_ptr_2) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 0b1,
+            num_workgroups: [1, 1, 1],
+            local_size: [4, 1, 1],
+            descriptors: &*desc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        crate::runtime::unregister_device_memory_range(
+            bda_buf.as_ptr() as u64,
+            core::mem::size_of_val(&bda_buf) as u64,
+        );
+        assert_eq!(
+            out_buf,
+            [20, 20, 200, 20, 222, 42],
+            "unsigned neg OpPtrAccessChain / narrow-int normalization / empty-struct local mismatch"
+        );
+
+        // 4. Constant float indices must be rejected on both OpAccessChain (Local) and OpPtrAccessChain.
+        for use_ptr_ac in [false, true] {
+            let mut bad = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0500, 0, 64, 0];
+            bad.extend(spv_inst(Op::Capability, &[1])); // Shader
+            bad.extend(spv_inst(Op::Capability, &[4441])); // VariablePointersStorageBuffer
+            bad.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+            bad.extend(spv_inst(Op::EntryPoint, &[5, 30, 0x6e69_616d, 0]));
+            bad.extend(spv_inst(Op::ExecutionMode, &[30, 17, 4, 1, 1]));
+            bad.extend(spv_inst(Op::Decorate, &[10, 2]));
+            bad.extend(spv_inst(Op::MemberDecorate, &[10, 0, 35, 0]));
+            bad.extend(spv_inst(Op::Decorate, &[12, 6, 4]));
+            bad.extend(spv_inst(Op::Decorate, &[13, 34, 0]));
+            bad.extend(spv_inst(Op::Decorate, &[13, 33, 0]));
+            bad.extend(spv_inst(Op::TypeVoid, &[1]));
+            bad.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+            bad.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+            bad.extend(spv_inst(Op::TypeFloat, &[4, 32]));
+            bad.extend(spv_inst(Op::Constant, &[3, 5, 0]));
+            bad.extend(spv_inst(Op::Constant, &[3, 6, 4]));
+            bad.extend(spv_inst(Op::Constant, &[4, 7, 1.0f32.to_bits()])); // invalid f32 const index
+            bad.extend(spv_inst(Op::TypeStruct, &[10, 3]));
+            bad.extend(spv_inst(Op::TypePointer, &[11, 12, 10]));
+            bad.extend(spv_inst(Op::TypePointer, &[12, 12, 3]));
+            bad.extend(spv_inst(Op::Variable, &[11, 13, 12]));
+            bad.extend(spv_inst(Op::TypeArray, &[14, 3, 6]));
+            bad.extend(spv_inst(Op::TypePointer, &[15, 7, 14]));
+            bad.extend(spv_inst(Op::TypePointer, &[16, 7, 3]));
+            bad.extend(spv_inst(Op::Function, &[1, 30, 0, 2]));
+            bad.extend(spv_inst(Op::Label, &[31]));
+            if use_ptr_ac {
+                bad.extend(spv_inst(Op::AccessChain, &[12, 32, 13, 5]));
+                bad.extend(spv_inst(Op::PtrAccessChain, &[12, 33, 32, 7]));
+            } else {
+                bad.extend(spv_inst(Op::Variable, &[15, 32, 7]));
+                bad.extend(spv_inst(Op::AccessChain, &[16, 33, 32, 7]));
+            }
+            bad.extend(spv_inst(Op::Return, &[]));
+            bad.extend(spv_inst(Op::FunctionEnd, &[]));
+            assert!(
+                compile_compute_shader(&bad, "main").is_err(),
+                "constant float index must be rejected (use_ptr_ac={use_ptr_ac})"
+            );
+        }
+    }

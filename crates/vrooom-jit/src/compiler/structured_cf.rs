@@ -334,10 +334,10 @@ impl<'a> WaveLowerer<'a> {
         loop_ctx: Option<LoopCtx>,
         switch_ctx: Option<&SwitchCtx>,
     ) -> Result<(), CompileError> {
-        const MAX_REGION_DEPTH: u32 = 256;
+        const MAX_REGION_DEPTH: u32 = 128;
         if self.region_depth >= MAX_REGION_DEPTH {
             return Err(CompileError::Unsupported(
-                "control-flow region nesting exceeds maximum depth (256)".into(),
+                "control-flow region nesting exceeds maximum depth (128)".into(),
             ));
         }
         self.region_depth += 1;

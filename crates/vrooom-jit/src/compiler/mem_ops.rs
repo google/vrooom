@@ -220,7 +220,10 @@ impl<'a> WaveLowerer<'a> {
                     )));
                 }
                 let comp_tys = self.type_component_types(res_ty);
-                let comp_count = comp_tys.len().max(1);
+                if comp_tys.is_empty() {
+                    return Ok(SimdVal::Vector(Vec::new()));
+                }
+                let comp_count = comp_tys.len();
                 if let Some(dyn_var) = dyn_comp_offset {
                     let dyn_v = self.fb.use_var(dyn_var);
                     let zeros: Vec<Value> = comp_tys.iter().map(|&t| self.zero_vec(t)).collect();
@@ -260,9 +263,19 @@ impl<'a> WaveLowerer<'a> {
                         SimdVal::Vector(out)
                     }
                 } else if comp_count == 1 {
-                    let vty = comp_tys.first().copied().unwrap_or(types::I32X4);
+                    let vty = comp_tys[0];
                     let mut v = if comp_offset < vars.len() {
-                        self.fb.use_var(vars[comp_offset])
+                        let cand = self.fb.use_var(vars[comp_offset]);
+                        let ct = self.fb.func.dfg.value_type(cand);
+                        if ct == vty {
+                            cand
+                        } else if dyn_oob.is_some() {
+                            self.zero_vec(vty)
+                        } else {
+                            return Err(CompileError::Unsupported(format!(
+                                "local OpLoad type mismatch at component 0 (off={comp_offset}): var={ct} vs res={vty}"
+                            )));
+                        }
                     } else {
                         self.zero_vec(vty)
                     };
@@ -274,25 +287,30 @@ impl<'a> WaveLowerer<'a> {
                     }
                     SimdVal::Scalar(v)
                 } else {
-                    let mut out: Vec<Value> = (0..comp_count)
-                        .map(|i| {
-                            if comp_offset + i < vars.len() {
-                                self.fb.use_var(vars[comp_offset + i])
+                    let mut out = Vec::with_capacity(comp_count);
+                    for (i, &ety) in comp_tys.iter().enumerate() {
+                        let val = if comp_offset + i < vars.len() {
+                            let cand = self.fb.use_var(vars[comp_offset + i]);
+                            let ct = self.fb.func.dfg.value_type(cand);
+                            if ct == ety {
+                                cand
+                            } else if dyn_oob.is_some() {
+                                self.zero_vec(ety)
                             } else {
-                                self.zero_vec(
-                                    comp_tys.get(i).copied().unwrap_or(types::I32X4),
-                                )
+                                return Err(CompileError::Unsupported(format!(
+                                    "local OpLoad type mismatch at component {i} (off={comp_offset}): var={ct} vs res={ety}"
+                                )));
                             }
-                        })
-                        .collect();
+                        } else {
+                            self.zero_vec(ety)
+                        };
+                        out.push(val);
+                    }
                     if let Some(oob_var) = dyn_oob {
                         let oob_m = self.fb.use_var(oob_var);
                         let in_b = self.fb.ins().bnot(oob_m);
-                        let zeros: Vec<Value> = (0..comp_count)
-                            .map(|i| {
-                                self.zero_vec(comp_tys.get(i).copied().unwrap_or(types::I32X4))
-                            })
-                            .collect();
+                        let zeros: Vec<Value> =
+                            comp_tys.iter().map(|&t| self.zero_vec(t)).collect();
                         out = self.masked_select_slice(in_b, &out, &zeros);
                     }
                     SimdVal::Vector(out)
@@ -2518,7 +2536,17 @@ impl<'a> WaveLowerer<'a> {
                         .get(&(ty_id, m as u32))
                         .copied()
                         .unwrap_or(false);
-                    self.emit_load_typed_raw(addrs, bounds, base_delta + moff, mty, ms, rm, out);
+                    if let Some(d) = base_delta.checked_add(moff) {
+                        self.emit_load_typed_raw(addrs, bounds, d, mty, ms, rm, out);
+                    } else {
+                        for t in self.type_component_types(mty) {
+                            if t == types::I64 {
+                                out.push(self.fb.ins().iconst(types::I64, 0));
+                            } else {
+                                out.push(self.zero_vec(t));
+                            }
+                        }
+                    }
                 }
             }
             Some(SpirvType::Matrix { col_ty, col_count }) => {
@@ -2941,6 +2969,9 @@ impl<'a> WaveLowerer<'a> {
                             "OpStore component type mismatch on pointer-bearing local %{pointee_ty}"
                         )));
                     }
+                }
+                if comps.is_empty() {
+                    return Ok(());
                 }
                 let mut mask = self.fb.use_var(self.exec_mask_var);
                 if let Some(oob_var) = dyn_oob {

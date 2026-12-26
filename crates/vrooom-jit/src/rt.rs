@@ -2843,8 +2843,9 @@ pub unsafe fn finalize_as_aabb_flag(dst_ptr: *mut u8, dst_size: u64) {
     }
     let mut hdr = core::ptr::read_unaligned(dst_ptr as *const AsHeader);
     if hdr.magic == AS_MAGIC_BLAS {
-        let prims_off = hdr.prims_offset as u64;
+        let mut has_aabb = false;
         if hdr.prim_count > 0 {
+            let prims_off = hdr.prims_offset as u64;
             let Some(prims_bytes) = (hdr.prim_count as u64).checked_mul(size_of::<BlasPrim>() as u64)
             else {
                 return;
@@ -2855,14 +2856,13 @@ pub unsafe fn finalize_as_aabb_flag(dst_ptr: *mut u8, dst_size: u64) {
             if (prims_off as usize) < size_of::<AsHeader>() || prims_end > eff_size {
                 return;
             }
-        }
-        let prims = dst_ptr.add(hdr.prims_offset as usize) as *const BlasPrim;
-        let mut has_aabb = false;
-        for i in 0..hdr.prim_count as usize {
-            let prim = core::ptr::read_unaligned(prims.add(i));
-            if (prim.flags & PRIM_FLAG_AABB) != 0 {
-                has_aabb = true;
-                break;
+            let prims = dst_ptr.add(hdr.prims_offset as usize) as *const BlasPrim;
+            for i in 0..hdr.prim_count as usize {
+                let prim = core::ptr::read_unaligned(prims.add(i));
+                if (prim.flags & PRIM_FLAG_AABB) != 0 {
+                    has_aabb = true;
+                    break;
+                }
             }
         }
         if has_aabb {
@@ -2872,8 +2872,9 @@ pub unsafe fn finalize_as_aabb_flag(dst_ptr: *mut u8, dst_size: u64) {
         }
         core::ptr::write_unaligned(dst_ptr as *mut AsHeader, hdr);
     } else if hdr.magic == AS_MAGIC_TLAS {
-        let insts_off = hdr.prims_offset as u64;
+        let mut has_aabb = false;
         if hdr.prim_count > 0 {
+            let insts_off = hdr.prims_offset as u64;
             let Some(insts_bytes) = (hdr.prim_count as u64).checked_mul(size_of::<TlasInst>() as u64)
             else {
                 return;
@@ -2884,27 +2885,28 @@ pub unsafe fn finalize_as_aabb_flag(dst_ptr: *mut u8, dst_size: u64) {
             if (insts_off as usize) < size_of::<AsHeader>() || insts_end > eff_size {
                 return;
             }
-        }
-        let insts = dst_ptr.add(hdr.prims_offset as usize) as *const TlasInst;
-        let mut has_aabb = false;
-        for i in 0..hdr.prim_count as usize {
-            let inst = core::ptr::read_unaligned(insts.add(i));
-            let bp = inst.blas_ptr as *const AsHeader;
-            if bp.is_null() {
-                continue;
-            }
-            #[cfg(feature = "hardened")]
-            let Some(b_sz) = crate::runtime::validate_as_ptr(bp as u64) else {
-                continue;
-            };
-            #[cfg(feature = "hardened")]
-            if (b_sz as usize) < size_of::<AsHeader>() {
-                continue;
-            }
-            let bhdr = core::ptr::read_unaligned(bp);
-            if bhdr.magic == AS_MAGIC_BLAS && (bhdr.build_flags & AS_INTERNAL_FLAG_HAS_AABBS) != 0 {
-                has_aabb = true;
-                break;
+            let insts = dst_ptr.add(hdr.prims_offset as usize) as *const TlasInst;
+            for i in 0..hdr.prim_count as usize {
+                let inst = core::ptr::read_unaligned(insts.add(i));
+                let bp = inst.blas_ptr as *const AsHeader;
+                if bp.is_null() {
+                    continue;
+                }
+                #[cfg(feature = "hardened")]
+                let Some(b_sz) = crate::runtime::validate_as_ptr(bp as u64) else {
+                    continue;
+                };
+                #[cfg(feature = "hardened")]
+                if (b_sz as usize) < size_of::<AsHeader>() {
+                    continue;
+                }
+                let bhdr = core::ptr::read_unaligned(bp);
+                if bhdr.magic == AS_MAGIC_BLAS
+                    && (bhdr.build_flags & AS_INTERNAL_FLAG_HAS_AABBS) != 0
+                {
+                    has_aabb = true;
+                    break;
+                }
             }
         }
         if has_aabb {
@@ -3855,5 +3857,32 @@ mod tests {
         }
         crate::runtime::unregister_as_range(tlas_buf.as_ptr() as u64);
         crate::runtime::unregister_as_range(blas_buf.as_ptr() as u64);
+    }
+
+    #[test]
+    fn finalize_as_aabb_flag_zero_prims_huge_offset_safe() {
+        for magic in [AS_MAGIC_BLAS, AS_MAGIC_TLAS] {
+            let mut hdr = AsHeader {
+                magic,
+                version: AS_FORMAT_VERSION,
+                build_flags: AS_INTERNAL_FLAG_HAS_AABBS,
+                prim_count: 0,
+                prims_offset: 0x7FFF_0000,
+                used_bytes: size_of::<AsHeader>() as u64,
+                ..AsHeader::default()
+            };
+            let addr = (&mut hdr as *mut AsHeader) as u64;
+            let sz = size_of::<AsHeader>() as u64;
+            crate::runtime::register_as_range(addr, sz);
+            unsafe {
+                finalize_as_aabb_flag(addr as *mut u8, sz);
+            }
+            crate::runtime::unregister_as_range(addr);
+            assert_eq!(
+                hdr.build_flags & AS_INTERNAL_FLAG_HAS_AABBS,
+                0,
+                "zero-prim AS with huge prims_offset must safely clear HAS_AABBS"
+            );
+        }
     }
 }

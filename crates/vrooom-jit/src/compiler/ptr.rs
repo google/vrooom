@@ -405,6 +405,200 @@ impl<'a> WaveLowerer<'a> {
         )))
     }
 
+    /// Extract a compile-time non-negative integer index saturated to `u32::MAX` (sticky OOB
+    /// sentinel) when a signed constant is negative or a 64-bit constant exceeds `u32::MAX`.
+    /// Returns `None` for non-integer constants so malformed float indices route to the error path.
+    fn const_index_u32_sat(&self, id: u32) -> Option<u32> {
+        let SpirvConst::Scalar { bits, ty_id } = self.spv.consts.get(&id)? else {
+            return None;
+        };
+        let Some(&SpirvType::Int { width, signed: is_signed }) = self.spv.types.get(ty_id) else {
+            return None;
+        };
+        let is_neg = is_signed
+            && match width {
+                64 => (*bits as i64) < 0,
+                16 => (*bits as i16) < 0,
+                8 => (*bits as i8) < 0,
+                _ => (*bits as i32) < 0,
+            };
+        if is_neg {
+            return Some(u32::MAX);
+        }
+        let val_u64 = match width {
+            64 => *bits,
+            16 => (*bits as u16) as u64,
+            8 => (*bits as u8) as u64,
+            _ => (*bits as u32) as u64,
+        };
+        if val_u64 >= u32::MAX as u64 {
+            Some(u32::MAX)
+        } else {
+            Some(val_u64 as u32)
+        }
+    }
+
+    /// Evaluate a dynamic index as `I32X4` where any negative signed lane or 64-bit lane
+    /// `>= u32::MAX` saturates to `u32::MAX` instead of truncating to 0, and narrow 8/16-bit
+    /// integer lanes are normalized before use.
+    fn eval_index_u32x4_sat(&mut self, idx_id: u32) -> Result<Value, CompileError> {
+        let idx_ty = self
+            .ssa_types
+            .get(&idx_id)
+            .copied()
+            .or_else(|| self.spv.consts.get(&idx_id).and_then(|c| c.ty_id(None)));
+        let (int_width, is_signed) = match idx_ty.and_then(|t| self.spv.types.get(&t)) {
+            Some(SpirvType::Int { width, signed }) => (*width, *signed),
+            _ => (32, false),
+        };
+        let comps = self.eval_val(idx_id)?.as_components();
+        if comps.is_empty() {
+            return Err(CompileError::Unsupported(
+                "index operand has 0 components".into(),
+            ));
+        }
+        if comps.len() >= 4 && self.fb.func.dfg.value_type(comps[0]) == types::I64 {
+            let max32 = self.fb.ins().iconst(types::I64, u32::MAX as i64);
+            let oob32 = self.fb.ins().iconst(types::I32, -1);
+            let mut v = self.splat_i32(0);
+            for lane in 0..4u8 {
+                let idx64 = comps[lane as usize];
+                let ok = self.fb.ins().icmp(IntCC::UnsignedLessThan, idx64, max32);
+                let lo = self.fb.ins().ireduce(types::I32, idx64);
+                let sat = self.fb.ins().select(ok, lo, oob32);
+                v = self.fb.ins().insertlane(v, sat, lane);
+            }
+            Ok(v)
+        } else if self.fb.func.dfg.value_type(comps[0]) == types::I32X4 {
+            let norm = if int_width < 32 {
+                self.normalize_small_int_vec(comps[0], int_width, is_signed)
+            } else {
+                comps[0]
+            };
+            if is_signed {
+                let zero = self.splat_i32(0);
+                let neg = self.fb.ins().icmp(IntCC::SignedLessThan, norm, zero);
+                Ok(self.fb.ins().bor(norm, neg))
+            } else {
+                Ok(norm)
+            }
+        } else {
+            Err(CompileError::Unsupported(
+                "index operand must be integer scalar".into(),
+            ))
+        }
+    }
+
+    /// Add an `OpPtrAccessChain` `Element` step (`idx * stride`) to an `I32X4`
+    /// buffer/workgroup/push-constant byte offset. Per SPIR-V §3.42.19, `Element` is always
+    /// treated as signed (even when `Signedness = 0`), allowing valid in-bounds negative steps
+    /// while avoiding `i64` multiplication overflow and 64-bit truncation, saturating
+    /// underflow/overflow to sticky `u32::MAX`, and never un-saturating a lane already at
+    /// `u32::MAX`.
+    fn emit_checked_ptr_access_step(
+        &mut self,
+        byte_offset: Variable,
+        const_offset: Option<&mut Option<u32>>,
+        idx_id: u32,
+        stride: u32,
+    ) -> Result<(), CompileError> {
+        let idx_ty = self
+            .ssa_types
+            .get(&idx_id)
+            .copied()
+            .or_else(|| self.spv.consts.get(&idx_id).and_then(|c| c.ty_id(None)));
+        let Some(&SpirvType::Int { width: int_width, .. }) =
+            idx_ty.and_then(|t| self.spv.types.get(&t))
+        else {
+            return Err(CompileError::Unsupported(
+                "OpPtrAccessChain Element operand must be integer scalar".into(),
+            ));
+        };
+
+        if let Some(SpirvConst::Scalar { bits, .. }) = self.spv.consts.get(&idx_id) {
+            // SPIR-V §3.42.19: Element in OpPtrAccessChain is always treated as signed.
+            let val_i128: i128 = match int_width {
+                64 => (*bits as i64) as i128,
+                16 => (*bits as i16) as i128,
+                8 => (*bits as i8) as i128,
+                _ => (*bits as i32) as i128,
+            };
+            let delta_i128 = val_i128 * (stride as i128);
+            if let Some(co) = const_offset {
+                *co = co.and_then(|base| {
+                    let next = (base as i128) + delta_i128;
+                    if next >= 0 && next < (u32::MAX as i128) {
+                        Some(next as u32)
+                    } else {
+                        None
+                    }
+                });
+            }
+            if delta_i128 == 0 {
+                return Ok(());
+            }
+            if delta_i128 > 0 {
+                if delta_i128 >= u32::MAX as i128 {
+                    let oob = self.splat_i32(-1);
+                    self.fb.def_var(byte_offset, oob);
+                } else {
+                    self.emit_checked_buf_offset_const(byte_offset, None, delta_i128 as u32);
+                }
+            } else {
+                let abs_d = -delta_i128;
+                if abs_d >= u32::MAX as i128 {
+                    let oob = self.splat_i32(-1);
+                    self.fb.def_var(byte_offset, oob);
+                } else {
+                    let d_v = self.splat_i32(abs_d as i32);
+                    let oob_v = self.splat_i32(-1);
+                    let cur = self.fb.use_var(byte_offset);
+                    let was_oob = self.fb.ins().icmp(IntCC::Equal, cur, oob_v);
+                    let underflow = self.fb.ins().icmp(IntCC::UnsignedLessThan, cur, d_v);
+                    let diff = self.fb.ins().isub(cur, d_v);
+                    let bad = self.fb.ins().bor(was_oob, underflow);
+                    let next = self.fb.ins().bor(diff, bad);
+                    self.fb.def_var(byte_offset, next);
+                }
+            }
+            return Ok(());
+        }
+
+        if let Some(co) = const_offset {
+            *co = None;
+        }
+        if stride == 0 {
+            return Ok(());
+        }
+        let idx64 = self.eval_index_i64x4(idx_id, true)?;
+        let cur = self.fb.use_var(byte_offset);
+        let max_mag = (u32::MAX as i64) / (stride as i64);
+        let max_mag_v = self.fb.ins().iconst(types::I64, max_mag);
+        let min_mag_v = self.fb.ins().iconst(types::I64, -max_mag);
+        let limit64 = self.fb.ins().iconst(types::I64, u32::MAX as i64);
+        let oob32 = self.fb.ins().iconst(types::I32, -1);
+        let mut next = self.zero_vec(types::I32X4);
+        for lane in 0..4u8 {
+            let cur32 = self.fb.ins().extractlane(cur, lane);
+            let not_oob = self.fb.ins().icmp_imm_u(IntCC::NotEqual, cur32, -1);
+            let cur64 = self.fb.ins().uextend(types::I64, cur32);
+            let i64_val = idx64[lane as usize];
+            let ge = self.fb.ins().icmp(IntCC::SignedGreaterThanOrEqual, i64_val, min_mag_v);
+            let le = self.fb.ins().icmp(IntCC::SignedLessThanOrEqual, i64_val, max_mag_v);
+            let idx_ok = self.fb.ins().band(ge, le);
+            let delta64 = self.fb.ins().imul_imm_u(i64_val, stride as i64);
+            let sum64 = self.fb.ins().iadd(cur64, delta64);
+            let in_range = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum64, limit64);
+            let ok0 = self.fb.ins().band(not_oob, idx_ok);
+            let ok = self.fb.ins().band(ok0, in_range);
+            let sum32 = self.fb.ins().ireduce(types::I32, sum64);
+            let lane_res = self.fb.ins().select(ok, sum32, oob32);
+            next = self.fb.ins().insertlane(next, lane_res, lane);
+        }
+        self.fb.def_var(byte_offset, next);
+        Ok(())
+    }
+
     pub(super) fn const_u32(&self, id: u32) -> Option<u32> {
         match self.spv.consts.get(&id) {
             Some(SpirvConst::Scalar { bits, .. }) => Some(*bits as u32),
@@ -434,7 +628,9 @@ impl<'a> WaveLowerer<'a> {
         delta_u32: u32,
     ) {
         if let Some(co) = const_offset {
-            *co = co.and_then(|c| c.checked_add(delta_u32));
+            *co = co
+                .and_then(|c| c.checked_add(delta_u32))
+                .filter(|&n| n < u32::MAX);
         }
         if delta_u32 != 0 {
             let off_v = self.splat_i32(delta_u32 as i32);
@@ -612,27 +808,44 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
-    pub(super) fn eval_index_i64x4(&mut self, idx_id: u32) -> Result<[Value; 4], CompileError> {
+    pub(super) fn eval_index_i64x4(
+        &mut self,
+        idx_id: u32,
+        force_signed: bool,
+    ) -> Result<[Value; 4], CompileError> {
         let comps = self.eval_val(idx_id)?.as_components();
-        if comps.len() >= 4 && self.fb.func.dfg.value_type(comps[0]) == types::I64 {
+        if comps.is_empty() {
+            return Err(CompileError::Unsupported(
+                "index operand has 0 components".into(),
+            ));
+        }
+        let ty = self.fb.func.dfg.value_type(comps[0]);
+        if comps.len() >= 4 && ty == types::I64 {
             return Ok([comps[0], comps[1], comps[2], comps[3]]);
         }
-        let is_signed = self
+        if ty != types::I32X4 {
+            return Err(CompileError::Unsupported(
+                "index operand must be integer scalar".into(),
+            ));
+        }
+        let idx_ty = self
             .ssa_types
             .get(&idx_id)
-            .and_then(|t| self.spv.types.get(t))
-            .or_else(|| {
-                self.spv
-                    .consts
-                    .get(&idx_id)
-                    .and_then(|c| c.ty_id(None))
-                    .and_then(|t| self.spv.types.get(&t))
-            })
-            .map(|t| matches!(t, SpirvType::Int { signed: true, .. }))
-            .unwrap_or(false);
+            .copied()
+            .or_else(|| self.spv.consts.get(&idx_id).and_then(|c| c.ty_id(None)));
+        let (int_width, type_signed) = match idx_ty.and_then(|t| self.spv.types.get(&t)) {
+            Some(SpirvType::Int { width, signed }) => (*width, *signed),
+            _ => (32, false),
+        };
+        let is_signed = force_signed || type_signed;
+        let norm = if int_width < 32 {
+            self.normalize_small_int_vec(comps[0], int_width, is_signed)
+        } else {
+            comps[0]
+        };
         let mut out = [Value::from_u32(0); 4];
         for lane in 0..4u8 {
-            let s = self.fb.ins().extractlane(comps[0], lane);
+            let s = self.fb.ins().extractlane(norm, lane);
             out[lane as usize] = if is_signed {
                 self.fb.ins().sextend(types::I64, s)
             } else {
@@ -1025,7 +1238,8 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     self.spv.type_byte_size(*pointee_ty).max(1)
                 };
-                let idx64 = self.eval_index_i64x4(elem_idx_id)?;
+                // SPIR-V §3.42.19: Element in OpPtrAccessChain is always treated as signed.
+                let idx64 = self.eval_index_i64x4(elem_idx_id, true)?;
                 for lane in 0..4 {
                     let cur = self.fb.use_var(addrs[lane]);
                     let delta = self.fb.ins().imul_imm_u(idx64[lane], stride as i64);
@@ -1050,18 +1264,12 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     self.spv.type_byte_size(*pointee_ty).max(1)
                 };
-                if let Some(c) = self.const_u32(elem_idx_id) {
-                    *const_offset = const_offset
-                        .and_then(|base| c.checked_mul(stride).and_then(|d| base.checked_add(d)));
-                } else {
-                    *const_offset = None;
-                }
-                let idx_v = self.eval_index_i32x4(elem_idx_id)?;
-                let stride_v = self.splat_i32(stride as i32);
-                let delta = self.fb.ins().imul(idx_v, stride_v);
-                let cur = self.fb.use_var(*byte_offset);
-                let next = self.fb.ins().iadd(cur, delta);
-                self.fb.def_var(*byte_offset, next);
+                self.emit_checked_ptr_access_step(
+                    *byte_offset,
+                    Some(const_offset),
+                    elem_idx_id,
+                    stride,
+                )?;
             }
             PtrVal::Workgroup {
                 byte_offset,
@@ -1073,12 +1281,7 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     self.spv.type_byte_size(*pointee_ty).max(1)
                 };
-                let idx_v = self.eval_index_i32x4(elem_idx_id)?;
-                let stride_v = self.splat_i32(stride as i32);
-                let delta = self.fb.ins().imul(idx_v, stride_v);
-                let cur = self.fb.use_var(*byte_offset);
-                let next = self.fb.ins().iadd(cur, delta);
-                self.fb.def_var(*byte_offset, next);
+                self.emit_checked_ptr_access_step(*byte_offset, None, elem_idx_id, stride)?;
             }
             _ => {
                 return Err(CompileError::Unsupported(
@@ -1501,10 +1704,15 @@ impl<'a> WaveLowerer<'a> {
                     ..
                 } => {
                     let cur_ty = *pointee_ty;
-                    if let Some(c) = self.const_u32(idx_id) {
+                    if let Some(c) = self.const_index_u32_sat(idx_id) {
                         let c = c as usize;
                         match self.spv.types.get(&cur_ty).cloned() {
                             Some(SpirvType::Vector { elem_ty, count }) => {
+                                if count == 0 {
+                                    return Err(CompileError::Unsupported(
+                                        "constant index on zero-length local vector".into(),
+                                    ));
+                                }
                                 if c >= count as usize {
                                     if ptr_bounds.is_some() {
                                         return Err(CompileError::Unsupported(format!(
@@ -1520,6 +1728,11 @@ impl<'a> WaveLowerer<'a> {
                                 *pointee_ty = elem_ty;
                             }
                             Some(SpirvType::Matrix { col_ty, col_count }) => {
+                                if col_count == 0 {
+                                    return Err(CompileError::Unsupported(
+                                        "constant index on zero-length local matrix".into(),
+                                    ));
+                                }
                                 if c >= col_count as usize {
                                     if ptr_bounds.is_some() {
                                         return Err(CompileError::Unsupported(format!(
@@ -1540,6 +1753,11 @@ impl<'a> WaveLowerer<'a> {
                                 ..
                             }) => {
                                 let len = self.spv.const_as_u32(len_const_id).unwrap_or(0) as usize;
+                                if len == 0 {
+                                    return Err(CompileError::Unsupported(
+                                        "constant index on zero-length local array".into(),
+                                    ));
+                                }
                                 if c >= len {
                                     if ptr_bounds.is_some() {
                                         return Err(CompileError::Unsupported(format!(
@@ -1569,7 +1787,7 @@ impl<'a> WaveLowerer<'a> {
                             _ => {}
                         }
                     } else {
-                        let idx_v = self.eval_index_i32x4(idx_id)?;
+                        let idx_v = self.eval_index_u32x4_sat(idx_id)?;
                         let (elem_stride, dim_len, next_ty) =
                             match self.spv.types.get(&cur_ty).cloned() {
                                 Some(SpirvType::Vector { elem_ty, count }) => (
@@ -1665,10 +1883,10 @@ impl<'a> WaveLowerer<'a> {
                     match self.spv.types.get(&cur_ty).cloned() {
                         Some(SpirvType::Array { elem_ty, .. })
                         | Some(SpirvType::RuntimeArray { elem_ty, .. }) => {
-                            if let Some(idx) = self.const_u32(idx_id) {
+                            if let Some(idx) = self.const_index_u32_sat(idx_id) {
                                 *binding = binding.saturating_add(idx);
                             } else {
-                                let idx_v = self.eval_index_i32x4(idx_id)?;
+                                let idx_v = self.eval_index_u32x4_sat(idx_id)?;
                                 let base_v = self.splat_i32(*binding as i32);
                                 let sum = self.fb.ins().iadd(base_v, idx_v);
                                 let ovf = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, base_v);
@@ -1970,7 +2188,7 @@ impl<'a> WaveLowerer<'a> {
                                 *matrix_stride = 0;
                                 s
                             };
-                            let idx64 = self.eval_index_i64x4(idx_id)?;
+                            let idx64 = self.eval_index_i64x4(idx_id, false)?;
                             for lane in 0..4 {
                                 let cur = self.fb.use_var(addrs[lane]);
                                 let delta =
@@ -1989,7 +2207,7 @@ impl<'a> WaveLowerer<'a> {
                             } else {
                                 self.spv.type_byte_size(elem_ty)
                             };
-                            let idx64 = self.eval_index_i64x4(idx_id)?;
+                            let idx64 = self.eval_index_i64x4(idx_id, false)?;
                             for lane in 0..4 {
                                 let cur = self.fb.use_var(addrs[lane]);
                                 let delta =
@@ -2005,7 +2223,7 @@ impl<'a> WaveLowerer<'a> {
                             } else {
                                 self.spv.type_byte_size(elem_ty).max(1)
                             };
-                            let idx64 = self.eval_index_i64x4(idx_id)?;
+                            let idx64 = self.eval_index_i64x4(idx_id, false)?;
                             for lane in 0..4 {
                                 let cur = self.fb.use_var(addrs[lane]);
                                 let delta = self.fb.ins().imul_imm_u(idx64[lane], elem_sz as i64);
@@ -2033,7 +2251,7 @@ impl<'a> WaveLowerer<'a> {
                     match self.spv.types.get(&cur_ty).cloned() {
                         Some(SpirvType::Array { elem_ty, .. })
                         | Some(SpirvType::RuntimeArray { elem_ty, .. }) => {
-                            if let Some(idx) = self.const_u32(idx_id) {
+                            if let Some(idx) = self.const_index_u32_sat(idx_id) {
                                 if let Some(dv) = *dyn_binding {
                                     let cur = self.fb.use_var(dv);
                                     let idx_v = self.splat_i32(idx as i32);
@@ -2045,7 +2263,7 @@ impl<'a> WaveLowerer<'a> {
                                     *binding = binding.saturating_add(idx);
                                 }
                             } else {
-                                let idx_v = self.eval_index_i32x4(idx_id)?;
+                                let idx_v = self.eval_index_u32x4_sat(idx_id)?;
                                 if let Some(dv) = *dyn_binding {
                                     let cur = self.fb.use_var(dv);
                                     let sum = self.fb.ins().iadd(cur, idx_v);
@@ -2077,19 +2295,32 @@ impl<'a> WaveLowerer<'a> {
                         self.spv.types.get(&cur_ty).cloned()
                     {
                         let stride = self.ray_query_elem_count(elem_ty).unwrap_or(1);
-                        if let Some(idx) = self.const_u32(idx_id) {
-                            *elem_offset = elem_offset.saturating_add((idx as usize) * stride);
+                        if let Some(idx) = self.const_index_u32_sat(idx_id) {
+                            *elem_offset = elem_offset.saturating_add((idx as usize).saturating_mul(stride));
                         } else {
-                            let idx_v = self.eval_index_i32x4(idx_id)?;
+                            let idx_v = self.eval_index_u32x4_sat(idx_id)?;
                             let scaled = if stride == 1 {
                                 idx_v
+                            } else if stride == 0 {
+                                self.splat_i32(0)
+                            } else if let Ok(s32) = u32::try_from(stride) {
+                                let max_idx = self.splat_i32((u32::MAX / s32) as i32);
+                                let ovf = self
+                                    .fb
+                                    .ins()
+                                    .icmp(IntCC::UnsignedGreaterThan, idx_v, max_idx);
+                                let sv = self.splat_i32(s32 as i32);
+                                let prod = self.fb.ins().imul(idx_v, sv);
+                                self.fb.ins().bor(prod, ovf)
                             } else {
-                                let sv = self.splat_i32(stride as i32);
-                                self.fb.ins().imul(idx_v, sv)
+                                let zero_v = self.splat_i32(0);
+                                self.fb.ins().icmp(IntCC::NotEqual, idx_v, zero_v)
                             };
                             if let Some(dv) = *dyn_elem_offset {
                                 let cur = self.fb.use_var(dv);
-                                let next = self.fb.ins().iadd(cur, scaled);
+                                let sum = self.fb.ins().iadd(cur, scaled);
+                                let ovf = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, cur);
+                                let next = self.fb.ins().bor(sum, ovf);
                                 self.fb.def_var(dv, next);
                             } else {
                                 *dyn_elem_offset =
