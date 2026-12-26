@@ -329,6 +329,8 @@ impl CpTokenSink<'_> {
         let mut cv = ClipVertex {
             pos: v.pos,
             point_size: v.point_size,
+            viewport_index: v.viewport_index,
+            layer: v.layer,
             ..ClipVertex::default()
         };
         if active_varyings > 0 {
@@ -1637,6 +1639,7 @@ impl CpTokenSink<'_> {
                     };
                     self.state.vs_scratch.vertex_indices.0[lane] = vidx;
                     self.state.vs_scratch.out_point_size.0[lane] = 1.0;
+                    self.state.vs_scratch.out_layer.0[lane] = 0;
                 }
 
                 let t_vs = if stats_on { Some(Instant::now()) } else { None };
@@ -1700,6 +1703,11 @@ impl CpTokenSink<'_> {
                             self.state.vs_scratch.out_pos.0[192 + lane],
                         ],
                         point_size: self.state.vs_scratch.out_point_size.0[lane],
+                        layer: if pipe.vs.writes_layer {
+                            self.state.vs_scratch.out_layer.0[lane]
+                        } else {
+                            0
+                        },
                         ..GsInVertex::default()
                     };
                     for c in 0..vs_to_gs_varyings {
@@ -1874,7 +1882,6 @@ impl CpTokenSink<'_> {
         verts: &[&ClipVertex],
         prim_id: u32,
     ) {
-        let view_idx = self.state.current_view_index;
         self.record_xfb_primitive(layout, stream, verts.len(), |vi, src| {
             let v = verts[vi];
             match src {
@@ -1886,7 +1893,7 @@ impl CpTokenSink<'_> {
                 XfbSource::ClipDistance(c) => v.clip_dist[c as usize].to_bits(),
                 XfbSource::CullDistance(c) => v.cull_dist[c as usize].to_bits(),
                 XfbSource::PrimitiveId => prim_id,
-                XfbSource::Layer => view_idx,
+                XfbSource::Layer => v.layer,
                 XfbSource::ViewportIndex => v.viewport_index,
             }
         });

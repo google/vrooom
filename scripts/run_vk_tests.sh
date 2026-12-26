@@ -236,6 +236,7 @@ run_local_suite() {
         rop_accessors_smoke
         pre_deqp_gaps_smoke
         geometry_smoke
+        shader_output_layer_smoke
         msaa_smoke
     )
 
@@ -299,6 +300,8 @@ run_local_suite() {
                     cmd=("$bin_dir/pre_deqp_gaps_smoke" "$pre_deqp_spv_dir") ;;
                 geometry_smoke)
                     cmd=("$bin_dir/geometry_smoke" "$spv_dir/geom_layered.vert.spv" "$spv_dir/geom_layered.geom.spv" "$spv_dir/geom_layered.frag.spv") ;;
+                shader_output_layer_smoke)
+                    cmd=("$bin_dir/shader_output_layer_smoke" "$spv_dir/layer_output.vert.spv" "$spv_dir/layer_output.frag.spv") ;;
                 msaa_smoke)
                     cmd=("$bin_dir/msaa_smoke" "$spv_dir/msaa_quad.vert.spv" "$spv_dir/msaa_solid.frag.spv" "$spv_dir/msaa_sample_rate.frag.spv" "$spv_dir/msaa_fetch.frag.spv") ;;
             esac

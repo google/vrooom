@@ -101,6 +101,7 @@ fn run_shard_vs_wave(
         out_clip_dist: scratch.out_clip_dist.0.as_mut_ptr(),
         out_cull_dist: scratch.out_cull_dist.0.as_mut_ptr(),
         out_viewport_index: core::ptr::null_mut(),
+        out_layer: core::ptr::null_mut(),
         view_index: if pipe.pre_raster_view_index_from_device_index {
             0
         } else {

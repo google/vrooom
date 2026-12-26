@@ -46,6 +46,11 @@ impl CpTokenSink<'_> {
         } else {
             core::ptr::null_mut()
         };
+        let out_layer = if pipe.vs.writes_layer {
+            self.state.vs_scratch.out_layer.0.as_mut_ptr()
+        } else {
+            core::ptr::null_mut()
+        };
         let mut vs_ctx = VertexWaveContext {
             wave_width,
             instance_index,
@@ -64,11 +69,56 @@ impl CpTokenSink<'_> {
             out_clip_dist: self.state.vs_scratch.out_clip_dist.0.as_mut_ptr(),
             out_cull_dist: self.state.vs_scratch.out_cull_dist.0.as_mut_ptr(),
             out_viewport_index,
+            out_layer,
             view_index,
         };
         unsafe {
             (pipe.vs.entry_fn)(&mut vs_ctx);
         }
+    }
+
+    /// Resolve the framebuffer layer and graphics-state slot for a VS-emitted primitive.
+    /// Returns `None` when `layer` is outside the active framebuffer layer range.
+    #[allow(clippy::too_many_arguments)]
+    fn vs_layer_draw_slot(
+        &mut self,
+        writes_layer: bool,
+        layer: u32,
+        state_slot: usize,
+        layer_slots: &mut [usize; 64],
+        extra_layer_slots: &mut HashMap<u32, usize>,
+        pipe: &Arc<GraphicsPipelineState>,
+        eff_blend_constants: [f32; 4],
+        eff_depth_test: bool,
+        eff_depth_write: bool,
+        eff_depth_cmp: sys::VkCompareOp,
+        eff_stencil_test: bool,
+        eff_stencil_front: StencilFaceState,
+        eff_stencil_back: StencilFaceState,
+        active_vps: &super::cp_gs_compute::ActiveViewports,
+        wave_width: u32,
+    ) -> Option<usize> {
+        if !writes_layer {
+            return Some(state_slot);
+        }
+        if layer >= self.state.active_fb_layers.max(1) {
+            return None;
+        }
+        Some(self.acquire_layer_state_slot(
+            layer,
+            layer_slots,
+            extra_layer_slots,
+            pipe,
+            eff_blend_constants,
+            eff_depth_test,
+            eff_depth_write,
+            eff_depth_cmp,
+            eff_stencil_test,
+            eff_stencil_front,
+            eff_stencil_back,
+            active_vps,
+            wave_width,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -712,6 +762,7 @@ impl CpTokenSink<'_> {
         }
         let can_reuse_slot = !self.state.gfx_state_dirty
             && pipe.gs.is_none()
+            && !pipe.vs.writes_layer
             && sets_unchanged
             && cur_buf_epoch == self.state.cached_desc_buf_epoch
             && self.state.current_view_index == self.state.last_gfx_view_index
@@ -1096,7 +1147,7 @@ impl CpTokenSink<'_> {
                         .cp_desc_ns
                         .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
-                if !non_identity_locs && pipe.gs.is_none() {
+                if !non_identity_locs && pipe.gs.is_none() && !pipe.vs.writes_layer {
                     self.state.gfx_state_dirty = false;
                     self.state.last_gfx_state_slot = Some(state_slot);
                     self.state.last_gfx_view_index = self.state.current_view_index;
@@ -1308,6 +1359,7 @@ impl CpTokenSink<'_> {
             && !skip_rast
             && !xfb_or_query_active
             && !pipe.vs.writes_viewport_index
+            && !pipe.vs.writes_layer
             && clip_dist_count == 0
             && cull_dist_count == 0
             && pipe.polygon_mode == sys::VK_POLYGON_MODE_FILL
@@ -1638,6 +1690,7 @@ impl CpTokenSink<'_> {
             && !skip_rast
             && !xfb_or_query_active
             && !pipe.vs.writes_viewport_index
+            && !pipe.vs.writes_layer
             && clip_dist_count == 0
             && cull_dist_count == 0
             && pipe.polygon_mode == sys::VK_POLYGON_MODE_FILL
@@ -1840,6 +1893,7 @@ impl CpTokenSink<'_> {
             && !skip_rast
             && !xfb_or_query_active
             && !pipe.vs.writes_viewport_index
+            && !pipe.vs.writes_layer
             && clip_dist_count == 0
             && cull_dist_count == 0;
 
@@ -2292,6 +2346,7 @@ impl CpTokenSink<'_> {
             && !skip_rast
             && !xfb_or_query_active
             && !pipe.vs.writes_viewport_index
+            && !pipe.vs.writes_layer
             && clip_dist_count == 0
             && cull_dist_count == 0
             && pipe.polygon_mode == sys::VK_POLYGON_MODE_FILL
@@ -2485,6 +2540,19 @@ impl CpTokenSink<'_> {
         let ring_verts: &mut [ClipVertex; 3] = unsafe { &mut (*cp_clip_ptr).ring_verts };
         let fan_first: &mut ClipVertex = unsafe { &mut (*cp_clip_ptr).fan_first };
         let cv_tmp: &mut ClipVertex = unsafe { &mut (*cp_clip_ptr).cv_tmp };
+        let mut layer_slots = [usize::MAX; 64];
+        let base_layer = if pipe.vs.writes_layer {
+            0usize
+        } else {
+            self.state.current_view_index as usize
+        };
+        if base_layer < layer_slots.len() {
+            layer_slots[base_layer] = state_slot;
+        }
+        let mut extra_layer_slots: HashMap<u32, usize> = HashMap::new();
+        let writes_layer = pipe.vs.writes_layer;
+        let eff_blend_constants =
+            unsafe { self.shared.graphics_arena.state_ref(state_slot).blend_constants };
 
         #[inline(always)]
         fn copy_cv_compact(
@@ -2497,6 +2565,7 @@ impl CpTokenSink<'_> {
             dst.pos = src.pos;
             dst.point_size = src.point_size;
             dst.viewport_index = src.viewport_index;
+            dst.layer = src.layer;
             dst.varyings[..n_var].copy_from_slice(&src.varyings[..n_var]);
             if n_clip > 0 {
                 dst.clip_dist[..n_clip].copy_from_slice(&src.clip_dist[..n_clip]);
@@ -2543,6 +2612,11 @@ impl CpTokenSink<'_> {
                     self.state.vs_scratch.vertex_indices.0[lane] = vidx;
                     self.state.vs_scratch.out_point_size.0[lane] = 1.0;
                     self.state.vs_scratch.out_viewport_index.0[lane] = 0;
+                    self.state.vs_scratch.out_layer.0[lane] = if self.state.active_view_mask != 0 {
+                        self.state.current_view_index
+                    } else {
+                        0
+                    };
                 }
 
                 let t_vs = if stats_on { Some(Instant::now()) } else { None };
@@ -2614,6 +2688,13 @@ impl CpTokenSink<'_> {
                     ];
                     cv_tmp.point_size = self.state.vs_scratch.out_point_size.0[lane];
                     cv_tmp.viewport_index = self.state.vs_scratch.out_viewport_index.0[lane];
+                    cv_tmp.layer = if pipe.vs.writes_layer {
+                        self.state.vs_scratch.out_layer.0[lane]
+                    } else if self.state.active_view_mask != 0 {
+                        self.state.current_view_index
+                    } else {
+                        0
+                    };
                     for c in 0..active_varyings {
                         cv_tmp.varyings[c] = self.state.vs_scratch.out_attrs.0[c * 64 + lane];
                     }
@@ -2651,32 +2732,50 @@ impl CpTokenSink<'_> {
                             if !skip_rast {
                                 let (p_vp, p_cr) = active_vps.get(cv_tmp.viewport_index);
                                 if !p_cr.is_empty() {
-                                    let rast_opts = RasterOptions {
-                                        depth_clamp: pipe.depth_clamp_enable,
-                                        depth_bias_enable: false,
-                                        depth_bias_constant: 0.0,
-                                        depth_bias_slope: 0.0,
-                                        depth_bias_clamp: 0.0,
-                                        depth_res_r,
-                                        prim_id: cur_prim_id,
-                                        layer: 0,
-                                        viewport_index: cv_tmp.viewport_index,
-                                    };
-                                    if let Some(q) = expand_point_vulkan(
-                                        cv_tmp,
-                                        p_vp,
-                                        pipe.depth_clamp_enable,
-                                        clip_dist_count,
-                                        cull_dist_count,
+                                    if let Some(target_slot) = self.vs_layer_draw_slot(
+                                        writes_layer,
+                                        cv_tmp.layer,
+                                        state_slot,
+                                        &mut layer_slots,
+                                        &mut extra_layer_slots,
+                                        &pipe,
+                                        eff_blend_constants,
+                                        eff_depth_test,
+                                        eff_depth_write,
+                                        eff_depth_cmp,
+                                        eff_stencil_test,
+                                        eff_stencil_front,
+                                        eff_stencil_back,
+                                        &active_vps,
+                                        wave_width,
                                     ) {
-                                        self.submit_expanded_quad(
-                                            &q,
+                                        let rast_opts = RasterOptions {
+                                            depth_clamp: pipe.depth_clamp_enable,
+                                            depth_bias_enable: false,
+                                            depth_bias_constant: 0.0,
+                                            depth_bias_slope: 0.0,
+                                            depth_bias_clamp: 0.0,
+                                            depth_res_r,
+                                            prim_id: cur_prim_id,
+                                            layer: cv_tmp.layer,
+                                            viewport_index: cv_tmp.viewport_index,
+                                        };
+                                        if let Some(q) = expand_point_vulkan(
+                                            cv_tmp,
                                             p_vp,
-                                            p_cr,
-                                            active_varyings,
-                                            &rast_opts,
-                                            state_slot,
-                                        );
+                                            pipe.depth_clamp_enable,
+                                            clip_dist_count,
+                                            cull_dist_count,
+                                        ) {
+                                            self.submit_expanded_quad(
+                                                &q,
+                                                p_vp,
+                                                p_cr,
+                                                active_varyings,
+                                                &rast_opts,
+                                                target_slot,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -2792,6 +2891,23 @@ impl CpTokenSink<'_> {
                                     };
                                     let (l_vp, l_cr) = active_vps.get(la.viewport_index);
                                     if !l_cr.is_empty() {
+                                        if let Some(target_slot) = self.vs_layer_draw_slot(
+                                            writes_layer,
+                                            la.layer,
+                                            state_slot,
+                                            &mut layer_slots,
+                                            &mut extra_layer_slots,
+                                            &pipe,
+                                            eff_blend_constants,
+                                            eff_depth_test,
+                                            eff_depth_write,
+                                            eff_depth_cmp,
+                                            eff_stencil_test,
+                                            eff_stencil_front,
+                                            eff_stencil_back,
+                                            &active_vps,
+                                            wave_width,
+                                        ) {
                                         let rast_opts = RasterOptions {
                                             depth_clamp: pipe.depth_clamp_enable,
                                             depth_bias_enable: false,
@@ -2800,7 +2916,7 @@ impl CpTokenSink<'_> {
                                             depth_bias_clamp: 0.0,
                                             depth_res_r,
                                             prim_id: cur_prim_id,
-                                            layer: 0,
+                                            layer: la.layer,
                                             viewport_index: la.viewport_index,
                                         };
                                         let (flat_mask, nopersp_mask) = pipe
@@ -2833,8 +2949,9 @@ impl CpTokenSink<'_> {
                                                 l_cr,
                                                 active_varyings,
                                                 &rast_opts,
-                                                state_slot,
+                                                target_slot,
                                             );
+                                        }
                                         }
                                     }
                                 }
@@ -3046,6 +3163,25 @@ impl CpTokenSink<'_> {
                                 if t_cr.is_empty() {
                                     continue;
                                 }
+                                let Some(target_slot) = self.vs_layer_draw_slot(
+                                    writes_layer,
+                                    tv0.layer,
+                                    state_slot,
+                                    &mut layer_slots,
+                                    &mut extra_layer_slots,
+                                    &pipe,
+                                    eff_blend_constants,
+                                    eff_depth_test,
+                                    eff_depth_write,
+                                    eff_depth_cmp,
+                                    eff_stencil_test,
+                                    eff_stencil_front,
+                                    eff_stencil_back,
+                                    &active_vps,
+                                    wave_width,
+                                ) else {
+                                    continue;
+                                };
                                 let rast_opts = RasterOptions {
                                     depth_clamp: pipe.depth_clamp_enable,
                                     depth_bias_enable: eff_depth_bias_enable,
@@ -3054,7 +3190,7 @@ impl CpTokenSink<'_> {
                                     depth_bias_clamp: eff_bias_clamp,
                                     depth_res_r,
                                     prim_id: cur_prim_id,
-                                    layer: 0,
+                                    layer: tv0.layer,
                                     viewport_index: tv0.viewport_index,
                                 };
                                 self.submit_clipped_triangle(
@@ -3071,7 +3207,7 @@ impl CpTokenSink<'_> {
                                     clip_dist_count,
                                     cull_dist_count,
                                     &rast_opts,
-                                    state_slot,
+                                    target_slot,
                                     clip_poly,
                                     stats_on,
                                 );

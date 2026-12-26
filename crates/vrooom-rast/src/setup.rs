@@ -53,6 +53,8 @@ pub struct ClipVertex {
     pub clip_dist: [f32; MAX_CLIP_DISTANCES],
     pub cull_dist: [f32; MAX_CULL_DISTANCES],
     pub viewport_index: u32,
+    /// `gl_Layer` from the last pre-rasterization stage (`shaderOutputLayer` / GS).
+    pub layer: u32,
 }
 
 impl Default for ClipVertex {
@@ -64,6 +66,7 @@ impl Default for ClipVertex {
             clip_dist: [0.0; MAX_CLIP_DISTANCES],
             cull_dist: [0.0; MAX_CULL_DISTANCES],
             viewport_index: 0,
+            layer: 0,
         }
     }
 }

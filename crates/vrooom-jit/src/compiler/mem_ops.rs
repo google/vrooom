@@ -459,6 +459,15 @@ impl<'a> WaveLowerer<'a> {
             } => {
                 let vp = self.fb.use_var(vert_ptr);
                 let mf = MemFlagsData::trusted();
+                if builtin == BuiltIn::Layer {
+                    let s = self.fb.ins().load(
+                        types::I32,
+                        mf,
+                        vp,
+                        offset_of!(GsInVertex, layer) as i32,
+                    );
+                    return Ok(SimdVal::Scalar(self.fb.ins().splat(types::I32X4, s)));
+                }
                 let (field_off, max_elems) = match builtin {
                     BuiltIn::Position => (offset_of!(GsInVertex, pos) as i32, 4usize),
                     BuiltIn::PointSize => (offset_of!(GsInVertex, point_size) as i32, 1usize),
@@ -1102,7 +1111,40 @@ impl<'a> WaveLowerer<'a> {
                     ],
                     BuiltIn::FrontFacing => vec![self.fs_front_facing_v],
                     BuiltIn::PrimitiveId => vec![self.fs_prim_id_v],
-                    BuiltIn::Layer => vec![self.fs_layer_v],
+                    BuiltIn::Layer => {
+                        if self.stage == CompileStage::Vertex {
+                            let non_null = self.fb.ins().icmp_imm_u(
+                                IntCC::NotEqual,
+                                self.vs_out_layer_ptr,
+                                0,
+                            );
+                            let load_blk = self.fb.create_block();
+                            let def_blk = self.fb.create_block();
+                            let join_blk = self.fb.create_block();
+                            self.fb.append_block_param(join_blk, types::I32X4);
+                            self.fb.ins().brif(non_null, load_blk, &[], def_blk, &[]);
+                            self.fb.switch_to_block(load_blk);
+                            self.fb.seal_block(load_blk);
+                            let addr = self
+                                .fb
+                                .ins()
+                                .iadd(self.vs_out_layer_ptr, self.strip_byte_off);
+                            let layer = self
+                                .fb
+                                .ins()
+                                .load(types::I32X4, MemFlagsData::new(), addr, 0);
+                            self.fb.ins().jump(join_blk, &[layer.into()]);
+                            self.fb.switch_to_block(def_blk);
+                            self.fb.seal_block(def_blk);
+                            let zero = self.zero_vec(types::I32X4);
+                            self.fb.ins().jump(join_blk, &[zero.into()]);
+                            self.fb.switch_to_block(join_blk);
+                            self.fb.seal_block(join_blk);
+                            vec![self.fb.block_params(join_blk)[0]]
+                        } else {
+                            vec![self.fs_layer_v]
+                        }
+                    }
                     BuiltIn::ViewportIndex => {
                         if self.stage == CompileStage::Vertex {
                             let non_null = self.fb.ins().icmp_imm_u(
@@ -3339,6 +3381,32 @@ impl<'a> WaveLowerer<'a> {
                     .ins()
                     .iadd(self.vs_out_point_size_ptr, self.strip_byte_off);
                 let old = self.fb.ins().load(types::F32X4, MemFlagsData::new(), addr, 0);
+                let blended = self.masked_select(mask, comps[0], old);
+                self.fb.ins().store(MemFlagsData::new(), blended, addr, 0);
+                self.fb.ins().jump(join_blk, &[]);
+                self.fb.switch_to_block(join_blk);
+                self.fb.seal_block(join_blk);
+            }
+            PtrVal::Builtin {
+                builtin: BuiltIn::Layer,
+                ..
+            } if self.stage == CompileStage::Vertex => {
+                self.gs_writes_layer = true;
+                let non_null = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::NotEqual, self.vs_out_layer_ptr, 0);
+                let mask = self.fb.use_var(self.exec_mask_var);
+                let store_blk = self.fb.create_block();
+                let join_blk = self.fb.create_block();
+                self.fb.ins().brif(non_null, store_blk, &[], join_blk, &[]);
+                self.fb.switch_to_block(store_blk);
+                self.fb.seal_block(store_blk);
+                let addr = self
+                    .fb
+                    .ins()
+                    .iadd(self.vs_out_layer_ptr, self.strip_byte_off);
+                let old = self.fb.ins().load(types::I32X4, MemFlagsData::new(), addr, 0);
                 let blended = self.masked_select(mask, comps[0], old);
                 self.fb.ins().store(MemFlagsData::new(), blended, addr, 0);
                 self.fb.ins().jump(join_blk, &[]);

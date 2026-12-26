@@ -927,6 +927,7 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             f.timelineSemaphore = sys::VK_TRUE;
             f.bufferDeviceAddress = sys::VK_TRUE;
             f.shaderOutputViewportIndex = sys::VK_TRUE;
+            f.shaderOutputLayer = sys::VK_TRUE;
             f.vulkanMemoryModel = sys::VK_TRUE;
             f.vulkanMemoryModelDeviceScope = sys::VK_TRUE;
             f.vulkanMemoryModelAvailabilityVisibilityChains = sys::VK_TRUE;
