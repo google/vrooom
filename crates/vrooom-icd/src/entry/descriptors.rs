@@ -16,9 +16,6 @@
 
 use crate::*;
 
-/// Advertised `maxPerSetDescriptors`. A layout within it must be reported as supported.
-const MAX_PER_SET_DESCRIPTORS: u64 = 1024;
-
 /// Descriptor-set slot tables are capped at 1M slots per set in layout creation
 /// and set allocation, so untrusted `u32::MAX` descriptor counts cannot hang
 /// loops or abort via multi-GiB allocation. Layout support past the
@@ -67,7 +64,7 @@ impl LayoutDemand {
     }
 
     fn supported(&self) -> bool {
-        self.descriptors <= MAX_PER_SET_DESCRIPTORS || self.representable()
+        self.descriptors <= MAX_PER_SET_DESCRIPTORS as u64 || self.representable()
     }
 }
 
@@ -554,29 +551,35 @@ impl VrooomDriver {
             }
         });
 
+        // Validate both FFI arrays before reading them; only flags for
+        // actual bindings are ever read, so clamp the flag count to the
+        // binding count. An invalid array is answered as unsupported
+        // rather than dereferenced.
+        let bindings = checked_raw_slice(info.pBindings, info.bindingCount as usize);
+        let flags = checked_raw_slice(
+            binding_flags_ptr,
+            binding_flags_cnt.min(info.bindingCount as usize),
+        );
         let mut others = LayoutDemand::default();
         let mut variable: Option<sys::VkDescriptorSetLayoutBinding> = None;
-        if !info.pBindings.is_null() && info.bindingCount > 0 {
-            let mut var_idx: Option<usize> = None;
-            for i in 0..info.bindingCount as usize {
-                let fl = if i < binding_flags_cnt {
-                    *binding_flags_ptr.add(i)
-                } else {
-                    0
-                };
-                if (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0 {
-                    var_idx = Some(i);
+        let valid_arrays = match (bindings, flags) {
+            (Some(bindings), Some(flags)) => {
+                for (i, b) in bindings.iter().enumerate() {
+                    let fl = flags.get(i).copied().unwrap_or(0);
+                    if (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0 {
+                        // Only the last flagged binding is variable-sized;
+                        // any earlier flagged binding counts as ordinary.
+                        if let Some(prev) = variable.replace(*b) {
+                            others.add(prev.descriptorType, prev.descriptorCount);
+                        }
+                    } else {
+                        others.add(b.descriptorType, b.descriptorCount);
+                    }
                 }
+                true
             }
-            for i in 0..info.bindingCount as usize {
-                let b = *info.pBindings.add(i);
-                if var_idx == Some(i) {
-                    variable = Some(b);
-                } else {
-                    others.add(b.descriptorType, b.descriptorCount);
-                }
-            }
-        }
+            _ => false,
+        };
 
         let mut all = others;
         let mut max_var_count: u32 = 0;
@@ -590,12 +593,31 @@ impl VrooomDriver {
                 n => n,
             };
             all.add(var.descriptorType, requested);
+            // The largest count for which this query still answers VK_TRUE:
+            // the guaranteed room, or the recordable capacity past it,
+            // whichever is larger.
             max_var_count = if is_inline {
-                let rem = (MAX_INLINE_UBO_SLAB_BYTES as u64).saturating_sub(others.inline_bytes);
-                (rem.min(256) & !3) as u32
+                let guaranteed = if others.descriptors < MAX_PER_SET_DESCRIPTORS as u64 {
+                    MAX_INLINE_UNIFORM_BLOCK_SIZE as u64
+                } else {
+                    0
+                };
+                // Past the guarantee, slab room only counts when another
+                // inline block can actually be recorded.
+                let capacity = if others.representable()
+                    && others.dense_slots < MAX_DESC_SET_SLOTS
+                    && others.inline_blocks < MAX_BINDINGS_PER_SET as u64
+                {
+                    let rem =
+                        (MAX_INLINE_UBO_SLAB_BYTES as u64).saturating_sub(others.inline_bytes);
+                    rem.min(MAX_INLINE_UNIFORM_BLOCK_SIZE as u64) & !3
+                } else {
+                    0
+                };
+                guaranteed.max(capacity) as u32
             } else {
-                // The largest count for which this query still answers VK_TRUE.
-                let guaranteed = MAX_PER_SET_DESCRIPTORS.saturating_sub(others.descriptors);
+                let guaranteed =
+                    (MAX_PER_SET_DESCRIPTORS as u64).saturating_sub(others.descriptors);
                 let capacity = if others.representable() {
                     MAX_DESC_SET_SLOTS.saturating_sub(others.dense_slots)
                 } else {
@@ -605,7 +627,7 @@ impl VrooomDriver {
             };
         }
 
-        (*p_support).supported = if all.supported() {
+        (*p_support).supported = if valid_arrays && all.supported() {
             sys::VK_TRUE
         } else {
             sys::VK_FALSE
@@ -2314,6 +2336,42 @@ mod descriptor_layout_support_tests {
     #[test]
     fn inline_variable_max_is_the_remaining_slab() {
         assert_eq!(query(&[(INLINE, 4)], true), (true, 256));
+        // Past the guarantee, the maximum is the slab left by the other blocks.
+        let past_guarantee = [
+            (SAMPLED, GUARANTEED),
+            (INLINE, 256),
+            (INLINE, 256),
+            (INLINE, 256),
+            (INLINE, 128),
+            (INLINE, 4),
+        ];
+        assert_eq!(query(&past_guarantee, true), (true, 128));
+        let mut requested_max = past_guarantee;
+        requested_max[5].1 = 128;
+        assert_eq!(query(&requested_max, true), (true, 128));
+        let mut requested_over = past_guarantee;
+        requested_over[5].1 = 132;
+        assert_eq!(query(&requested_over, true), (false, 128));
+    }
+
+    #[test]
+    fn inline_variable_max_covers_requests_within_the_guarantee() {
+        // The other blocks fill the slab, but the layout is within the
+        // maxPerSetDescriptors guarantee, so the reported maximum must
+        // still cover the requested size.
+        assert_eq!(
+            query(
+                &[
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 4)
+                ],
+                true
+            ),
+            (true, 256)
+        );
         assert_eq!(
             query(
                 &[
@@ -2321,11 +2379,90 @@ mod descriptor_layout_support_tests {
                     (INLINE, 256),
                     (INLINE, 256),
                     (INLINE, 128),
+                    (INLINE, 256)
+                ],
+                true
+            ),
+            (true, 256)
+        );
+        assert_eq!(
+            query(
+                &[
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 0)
+                ],
+                true
+            ),
+            (true, 256)
+        );
+        // Boundary: 1023 other descriptors leave the variable block inside
+        // the guarantee; 1024 put it past the guarantee with a full slab.
+        let mut list = vec![(SAMPLED, GUARANTEED - 5)];
+        list.extend([(INLINE, 256); 4]);
+        list.push((INLINE, 4));
+        assert_eq!(query(&list, true), (true, 256));
+        list[0].1 += 1;
+        assert_eq!(query(&list, true), (false, 0));
+    }
+
+    #[test]
+    fn inline_variable_max_is_zero_past_the_guarantee_when_others_overflow() {
+        // Slab room alone does not make the variable block supportable when
+        // another bound is already full past the guarantee.
+        assert_eq!(
+            query(&[(STORAGE, SLOT_CAP), (INLINE, 4)], true),
+            (false, 0)
+        );
+        assert_eq!(
+            query(&[(STORAGE, SLOT_CAP - 1), (INLINE, 256)], true),
+            (true, 256)
+        );
+        let mut blocks = vec![(SAMPLED, GUARANTEED)];
+        blocks.extend([(INLINE, 4); 16]);
+        blocks.push((INLINE, 4));
+        assert_eq!(query(&blocks, true), (false, 0));
+        let mut blocks = vec![(SAMPLED, GUARANTEED)];
+        blocks.extend([(INLINE, 4); 15]);
+        blocks.push((INLINE, 4));
+        assert_eq!(query(&blocks, true), (true, 256));
+        assert_eq!(
+            query(
+                &[
+                    (SAMPLED, GUARANTEED),
+                    (UNIFORM_DYN, dynamic_slots() + 1),
                     (INLINE, 4)
                 ],
                 true
             ),
-            (true, 128)
+            (false, 0)
+        );
+        assert_eq!(
+            query(
+                &[
+                    (SAMPLED, GUARANTEED),
+                    (UNIFORM_DYN, dynamic_slots()),
+                    (INLINE, 4)
+                ],
+                true
+            ),
+            (true, 256)
+        );
+        assert_eq!(
+            query(
+                &[
+                    (SAMPLED, GUARANTEED),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 4)
+                ],
+                true
+            ),
+            (false, 0)
         );
     }
 
@@ -2365,6 +2502,55 @@ mod descriptor_layout_support_tests {
     fn no_variable_binding_reports_zero() {
         assert_eq!(query(&[(SAMPLED, 8)], false), (true, 0));
         assert_eq!(query(&[], false), (true, 0));
+    }
+
+    #[test]
+    fn invalid_binding_arrays_are_unsupported() {
+        // Null or misaligned binding/flag arrays are answered VK_FALSE
+        // with a zero maximum instead of being dereferenced.
+        fn query_raw(ci: &sys::VkDescriptorSetLayoutCreateInfo) -> (bool, u32) {
+            let mut var: sys::VkDescriptorSetVariableDescriptorCountLayoutSupport =
+                unsafe { core::mem::zeroed() };
+            var.sType =
+                sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT;
+            var.maxVariableDescriptorCount = 0xDEAD_BEEF;
+            let mut support: sys::VkDescriptorSetLayoutSupport = unsafe { core::mem::zeroed() };
+            support.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT;
+            support.pNext = core::ptr::from_mut(&mut var).cast();
+            unsafe {
+                VrooomDriver::get_descriptor_set_layout_support(
+                    core::ptr::null_mut(),
+                    ci,
+                    &mut support,
+                );
+            }
+            (
+                support.supported == sys::VK_TRUE,
+                var.maxVariableDescriptorCount,
+            )
+        }
+
+        let mut ci: sys::VkDescriptorSetLayoutCreateInfo = unsafe { core::mem::zeroed() };
+        ci.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        ci.bindingCount = 1;
+        assert_eq!(query_raw(&ci), (false, 0));
+
+        let backing = vec![0u8; core::mem::size_of::<sys::VkDescriptorSetLayoutBinding>() + 1];
+        ci.pBindings = unsafe { backing.as_ptr().add(1) }.cast();
+        assert_eq!(query_raw(&ci), (false, 0));
+
+        with_create_info(&[(INLINE, 4)], true, |ci| {
+            let mut ci = *ci;
+            let flag_backing =
+                vec![0u8; core::mem::size_of::<sys::VkDescriptorBindingFlags>() + 1];
+            let mut bf: sys::VkDescriptorSetLayoutBindingFlagsCreateInfo =
+                unsafe { core::mem::zeroed() };
+            bf.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+            bf.bindingCount = 1;
+            bf.pBindingFlags = unsafe { flag_backing.as_ptr().add(1) }.cast();
+            ci.pNext = core::ptr::from_ref(&bf).cast();
+            assert_eq!(query_raw(&ci), (false, 0));
+        });
     }
 
     struct Device {

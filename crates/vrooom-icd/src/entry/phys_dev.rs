@@ -1871,7 +1871,7 @@ impl VrooomDriver {
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES => {
                 let mp = zero_out_struct::<sys::VkPhysicalDeviceMaintenance3Properties>(node);
-                mp.maxPerSetDescriptors = 1024;
+                mp.maxPerSetDescriptors = MAX_PER_SET_DESCRIPTORS;
                 mp.maxMemoryAllocationSize = host_max_allocation_size();
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES => {
@@ -1976,7 +1976,7 @@ impl VrooomDriver {
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES => {
                 let iu = zero_out_struct::<sys::VkPhysicalDeviceInlineUniformBlockProperties>(node);
-                iu.maxInlineUniformBlockSize = 256;
+                iu.maxInlineUniformBlockSize = MAX_INLINE_UNIFORM_BLOCK_SIZE;
                 iu.maxPerStageDescriptorInlineUniformBlocks = 4;
                 iu.maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4;
                 iu.maxDescriptorSetInlineUniformBlocks = 4;
@@ -2201,7 +2201,7 @@ impl VrooomDriver {
                 p11.maxMultiviewViewCount = 6;
                 p11.maxMultiviewInstanceIndex = (1u32 << 27) - 1;
                 p11.protectedNoFault = sys::VK_FALSE;
-                p11.maxPerSetDescriptors = 1024;
+                p11.maxPerSetDescriptors = MAX_PER_SET_DESCRIPTORS;
                 p11.maxMemoryAllocationSize = host_max_allocation_size();
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES => {
@@ -2270,7 +2270,7 @@ impl VrooomDriver {
                 p13.maxSubgroupSize = 64;
                 p13.maxComputeWorkgroupSubgroups = 256;
                 p13.requiredSubgroupSizeStages = sys::VK_SHADER_STAGE_COMPUTE_BIT;
-                p13.maxInlineUniformBlockSize = 256;
+                p13.maxInlineUniformBlockSize = MAX_INLINE_UNIFORM_BLOCK_SIZE;
                 p13.maxPerStageDescriptorInlineUniformBlocks = 4;
                 p13.maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4;
                 p13.maxDescriptorSetInlineUniformBlocks = 4;
