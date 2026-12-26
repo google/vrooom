@@ -91,7 +91,8 @@ use vrooom_jit::{
     ComputeWaveContext, DescriptorBufferBinding, DescriptorImageBinding, DescriptorSamplerBinding,
     DescriptorSetExt, DescriptorTable, GeometryWaveContext, GsInVertex, GsOutVertex, JitArenaPool,
     SamplerHelperCache, SubgroupScratch, VertexWaveContext, XfbLayout, XfbSource,
-    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_PUSH_CONSTANT_BYTES, SG_PHASE_BIT,
+    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_DYNAMIC_BUFFERS_PER_SET,
+    MAX_PUSH_CONSTANT_BYTES, SG_PHASE_BIT,
 };
 use vrooom_spirv::GeomOutputTopology;
 use vrooom_rast::{
@@ -374,10 +375,12 @@ impl VrooomDevice {
                     bound_graphics_pipe_handle: GenHandle::NULL,
                     cached_pipe_epoch: 0,
                     bound_compute_sets: [GenHandle::NULL; MAX_DESCRIPTOR_SETS],
-                    bound_compute_dyn_offsets: [[0; MAX_BINDINGS_PER_SET]; MAX_DESCRIPTOR_SETS],
+                    bound_compute_dyn_offsets: [[0; MAX_DYNAMIC_BUFFERS_PER_SET];
+                        MAX_DESCRIPTOR_SETS],
                     bound_compute_dyn_mask: 0,
                     bound_graphics_sets: [GenHandle::NULL; MAX_DESCRIPTOR_SETS],
-                    bound_graphics_dyn_offsets: [[0; MAX_BINDINGS_PER_SET]; MAX_DESCRIPTOR_SETS],
+                    bound_graphics_dyn_offsets: [[0; MAX_DYNAMIC_BUFFERS_PER_SET];
+                        MAX_DESCRIPTOR_SETS],
                     bound_graphics_dyn_mask: 0,
                     gfx_state_dirty: true,
                     last_gfx_state_slot: None,

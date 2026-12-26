@@ -342,10 +342,11 @@ pub(super) struct CpState {
     pub(super) bound_graphics_pipe_handle: GenHandle,
     pub(super) cached_pipe_epoch: u64,
     pub(super) bound_compute_sets: [GenHandle; MAX_DESCRIPTOR_SETS],
-    pub(super) bound_compute_dyn_offsets: [[u32; MAX_BINDINGS_PER_SET]; MAX_DESCRIPTOR_SETS],
+    pub(super) bound_compute_dyn_offsets: [[u32; MAX_DYNAMIC_BUFFERS_PER_SET]; MAX_DESCRIPTOR_SETS],
     pub(super) bound_compute_dyn_mask: u8,
     pub(super) bound_graphics_sets: [GenHandle; MAX_DESCRIPTOR_SETS],
-    pub(super) bound_graphics_dyn_offsets: [[u32; MAX_BINDINGS_PER_SET]; MAX_DESCRIPTOR_SETS],
+    pub(super) bound_graphics_dyn_offsets:
+        [[u32; MAX_DYNAMIC_BUFFERS_PER_SET]; MAX_DESCRIPTOR_SETS],
     pub(super) bound_graphics_dyn_mask: u8,
     /// Dirty tracking & ring-slot reuse for `GraphicsDrawState` across consecutive draws.
     pub(super) gfx_state_dirty: bool,
@@ -646,7 +647,7 @@ impl CpTokenSink<'_> {
                 &mut self.state.push_desc_layout_comp,
             )
         };
-        let dyn_total = (p.dynamic_offset_count as usize).min(32);
+        let dyn_total = (p.dynamic_offset_count as usize).min(MAX_DYNAMIC_BUFFERS_PER_SET);
         let mut changed = false;
         if dyn_total == 0 {
             // Zero dynamic offsets (~85%+ of binds): lock-free!
@@ -659,7 +660,7 @@ impl CpTokenSink<'_> {
                 if target_sets[slot] != set_h || had_push || had_dyn {
                     target_sets[slot] = set_h;
                     if had_dyn {
-                        target_dyns[slot] = [0u32; MAX_BINDINGS_PER_SET];
+                        target_dyns[slot] = [0u32; MAX_DYNAMIC_BUFFERS_PER_SET];
                         *dyn_mask &= !bit;
                     }
                     *push_mask &= !bit;
@@ -675,12 +676,12 @@ impl CpTokenSink<'_> {
                 let bit = 1u8 << slot;
                 let set_h = GenHandle(p.sets[i]);
                 let had_push = (*push_mask & bit) != 0;
-                let mut new_dyns = [0u32; MAX_BINDINGS_PER_SET];
+                let mut new_dyns = [0u32; MAX_DYNAMIC_BUFFERS_PER_SET];
                 let mut any_nonzero = false;
                 if dyn_cursor < dyn_total && set_h.matches_kind(HandleKind::DescriptorSet) {
                     if let Some(ds_slot) = sets_guard.get(set_h.slot(), set_h.generation()) {
                         let ds = ds_slot.inner.read().unpoisoned();
-                        let dc = (ds.dynamic_count as usize).min(MAX_BINDINGS_PER_SET);
+                        let dc = (ds.dynamic_count as usize).min(MAX_DYNAMIC_BUFFERS_PER_SET);
                         for k in 0..dc {
                             if dyn_cursor >= dyn_total {
                                 break;

@@ -105,7 +105,8 @@ use vrooom_jit::{
     astc, bc, compile_compute_shader_in_arena, compile_fragment_shader_in_arena,
     compile_geometry_shader_in_arena, compile_vertex_shader_in_arena, etc2, ycbcr, CompileError,
     DescriptorBufferBinding, DescriptorImageBinding, DescriptorSamplerBinding,
-    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_PUSH_CONSTANT_BYTES,
+    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_DYNAMIC_BUFFERS_PER_SET,
+    MAX_PUSH_CONSTANT_BYTES,
 };
 use vrooom_rast::{PixelRect, SampleLocations, Viewport};
 pub(crate) use vrooom_sched::PoisonExt;

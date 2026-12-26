@@ -550,7 +550,7 @@ pub struct DescriptorSetLayoutState {
     #[allow(dead_code)]
     pub binding_count: u32,
     /// Dense slot indices (in Vulkan dynamic-offset binding order) that consume dynamic offsets.
-    pub dynamic_bindings: [u32; MAX_BINDINGS_PER_SET],
+    pub dynamic_bindings: [u32; MAX_DYNAMIC_BUFFERS_PER_SET],
     pub dynamic_count: usize,
     /// Immutable samplers baked into layout bindings (`VK_DESCRIPTOR_TYPE_SAMPLER` / `COMBINED_IMAGE_SAMPLER`).
     pub immutable_samplers: [Option<DescriptorSamplerBinding>; MAX_BINDINGS_PER_SET],
@@ -582,7 +582,7 @@ impl Default for DescriptorSetLayoutState {
         Self {
             id: 0,
             binding_count: 0,
-            dynamic_bindings: [0; MAX_BINDINGS_PER_SET],
+            dynamic_bindings: [0; MAX_DYNAMIC_BUFFERS_PER_SET],
             dynamic_count: 0,
             immutable_samplers: [None; MAX_BINDINGS_PER_SET],
             sparse_bindings: [(0, 0, 0); MAX_BINDINGS_PER_SET],
@@ -639,7 +639,7 @@ pub struct DescriptorSetState {
     pub images_mask: u16,
     pub samplers_mask: u16,
     /// Copied from layout on allocation so writes/copies/binds survive layout destruction.
-    pub dynamic_bindings: [u32; MAX_BINDINGS_PER_SET],
+    pub dynamic_bindings: [u32; MAX_DYNAMIC_BUFFERS_PER_SET],
     pub dynamic_count: u8,
     pub sparse_bindings: [(u32, u8, u8); MAX_BINDINGS_PER_SET],
     pub sparse_count: u8,
@@ -1189,7 +1189,7 @@ impl Default for DescriptorSetState {
             buffers_mask: 0,
             images_mask: 0,
             samplers_mask: 0,
-            dynamic_bindings: [0; MAX_BINDINGS_PER_SET],
+            dynamic_bindings: [0; MAX_DYNAMIC_BUFFERS_PER_SET],
             dynamic_count: 0,
             sparse_bindings: [(0, 0, 0); MAX_BINDINGS_PER_SET],
             sparse_count: 0,

@@ -460,7 +460,7 @@ impl VrooomDriver {
                 state.total_slots = MAX_BINDINGS_PER_SET as u32;
             }
         }
-        state.dynamic_count = dyn_list.len().min(MAX_BINDINGS_PER_SET);
+        state.dynamic_count = dyn_list.len().min(MAX_DYNAMIC_BUFFERS_PER_SET);
         for (i, &b) in dyn_list.iter().take(state.dynamic_count).enumerate() {
             state.dynamic_bindings[i] = b;
         }
