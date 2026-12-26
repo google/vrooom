@@ -68,8 +68,94 @@ fn all_256_le_zero_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
     true
 }
 
+#[inline(always)]
+fn alpha_64_le_zero_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
+    let zero = S::f32s::splat(simd, 0.0);
+    let w = S::f32s::LEN;
+    let mut i = 0usize;
+    while i < 64 {
+        if !S::f32s::from_slice(simd, &soa[192 + i..192 + i + w])
+            .simd_le(zero)
+            .all_true()
+        {
+            return false;
+        }
+        i += w;
+    }
+    true
+}
+
+#[inline(always)]
+fn alpha_64_zero_rgb_finite_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
+    let abs_mask = S::i32s::splat(simd, 0x7FFF_FFFF_i32);
+    let zero_i = S::i32s::splat(simd, 0);
+    let inf_bits = S::i32s::splat(simd, 0x7F80_0000_i32);
+    let w = S::f32s::LEN;
+    // Check alpha plane [192..256] first so visible waves reject early without loading RGB.
+    let mut i = 0usize;
+    while i < 64 {
+        let a_abs =
+            S::f32s::from_slice(simd, &soa[192 + i..192 + i + w]).bitcast::<S::i32s>() & abs_mask;
+        if !a_abs.simd_eq(zero_i).all_true() {
+            return false;
+        }
+        i += w;
+    }
+    // Verify contiguous RGB planes [0..192] are all finite (abs bits < 0x7F80_0000).
+    let mut j = 0usize;
+    while j < 192 {
+        let v_abs =
+            S::f32s::from_slice(simd, &soa[j..j + w]).bitcast::<S::i32s>() & abs_mask;
+        if !v_abs.simd_lt(inf_bits).all_true() {
+            return false;
+        }
+        j += w;
+    }
+    true
+}
+
+#[inline(always)]
+fn all_256_zero_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
+    let abs_mask = S::i32s::splat(simd, 0x7FFF_FFFF_i32);
+    let zero_i = S::i32s::splat(simd, 0);
+    let w = S::f32s::LEN;
+    // Check alpha plane [192..256] first so visible waves reject early.
+    let mut i = 0usize;
+    while i < 64 {
+        let a_abs =
+            S::f32s::from_slice(simd, &soa[192 + i..192 + i + w]).bitcast::<S::i32s>() & abs_mask;
+        if !a_abs.simd_eq(zero_i).all_true() {
+            return false;
+        }
+        i += w;
+    }
+    // Check contiguous RGB planes [0..192] for exact +/-0.0.
+    let mut j = 0usize;
+    while j < 192 {
+        let v_abs =
+            S::f32s::from_slice(simd, &soa[j..j + w]).bitcast::<S::i32s>() & abs_mask;
+        if !v_abs.simd_eq(zero_i).all_true() {
+            return false;
+        }
+        j += w;
+    }
+    true
+}
+
 crate::define_simd_dispatch! {
     unsafe fn all_256_le_zero_dispatch(soa: &[f32; 256]) -> bool => all_256_le_zero_simd
+}
+
+crate::define_simd_dispatch! {
+    unsafe fn alpha_64_le_zero_dispatch(soa: &[f32; 256]) -> bool => alpha_64_le_zero_simd
+}
+
+crate::define_simd_dispatch! {
+    unsafe fn alpha_64_zero_rgb_finite_dispatch(soa: &[f32; 256]) -> bool => alpha_64_zero_rgb_finite_simd
+}
+
+crate::define_simd_dispatch! {
+    unsafe fn all_256_zero_dispatch(soa: &[f32; 256]) -> bool => all_256_zero_simd
 }
 
 /// Fast wave-level transparent no-op skip for `ALPHA_OVER` / `PREMUL_OVER` blends.
@@ -94,14 +180,11 @@ pub fn is_noop_alpha_over_wave(
         if surviving_mask == u64::MAX {
             if clamped_unorm {
                 return unsafe { all_256_le_zero_dispatch(soa) };
-            } else {
-                for &v in soa.iter() {
-                    if v != 0.0 {
-                        return false;
-                    }
-                }
             }
-            return true;
+            if soa[192] != 0.0 {
+                return false;
+            }
+            return unsafe { all_256_zero_dispatch(soa) };
         }
         let mut m = surviving_mask;
         if clamped_unorm {
@@ -139,25 +222,17 @@ pub fn is_noop_alpha_over_wave(
     }
     if surviving_mask == u64::MAX {
         if clamped_unorm {
-            for &a in &soa[192..256] {
-                if !(a <= 0.0) {
-                    return false;
-                }
+            if !(soa[192] <= 0.0) {
+                return false;
             }
-        } else {
-            // For unclamped float formats, `Inf * 0.0` or `NaN * 0.0` yields `NaN` in IEEE-754
-            // blending, so only skip when alpha is exact 0.0 AND RGB are all finite.
-            for lane in 0..64 {
-                if soa[192 + lane] != 0.0
-                    || !soa[lane].is_finite()
-                    || !soa[64 + lane].is_finite()
-                    || !soa[128 + lane].is_finite()
-                {
-                    return false;
-                }
-            }
+            return unsafe { alpha_64_le_zero_dispatch(soa) };
         }
-        return true;
+        // For unclamped float formats, `Inf * 0.0` or `NaN * 0.0` yields `NaN` in IEEE-754
+        // blending, so only skip when alpha is exact 0.0 AND RGB are all finite.
+        if soa[192] != 0.0 {
+            return false;
+        }
+        return unsafe { alpha_64_zero_rgb_finite_dispatch(soa) };
     }
     let mut m = surviving_mask;
     if clamped_unorm {
