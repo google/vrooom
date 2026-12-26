@@ -25,6 +25,77 @@
 
 use super::*;
 
+/// Primitives assembled from one restart-free segment of `len` vertices.
+/// Incomplete trailing primitives are not counted.
+fn prims_for_segment(topology: u32, len: u64) -> u64 {
+    match topology {
+        sys::VK_PRIMITIVE_TOPOLOGY_POINT_LIST => len,
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST => len / 2,
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP => len.saturating_sub(1),
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST => len / 3,
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP | sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN => {
+            len.saturating_sub(2)
+        }
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY => len / 4,
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY => len.saturating_sub(3),
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY => len / 6,
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY => {
+            if len >= 6 {
+                (len - 4) / 2
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Primitive-restart index value for an index type (0xFF / 0xFFFF /
+/// 0xFFFFFFFF for uint8 / uint16 / uint32).
+fn restart_index_value(index_type: u32) -> u32 {
+    match index_type {
+        sys::VK_INDEX_TYPE_UINT8 => 0xFF,
+        sys::VK_INDEX_TYPE_UINT16 => 0xFFFF,
+        _ => 0xFFFF_FFFF,
+    }
+}
+
+/// Per-instance pipeline-statistics counts: (input-assembly vertices,
+/// input-assembly primitives).
+///
+/// A primitive-restart index is not a vertex: it invokes no vertex shader
+/// and creates no primitive, and restarting the topology has no effect on
+/// the primitive count (Vulkan Queries). When `indices` and `restart` are
+/// given, vertices exclude restart indices and primitives are summed over
+/// the restart-separated segments, so incomplete primitives discarded by a
+/// restart are not counted. Without them this is the raw-count formula.
+fn pipe_stats_counts(
+    topology: u32,
+    indices: Option<&[u32]>,
+    restart: Option<u32>,
+    count: u32,
+) -> (u64, u64) {
+    match (indices, restart) {
+        (Some(indices), Some(restart)) => {
+            let mut verts = 0u64;
+            let mut prims = 0u64;
+            let mut segment = 0u64;
+            for &index in indices {
+                if index == restart {
+                    prims += prims_for_segment(topology, segment);
+                    segment = 0;
+                } else {
+                    verts += 1;
+                    segment += 1;
+                }
+            }
+            prims += prims_for_segment(topology, segment);
+            (verts, prims)
+        }
+        _ => (count as u64, prims_for_segment(topology, count as u64)),
+    }
+}
+
 impl CpTokenSink<'_> {
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
@@ -1238,28 +1309,53 @@ impl CpTokenSink<'_> {
         // Primitives-generated and transform-feedback stream queries are counted exactly
         // during primitive assembly (handling primitive restart and multi-stream GS).
         if self.state.active_pipe_stats_query.is_some() {
-            let ia_verts = (count as u64).saturating_mul(instance_count as u64);
-            let prims_per_inst: u64 = match eff_topology {
-                sys::VK_PRIMITIVE_TOPOLOGY_POINT_LIST => count as u64,
-                sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST => (count / 2) as u64,
-                sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP => count.saturating_sub(1) as u64,
-                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST => (count / 3) as u64,
-                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
-                | sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN => count.saturating_sub(2) as u64,
-                sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY => (count / 4) as u64,
-                sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY => {
-                    count.saturating_sub(3) as u64
+            // Restart indices are not vertices and create no primitives, so
+            // indexed restart draws are counted per restart-separated segment.
+            // The index scan runs only while a pipeline-statistics query is
+            // active, keeping the inactive path at zero cost.
+            let (verts_per_inst, prims_per_inst) = if indexed && eff_prim_restart {
+                let ib_is_u16 = self.state.bound_ib_type == sys::VK_INDEX_TYPE_UINT16 as u32;
+                let ib_is_u8 = self.state.bound_ib_type == sys::VK_INDEX_TYPE_UINT8 as u32;
+                let restart_val = restart_index_value(self.state.bound_ib_type);
+                let mut indices = Vec::with_capacity(count as usize);
+                for e in (first_elem as u64)..(first_elem as u64 + count as u64) {
+                    // Bounds-checked like read_index_val; ib_ptr is non-null
+                    // here (indexed draws with a null index buffer returned
+                    // above), out-of-range elements read as 0 (non-restart).
+                    let raw = unsafe {
+                        if ib_is_u16 {
+                            let byte_off = e.saturating_mul(2);
+                            if byte_off.checked_add(2).is_some_and(|end| end <= ib_size) {
+                                core::ptr::read_unaligned(
+                                    ib_ptr.add(byte_off as usize) as *const u16
+                                ) as u32
+                            } else {
+                                0
+                            }
+                        } else if ib_is_u8 {
+                            if e < ib_size {
+                                *ib_ptr.add(e as usize) as u32
+                            } else {
+                                0
+                            }
+                        } else {
+                            let byte_off = e.saturating_mul(4);
+                            if byte_off.checked_add(4).is_some_and(|end| end <= ib_size) {
+                                core::ptr::read_unaligned(
+                                    ib_ptr.add(byte_off as usize) as *const u32
+                                )
+                            } else {
+                                0
+                            }
+                        }
+                    };
+                    indices.push(raw);
                 }
-                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY => (count / 6) as u64,
-                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY => {
-                    if count >= 6 {
-                        ((count - 4) / 2) as u64
-                    } else {
-                        0
-                    }
-                }
-                _ => 0,
+                pipe_stats_counts(eff_topology, Some(&indices), Some(restart_val), count)
+            } else {
+                pipe_stats_counts(eff_topology, None, None, count)
             };
+            let ia_verts = verts_per_inst.saturating_mul(instance_count as u64);
             let ia_prims = prims_per_inst.saturating_mul(instance_count as u64);
             let view_ord = self.state.current_view_ord;
             if let Some((ref qp, qidx)) = self.state.active_pipe_stats_query {
@@ -3299,4 +3395,142 @@ impl CpTokenSink<'_> {
         }
     }
 
+}
+
+#[cfg(test)]
+mod pipe_stats_tests {
+    use super::{pipe_stats_counts, restart_index_value, sys};
+
+    const R32: u32 = 0xFFFF_FFFF;
+
+    #[test]
+    fn restart_strip_excludes_restart_index() {
+        // [0,1,2,R,3,4,5]: two triangles, six vertices. Raw count gives 7/5.
+        let indices = [0, 1, 2, R32, 3, 4, 5];
+        assert_eq!(
+            pipe_stats_counts(
+                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+                Some(&indices),
+                Some(R32),
+                7
+            ),
+            (6, 2)
+        );
+    }
+
+    #[test]
+    fn restart_discards_incomplete_primitive() {
+        // Triangle list [0,1,R,2,3,4]: first segment is incomplete.
+        let indices = [0, 1, R32, 2, 3, 4];
+        assert_eq!(
+            pipe_stats_counts(
+                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                Some(&indices),
+                Some(R32),
+                6
+            ),
+            (5, 1)
+        );
+    }
+
+    #[test]
+    fn restart_fan_and_line_strip_segments() {
+        let fan = [0, 1, 2, R32, 3, 4, 5, 6];
+        assert_eq!(
+            pipe_stats_counts(
+                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,
+                Some(&fan),
+                Some(R32),
+                8
+            ),
+            (7, 3)
+        );
+        let lines = [0, 1, 2, R32, 3, 4];
+        assert_eq!(
+            pipe_stats_counts(
+                sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
+                Some(&lines),
+                Some(R32),
+                6
+            ),
+            (5, 3)
+        );
+    }
+
+    #[test]
+    fn restart_edges_and_consecutive() {
+        // Leading, trailing and consecutive restarts create empty segments.
+        let indices = [R32, 0, 1, 2, R32, R32, 3, 4, 5, R32];
+        assert_eq!(
+            pipe_stats_counts(
+                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+                Some(&indices),
+                Some(R32),
+                10
+            ),
+            (6, 2)
+        );
+        let only = [R32, R32];
+        assert_eq!(
+            pipe_stats_counts(
+                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+                Some(&only),
+                Some(R32),
+                2
+            ),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn restart_value_depends_on_index_type() {
+        // u16 restart value must match 0xFFFF, not 0xFFFFFFFF.
+        let indices = [0u32, 1, 2, 0xFFFF, 3, 4, 5];
+        assert_eq!(
+            pipe_stats_counts(
+                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+                Some(&indices),
+                Some(0xFFFF),
+                7
+            ),
+            (6, 2)
+        );
+    }
+
+    #[test]
+    fn restart_index_value_by_type() {
+        assert_eq!(restart_index_value(sys::VK_INDEX_TYPE_UINT8), 0xFF);
+        assert_eq!(restart_index_value(sys::VK_INDEX_TYPE_UINT16), 0xFFFF);
+        assert_eq!(restart_index_value(sys::VK_INDEX_TYPE_UINT32), 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn no_restart_formula_unchanged() {
+        for (topology, count, prims) in [
+            (sys::VK_PRIMITIVE_TOPOLOGY_POINT_LIST, 5, 5),
+            (sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST, 5, 2),
+            (sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, 5, 4),
+            (sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 7, 2),
+            (sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 7, 5),
+            (sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, 7, 5),
+            (sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY, 9, 2),
+            (sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY, 9, 6),
+            (
+                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY,
+                13,
+                2,
+            ),
+            (
+                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY,
+                10,
+                3,
+            ),
+        ] {
+            assert_eq!(
+                pipe_stats_counts(topology, None, None, count),
+                (count as u64, prims),
+                "topology {topology}"
+            );
+        }
+    }
 }
