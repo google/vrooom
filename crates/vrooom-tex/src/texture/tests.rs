@@ -25,6 +25,54 @@ use crate::abi::{
 };
 
 #[test]
+fn compressed_wave_bias_varies_within_the_second_quad() {
+    // One BC1 block per mip, red at 4x4 and blue at 2x2.
+    let mut blocks = [0x00u8, 0xf8, 0, 0, 0, 0, 0, 0, 0x1f, 0, 0, 0, 0, 0, 0, 0];
+    let mut img = DescriptorImageBinding::default();
+    img.ptr = blocks.as_mut_ptr().cast();
+    img.size = 16;
+    img.width = 4;
+    img.height = 4;
+    img.depth = 1;
+    img.format = crate::bc::VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    img.layout_kind = crate::abi::IMG_LAYOUT_BC;
+    img.block_w = 4;
+    img.block_h = 4;
+    img.bpp = 8;
+    img.layer_count = 1;
+    img.view_type = 1;
+    img.mip_count = 2;
+    img.mip_strides[..2].fill(8);
+    img.mip_offsets[1] = 8;
+    img.layer_stride = 16;
+
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.max_lod = 1.0;
+    let mut req = TexWaveRequest {
+        img: &img,
+        samp: &samp,
+        flags: SAMPLE_FLAG_BIAS,
+        lane_count: 8,
+        active_quad_mask: 3,
+        lod_offset: 0.0,
+        _pad0: 0,
+        _pad: [0; 8],
+        data: [[0.0; 64]; 4],
+    };
+    for base in [0, 4] {
+        req.data[0][base..base + 4].copy_from_slice(&[0.125, 0.375, 0.125, 0.375]);
+        req.data[1][base..base + 4].copy_from_slice(&[0.125, 0.125, 0.375, 0.375]);
+    }
+    let biases = [1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+    req.data[3][..8].copy_from_slice(&biases);
+    unsafe { select_wave_compressed_bc_8bit(false)(&mut req) };
+    for (lane, bias) in biases.into_iter().enumerate() {
+        assert_eq!(req.data[0][lane], 1.0 - bias, "red at lane {lane}");
+        assert_eq!(req.data[2][lane], bias, "blue at lane {lane}");
+    }
+}
+
+#[test]
 fn constant_uv_bias_respects_magnification_and_min_lod() {
     // Red 2x2 base level, blue 1x1 mip. A bias of +1 cannot turn a zero
     // footprint into minification, but minLod can still force the blue mip.
