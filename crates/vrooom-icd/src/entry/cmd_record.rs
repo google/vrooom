@@ -16,6 +16,10 @@
 
 use crate::*;
 
+// A bind token carries at most one set's dynamic offsets:
+// `CmdBindDescriptorSetsPayload::dynamic_offsets` is `[u32; 32]`.
+const _: () = assert!(MAX_DYNAMIC_BUFFERS_PER_SET <= 32);
+
 impl VrooomDriver {
     // ------------------------------------------------------------------------
     // Command Pools, Command Buffers & Binary Token Recording
@@ -336,7 +340,13 @@ impl VrooomDriver {
             return;
         }
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
-        let set_count = descriptor_set_count.min(MAX_DESCRIPTOR_SETS as u32);
+        // Clamp to the slots remaining after `first_set` (saturating, so a huge
+        // `first_set` binds nothing instead of overflowing `first_set + i`).
+        let set_count =
+            descriptor_set_count.min((MAX_DESCRIPTOR_SETS as u32).saturating_sub(first_set));
+        if set_count == 0 {
+            return;
+        }
         let total_dyn = if p_dynamic_offsets.is_null() {
             0
         } else {
@@ -366,23 +376,29 @@ impl VrooomDriver {
         }
         // More offsets than one token holds (valid up to 8 sets x 32 = 256): split
         // into one token per set, slicing pDynamicOffsets by each set's dynamic
-        // descriptor count in binding order. Unknown sets (invalid usage) consume
-        // a full token's worth so later sets keep their cursor position.
+        // descriptor count in binding order. VK_NULL_HANDLE entries (valid with
+        // VK_EXT_graphics_pipeline_library / VK_KHR_maintenance6), unknown sets,
+        // and wrong-kind handles consume no offsets, matching the single-token
+        // path in `exec_bind_descriptor_sets`. Pre-read every count under one
+        // pool lock instead of locking once per set.
+        let mut dyn_counts = [0usize; MAX_DESCRIPTOR_SETS];
+        if !cb.device.is_null() {
+            let dev = &*cb.device;
+            let sets = dev.pools.desc_sets.lock().unpoisoned();
+            for (i, dc) in dyn_counts.iter_mut().take(set_count as usize).enumerate() {
+                let set_h = GenHandle::from_raw_handle(*p_descriptor_sets.add(i));
+                if set_h.matches_kind(HandleKind::DescriptorSet) {
+                    if let Some(slot) = sets.get(set_h.slot(), set_h.generation()) {
+                        *dc = (slot.inner.read().unpoisoned().dynamic_count as usize)
+                            .min(MAX_DYNAMIC_BUFFERS_PER_SET);
+                    }
+                }
+            }
+        }
         let mut cursor = 0usize;
         for i in 0..set_count as usize {
             let set_h = GenHandle::from_raw_handle(*p_descriptor_sets.add(i));
-            let dc = if cb.device.is_null() {
-                MAX_DYNAMIC_BUFFERS_PER_SET
-            } else {
-                let dev = &*cb.device;
-                let sets = dev.pools.desc_sets.lock().unpoisoned();
-                sets.get(set_h.slot(), set_h.generation())
-                    .map(|slot| {
-                        (slot.inner.read().unpoisoned().dynamic_count as usize)
-                            .min(MAX_DYNAMIC_BUFFERS_PER_SET)
-                    })
-                    .unwrap_or(MAX_DYNAMIC_BUFFERS_PER_SET)
-            };
+            let dc = dyn_counts[i];
             let take = dc.min(total_dyn.saturating_sub(cursor));
             let mut payload = CmdBindDescriptorSetsPayload {
                 bind_point: pipeline_bind_point as u32,

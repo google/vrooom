@@ -1348,7 +1348,20 @@ mod dynamic_offsets {
         set
     }
 
+    #[derive(Clone, Copy)]
+    enum Entry {
+        Real(u32, u32),
+        Null,
+        Unknown,
+        WrongKind,
+    }
+
     fn check_bind(counts: &[(u32, u32)], rebind: bool) {
+        let entries: Vec<_> = counts.iter().map(|&(u, s)| Entry::Real(u, s)).collect();
+        check_entries(&entries, rebind, false);
+    }
+
+    fn check_entries(entries: &[Entry], rebind: bool, overflow_probe: bool) {
         // Serialize these full-device fixtures to avoid spawning multiple worker pools at once.
         static LOCK: Mutex<()> = Mutex::new(());
         let _guard = LOCK.lock().unpoisoned();
@@ -1376,14 +1389,41 @@ mod dynamic_offsets {
             .insert(pipeline)
             .unwrap();
         let pipe = GenHandle::pack(HandleKind::Pipeline, slot, generation).into_raw_handle();
-        let total: u32 = counts.iter().map(|(u, s)| u + s).sum();
-        let offsets: Vec<u32> = (1..=total).map(|i| i * 64).collect();
-        let first = MAX_DESCRIPTOR_SETS - counts.len();
+        let total: u32 = entries
+            .iter()
+            .map(|e| match e {
+                Entry::Real(u, s) => u + s,
+                _ => 0,
+            })
+            .sum();
+        // At least 33 entries so the overflow probe can offer a split-path bind.
+        let offsets: Vec<u32> = (1..=total.max(33)).map(|i| i * 64).collect();
+        let first = MAX_DESCRIPTOR_SETS - entries.len();
         // SAFETY: private device, live backing bytes and command buffers through queue idle.
         unsafe {
-            let sets: Vec<_> = counts
+            let mut first_real = GenHandle::NULL;
+            let sets: Vec<_> = entries
                 .iter()
-                .map(|&(u, s)| make_set(device, u, s, buffer))
+                .map(|&e| match e {
+                    Entry::Real(u, s) => {
+                        let set = make_set(device, u, s, buffer);
+                        if first_real.is_null() {
+                            first_real = GenHandle::from_raw_handle(set);
+                        }
+                        set
+                    }
+                    Entry::Null => null_mut(),
+                    Entry::Unknown => {
+                        GenHandle::pack(HandleKind::DescriptorSet, 100_000, 7).into_raw_handle()
+                    }
+                    // Same slot/generation as a live set, but tagged as a buffer.
+                    Entry::WrongKind => GenHandle::pack(
+                        HandleKind::Buffer,
+                        first_real.slot(),
+                        first_real.generation(),
+                    )
+                    .into_raw_handle(),
+                })
                 .collect();
             let allocate = |level| {
                 let info = sys::VkCommandBufferAllocateInfo {
@@ -1422,6 +1462,22 @@ mod dynamic_offsets {
                 Driver::cmd_bind_descriptor_sets2(sec, &info);
                 Driver::cmd_dispatch(sec, 1, 1, 1);
             }
+            if overflow_probe {
+                // Split-path bind past the last set slot: must be ignored entirely,
+                // not wrap onto set 0 (or panic computing firstSet + i).
+                let info = sys::VkBindDescriptorSetsInfo {
+                    sType: sys::VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO,
+                    stageFlags: sys::VK_SHADER_STAGE_COMPUTE_BIT | sys::VK_SHADER_STAGE_VERTEX_BIT,
+                    firstSet: u32::MAX,
+                    descriptorSetCount: 2,
+                    pDescriptorSets: sets.as_ptr(),
+                    dynamicOffsetCount: 33,
+                    pDynamicOffsets: offsets.as_ptr(),
+                    ..Default::default()
+                };
+                Driver::cmd_bind_descriptor_sets2(sec, &info);
+                Driver::cmd_dispatch(sec, 1, 1, 1);
+            }
             assert_eq!(Driver::end_command_buffer(sec), sys::VK_SUCCESS);
             let mut primary = allocate(sys::VK_COMMAND_BUFFER_LEVEL_PRIMARY);
             let cb = core::ptr::from_mut(&mut *primary).cast();
@@ -1443,11 +1499,15 @@ mod dynamic_offsets {
 
             // The queue is idle and there are no other submitters. Inspect each snapshot
             // before the next submission can recycle its state ring slot.
-            for (dispatch, &n) in lengths.iter().enumerate() {
+            let dispatches = lengths.len() + usize::from(overflow_probe);
+            for dispatch in 0..dispatches {
+                // The overflow probe dispatch must observe the previous bind unchanged.
+                let n = lengths.get(dispatch).copied().unwrap_or(total);
                 let state = dev.cp_shared.arena.state_mut(dispatch);
                 assert!(state.shader.is_some());
                 let mut ordinal = 0;
-                for (i, &(u, s)) in counts.iter().enumerate() {
+                for (i, &entry) in entries.iter().enumerate() {
+                    let Entry::Real(u, s) = entry else { continue };
                     let set = first + i;
                     for k in 0..u + s {
                         ordinal += 1;
@@ -1509,5 +1569,26 @@ mod dynamic_offsets {
     #[test]
     fn split_256_total() {
         check_bind(&[(16, 16); 8], false);
+    }
+    // VK_NULL_HANDLE entries are valid (graphics pipeline library / maintenance6)
+    // and, like unknown or wrong-kind handles, consume no dynamic offsets, so the
+    // trailing set must still receive offset 33 on the split path.
+    #[test]
+    fn split_null_unknown_wrong_kind_consume_zero() {
+        check_entries(
+            &[
+                Entry::Real(16, 16),
+                Entry::Null,
+                Entry::Unknown,
+                Entry::WrongKind,
+                Entry::Real(0, 1),
+            ],
+            false,
+            false,
+        );
+    }
+    #[test]
+    fn split_first_set_u32_max_is_ignored() {
+        check_entries(&[Entry::Real(16, 16), Entry::Real(0, 1)], false, true);
     }
 }
