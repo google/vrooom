@@ -883,12 +883,21 @@ impl<'a> WaveLowerer<'a> {
                 block_max = block_max.max(sz);
             }
         }
-        let mut lds_cur = block_max.saturating_add(15) & !15;
+        // Non-Block variables are aligned to their type base alignment, not a
+        // blanket 16 bytes: padding beyond base alignment counts against
+        // maxComputeSharedMemorySize (VUID-RuntimeSpirv-Workgroup-06530), so
+        // blanket padding can push a valid shader past the 64 KiB LDS backing.
+        let mut lds_cur = block_max;
         for (gv_id, pointee_ty) in wg_globals {
             if lds_var_offsets.contains_key(&gv_id) {
                 continue;
             }
-            lds_cur = lds_cur.saturating_add(15) & !15;
+            let align = spv.type_alignment(pointee_ty).clamp(1, 16);
+            lds_cur = lds_cur
+                .saturating_add(align - 1)
+                .checked_div(align)
+                .unwrap_or(0)
+                .saturating_mul(align);
             lds_var_offsets.insert(gv_id, lds_cur);
             let sz = spv.type_byte_size(pointee_ty).max(4);
             lds_cur = lds_cur.saturating_add(sz);

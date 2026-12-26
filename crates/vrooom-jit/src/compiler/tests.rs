@@ -7077,3 +7077,198 @@ fn robustness2_null_descriptor_access() {
             );
         }
     }
+
+#[test]
+fn jit_workgroup_17x961_fits_64k_lds() {
+    // 17 x shared uint[961] = 17 * 3844 = 65348 bytes <= 65536 (maxComputeSharedMemorySize).
+    // With blanket 16B per-variable alignment each array gets padded to 3856 bytes, pushing the
+    // 17th array's last element to byte offset 65536..65540 (outside the 64 KiB LDS backing).
+    let mut glsl = String::from(
+        "#version 450\n\
+         layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;\n\
+         layout(std430, set = 0, binding = 0) buffer Out { uint sum; uint last; } dst;\n",
+    );
+    for i in 0..17u32 {
+        glsl.push_str(&format!("shared uint a{i}[961];\n"));
+    }
+    glsl.push_str("void main() {\n");
+    for i in 0..17u32 {
+        glsl.push_str(&format!("    a{i}[960] = {}u;\n", 100 + i));
+    }
+    glsl.push_str("    barrier();\n    uint s = 0u;\n");
+    for i in 0..17u32 {
+        glsl.push_str(&format!("    s += a{i}[960];\n"));
+    }
+    glsl.push_str("    dst.sum = s;\n    dst.last = a16[960];\n}\n");
+
+    let spv = compile_glsl("comp", &glsl);
+    let cs = compile_compute_shader(&spv, "main").expect("17x961 workgroup CS JIT failed");
+
+    let mut out = [0u32; 2];
+    let mut lds = vec![0u8; 65536];
+    let mut spill = vec![0u8; cs.spill_frame_bytes.max(64)];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out) as u64,
+    };
+
+    let mut phase = 0u32;
+    loop {
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 1,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: [1, 1, 1],
+            _pad2: 0,
+            descriptors: &*desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: phase,
+            workgroup_mem: lds.as_mut_ptr(),
+            workgroup_mem_size: lds.len() as u32,
+            spill_stride: cs.spill_frame_bytes as u32,
+            spill_ptr: spill.as_mut_ptr(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
+        };
+        let yielded = unsafe { (cs.entry_fn)(&mut ctx) };
+        if yielded == 0 {
+            break;
+        }
+        phase = yielded;
+    }
+
+    let expected_sum: u32 = (0..17).map(|i| 100 + i).sum(); // 1836
+    assert!(
+        cs.workgroup_mem_bytes <= 65536,
+        "17x uint[961] (65348B) must fit in 65536B LDS, got workgroup_mem_bytes={} (sum={}, last={})",
+        cs.workgroup_mem_bytes,
+        out[0],
+        out[1]
+    );
+    assert_eq!(
+        cs.workgroup_mem_bytes, 65360,
+        "expected tight 16B-rounded allocation for 65348B"
+    );
+    assert_eq!(
+        out[0], expected_sum,
+        "all 17 arrays' last elements must survive 64 KiB LDS bounds check (workgroup_mem_bytes={})",
+        cs.workgroup_mem_bytes
+    );
+    assert_eq!(out[1], 116, "a16[960] must not be dropped past 64 KiB LDS");
+}
+
+#[test]
+fn jit_workgroup_many_small_vars_and_vec_alignment() {
+    // 64 x shared uint[3] (64 * 12 = 768B) + 2 scalars (8B) + vec4 (16B) + vec3 (12B) = 804B raw.
+    // Natural alignment padding is at most 2 * 12 = 24B -> <= 828B -> rounded up to 16 <= 832B.
+    // Blanket 16B alignment bloats this to 68 * 16 = 1088B.
+    let mut glsl = String::from(
+        "#version 450\n\
+         layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;\n\
+         layout(std430, set = 0, binding = 0) buffer Out {\n\
+             uint arr_sum;\n\
+             uint u_sum;\n\
+             uvec4 v4_out;\n\
+             uvec4 v3_out;\n\
+         } dst;\n",
+    );
+    for i in 0..64u32 {
+        glsl.push_str(&format!("shared uint s{i}[3];\n"));
+    }
+    glsl.push_str(
+        "shared uint u0;\n\
+         shared uvec4 v4;\n\
+         shared uint u1;\n\
+         shared uvec3 v3;\n\
+         void main() {\n",
+    );
+    for i in 0..64u32 {
+        let base = i * 3 + 1;
+        glsl.push_str(&format!(
+            "    s{i}[0] = {}u; s{i}[1] = {}u; s{i}[2] = {}u;\n",
+            base,
+            base + 1,
+            base + 2
+        ));
+    }
+    glsl.push_str(
+        "    u0 = 1001u;\n\
+             v4 = uvec4(10u, 20u, 30u, 40u);\n\
+             u1 = 2002u;\n\
+             v3 = uvec3(50u, 60u, 70u);\n\
+             barrier();\n\
+             uint total = 0u;\n",
+    );
+    for i in 0..64u32 {
+        glsl.push_str(&format!("    total += s{i}[0] + s{i}[1] + s{i}[2];\n"));
+    }
+    glsl.push_str(
+        "    dst.arr_sum = total;\n\
+             dst.u_sum = u0 + u1;\n\
+             dst.v4_out = v4;\n\
+             dst.v3_out = uvec4(v3, 0u);\n\
+         }\n",
+    );
+
+    let spv = compile_glsl("comp", &glsl);
+    let cs = compile_compute_shader(&spv, "main").expect("many-small-vars workgroup CS JIT failed");
+    // Exact natural layout: 768 (arrays) + 4 (u0) + 12 pad + 16 (v4) + 4 (u1)
+    // + 12 pad + 12 (v3) = 828, rounded up to 832. An always-4 alignment
+    // mutant would report 816 and leave v4/v3 misaligned.
+    assert_eq!(
+        cs.workgroup_mem_bytes, 832,
+        "many-small-vars natural layout must be exactly 832B"
+    );
+
+    let mut out = [0u32; 12];
+    let mut lds = vec![0u8; 65536];
+    let mut spill = vec![0u8; cs.spill_frame_bytes.max(64)];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out) as u64,
+    };
+
+    let mut phase = 0u32;
+    loop {
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 1,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: [1, 1, 1],
+            _pad2: 0,
+            descriptors: &*desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: phase,
+            workgroup_mem: lds.as_mut_ptr(),
+            workgroup_mem_size: lds.len() as u32,
+            spill_stride: cs.spill_frame_bytes as u32,
+            spill_ptr: spill.as_mut_ptr(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
+        };
+        let yielded = unsafe { (cs.entry_fn)(&mut ctx) };
+        if yielded == 0 {
+            break;
+        }
+        phase = yielded;
+    }
+
+    let expected_arr_sum: u32 = (1..=192).sum(); // 18528
+    assert_eq!(out[0], expected_arr_sum);
+    assert_eq!(out[1], 3003);
+    // std430: arr_sum @ 0, u_sum @ 4, pad @ 8..16, v4_out @ 16 (out[4..8]), v3_out @ 32 (out[8..12])
+    assert_eq!(&out[4..8], &[10, 20, 30, 40]);
+    assert_eq!(&out[8..11], &[50, 60, 70]);
+}
