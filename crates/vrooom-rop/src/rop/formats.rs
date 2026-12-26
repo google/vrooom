@@ -1547,16 +1547,28 @@ const fn rt_fmt_is_snorm<const FMT: u32>() -> bool {
     )
 }
 
+/// Scalar `[0.0, 1.0]` clamp that maps both quiet and signaling NaNs to `0.0` on all
+/// architectures (on AArch64, `f32::max(sNaN, 0.0).min(1.0)` lowers to `FMAXNM` -> `qNaN`
+/// followed by `FMINNM` -> `1.0`). Matches SIMD `clamp_unit_f32` bit-for-bit.
+#[inline(always)]
+pub(super) fn clamp_unit_scalar(x: f32) -> f32 {
+    if x > 0.0 {
+        if x < 1.0 { x } else { 1.0 }
+    } else {
+        0.0
+    }
+}
+
 #[inline(always)]
 pub(super) fn clamp_blend_rgba<const FMT: u32>(c: [f32; 4]) -> [f32; 4] {
     if rt_fmt_is_unorm::<FMT>() {
-        // Match SIMD tile / fx16 paths: `.max(0.0).min(1.0)` maps `NaN -> 0.0` so
+        // Match SIMD `clamp_unit_f32`: map both qNaN and sNaN to `0.0` so
         // `src.rgb = NaN, src.a = 0.0` preserves `dst` identically on edge/scalar tiles.
         [
-            c[0].max(0.0).min(1.0),
-            c[1].max(0.0).min(1.0),
-            c[2].max(0.0).min(1.0),
-            c[3].max(0.0).min(1.0),
+            clamp_unit_scalar(c[0]),
+            clamp_unit_scalar(c[1]),
+            clamp_unit_scalar(c[2]),
+            clamp_unit_scalar(c[3]),
         ]
     } else if rt_fmt_is_snorm::<FMT>() {
         [

@@ -966,24 +966,32 @@ impl DescriptorSetState {
 
     #[inline]
     pub fn write_immutable_sampler(&mut self, slot: usize, binding: DescriptorSamplerBinding) {
-        if slot < MAX_BINDINGS_PER_SET {
-            self.samplers[slot] = binding;
-            self.has_immutable_sampler[slot] = true;
-            self.samplers_mask |= 1u16 << slot;
-        }
         if let Some(ref mut ext_arc) = self.ext {
             if slot < self.total_slots as usize {
                 let ext = Arc::make_mut(ext_arc);
-                if slot >= ext.samplers.len() {
+                let add_samplers = (slot + 1).saturating_sub(ext.samplers.len());
+                let add_flags = (slot + 1).saturating_sub(ext.has_immutable_sampler.len());
+                if (add_samplers > 0 && ext.samplers.try_reserve(add_samplers).is_err())
+                    || (add_flags > 0
+                        && ext.has_immutable_sampler.try_reserve(add_flags).is_err())
+                {
+                    return;
+                }
+                if add_samplers > 0 {
                     ext.samplers
                         .resize(slot + 1, DescriptorSamplerBinding::default());
                 }
-                if slot >= ext.has_immutable_sampler.len() {
+                if add_flags > 0 {
                     ext.has_immutable_sampler.resize(slot + 1, false);
                 }
                 ext.samplers[slot] = binding;
                 ext.has_immutable_sampler[slot] = true;
             }
+        }
+        if slot < MAX_BINDINGS_PER_SET {
+            self.samplers[slot] = binding;
+            self.has_immutable_sampler[slot] = true;
+            self.samplers_mask |= 1u16 << slot;
         }
     }
 
@@ -1170,7 +1178,7 @@ impl DescriptorSetSlot {
 
     #[inline]
     pub fn reset_for_reuse(&mut self) {
-        self.inner.get_mut().unpoisoned().reset_for_reuse();
+        self.inner.write().unpoisoned().reset_for_reuse();
         self.update_version.fetch_add(1, Ordering::Release);
     }
 }

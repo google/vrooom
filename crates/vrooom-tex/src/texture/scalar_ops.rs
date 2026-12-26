@@ -527,11 +527,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         unsafe {
             for lane in 0..4 {
                 let clamped = (extra[lane] + samp.mip_lod_bias).clamp(min_clamped, max_lod);
-                let rel_mip = if clamped <= 0.5 {
-                    0u32
-                } else {
-                    (fast_ceil_i32(clamped + 0.5) - 1).clamp(0, max_mip_idx as i32) as u32
-                };
+                let rel_mip = nearest_mip_from_lod(clamped, max_mip_idx);
                 let abs_mip = (img.base_mip + rel_mip).min((MAX_MIP_LEVELS - 1) as u32);
                 let mw = mip_dim(img.width, abs_mip) as i32;
                 let mh = mip_dim(img.height, abs_mip) as i32;
@@ -950,7 +946,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 };
                 let lod = lambda_prime.clamp(0.0, max_mip_f);
                 let rgba = if max_mip_idx == 0 || samp.mipmap_mode != VK_SAMPLER_MIPMAP_MODE_LINEAR {
-                    let m = (((lod + 0.5).ceil() as i32 - 1).max(0) as u32).min(max_mip_idx);
+                    let m = nearest_mip_from_lod(lod, max_mip_idx);
                     sample_one(m, layers[lane], u[lane], v[lane], use_linear)
                 } else {
                     let m0 = (lod.max(0.0) as u32).min(max_mip_idx);
@@ -1335,7 +1331,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
 
         let sample_uv = |lu: f32, lv: f32| -> [f32; 4] {
             if max_mip_idx == 0 || samp.mipmap_mode != VK_SAMPLER_MIPMAP_MODE_LINEAR {
-                let m = ((fast_ceil_i32(lod + 0.5) - 1).max(0) as u32).min(max_mip_idx);
+                let m = nearest_mip_from_lod(lod, max_mip_idx);
                 sample_mip_uv(m, lu, lv)
             } else {
                 let m0 = (fast_floor_i32(lod).max(0) as u32).min(max_mip_idx);

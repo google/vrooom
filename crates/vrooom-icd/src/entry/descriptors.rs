@@ -176,13 +176,34 @@ impl VrooomDriver {
             .remove_object_name(sys::VK_OBJECT_TYPE_SAMPLER, h.0);
         if h.matches_kind(HandleKind::Sampler) {
             #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
-            dev.pools
-                .samplers
-                .lock()
-                .unpoisoned()
-                .remove(h.slot(), h.generation());
-            dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            {
+                let detached = dev
+                    .pools
+                    .samplers
+                    .lock()
+                    .unpoisoned()
+                    .detach(h.slot(), h.generation());
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                if detached {
+                    dev.cp_shared.wait_cp_idle();
+                    let _removed = dev
+                        .pools
+                        .samplers
+                        .lock()
+                        .unpoisoned()
+                        .finish_detached_remove(h.slot());
+                }
+            }
+            #[cfg(not(feature = "hardened"))]
+            {
+                let _removed = dev
+                    .pools
+                    .samplers
+                    .lock()
+                    .unpoisoned()
+                    .remove(h.slot(), h.generation());
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            }
         }
     }
 
@@ -727,8 +748,6 @@ impl VrooomDriver {
         dev.pools
             .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_POOL, h.0);
         if h.matches_kind(HandleKind::DescriptorPool) {
-            #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
             let removed = dev
                 .pools
                 .desc_pools
@@ -737,17 +756,43 @@ impl VrooomDriver {
                 .remove(h.slot(), h.generation());
             if let Some(pool) = removed {
                 if !pool.allocated_sets.is_empty() {
-                    let mut sets = dev.pools.desc_sets.lock().unpoisoned();
-                    for sh in pool.allocated_sets {
-                        dev.pools
-                            .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, sh.0);
-                        sets.remove_recycle(
-                            sh.slot(),
-                            sh.generation(),
-                            DescriptorSetSlot::reset_for_reuse,
-                        );
+                    #[cfg(feature = "hardened")]
+                    {
+                        let mut allocated = pool.allocated_sets;
+                        {
+                            let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                            allocated.retain(|sh| {
+                                dev.pools
+                                    .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, sh.0);
+                                sets.detach(sh.slot(), sh.generation())
+                            });
+                            dev.pools.bump_desc_sets_epoch_locked();
+                        }
+                        if !allocated.is_empty() {
+                            dev.cp_shared.wait_cp_idle();
+                            let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                            for sh in allocated {
+                                sets.finish_detached_recycle(
+                                    sh.slot(),
+                                    DescriptorSetSlot::reset_for_reuse,
+                                );
+                            }
+                        }
                     }
-                    dev.pools.bump_desc_sets_epoch_locked();
+                    #[cfg(not(feature = "hardened"))]
+                    {
+                        let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                        for sh in pool.allocated_sets {
+                            dev.pools
+                                .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, sh.0);
+                            sets.remove_recycle(
+                                sh.slot(),
+                                sh.generation(),
+                                DescriptorSetSlot::reset_for_reuse,
+                            );
+                        }
+                        dev.pools.bump_desc_sets_epoch_locked();
+                    }
                 }
             }
         }
@@ -765,21 +810,53 @@ impl VrooomDriver {
         let h = GenHandle::from_raw_handle(descriptor_pool);
         if h.matches_kind(HandleKind::DescriptorPool) {
             #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
-            let mut pools = dev.pools.desc_pools.lock().unpoisoned();
-            if let Some(pool) = pools.get_mut(h.slot(), h.generation()) {
-                if !pool.allocated_sets.is_empty() {
-                    let mut sets = dev.pools.desc_sets.lock().unpoisoned();
-                    for sh in pool.allocated_sets.drain(..) {
-                        dev.pools
-                            .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, sh.0);
-                        sets.remove_recycle(
-                            sh.slot(),
-                            sh.generation(),
-                            DescriptorSetSlot::reset_for_reuse,
-                        );
+            {
+                let mut sets_to_free = {
+                    let mut pools = dev.pools.desc_pools.lock().unpoisoned();
+                    pools
+                        .get_mut(h.slot(), h.generation())
+                        .map(|pool| core::mem::take(&mut pool.allocated_sets))
+                        .unwrap_or_default()
+                };
+                if !sets_to_free.is_empty() {
+                    {
+                        let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                        sets_to_free.retain(|sh| {
+                            dev.pools
+                                .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, sh.0);
+                            sets.detach(sh.slot(), sh.generation())
+                        });
+                        dev.pools.bump_desc_sets_epoch_locked();
                     }
-                    dev.pools.bump_desc_sets_epoch_locked();
+                    if !sets_to_free.is_empty() {
+                        dev.cp_shared.wait_cp_idle();
+                        let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                        for sh in sets_to_free {
+                            sets.finish_detached_recycle(
+                                sh.slot(),
+                                DescriptorSetSlot::reset_for_reuse,
+                            );
+                        }
+                    }
+                }
+            }
+            #[cfg(not(feature = "hardened"))]
+            {
+                let mut pools = dev.pools.desc_pools.lock().unpoisoned();
+                if let Some(pool) = pools.get_mut(h.slot(), h.generation()) {
+                    if !pool.allocated_sets.is_empty() {
+                        let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                        for sh in pool.allocated_sets.drain(..) {
+                            dev.pools
+                                .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, sh.0);
+                            sets.remove_recycle(
+                                sh.slot(),
+                                sh.generation(),
+                                DescriptorSetSlot::reset_for_reuse,
+                            );
+                        }
+                        dev.pools.bump_desc_sets_epoch_locked();
+                    }
                 }
             }
         }
@@ -978,35 +1055,83 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
-        #[cfg(feature = "hardened")]
-        dev.cp_shared.wait_cp_idle();
         let pool_h = GenHandle::from_raw_handle(descriptor_pool);
-        let mut pools = dev.pools.desc_pools.lock().unpoisoned();
-        let mut sets = dev.pools.desc_sets.lock().unpoisoned();
-        let mut pool_opt = if pool_h.matches_kind(HandleKind::DescriptorPool) {
-            pools.get_mut(pool_h.slot(), pool_h.generation())
-        } else {
-            None
-        };
-        for i in 0..descriptor_set_count as usize {
-            let h = GenHandle::from_raw_handle(*p_descriptor_sets.add(i));
-            dev.pools
-                .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, h.0);
-            if h.matches_kind(HandleKind::DescriptorSet) {
-                sets.remove_recycle(
-                    h.slot(),
-                    h.generation(),
-                    DescriptorSetSlot::reset_for_reuse,
-                );
-                if let Some(ref mut pool) = pool_opt {
-                    if let Some(pos) = pool.allocated_sets.iter().position(|&x| x == h) {
-                        pool.allocated_sets.swap_remove(pos);
+        #[cfg(feature = "hardened")]
+        {
+            const CHUNK: usize = 64;
+            let total = descriptor_set_count as usize;
+            let mut offset = 0usize;
+            while offset < total {
+                let end = (offset + CHUNK).min(total);
+                let mut detached = [0u32; CHUNK];
+                let mut n_detached = 0usize;
+                {
+                    let mut pools = dev.pools.desc_pools.lock().unpoisoned();
+                    let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                    let mut pool_opt = if pool_h.matches_kind(HandleKind::DescriptorPool) {
+                        pools.get_mut(pool_h.slot(), pool_h.generation())
+                    } else {
+                        None
+                    };
+                    for i in offset..end {
+                        let h = GenHandle::from_raw_handle(*p_descriptor_sets.add(i));
+                        dev.pools
+                            .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, h.0);
+                        if h.matches_kind(HandleKind::DescriptorSet) {
+                            if sets.detach(h.slot(), h.generation()) {
+                                detached[n_detached] = h.slot();
+                                n_detached += 1;
+                            }
+                            if let Some(ref mut pool) = pool_opt {
+                                if let Some(pos) =
+                                    pool.allocated_sets.iter().position(|&x| x == h)
+                                {
+                                    pool.allocated_sets.swap_remove(pos);
+                                }
+                            }
+                        }
+                    }
+                    dev.pools.bump_desc_sets_epoch_locked();
+                }
+                if n_detached > 0 {
+                    dev.cp_shared.wait_cp_idle();
+                    let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                    for &slot in &detached[..n_detached] {
+                        sets.finish_detached_recycle(slot, DescriptorSetSlot::reset_for_reuse);
+                    }
+                }
+                offset = end;
+            }
+        }
+        #[cfg(not(feature = "hardened"))]
+        {
+            let mut pools = dev.pools.desc_pools.lock().unpoisoned();
+            let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+            let mut pool_opt = if pool_h.matches_kind(HandleKind::DescriptorPool) {
+                pools.get_mut(pool_h.slot(), pool_h.generation())
+            } else {
+                None
+            };
+            for i in 0..descriptor_set_count as usize {
+                let h = GenHandle::from_raw_handle(*p_descriptor_sets.add(i));
+                dev.pools
+                    .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, h.0);
+                if h.matches_kind(HandleKind::DescriptorSet) {
+                    sets.remove_recycle(
+                        h.slot(),
+                        h.generation(),
+                        DescriptorSetSlot::reset_for_reuse,
+                    );
+                    if let Some(ref mut pool) = pool_opt {
+                        if let Some(pos) = pool.allocated_sets.iter().position(|&x| x == h) {
+                            pool.allocated_sets.swap_remove(pos);
+                        }
                     }
                 }
             }
-        }
-        if descriptor_set_count > 0 {
-            dev.pools.bump_desc_sets_epoch_locked();
+            if descriptor_set_count > 0 {
+                dev.pools.bump_desc_sets_epoch_locked();
+            }
         }
         sys::VK_SUCCESS
     }
@@ -1606,12 +1731,32 @@ impl VrooomDriver {
             .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_UPDATE_TEMPLATE, h.0);
         if h.matches_kind(HandleKind::DescriptorUpdateTemplate) {
             #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
-            dev.pools
-                .desc_update_templates
-                .lock()
-                .unpoisoned()
-                .remove(h.slot(), h.generation());
+            {
+                let detached = dev
+                    .pools
+                    .desc_update_templates
+                    .lock()
+                    .unpoisoned()
+                    .detach(h.slot(), h.generation());
+                if detached {
+                    dev.cp_shared.wait_cp_idle();
+                    let _removed = dev
+                        .pools
+                        .desc_update_templates
+                        .lock()
+                        .unpoisoned()
+                        .finish_detached_remove(h.slot());
+                }
+            }
+            #[cfg(not(feature = "hardened"))]
+            {
+                let _removed = dev
+                    .pools
+                    .desc_update_templates
+                    .lock()
+                    .unpoisoned()
+                    .remove(h.slot(), h.generation());
+            }
         }
     }
 

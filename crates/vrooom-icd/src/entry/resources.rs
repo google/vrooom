@@ -512,20 +512,7 @@ impl VrooomDriver {
             return sys::VK_ERROR_DEVICE_LOST;
         }
         let dev = &*(device as *const VrooomDevice);
-        let target = dev.cp_shared.submitted_count.load(Ordering::Acquire);
-        if dev.cp_shared.completed_submit_seq.load(Ordering::Acquire) >= target {
-            return sys::VK_SUCCESS;
-        }
-        dev.cp_shared.idle_waiters.fetch_add(1, Ordering::SeqCst);
-        core::sync::atomic::fence(Ordering::SeqCst);
-        let mut g = dev.cp_shared.idle_lock.lock().unpoisoned();
-        while dev.cp_shared.completed_submit_seq.load(Ordering::Acquire) < target
-            && !dev.cp_shared.shutdown.load(Ordering::Acquire)
-        {
-            g = dev.cp_shared.idle_cv.wait(g).unpoisoned();
-        }
-        drop(g);
-        dev.cp_shared.idle_waiters.fetch_sub(1, Ordering::Relaxed);
+        dev.cp_shared.wait_cp_idle();
         sys::VK_SUCCESS
     }
 
@@ -1131,15 +1118,38 @@ impl VrooomDriver {
             .remove_object_name(sys::VK_OBJECT_TYPE_BUFFER, h.0);
         if h.matches_kind(HandleKind::Buffer) {
             #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
-            let removed = dev
-                .pools
-                .buffers
-                .lock()
-                .unpoisoned()
-                .remove(h.slot(), h.generation());
-            dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);
-            dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            let removed = {
+                let detached = dev
+                    .pools
+                    .buffers
+                    .lock()
+                    .unpoisoned()
+                    .detach(h.slot(), h.generation());
+                dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                if detached {
+                    dev.cp_shared.wait_cp_idle();
+                    dev.pools
+                        .buffers
+                        .lock()
+                        .unpoisoned()
+                        .finish_detached_remove(h.slot())
+                } else {
+                    None
+                }
+            };
+            #[cfg(not(feature = "hardened"))]
+            let removed = {
+                let r = dev
+                    .pools
+                    .buffers
+                    .lock()
+                    .unpoisoned()
+                    .remove(h.slot(), h.generation());
+                dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                r
+            };
             if let Some(b) = removed {
                 if !b.bound_ptr.is_null() && b.bound_size > 0 {
                     emit_address_binding_report(
@@ -1246,8 +1256,6 @@ impl VrooomDriver {
             (m.ptr, m.size as u64)
         };
         let buf_h = GenHandle::from_raw_handle(buffer);
-        #[cfg(feature = "hardened")]
-        dev.cp_shared.wait_cp_idle();
         let mut bufs = dev.pools.buffers.lock().unpoisoned();
         let Some(buf) = bufs.get_mut(buf_h.slot(), buf_h.generation()) else {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
@@ -2725,13 +2733,34 @@ impl VrooomDriver {
             .remove_object_name(sys::VK_OBJECT_TYPE_IMAGE_VIEW, h.0);
         if h.matches_kind(HandleKind::ImageView) {
             #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
-            dev.pools
-                .image_views
-                .lock()
-                .unpoisoned()
-                .remove(h.slot(), h.generation());
-            dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            {
+                let detached = dev
+                    .pools
+                    .image_views
+                    .lock()
+                    .unpoisoned()
+                    .detach(h.slot(), h.generation());
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                if detached {
+                    dev.cp_shared.wait_cp_idle();
+                    let _removed = dev
+                        .pools
+                        .image_views
+                        .lock()
+                        .unpoisoned()
+                        .finish_detached_remove(h.slot());
+                }
+            }
+            #[cfg(not(feature = "hardened"))]
+            {
+                let _removed = dev
+                    .pools
+                    .image_views
+                    .lock()
+                    .unpoisoned()
+                    .remove(h.slot(), h.generation());
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            }
         }
     }
 
@@ -2788,13 +2817,34 @@ impl VrooomDriver {
             .remove_object_name(sys::VK_OBJECT_TYPE_BUFFER_VIEW, h.0);
         if h.matches_kind(HandleKind::BufferView) {
             #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
-            dev.pools
-                .buffer_views
-                .lock()
-                .unpoisoned()
-                .remove(h.slot(), h.generation());
-            dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            {
+                let detached = dev
+                    .pools
+                    .buffer_views
+                    .lock()
+                    .unpoisoned()
+                    .detach(h.slot(), h.generation());
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                if detached {
+                    dev.cp_shared.wait_cp_idle();
+                    let _removed = dev
+                        .pools
+                        .buffer_views
+                        .lock()
+                        .unpoisoned()
+                        .finish_detached_remove(h.slot());
+                }
+            }
+            #[cfg(not(feature = "hardened"))]
+            {
+                let _removed = dev
+                    .pools
+                    .buffer_views
+                    .lock()
+                    .unpoisoned()
+                    .remove(h.slot(), h.generation());
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            }
         }
     }
 

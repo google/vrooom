@@ -119,6 +119,10 @@ impl CpShared {
     /// Wait until all submissions enqueued prior to this call have completed on CP.
     #[inline]
     pub fn wait_cp_idle(&self) {
+        // StoreLoad barrier: order prior slab `detach` / epoch stores before sampling
+        // `submitted_count` so a concurrent submit+CP execution cannot both miss each other
+        // on weakly ordered architectures (e.g. ARMv8.3+ STLR -> LDAPR).
+        core::sync::atomic::fence(Ordering::SeqCst);
         let target = self.submitted_count.load(Ordering::Acquire);
         self.wait_until_seq(target);
     }

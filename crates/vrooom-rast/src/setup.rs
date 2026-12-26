@@ -1324,32 +1324,6 @@ impl TriangleSetup {
             .clamp(self.z_clamp_min, self.z_clamp_max)
     }
 
-    /// Conservative `(z_min, z_max)` depth range of this triangle plane across an 8×8 tile
-    /// (clamped when depth clamp is enabled, used for per-tile 32-bit Hi-Z trivial accept/reject).
-    #[inline]
-    pub fn tile_depth_bounds(&self, tile_px_x: i32, tile_px_y: i32) -> (f32, f32) {
-        self.box_depth_bounds(
-            tile_px_x,
-            tile_px_y,
-            tile_px_x + 8,
-            tile_px_y + 8,
-            1.0 / 16_777_215.0,
-        )
-    }
-
-    /// Conservative `(z_min, z_max)` depth range across an 8×8 tile spanning ALL subpixel
-    /// sample coordinates `[0.0, 1.0]` inside each pixel (safe for 4× MSAA & custom sample locations).
-    #[inline]
-    pub fn tile_depth_bounds_msaa(&self, tile_px_x: i32, tile_px_y: i32) -> (f32, f32) {
-        self.box_depth_bounds_msaa(
-            tile_px_x,
-            tile_px_y,
-            tile_px_x + 8,
-            tile_px_y + 8,
-            1.0 / 16_777_215.0,
-        )
-    }
-
     /// Conservative `(z_min, z_max)` depth range of this linear triangle plane across pixel centers
     /// of `[min_x, max_x) × [min_y, max_y)` with ULP + format quantization margin (`depth_res_r`)
     /// for Hi-Z safety across D32F, D24, and D16 depth buffers.

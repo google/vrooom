@@ -1710,3 +1710,19 @@ fn mip_dim_overflow_and_query_size_lod_oob() {
     assert_eq!(whdl[0..3], [0, 0, 0], "LOD >= mip_count size must return 0");
     assert_eq!(whdl[3], 2, "mip_count slot remains intact");
 }
+
+#[test]
+fn nearest_mip_from_lod_handles_nan_and_extreme_values() {
+    use crate::texture::formats::nearest_mip_from_lod;
+    assert_eq!(nearest_mip_from_lod(f32::NAN, 7), 0);
+    assert_eq!(nearest_mip_from_lod(f32::NEG_INFINITY, 7), 0);
+    assert_eq!(nearest_mip_from_lod(-1e30, 7), 0);
+    assert_eq!(nearest_mip_from_lod(-0.5, 7), 0);
+    assert_eq!(nearest_mip_from_lod(0.0, 7), 0);
+    assert_eq!(nearest_mip_from_lod(0.5, 7), 0);
+    assert_eq!(nearest_mip_from_lod(0.501, 7), 1);
+    assert_eq!(nearest_mip_from_lod(1.5, 7), 1);
+    assert_eq!(nearest_mip_from_lod(1.501, 7), 2);
+    assert_eq!(nearest_mip_from_lod(1e30, 7), 7);
+    assert_eq!(nearest_mip_from_lod(f32::INFINITY, 7), 7);
+}

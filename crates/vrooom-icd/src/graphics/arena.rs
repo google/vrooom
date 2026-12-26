@@ -1354,6 +1354,7 @@ impl GraphicsArena {
                 if bound {
                     cached_color_mask |= 1u8 << rt;
                 } else {
+                    cache.flush_color_matching_ptr(att.ptr);
                     if let Some(fc) = fc_opt {
                         unsafe {
                             fc.resolve_supertile(st_idx, st_px_x, st_px_y, &att);

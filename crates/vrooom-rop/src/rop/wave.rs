@@ -726,10 +726,10 @@ pub(super) fn blend_alpha_over_u32_fx16<const IS_BGRA: bool, const SAME_ALPHA: b
     src: [f32; 4],
     dst_px: u32,
 ) -> u32 {
-    let sr = src[0].max(0.0).min(1.0);
-    let sg = src[1].max(0.0).min(1.0);
-    let sb = src[2].max(0.0).min(1.0);
-    let sa = src[3].max(0.0).min(1.0);
+    let sr = clamp_unit_scalar(src[0]);
+    let sg = clamp_unit_scalar(src[1]);
+    let sb = clamp_unit_scalar(src[2]);
+    let sa = clamp_unit_scalar(src[3]);
     let inv_a = 1.0 - sa;
     let sa255 = sa * 255.0;
 
@@ -752,10 +752,10 @@ pub(super) fn blend_alpha_over_u32_fx16<const IS_BGRA: bool, const SAME_ALPHA: b
 
 #[inline(always)]
 pub(super) fn blend_premul_over_u32_fx16<const IS_BGRA: bool>(src: [f32; 4], dst_px: u32) -> u32 {
-    let sr = src[0].max(0.0).min(1.0);
-    let sg = src[1].max(0.0).min(1.0);
-    let sb = src[2].max(0.0).min(1.0);
-    let sa = src[3].max(0.0).min(1.0);
+    let sr = clamp_unit_scalar(src[0]);
+    let sg = clamp_unit_scalar(src[1]);
+    let sb = clamp_unit_scalar(src[2]);
+    let sa = clamp_unit_scalar(src[3]);
     let inv_a = 1.0 - sa;
 
     let c0 = (dst_px & 0xFF) as f32;
@@ -792,10 +792,10 @@ pub(super) fn blend_modulate_u32_fx16<const IS_BGRA: bool, const DOUBLE: bool>(
     src: [f32; 4],
     dst_px: u32,
 ) -> u32 {
-    let sr = src[0].max(0.0).min(1.0);
-    let sg = src[1].max(0.0).min(1.0);
-    let sb = src[2].max(0.0).min(1.0);
-    let sa = src[3].max(0.0).min(1.0);
+    let sr = clamp_unit_scalar(src[0]);
+    let sg = clamp_unit_scalar(src[1]);
+    let sb = clamp_unit_scalar(src[2]);
+    let sa = clamp_unit_scalar(src[3]);
     let scale = if DOUBLE { 2.0 } else { 1.0 };
 
     let c0 = (dst_px & 0xFF) as f32;
@@ -1829,17 +1829,17 @@ unsafe fn write_rt_tile_a2b10g10r10(
             MODE_ALPHA_OVER_RGB => {
                 if src[3] > 0.0 {
                     let prev = tile.0[tlane];
-                    let sa = src[3].max(0.0).min(1.0);
+                    let sa = clamp_unit_scalar(src[3]);
                     let inv_sa = 1.0 - sa;
-                    let sr = src[0].max(0.0).min(1.0);
-                    let sg = src[1].max(0.0).min(1.0);
-                    let sb = src[2].max(0.0).min(1.0);
+                    let sr = clamp_unit_scalar(src[0]);
+                    let sg = clamp_unit_scalar(src[1]);
+                    let sb = clamp_unit_scalar(src[2]);
                     let dr = (prev & 0x3FF) as f32 * (1.0 / 1023.0);
                     let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                     let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
-                    let ri = ((sr * sa + dr * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
-                    let gi = ((sg * sa + dg * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
-                    let bi = ((sb * sa + db * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                    let ri = (clamp_unit_scalar(sr * sa + dr * inv_sa) * 1023.0 + 0.5) as u32;
+                    let gi = (clamp_unit_scalar(sg * sa + dg * inv_sa) * 1023.0 + 0.5) as u32;
+                    let bi = (clamp_unit_scalar(sb * sa + db * inv_sa) * 1023.0 + 0.5) as u32;
                     tile.0[tlane] = (prev & 0xC000_0000) | ri | (gi << 10) | (bi << 20);
                 }
             }
@@ -2452,13 +2452,10 @@ mod tests {
 
     #[test]
     fn clamp_unit_f32_matches_vulkan_nan_and_range_semantics() {
-        // `Fallback` is not compiled on x86_64 baseline targets unless
-        // `fearless_simd/force_support_fallback` is enabled. Its max/min implementation is
-        // `f32::max`/`f32::min`, so verify that exact scalar formula as well.
         for (&x, &expected) in CLAMP_INPUTS.iter().zip(CLAMP_EXPECTED.iter()) {
-            let scalar = f32::max(x, 0.0).min(1.0);
-            assert!(!scalar.is_nan(), "fallback formula produced NaN for {x}");
-            assert_eq!(scalar, expected, "fallback formula mismatch for {x}");
+            let scalar = super::clamp_unit_scalar(core::hint::black_box(x));
+            assert!(!scalar.is_nan(), "clamp_unit_scalar produced NaN for {x}");
+            assert_eq!(scalar, expected, "clamp_unit_scalar mismatch for {x}");
         }
 
         let level = Level::new();

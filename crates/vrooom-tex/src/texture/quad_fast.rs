@@ -136,7 +136,7 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
             let use_lin = if l0 <= 0.0 { mag_lin } else { min_lin };
             let d = l0.clamp(0.0, max_mip_f);
             let q_soa = if max_mip_idx == 0 || !mip_lin {
-                let m = ((fast_ceil_i32(d + 0.5) - 1).max(0) as u32).min(max_mip_idx);
+                let m = nearest_mip_from_lod(d, max_mip_idx);
                 sample_quad_rgba8_level_soa::<BGRA, SRGB>(img, samp, m, 0, u, v, use_lin)
             } else {
                 let m0 = (fast_floor_i32(d).max(0) as u32).min(max_mip_idx);
@@ -230,7 +230,7 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
         let use_lin = if lambda_prime <= 0.0 { mag_lin } else { min_lin };
         let lod = lambda_prime.clamp(0.0, max_mip_f);
         let q_soa = if max_mip_idx == 0 || !mip_lin {
-            let m = ((fast_ceil_i32(lod + 0.5) - 1).max(0) as u32).min(max_mip_idx);
+            let m = nearest_mip_from_lod(lod, max_mip_idx);
             sample_quad_rgba8_aniso_level_soa::<BGRA, SRGB>(
                 img, samp, m, 0, u, v, ax_u, ax_v, aniso_n, use_lin,
             )
@@ -1129,7 +1129,7 @@ pub(super) unsafe fn resolve_wave_lod_for_req(
         let use_lin = if lambda_prime <= 0.0 { mag_lin } else { min_lin };
         let lod = lambda_prime.clamp(0.0, max_mip_f);
         if !mip_lin || max_mip_idx == 0 {
-            let m = ((fast_ceil_i32(lod + 0.5) - 1).max(0) as u32).min(max_mip_idx);
+            let m = nearest_mip_from_lod(lod, max_mip_idx);
             (m, m, 0.0, use_lin)
         } else {
             let lo = (fast_floor_i32(lod).max(0) as u32).min(max_mip_idx);
@@ -1488,7 +1488,7 @@ pub(super) unsafe fn sample_lane_rgba8_aniso_fast<const BGRA: bool, const SRGB: 
     max_mip_idx: u32,
 ) -> [f32; 4] {
     if max_mip_idx == 0 || samp.mipmap_mode != VK_SAMPLER_MIPMAP_MODE_LINEAR {
-        let m = ((fast_ceil_i32(lod + 0.5) - 1).max(0) as u32).min(max_mip_idx);
+        let m = nearest_mip_from_lod(lod, max_mip_idx);
         sample_mip_rgba8_aniso_loop::<BGRA, SRGB>(
             img, samp, m, layer, u, v, axis_u, axis_v, aniso_n, use_linear,
         )
@@ -1656,7 +1656,7 @@ pub unsafe extern "C" fn vrooom_sample_wave_rgba8_aniso<const BGRA: bool, const 
                 let use_linear = if lambda_prime <= 0.0 { mag_lin } else { min_lin };
                 let lod = lambda_prime.clamp(0.0, max_mip_f);
                 let q_soa = if max_mip_idx == 0 || !mip_lin {
-                    let m = ((fast_ceil_i32(lod + 0.5) - 1).max(0) as u32).min(max_mip_idx);
+                    let m = nearest_mip_from_lod(lod, max_mip_idx);
                     sample_quad_rgba8_aniso_level_soa::<BGRA, SRGB>(
                         img, samp, m, 0, &u, &v, ax_u, ax_v, n, use_linear,
                     )

@@ -552,6 +552,11 @@ impl VrooomDevice {
                         ready_idx.map(|idx| deferred.remove(idx))
                     };
                     if let Some(pkt) = next_pkt {
+                        // Dekker StoreLoad counterpart to `wait_cp_idle()`'s `SeqCst` fence:
+                        // ensures any handle detached before `submitted_count` was sampled is
+                        // visible to this packet's lock-free `ConcurrentSlab` lookups even on
+                        // ARMv8.3+ (+rcpc STLR -> LDAPR).
+                        core::sync::atomic::fence(Ordering::SeqCst);
                         let _trace_sub = crate::perfetto::scope_frame_flow(
                             crate::perfetto::Category::Cp,
                             crate::perfetto::EventName::SubmitExec,

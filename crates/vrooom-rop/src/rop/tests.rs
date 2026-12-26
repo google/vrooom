@@ -1133,32 +1133,318 @@ fn read_color_pixel_fast_r10x6_and_unknown_safe() {
 
 #[test]
 fn nan_blend_clamp_and_a2b10g10r10_scalar_simd_parity() {
-    // NaN inputs to UNORM/SRGB blend clamps must map to 0.0 (matching SIMD `.max(0.0).min(1.0)`),
-    // never 1.0.
+    // Quiet and signaling NaN inputs to UNORM/SRGB blend clamps must map to 0.0 on all
+    // architectures (including AArch64, where `.max(0.0).min(1.0)` maps sNaN -> 1.0).
+    let pos_snan = core::hint::black_box(f32::from_bits(0x7F80_0001));
+    let neg_snan = core::hint::black_box(f32::from_bits(0xFF80_0001));
+    for x in [f32::NAN, pos_snan, neg_snan, f32::NEG_INFINITY, -0.5, 0.0] {
+        assert_eq!(clamp_unit_scalar(core::hint::black_box(x)), 0.0);
+    }
+    assert_eq!(clamp_unit_scalar(core::hint::black_box(0.25)), 0.25);
+    assert_eq!(clamp_unit_scalar(core::hint::black_box(1.5)), 1.0);
+    assert_eq!(clamp_unit_scalar(core::hint::black_box(f32::INFINITY)), 1.0);
+
     let c_unorm = clamp_blend_rgba::<{ sys::VK_FORMAT_R8G8B8A8_UNORM }>([
-        f32::NAN,
+        pos_snan,
         -0.5,
         1.5,
-        f32::NAN,
+        neg_snan,
     ]);
     assert_eq!(c_unorm, [0.0, 0.0, 1.0, 0.0]);
 
     let c_snorm = clamp_blend_rgba::<{ sys::VK_FORMAT_R8G8B8A8_SNORM }>([
-        f32::NAN,
+        pos_snan,
         -2.0,
         2.0,
         0.5,
     ]);
     assert_eq!(c_snorm, [0.0, -1.0, 1.0, 0.5]);
 
-    // A2B10G10R10_UNORM_PACK32 scalar write must also clamp NaN channels to 0, not max.
+    // Scalar fixed-point blenders must preserve dst when src alpha/channels are sNaN.
+    let dst_u32 = 0xFF80_4020u32;
+    assert_eq!(
+        blend_alpha_over_u32_fx16::<false, false>([pos_snan, neg_snan, pos_snan, pos_snan], dst_u32),
+        dst_u32
+    );
+    assert_eq!(
+        blend_premul_over_u32_fx16::<false>([pos_snan, neg_snan, pos_snan, neg_snan], dst_u32),
+        dst_u32
+    );
+    assert_eq!(
+        blend_modulate_u32_fx16::<false, false>([pos_snan, neg_snan, pos_snan, pos_snan], dst_u32),
+        0
+    );
+
+    // A2B10G10R10_UNORM_PACK32 scalar write and scalar alpha-over blend must clamp sNaN to 0.
     let mut px = [0xFFu8; 4];
     write_color_pixel_fast(
         px.as_mut_ptr(),
         sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32,
-        [f32::NAN, f32::NAN, f32::NAN, f32::NAN],
+        [pos_snan, neg_snan, f32::NAN, pos_snan],
     );
     assert_eq!(u32::from_le_bytes(px), 0);
+
+    let mut dst_10 = (3u32 << 30) | (512u32 << 20) | (256u32 << 10) | 128u32;
+    let orig_10 = dst_10;
+    let blend = ColorBlendState::default();
+    unsafe {
+        apply_rop_word_32(
+            &mut dst_10,
+            sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+            MODE_ALPHA_OVER,
+            [pos_snan, neg_snan, pos_snan, pos_snan],
+            [0.0; 4],
+            &blend,
+            [0.0; 4],
+            sys::VK_LOGIC_OP_COPY,
+        );
+    }
+    assert_eq!(dst_10, orig_10);
+}
+
+#[test]
+fn msaa2_resolve_image_and_attachment_no_oob() {
+    // Exact 2-sample allocations (no plane 2 or 3!) so any hardcoded 4-sample resolve path
+    // reads beyond the allocation.
+    let w = 8usize;
+    let h = 2usize;
+
+    // 1. RGBA8_UNORM 2x MSAA via resolve_image_region_msaa4 & resolve_color_attachment_msaa4.
+    let plane_bytes = w * h * 4;
+    let mut src_rgba = vec![0u8; plane_bytes * 2];
+    for p in 0..(w * h) {
+        src_rgba[p * 4..p * 4 + 4].copy_from_slice(&[100, 0, 200, 255]);
+        src_rgba[plane_bytes + p * 4..plane_bytes + p * 4 + 4].copy_from_slice(&[200, 100, 0, 255]);
+    }
+    let mut dst_rgba = vec![0u8; plane_bytes];
+    unsafe {
+        resolve_image_region_msaa4(
+            src_rgba.as_ptr(),
+            w * 4,
+            plane_bytes,
+            2,
+            sys::VK_FORMAT_R8G8B8A8_UNORM,
+            4,
+            0,
+            0,
+            dst_rgba.as_mut_ptr(),
+            w * 4,
+            sys::VK_FORMAT_R8G8B8A8_UNORM,
+            4,
+            0,
+            0,
+            w,
+            h,
+        );
+    }
+    for p in 0..(w * h) {
+        assert_eq!(&dst_rgba[p * 4..p * 4 + 4], &[150, 50, 100, 255]);
+    }
+
+    let mut dst_att_rgba = vec![0u8; plane_bytes];
+    let src_att = ActiveAttachment {
+        ptr: src_rgba.as_mut_ptr(),
+        width: w as u32,
+        height: h as u32,
+        row_stride: (w * 4) as u32,
+        sample_stride: plane_bytes as u64,
+        samples: 2,
+        format: sys::VK_FORMAT_R8G8B8A8_UNORM,
+        bpp: 4,
+        ..ActiveAttachment::default()
+    };
+    let dst_att = ActiveAttachment {
+        ptr: dst_att_rgba.as_mut_ptr(),
+        width: w as u32,
+        height: h as u32,
+        row_stride: (w * 4) as u32,
+        sample_stride: 0,
+        samples: 1,
+        format: sys::VK_FORMAT_R8G8B8A8_UNORM,
+        bpp: 4,
+        ..ActiveAttachment::default()
+    };
+    unsafe {
+        resolve_color_attachment_msaa4(
+            &src_att,
+            &dst_att,
+            PixelRect {
+                min_x: 0,
+                min_y: 0,
+                max_x: w as i32,
+                max_y: h as i32,
+            },
+            None,
+            None,
+        );
+    }
+    for p in 0..(w * h) {
+        assert_eq!(&dst_att_rgba[p * 4..p * 4 + 4], &[150, 50, 100, 255]);
+    }
+
+    // 2. R8_UNORM 2x MSAA (exact 2 planes).
+    let r8_plane = w * h;
+    let mut src_r8 = vec![0u8; r8_plane * 2];
+    src_r8[..r8_plane].fill(40);
+    src_r8[r8_plane..].fill(160);
+    let mut dst_r8 = vec![0u8; r8_plane];
+    unsafe {
+        resolve_image_region_msaa4(
+            src_r8.as_ptr(),
+            w,
+            r8_plane,
+            2,
+            sys::VK_FORMAT_R8_UNORM,
+            1,
+            0,
+            0,
+            dst_r8.as_mut_ptr(),
+            w,
+            sys::VK_FORMAT_R8_UNORM,
+            1,
+            0,
+            0,
+            w,
+            h,
+        );
+    }
+    assert!(dst_r8.iter().all(|&v| v == 100));
+
+    // 3. R16G16B16A16_SFLOAT 2x MSAA (exact 2 planes).
+    let f16_plane = w * h * 8;
+    let mut src_f16 = vec![0u8; f16_plane * 2];
+    let one = vrooom_vk::f32_to_f16_bits(1.0).to_le_bytes();
+    let three = vrooom_vk::f32_to_f16_bits(3.0).to_le_bytes();
+    for p in 0..(w * h * 4) {
+        src_f16[p * 2..p * 2 + 2].copy_from_slice(&one);
+        src_f16[f16_plane + p * 2..f16_plane + p * 2 + 2].copy_from_slice(&three);
+    }
+    let mut dst_f16 = vec![0u8; f16_plane];
+    unsafe {
+        resolve_image_region_msaa4(
+            src_f16.as_ptr(),
+            w * 8,
+            f16_plane,
+            2,
+            sys::VK_FORMAT_R16G16B16A16_SFLOAT,
+            8,
+            0,
+            0,
+            dst_f16.as_mut_ptr(),
+            w * 8,
+            sys::VK_FORMAT_R16G16B16A16_SFLOAT,
+            8,
+            0,
+            0,
+            w,
+            h,
+        );
+    }
+    let two = vrooom_vk::f32_to_f16_bits(2.0);
+    for p in 0..(w * h * 4) {
+        let got = u16::from_le_bytes([dst_f16[p * 2], dst_f16[p * 2 + 1]]);
+        assert_eq!(got, two);
+    }
+
+    // 4. 8x8 tile 2x MSAA with Morton Z-order packed_table:
+    //    Z-order quad 4 = (4, 0)..(5, 1) (bits 16..20) is PACKED (plane 1 holds poison 0xFF).
+    //    Z-order quad 2 = (0, 2)..(1, 3) (bits 8..12) is UNPACKED (plane 0 = 40, plane 1 = 160).
+    let tw = 8usize;
+    let th = 8usize;
+    let tile_plane = tw * th * 4;
+    let mut tile_src = vec![0u8; tile_plane * 2];
+    for y in 0..th {
+        for x in 0..tw {
+            let off = (y * tw + x) * 4;
+            if (4..6).contains(&x) && (0..2).contains(&y) {
+                tile_src[off..off + 4].copy_from_slice(&[20, 40, 60, 255]);
+                tile_src[tile_plane + off..tile_plane + off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            } else {
+                tile_src[off..off + 4].copy_from_slice(&[40, 80, 120, 255]);
+                tile_src[tile_plane + off..tile_plane + off + 4].copy_from_slice(&[160, 200, 240, 255]);
+            }
+        }
+    }
+    let mut tile_dst = vec![0u8; tile_plane];
+    let pt = MsaaPackedTable::new_boxed();
+    unsafe {
+        pt.set(morton_tile_idx(0, 0), 0xFu64 << 16); // only Z-order quad 4 = (4, 0) packed
+    }
+    let tile_src_att = ActiveAttachment {
+        ptr: tile_src.as_mut_ptr(),
+        width: tw as u32,
+        height: th as u32,
+        row_stride: (tw * 4) as u32,
+        sample_stride: tile_plane as u64,
+        samples: 2,
+        format: sys::VK_FORMAT_R8G8B8A8_UNORM,
+        bpp: 4,
+        ..ActiveAttachment::default()
+    };
+    let tile_dst_att = ActiveAttachment {
+        ptr: tile_dst.as_mut_ptr(),
+        width: tw as u32,
+        height: th as u32,
+        row_stride: (tw * 4) as u32,
+        sample_stride: 0,
+        samples: 1,
+        format: sys::VK_FORMAT_R8G8B8A8_UNORM,
+        bpp: 4,
+        ..ActiveAttachment::default()
+    };
+    unsafe {
+        resolve_color_attachment_msaa4(
+            &tile_src_att,
+            &tile_dst_att,
+            PixelRect { min_x: 0, min_y: 0, max_x: tw as i32, max_y: th as i32 },
+            None,
+            Some(&pt),
+        );
+    }
+    // Quad 4 at (4, 0) was packed -> must equal plane 0 [20, 40, 60, 255] (never averaged with 255).
+    assert_eq!(&tile_dst[(0 * tw + 4) * 4..(0 * tw + 4) * 4 + 4], &[20, 40, 60, 255]);
+    // Quad 2 at (0, 2) was unpacked -> must equal average [100, 140, 180, 255].
+    assert_eq!(&tile_dst[(2 * tw + 0) * 4..(2 * tw + 0) * 4 + 4], &[100, 140, 180, 255]);
+
+    // 5. Mismatched src.bpp (16B RGBA32_UINT) vs dst.bpp (1B R8_UINT) integer resolve must
+    //    not overrun the 1-byte-per-pixel dst buffer.
+    let mut src_u32x4 = vec![0u8; 4 * 16];
+    for i in 0..4usize {
+        src_u32x4[i * 16..i * 16 + 4].copy_from_slice(&((10 + i as u32).to_le_bytes()));
+    }
+    let mut dst_u8 = vec![0u8; 4];
+    let int_src = ActiveAttachment {
+        ptr: src_u32x4.as_mut_ptr(),
+        width: 4,
+        height: 1,
+        row_stride: 4 * 16,
+        sample_stride: 0,
+        samples: 1,
+        format: sys::VK_FORMAT_R32G32B32A32_UINT,
+        bpp: 16,
+        ..ActiveAttachment::default()
+    };
+    let int_dst = ActiveAttachment {
+        ptr: dst_u8.as_mut_ptr(),
+        width: 4,
+        height: 1,
+        row_stride: 4,
+        sample_stride: 0,
+        samples: 1,
+        format: sys::VK_FORMAT_R8_UINT,
+        bpp: 1,
+        ..ActiveAttachment::default()
+    };
+    unsafe {
+        resolve_color_attachment_msaa4(
+            &int_src,
+            &int_dst,
+            PixelRect { min_x: 0, min_y: 0, max_x: 4, max_y: 1 },
+            None,
+            None,
+        );
+    }
+    assert_eq!(dst_u8, [10, 11, 12, 13]);
 }
 
 fn make_alpha_over_blend() -> ColorBlendState {

@@ -1179,6 +1179,9 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                 && src.bound_size == dst.bound_size
                 && src_mip == dst_mip
                 && s_stride == d_stride
+                && src.layer_stride == dst.layer_stride
+                && src.mip_offsets[(src_mip as usize).min(src.mip_offsets.len() - 1)]
+                    == dst.mip_offsets[(dst_mip as usize).min(dst.mip_offsets.len() - 1)]
                 && (p.src_base_layer >= p.dst_base_layer.saturating_add(layers)
                     || p.dst_base_layer >= p.src_base_layer.saturating_add(layers)
                     || p.src_offsets[0][0] >= d_max_x
@@ -1449,10 +1452,12 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                     } else {
                         let u = sx_f - 0.5;
                         let v = sy_f - 0.5;
-                        let x0 = u.floor() as i32;
-                        let y0 = v.floor() as i32;
-                        let fx = u - (x0 as f32);
-                        let fy = v - (y0 as f32);
+                        let ux = u.floor();
+                        let vy = v.floor();
+                        let x0 = ux as i32;
+                        let y0 = vy as i32;
+                        let fx = u - ux;
+                        let fy = v - vy;
                         let sample_slice = |iz: i32| -> [f32; 4] {
                             let c00 = read_src(x0, y0, iz);
                             let c10 = read_src(x0.saturating_add(1), y0, iz);
@@ -1473,8 +1478,9 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                             sample_slice(0)
                         } else {
                             let w = sz_f - 0.5;
-                            let z0 = w.floor() as i32;
-                            let fz = w - (z0 as f32);
+                            let wz = w.floor();
+                            let z0 = wz as i32;
+                            let fz = w - wz;
                             let s0 = sample_slice(z0);
                             let s1 = sample_slice(z0.saturating_add(1));
                             let om = 1.0 - fz;

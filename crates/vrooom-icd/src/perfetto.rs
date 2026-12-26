@@ -2068,8 +2068,9 @@ mod imp {
                         libc::close(wake_r);
                     }
                     if let Some(q) = MSG_QUEUE.get() {
-                        if let Ok(_g) = q.queue.lock() {
+                        if let Ok(mut g) = q.queue.lock() {
                             WRITER_ALIVE.store(false, Ordering::Release);
+                            g.clear();
                             let fd = q.wake_w.swap(-1, Ordering::AcqRel);
                             if fd >= 0 {
                                 unsafe {
