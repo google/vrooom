@@ -1992,7 +1992,7 @@ unsafe fn sample_wave_compressed_impl(
                 (lambda_prime.clamp(0.0, max_mip_f), if lambda_prime <= 0.0 { mag_lin } else { min_lin })
             };
             let q_soa = if max_mip_idx == 0 || !mip_lin {
-                let m = ((lod + 0.5) as u32).min(max_mip_idx);
+                let m = ((fast_ceil_i32(lod + 0.5) - 1).max(0) as u32).min(max_mip_idx);
                 sample_quad(img, samp, m, &u, &v, use_linear)
             } else {
                 let m0 = (lod as u32).min(max_mip_idx);

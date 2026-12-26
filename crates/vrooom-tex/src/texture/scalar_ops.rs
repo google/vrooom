@@ -876,7 +876,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             };
 
             let q_soa = if max_mip_idx == 0 || samp.mipmap_mode != VK_SAMPLER_MIPMAP_MODE_LINEAR {
-                let m = ((lod + 0.5) as u32).min(max_mip_idx);
+                let m = ((fast_ceil_i32(lod + 0.5) - 1).max(0) as u32).min(max_mip_idx);
                 sample_q(m)
             } else {
                 let m0 = (lod as u32).min(max_mip_idx);
@@ -1058,7 +1058,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             }
         };
         let q_soa = if max_mip_idx == 0 || samp.mipmap_mode != VK_SAMPLER_MIPMAP_MODE_LINEAR {
-            let m = ((lod + 0.5) as u32).min(max_mip_idx);
+            let m = ((fast_ceil_i32(lod + 0.5) - 1).max(0) as u32).min(max_mip_idx);
             sample_cq(m)
         } else {
             let m0 = (lod as u32).min(max_mip_idx);
