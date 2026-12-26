@@ -150,6 +150,67 @@ fn simd_srgb_ch_accuracy_and_roundtrip() {
 }
 
 #[test]
+fn nearest_mip_ties_choose_lower_level_for_rgba8_and_bc1() {
+    // Each mip is solid red or green. Pin the LOD to avoid derivative rounding.
+    let rgba = [0xff00_00ffu32, 0xff00_00ff, 0xff00_00ff, 0xff00_00ff, 0xff00_ff00];
+    let bc = [0xf800u64, 0x07e0];
+    for compressed in [false, true] {
+        let mut img = DescriptorImageBinding::default();
+        img.width = 2;
+        img.height = 2;
+        img.depth = 1;
+        img.view_type = 1;
+        img.layer_count = 1;
+        img.mip_count = 2;
+        img.mip_strides[0] = 8;
+        if compressed {
+            img.ptr = bc.as_ptr() as *mut u8;
+            img.size = 16;
+            img.format = crate::bc::VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+            img.layout_kind = crate::abi::IMG_LAYOUT_BC;
+            img.block_w = 4;
+            img.block_h = 4;
+            img.bpp = 8;
+            img.mip_offsets[1] = 8;
+            img.mip_strides[1] = 8;
+        } else {
+            img.ptr = rgba.as_ptr() as *mut u8;
+            img.size = 20;
+            img.format = VK_FORMAT_R8G8B8A8_UNORM;
+            img.bpp = 4;
+            img.mip_offsets[1] = 16;
+            img.mip_strides[1] = 4;
+        }
+        let uv = [0.25; 4];
+        for lod in [0.25, 0.5, 0.75] {
+            let mut samp = DescriptorSamplerBinding::default();
+            samp.min_lod = lod;
+            samp.max_lod = lod;
+            let mut out = [0.0; 16];
+            sample_2d_quad_resolved::<false>(
+                &img, &samp, uv.as_ptr(), uv.as_ptr(), core::ptr::null(), 0, out.as_mut_ptr(),
+            );
+            let red = if lod <= 0.5 { 1.0 } else { 0.0 };
+            assert_eq!(&out[..4], &[red; 4], "compressed={compressed} lod={lod}");
+            assert_eq!(&out[4..8], &[1.0 - red; 4]);
+            if compressed {
+                let mut req = TexWaveRequest {
+                    img: &img,
+                    samp: &samp,
+                    lane_count: 4,
+                    active_quad_mask: 1,
+                    data: [[0.25; 64]; 4],
+                    ..unsafe { core::mem::zeroed() }
+                };
+                unsafe { select_wave_compressed_bc_8bit(false)(&mut req) };
+                assert_eq!(req.data[0][..4], [red; 4], "BC1 wave lod={lod}");
+                assert_eq!(req.data[1][..4], [1.0 - red; 4]);
+            }
+        }
+    }
+}
+
+#[test]
 fn simd_a2b10g10r10_wave_matches_scalar_reference() {
     let w = 8u32;
     let h = 8u32;
