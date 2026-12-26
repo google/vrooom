@@ -1365,3 +1365,174 @@ fn truncated_backing_wave_oob_and_compressed_divergent_bias_and_nearest_mip_half
     assert!(req_fast.data[0][0] > 0.9 && req_fast.data[2][0] < 0.1);
     assert!(req_fast.data[0][1] < 0.1 && req_fast.data[2][1] > 0.9);
 }
+
+#[test]
+fn wave_simd_large_inf_nan_coords_and_d24_exactness_and_oob_alpha_parity() {
+    // 1. Differential test: wave_simd (nearest & bilinear, CLAMP_TO_EDGE) vs fallback on
+    //    `±Inf`, `±2^30`, and `NaN` coords.
+    let mut rgba_tex = [0u8; 4 * 4 * 4];
+    for y in 0..4usize {
+        for x in 0..4usize {
+            let i = (y * 4 + x) * 4;
+            rgba_tex[i] = (x * 80 + 15) as u8;
+            rgba_tex[i + 1] = (y * 80 + 15) as u8;
+            rgba_tex[i + 2] = 0x99;
+            rgba_tex[i + 3] = 0xCC;
+        }
+    }
+    let mut img = DescriptorImageBinding::default();
+    img.ptr = rgba_tex.as_mut_ptr();
+    img.size = rgba_tex.len() as u64;
+    img.width = 4;
+    img.height = 4;
+    img.depth = 1;
+    img.mip_count = 1;
+    img.layer_count = 1;
+    img.view_type = 1;
+    img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img.bpp = 4;
+    img.mip_strides[0] = 16;
+
+    for linear in [false, true] {
+        let mut samp = DescriptorSamplerBinding::default();
+        samp.mag_filter = if linear { 1 } else { 0 };
+        samp.min_filter = samp.mag_filter;
+        samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        let make_req = || {
+            let mut req = TexWaveRequest {
+                img: &img,
+                samp: &samp,
+                lane_count: 8,
+                active_quad_mask: 0b11,
+                flags: 0,
+                lod_offset: 0.0,
+                _pad0: 0,
+                _pad: [0; 8],
+                data: [[0.0; 64]; 4],
+            };
+            req.data[0][0..8].copy_from_slice(&[
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                1073741824.0, // 2^30
+                -1073741824.0,
+                f32::NAN,
+                0.0,
+                1.0,
+                0.5,
+            ]);
+            req.data[1][0..8].copy_from_slice(&[
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                1073741824.0,
+                -1073741824.0,
+                0.5,
+                f32::NAN,
+                0.25,
+                0.75,
+            ]);
+            req
+        };
+        let mut req_fast = make_req();
+        let mut req_ref = make_req();
+        let fast_fn = super::select_wave_2d_single(false, false, linear, 1);
+        unsafe {
+            fast_fn(&mut req_fast);
+            quad_fast::vrooom_sample_wave_fallback(&mut req_ref);
+        }
+        for l in 0..8 {
+            // `±Inf - floor(±Inf)` and `NaN` produce NaN bilinear weights in both paths;
+            // finite huge coords (`±2^30`, lanes 2 & 3) and all nearest lanes must be finite & equal!
+            let is_nonfinite_bilinear = linear && matches!(l, 0 | 1 | 4 | 5);
+            for c in 0..4 {
+                let a = req_fast.data[c][l];
+                let b = req_ref.data[c][l];
+                if is_nonfinite_bilinear {
+                    assert_eq!(a.is_nan(), b.is_nan(), "NaN mismatch linear={linear} lane={l} ch={c}: {a} vs {b}");
+                } else {
+                    assert!(
+                        (a - b).abs() < 1e-4,
+                        "large/inf coord mismatch linear={linear} lane={l} ch={c}: fast={a} ref={b}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Truncated backing OOB alpha: RGBA8 returns alpha=0.0, R8 returns alpha=1.0.
+    let mut trunc_rgba = img;
+    trunc_rgba.size = 0;
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    let mut req_rgba = TexWaveRequest {
+        img: &trunc_rgba,
+        samp: &samp,
+        lane_count: 4,
+        active_quad_mask: 0b1,
+        flags: 0,
+        lod_offset: 0.0,
+        _pad0: 0,
+        _pad: [0; 8],
+        data: [[0.5; 64]; 4],
+    };
+    let fast_rgba = super::select_wave_2d_single(false, false, false, 1);
+    unsafe { fast_rgba(&mut req_rgba) };
+    for l in 0..4 {
+        assert_eq!(
+            [req_rgba.data[0][l], req_rgba.data[1][l], req_rgba.data[2][l], req_rgba.data[3][l]],
+            [0.0, 0.0, 0.0, 0.0],
+            "truncated RGBA8 must return alpha=0.0"
+        );
+    }
+
+    let mut trunc_r8 = img;
+    trunc_r8.format = VK_FORMAT_R8_UNORM;
+    trunc_r8.bpp = 1;
+    trunc_r8.size = 0;
+    let mut req_r8 = TexWaveRequest {
+        img: &trunc_r8,
+        samp: &samp,
+        lane_count: 4,
+        active_quad_mask: 0b1,
+        flags: 0,
+        lod_offset: 0.0,
+        _pad0: 0,
+        _pad: [0; 8],
+        data: [[0.5; 64]; 4],
+    };
+    let fast_r8 = super::select_wave_2d_single_r8(false, false, 1);
+    unsafe { fast_r8(&mut req_r8) };
+    for l in 0..4 {
+        assert_eq!(
+            [req_r8.data[0][l], req_r8.data[1][l], req_r8.data[2][l], req_r8.data[3][l]],
+            [0.0, 0.0, 0.0, 1.0],
+            "truncated R8 must return alpha=1.0"
+        );
+    }
+
+    // 3. D24_UNORM_S8_UINT `0x00FF_FFFE` must decode to `< 1.0` (`0.99999994`), not double-round to `1.0`.
+    let mut d24_word = [0x00FF_FFFEu32; 4];
+    let mut d24_img = DescriptorImageBinding::default();
+    d24_img.ptr = d24_word.as_mut_ptr() as *mut u8;
+    d24_img.size = core::mem::size_of_val(&d24_word) as u64;
+    d24_img.width = 2;
+    d24_img.height = 2;
+    d24_img.depth = 1;
+    d24_img.mip_count = 1;
+    d24_img.layer_count = 1;
+    d24_img.view_type = 1;
+    d24_img.format = VK_FORMAT_D24_UNORM_S8_UINT;
+    d24_img.bpp = 4;
+    d24_img.mip_strides[0] = 8;
+    let mut dt = Box::new(crate::abi::DescriptorTable::default());
+    dt.images[0][0] = d24_img;
+    let x4 = [0i32; 4];
+    let y4 = [0i32; 4];
+    let e4 = [0i32; 4];
+    let mut out = [0.0f32; 16];
+    super::vrooom_image_fetch_quad(&*dt, 0, x4.as_ptr(), y4.as_ptr(), e4.as_ptr(), 0, out.as_mut_ptr());
+    let expected = ((0x00FF_FFFEu32 as f64) / 16_777_215.0) as f32;
+    assert_eq!(out[0].to_bits(), expected.to_bits(), "D24 fetch double-rounded: {}", out[0]);
+    assert!(out[0] < 1.0);
+}

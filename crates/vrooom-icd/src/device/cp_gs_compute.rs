@@ -818,11 +818,10 @@ impl CpTokenSink<'_> {
                             }
                             if s == rast_stream && !skip_rast {
                                 rast_stream_prims += 1;
-                                let (prov, other) = if pipe.provoking_vertex_last {
-                                    (v, p0)
-                                } else {
-                                    (p0, v)
-                                };
+                                // Keep `(p0, v)` in draw order so line stipple always advances
+                                // forward along the segment; apply `provoking_vertex_last` by
+                                // sourcing viewport/layer/prim_id and flat varyings from `v`.
+                                let prov = if pipe.provoking_vertex_last { v } else { p0 };
                                 let (vp, cr) = active_vps.get(prov.viewport_index);
                                 if prov.layer < fb_layers && !cr.is_empty() {
                                     let target_slot = self.acquire_layer_state_slot(
@@ -840,14 +839,14 @@ impl CpTokenSink<'_> {
                                         active_vps,
                                         wave_width,
                                     );
-                                    let la = Self::gs_out_to_clip_vertex(
-                                        prov,
+                                    let mut la = Self::gs_out_to_clip_vertex(
+                                        p0,
                                         active_varyings,
                                         clip_dist_count,
                                         cull_dist_count,
                                     );
                                     let lb = Self::gs_out_to_clip_vertex(
-                                        other,
+                                        v,
                                         active_varyings,
                                         clip_dist_count,
                                         cull_dist_count,
@@ -868,6 +867,17 @@ impl CpTokenSink<'_> {
                                         .as_ref()
                                         .map(|fs| (fs.flat_varying_mask, fs.nopersp_varying_mask))
                                         .unwrap_or((0, 0));
+                                    if pipe.provoking_vertex_last && flat_mask != 0 {
+                                        let n_user = active_varyings.min(CLIP_DIST_VARYING_BASE);
+                                        let mut fm = flat_mask;
+                                        while fm != 0 {
+                                            let c = fm.trailing_zeros() as usize;
+                                            fm &= fm - 1;
+                                            if c < n_user {
+                                                la.varyings[c] = lb.varyings[c];
+                                            }
+                                        }
+                                    }
                                     if let Some((q, next_stip)) =
                                         clip_and_expand_line_vulkan_with_interp(
                                             &la,
@@ -1631,14 +1641,15 @@ impl CpTokenSink<'_> {
                         if is_restart {
                             restart_mask |= 1u64 << lane;
                             exec_mask &= !(1u64 << lane);
-                            0
+                            0i64
                         } else {
-                            (raw_u32 as i32).wrapping_add(vertex_offset)
+                            (raw_u32 as i64) + (vertex_offset as i64)
                         }
                     } else {
-                        e as i32
+                        e as i64
                     };
-                    self.state.vs_scratch.vertex_indices.0[lane] = vidx;
+                    self.state.vs_scratch.vertex_indices.0[lane] = vidx as i32;
+                    self.state.vs_scratch.fetch_indices[lane] = vidx;
                     self.state.vs_scratch.out_point_size.0[lane] = 1.0;
                 }
 
@@ -1653,7 +1664,7 @@ impl CpTokenSink<'_> {
                     unsafe { &*gs_va_ptr },
                     eff_vattr_count,
                     vbs,
-                    &self.state.vs_scratch.vertex_indices.0,
+                    &self.state.vs_scratch.fetch_indices,
                     lanes,
                     first_instance,
                     inst_off,

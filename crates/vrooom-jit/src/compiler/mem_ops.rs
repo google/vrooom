@@ -2151,11 +2151,13 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_load_typed_mem(
         &mut self,
         base_ptr: Value,
         size_u64: Value,
         byte_offset: Value,
+        elem_delta: u64,
         ty_id: u32,
         matrix_stride: u32,
         row_major: bool,
@@ -2168,13 +2170,7 @@ impl<'a> WaveLowerer<'a> {
                 ..
             }) => {
                 for (m, &mty) in member_tys.iter().enumerate() {
-                    let moff = member_offsets.get(m).copied().unwrap_or(0) as i32;
-                    let off = if moff == 0 {
-                        byte_offset
-                    } else {
-                        let d = self.splat_i32(moff);
-                        self.fb.ins().iadd(byte_offset, d)
-                    };
+                    let moff = member_offsets.get(m).copied().unwrap_or(0) as u64;
                     let ms = self
                         .spv
                         .member_matrix_strides
@@ -2187,7 +2183,16 @@ impl<'a> WaveLowerer<'a> {
                         .get(&(ty_id, m as u32))
                         .copied()
                         .unwrap_or(false);
-                    self.emit_load_typed_mem(base_ptr, size_u64, off, mty, ms, rm, out);
+                    self.emit_load_typed_mem(
+                        base_ptr,
+                        size_u64,
+                        byte_offset,
+                        elem_delta.saturating_add(moff),
+                        mty,
+                        ms,
+                        rm,
+                        out,
+                    );
                 }
             }
             Some(SpirvType::Matrix { col_ty, col_count }) => {
@@ -2198,26 +2203,32 @@ impl<'a> WaveLowerer<'a> {
                 let (kind, esz) = self.mem_elem_kind(elem_ty);
                 let cols = col_count as usize;
                 let stride = if matrix_stride != 0 {
-                    matrix_stride as usize
+                    matrix_stride as u64
                 } else if row_major {
-                    cols * (esz as usize)
+                    (cols as u64).saturating_mul(esz as u64)
                 } else {
-                    rows * (esz as usize)
+                    (rows as u64).saturating_mul(esz as u64)
                 };
                 for c in 0..cols {
                     for r in 0..rows {
-                        let elem_delta = if row_major {
-                            r * stride + c * (esz as usize)
+                        let d = if row_major {
+                            (r as u64)
+                                .saturating_mul(stride)
+                                .saturating_add((c as u64).saturating_mul(esz as u64))
                         } else {
-                            c * stride + r * (esz as usize)
+                            (c as u64)
+                                .saturating_mul(stride)
+                                .saturating_add((r as u64).saturating_mul(esz as u64))
                         };
-                        let off = if elem_delta == 0 {
-                            byte_offset
-                        } else {
-                            let d = self.splat_i32(elem_delta as i32);
-                            self.fb.ins().iadd(byte_offset, d)
-                        };
-                        self.emit_masked_load_elem(base_ptr, size_u64, off, kind, esz, out);
+                        self.emit_masked_load_elem(
+                            base_ptr,
+                            size_u64,
+                            byte_offset,
+                            elem_delta.saturating_add(d),
+                            kind,
+                            esz,
+                            out,
+                        );
                     }
                 }
             }
@@ -2228,21 +2239,17 @@ impl<'a> WaveLowerer<'a> {
             }) => {
                 let len = self.const_u32(len_const_id).unwrap_or(1) as usize;
                 let actual_stride = if stride != 0 {
-                    stride as usize
+                    stride as u64
                 } else {
-                    self.spv.type_byte_size(elem_ty) as usize
+                    self.spv.type_byte_size(elem_ty) as u64
                 };
                 for i in 0..len {
-                    let off = if i == 0 {
-                        byte_offset
-                    } else {
-                        let d = self.splat_i32((i * actual_stride) as i32);
-                        self.fb.ins().iadd(byte_offset, d)
-                    };
+                    let d = (i as u64).saturating_mul(actual_stride);
                     self.emit_load_typed_mem(
                         base_ptr,
                         size_u64,
-                        off,
+                        byte_offset,
+                        elem_delta.saturating_add(d),
                         elem_ty,
                         matrix_stride,
                         row_major,
@@ -2253,27 +2260,44 @@ impl<'a> WaveLowerer<'a> {
             Some(SpirvType::Vector { elem_ty, count }) => {
                 let (kind, esz) = self.mem_elem_kind(elem_ty);
                 let elem_step = if row_major && matrix_stride != 0 {
-                    matrix_stride as usize
+                    matrix_stride as u64
                 } else {
-                    esz as usize
+                    esz as u64
                 };
                 if kind == MemElemKind::F16 && count == 2 && elem_step == 2 {
-                    self.emit_masked_load_f16vec2(base_ptr, size_u64, byte_offset, out);
+                    self.emit_masked_load_f16vec2(
+                        base_ptr,
+                        size_u64,
+                        byte_offset,
+                        elem_delta,
+                        out,
+                    );
                     return;
                 }
-                for i in 0..(count as usize) {
-                    let off = if i == 0 {
-                        byte_offset
-                    } else {
-                        let d = self.splat_i32((i * elem_step) as i32);
-                        self.fb.ins().iadd(byte_offset, d)
-                    };
-                    self.emit_masked_load_elem(base_ptr, size_u64, off, kind, esz, out);
+                for i in 0..(count as u64) {
+                    let d = i.saturating_mul(elem_step);
+                    self.emit_masked_load_elem(
+                        base_ptr,
+                        size_u64,
+                        byte_offset,
+                        elem_delta.saturating_add(d),
+                        kind,
+                        esz,
+                        out,
+                    );
                 }
             }
             _ => {
                 let (kind, esz) = self.mem_elem_kind(ty_id);
-                self.emit_masked_load_elem(base_ptr, size_u64, byte_offset, kind, esz, out);
+                self.emit_masked_load_elem(
+                    base_ptr,
+                    size_u64,
+                    byte_offset,
+                    elem_delta,
+                    kind,
+                    esz,
+                    out,
+                );
             }
         }
     }
@@ -2292,6 +2316,7 @@ impl<'a> WaveLowerer<'a> {
             base_ptr,
             size_u64,
             byte_offset,
+            0,
             res_ty,
             matrix_stride,
             row_major,
@@ -2304,11 +2329,13 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_store_typed_mem(
         &mut self,
         base_ptr: Value,
         size_u64: Value,
         byte_offset: Value,
+        elem_delta: u64,
         ty_id: u32,
         matrix_stride: u32,
         row_major: bool,
@@ -2322,13 +2349,7 @@ impl<'a> WaveLowerer<'a> {
                 ..
             }) => {
                 for (m, &mty) in member_tys.iter().enumerate() {
-                    let moff = member_offsets.get(m).copied().unwrap_or(0) as i32;
-                    let off = if moff == 0 {
-                        byte_offset
-                    } else {
-                        let d = self.splat_i32(moff);
-                        self.fb.ins().iadd(byte_offset, d)
-                    };
+                    let moff = member_offsets.get(m).copied().unwrap_or(0) as u64;
                     let ms = self
                         .spv
                         .member_matrix_strides
@@ -2341,7 +2362,17 @@ impl<'a> WaveLowerer<'a> {
                         .get(&(ty_id, m as u32))
                         .copied()
                         .unwrap_or(false);
-                    self.emit_store_typed_mem(base_ptr, size_u64, off, mty, ms, rm, comps, cursor);
+                    self.emit_store_typed_mem(
+                        base_ptr,
+                        size_u64,
+                        byte_offset,
+                        elem_delta.saturating_add(moff),
+                        mty,
+                        ms,
+                        rm,
+                        comps,
+                        cursor,
+                    );
                 }
             }
             Some(SpirvType::Matrix { col_ty, col_count }) => {
@@ -2353,24 +2384,22 @@ impl<'a> WaveLowerer<'a> {
                 let step = if kind == MemElemKind::I64 { 4 } else { 1 };
                 let cols = col_count as usize;
                 let stride = if matrix_stride != 0 {
-                    matrix_stride as usize
+                    matrix_stride as u64
                 } else if row_major {
-                    cols * (esz as usize)
+                    (cols as u64).saturating_mul(esz as u64)
                 } else {
-                    rows * (esz as usize)
+                    (rows as u64).saturating_mul(esz as u64)
                 };
                 for c in 0..cols {
                     for r in 0..rows {
-                        let elem_delta = if row_major {
-                            r * stride + c * (esz as usize)
+                        let d = if row_major {
+                            (r as u64)
+                                .saturating_mul(stride)
+                                .saturating_add((c as u64).saturating_mul(esz as u64))
                         } else {
-                            c * stride + r * (esz as usize)
-                        };
-                        let off = if elem_delta == 0 {
-                            byte_offset
-                        } else {
-                            let d = self.splat_i32(elem_delta as i32);
-                            self.fb.ins().iadd(byte_offset, d)
+                            (c as u64)
+                                .saturating_mul(stride)
+                                .saturating_add((r as u64).saturating_mul(esz as u64))
                         };
                         if cursor.saturating_add(step) > comps.len() {
                             return;
@@ -2378,7 +2407,8 @@ impl<'a> WaveLowerer<'a> {
                         self.emit_masked_store_elem(
                             base_ptr,
                             size_u64,
-                            off,
+                            byte_offset,
+                            elem_delta.saturating_add(d),
                             kind,
                             esz,
                             &comps[*cursor..*cursor + step],
@@ -2394,21 +2424,17 @@ impl<'a> WaveLowerer<'a> {
             }) => {
                 let len = self.const_u32(len_const_id).unwrap_or(1) as usize;
                 let actual_stride = if stride != 0 {
-                    stride as usize
+                    stride as u64
                 } else {
-                    self.spv.type_byte_size(elem_ty) as usize
+                    self.spv.type_byte_size(elem_ty) as u64
                 };
                 for i in 0..len {
-                    let off = if i == 0 {
-                        byte_offset
-                    } else {
-                        let d = self.splat_i32((i * actual_stride) as i32);
-                        self.fb.ins().iadd(byte_offset, d)
-                    };
+                    let d = (i as u64).saturating_mul(actual_stride);
                     self.emit_store_typed_mem(
                         base_ptr,
                         size_u64,
-                        off,
+                        byte_offset,
+                        elem_delta.saturating_add(d),
                         elem_ty,
                         matrix_stride,
                         row_major,
@@ -2421,24 +2447,20 @@ impl<'a> WaveLowerer<'a> {
                 let (kind, esz) = self.mem_elem_kind(elem_ty);
                 let step = if kind == MemElemKind::I64 { 4 } else { 1 };
                 let elem_step = if row_major && matrix_stride != 0 {
-                    matrix_stride as usize
+                    matrix_stride as u64
                 } else {
-                    esz as usize
+                    esz as u64
                 };
-                for i in 0..(count as usize) {
-                    let off = if i == 0 {
-                        byte_offset
-                    } else {
-                        let d = self.splat_i32((i * elem_step) as i32);
-                        self.fb.ins().iadd(byte_offset, d)
-                    };
+                for i in 0..(count as u64) {
+                    let d = i.saturating_mul(elem_step);
                     if cursor.saturating_add(step) > comps.len() {
                         return;
                     }
                     self.emit_masked_store_elem(
                         base_ptr,
                         size_u64,
-                        off,
+                        byte_offset,
+                        elem_delta.saturating_add(d),
                         kind,
                         esz,
                         &comps[*cursor..*cursor + step],
@@ -2456,6 +2478,7 @@ impl<'a> WaveLowerer<'a> {
                     base_ptr,
                     size_u64,
                     byte_offset,
+                    elem_delta,
                     kind,
                     esz,
                     &comps[*cursor..*cursor + step],
@@ -3765,6 +3788,7 @@ impl<'a> WaveLowerer<'a> {
                         base_ptr,
                         size_u64,
                         bo,
+                        0,
                         pointee_ty,
                         matrix_stride,
                         row_major,
@@ -3785,6 +3809,7 @@ impl<'a> WaveLowerer<'a> {
                     self.workgroup_mem_ptr,
                     self.workgroup_mem_size_u64,
                     bo,
+                    0,
                     pointee_ty,
                     matrix_stride,
                     row_major,

@@ -148,8 +148,8 @@ pub fn clip_triangle_vulkan_guard_band(
     negative_one_to_one: bool,
     clip_dist_count: usize,
     cull_dist_count: usize,
-    flat_mask: u64,
-    nopersp_mask: u64,
+    flat_mask: u128,
+    nopersp_mask: u128,
     out_poly: &mut [ClipVertex],
 ) -> usize {
     if out_poly.len() < 3 {
@@ -222,8 +222,8 @@ pub fn clip_triangle_vulkan_with_interp(
     negative_one_to_one: bool,
     clip_dist_count: usize,
     cull_dist_count: usize,
-    flat_mask: u64,
-    nopersp_mask: u64,
+    flat_mask: u128,
+    nopersp_mask: u128,
     out_poly: &mut [ClipVertex],
 ) -> usize {
     if out_poly.len() < 3 {
@@ -365,7 +365,7 @@ pub fn clip_triangle_vulkan_with_interp(
                         t
                     };
                     for c in 0..n_var {
-                        let bit = if c < 64 { 1u64 << c } else { 0 };
+                        let bit = if c < 128 { 1u128 << c } else { 0 };
                         if (flat_mask & bit) != 0 {
                             // Preserve provoking vertex bit pattern verbatim (safe for integer/NaN flat varyings).
                             dst.varyings[c] = v0.varyings[c];
@@ -549,8 +549,8 @@ pub fn clip_and_expand_line_vulkan_with_interp(
     cull_dist_count: usize,
     line_mode: u32,
     stipple_base: f32,
-    flat_mask: u64,
-    nopersp_mask: u64,
+    flat_mask: u128,
+    nopersp_mask: u128,
 ) -> Option<(ExpandedQuadVerts, f32)> {
     let n_cull = cull_dist_count.min(MAX_CULL_DISTANCES);
     for k in 0..n_cull {
@@ -616,7 +616,7 @@ pub fn clip_and_expand_line_vulkan_with_interp(
                 vars[..n_user].copy_from_slice(&v1.varyings[..n_user]);
             } else {
                 for c in 0..n_user {
-                    let bit = if c < 64 { 1u64 << c } else { 0 };
+                    let bit = if c < 128 { 1u128 << c } else { 0 };
                     vars[c] = if (flat_mask & bit) != 0 {
                         v0.varyings[c]
                     } else {
@@ -639,7 +639,7 @@ pub fn clip_and_expand_line_vulkan_with_interp(
                     t
                 };
                 for c in 0..n_user {
-                    let bit = if c < 64 { 1u64 << c } else { 0 };
+                    let bit = if c < 128 { 1u128 << c } else { 0 };
                     if (flat_mask & bit) != 0 {
                         // Preserve provoking vertex bit pattern verbatim (safe for integer/NaN flat varyings).
                         vars[c] = v0.varyings[c];

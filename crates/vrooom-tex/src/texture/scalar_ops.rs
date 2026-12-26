@@ -118,17 +118,20 @@ pub(super) unsafe fn sample_level_2d(
 
     if is_1d {
         let su = fu - 0.5;
-        let x0 = su.floor() as i32;
-        let fx = su - (x0 as f32);
+        let flu = su.floor();
+        let x0 = flu as i32;
+        let fx = su - flu;
         return lerp4(fetch_one(x0, 0), fetch_one(x0.saturating_add(1), 0), fx);
     }
 
     let su = fu - 0.5;
     let sv = fv - 0.5;
-    let x0 = su.floor() as i32;
-    let y0 = sv.floor() as i32;
-    let fx = su - (x0 as f32);
-    let fy = sv - (y0 as f32);
+    let flu = su.floor();
+    let flv = sv.floor();
+    let x0 = flu as i32;
+    let y0 = flv as i32;
+    let fx = su - flu;
+    let fy = sv - flv;
 
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);
@@ -186,10 +189,12 @@ pub(super) unsafe fn sample_level_cube_seamless(
 
     let su = fu - 0.5;
     let sv = fv - 0.5;
-    let x0 = su.floor() as i32;
-    let y0 = sv.floor() as i32;
-    let fx = su - (x0 as f32);
-    let fy = sv - (y0 as f32);
+    let flu = su.floor();
+    let flv = sv.floor();
+    let x0 = flu as i32;
+    let y0 = flv as i32;
+    let fx = su - flu;
+    let fy = sv - flv;
 
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);
@@ -278,12 +283,15 @@ pub(super) unsafe fn sample_level_3d(
     let su = fu - 0.5;
     let sv = fv - 0.5;
     let sw = fw - 0.5;
-    let x0 = su.floor() as i32;
-    let y0 = sv.floor() as i32;
-    let z0 = sw.floor() as i32;
-    let fx = su - (x0 as f32);
-    let fy = sv - (y0 as f32);
-    let fz = sw - (z0 as f32);
+    let flu = su.floor();
+    let flv = sv.floor();
+    let flw = sw.floor();
+    let x0 = flu as i32;
+    let y0 = flv as i32;
+    let z0 = flw as i32;
+    let fx = su - flu;
+    let fy = sv - flv;
+    let fz = sw - flw;
 
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);
@@ -2167,7 +2175,6 @@ pub extern "C" fn vrooom_image_fetch_quad(
                         return;
                     }
                     VK_FORMAT_D24_UNORM_S8_UINT | VK_FORMAT_X8_D24_UNORM_PACK32 if bpp == 4 => {
-                        const INV_D24: f32 = 1.0 / 16_777_215.0;
                         for lane in 0..4 {
                             let x = xs[lane];
                             let y = ys[lane];
@@ -2176,7 +2183,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
                                     base_ptr.add((y as usize) * stride + (x as usize) * 4)
                                         as *const u32,
                                 ) & 0x00FF_FFFF;
-                                (v as f32) * INV_D24
+                                (v as f32) / 16_777_215.0
                             } else {
                                 0.0
                             };

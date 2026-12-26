@@ -55,6 +55,7 @@ use super::{
     VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R5G6B5_UNORM_PACK16,
     VK_FORMAT_R8G8_UNORM, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
     VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_REPEAT,
+    VK_SAMPLER_MIPMAP_MODE_LINEAR,
 };
 
 pub(super) const ADDR_REPEAT: u8 = 0;
@@ -137,6 +138,27 @@ fn bilerp_rgba<S: Simd>(
         bilerp_f32::<S>(c00[2], c10[2], c01[2], c11[2], fx, fy),
         bilerp_f32::<S>(c00[3], c10[3], c01[3], c11[3], fx, fy),
     ]
+}
+
+#[inline(always)]
+fn floor_to_i32_sat<S: Simd>(simd: S, fl: S::f32s) -> S::i32s {
+    // Map NaN -> 0.0 (matching `fast_floor_i32` / `fcvt_to_sint_sat`) and clamp floored
+    // coords strictly inside `[i32::MIN + 128, i32::MAX - 255]` so `truncate_from` never
+    // yields x86 `0x8000_0000` on `+Inf`/large values and subsequent `x0 + 1` never wraps.
+    let zero = S::f32s::splat(simd, 0.0);
+    let fl_n = fl.simd_eq(fl).select(fl, zero);
+    let lo = S::f32s::splat(simd, -2_147_483_520.0);
+    let hi = S::f32s::splat(simd, 2_147_483_392.0);
+    S::i32s::truncate_from(fl_n.min_precise(hi).max_precise(lo))
+}
+
+#[inline(always)]
+fn floor_to_i32x4_sat<S: Simd>(simd: S, fl: f32x4<S>) -> i32x4<S> {
+    let zero = f32x4::splat(simd, 0.0);
+    let fl_n = fl.simd_eq(fl).select(fl, zero);
+    let lo = f32x4::splat(simd, -2_147_483_520.0);
+    let hi = f32x4::splat(simd, 2_147_483_392.0);
+    i32x4::truncate_from(fl_n.min_precise(hi).max_precise(lo))
 }
 
 #[cold]
@@ -654,8 +676,8 @@ unsafe fn sample_quad4_rgba8_unorm<
     }
 
     if !LINEAR {
-        let ix_raw = i32x4::truncate_from((uv * mw_f).floor());
-        let iy_raw = i32x4::truncate_from((vv * mh_f).floor());
+        let ix_raw = floor_to_i32x4_sat(simd, (uv * mw_f).floor());
+        let iy_raw = floor_to_i32x4_sat(simd, (vv * mh_f).floor());
         let (ix_v, iy_v, oob) = if ADDR == ADDR_CLAMP_BORDER {
             let (ix_s, ox) = if au == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER {
                 (ix_raw.max(zero_i).min(max_w_i), ix_raw.simd_lt(zero_i) | ix_raw.simd_gt(max_w_i))
@@ -702,8 +724,8 @@ unsafe fn sample_quad4_rgba8_unorm<
     let flv = sv.floor();
     let fx = su - flu;
     let fy = sv - flv;
-    let x0_raw = i32x4::truncate_from(flu);
-    let y0_raw = i32x4::truncate_from(flv);
+    let x0_raw = floor_to_i32x4_sat(simd, flu);
+    let y0_raw = floor_to_i32x4_sat(simd, flv);
     let x1_raw = x0_raw + one_i;
     let y1_raw = y0_raw + one_i;
 
@@ -1547,8 +1569,8 @@ unsafe fn sample_level_vec<
     if !LINEAR {
         let fu = uv * mw_f;
         let fv = vv * mh_f;
-        let ix_raw = S::i32s::truncate_from(fu.floor());
-        let iy_raw = S::i32s::truncate_from(fv.floor());
+        let ix_raw = floor_to_i32_sat(simd, fu.floor());
+        let iy_raw = floor_to_i32_sat(simd, fv.floor());
         let (ix_v, iy_v, oob) = if ADDR == ADDR_CLAMP_BORDER {
             let (ix_s, oob_x) = resolve_border_axis(simd, ix_raw, mw, au, zero_i, max_w_i);
             let (iy_s, oob_y) = resolve_border_axis(simd, iy_raw, mh, av, zero_i, max_h_i);
@@ -1582,8 +1604,8 @@ unsafe fn sample_level_vec<
     let flv = sv.floor();
     let fx = su - flu;
     let fy = sv - flv;
-    let x0_raw = S::i32s::truncate_from(flu);
-    let y0_raw = S::i32s::truncate_from(flv);
+    let x0_raw = floor_to_i32_sat(simd, flu);
+    let y0_raw = floor_to_i32_sat(simd, flv);
     let x1_raw = x0_raw + one_i;
     let y1_raw = y0_raw + one_i;
     if ADDR == ADDR_CLAMP_BORDER {
@@ -2326,7 +2348,7 @@ unsafe fn sample_generic_fmt_wave_impl<S: Simd, F: WaveTexelFormat<S>>(
     let out_g = r.data[1].as_mut_ptr();
     let out_b = r.data[2].as_mut_ptr();
     let out_a = r.data[3].as_mut_ptr();
-    let mip_lin = samp.mipmap_mode == VK_FILTER_LINEAR;
+    let mip_lin = samp.mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR;
     let mag_lin = samp.mag_filter == VK_FILTER_LINEAR;
     let min_lin = samp.min_filter == VK_FILTER_LINEAR;
     let plan = match resolve_wave_lod_for_req(
@@ -2800,8 +2822,8 @@ unsafe fn sample_wave_cached_rgba8_inner<
             let flv = sv.floor();
             (su - flu).store_slice(&mut fxs[base..base + w]);
             (sv - flv).store_slice(&mut fys[base..base + w]);
-            let x0_raw = S::i32s::truncate_from(flu);
-            let y0_raw = S::i32s::truncate_from(flv);
+            let x0_raw = floor_to_i32_sat(simd, flu);
+            let y0_raw = floor_to_i32_sat(simd, flv);
             let x0_v = wrap_vec::<S, ADDR, POW2>(simd, x0_raw, mw, au, zero_i, max_w_i);
             let x1_v = wrap_vec::<S, ADDR, POW2>(simd, x0_raw + one_i, mw, au, zero_i, max_w_i);
             let y0_v = wrap_vec::<S, ADDR, POW2>(simd, y0_raw, mh, av, zero_i, max_h_i);
@@ -3092,7 +3114,7 @@ unsafe fn sample_quad_rgba8_soa_impl<
 
     if !LINEAR {
         let ix = wrap_quad4(
-            i32x4::truncate_from((uv * mw_f).floor()),
+            floor_to_i32x4_sat(simd, (uv * mw_f).floor()),
             mw,
             pow2_w,
             addr_u,
@@ -3100,7 +3122,7 @@ unsafe fn sample_quad_rgba8_soa_impl<
             max_w_i,
         );
         let iy = wrap_quad4(
-            i32x4::truncate_from((vv * mh_f).floor()),
+            floor_to_i32x4_sat(simd, (vv * mh_f).floor()),
             mh,
             pow2_h,
             addr_v,
@@ -3135,8 +3157,8 @@ unsafe fn sample_quad_rgba8_soa_impl<
     let flv = sv.floor();
     let fx = su - flu;
     let fy = sv - flv;
-    let x0_raw = i32x4::truncate_from(flu);
-    let y0_raw = i32x4::truncate_from(flv);
+    let x0_raw = floor_to_i32x4_sat(simd, flu);
+    let y0_raw = floor_to_i32x4_sat(simd, flv);
     let x0 = wrap_quad4(x0_raw, mw, pow2_w, addr_u, zero_i, max_w_i);
     let x1 = wrap_quad4(x0_raw + one_i, mw, pow2_w, addr_u, zero_i, max_w_i);
     let y0 = wrap_quad4(y0_raw, mh, pow2_h, addr_v, zero_i, max_h_i);
@@ -3203,10 +3225,10 @@ unsafe fn sample_2d_single_mip_fast_quad_impl<
         .saturating_mul(stride as u64)
         .saturating_add((mw as u64).saturating_mul(4));
     if mw <= 0 || mh <= 0 || (base_off as u64).saturating_add(min_bytes) > img.size {
-        for c in 0..4 {
-            let fill = if c == 3 { 1.0 } else { 0.0 };
+        let c = robust_oob_texel(img, false);
+        for ch in 0..4 {
             for l in 0..4 {
-                *out_rgba4.add(c * 4 + l) = fill;
+                *out_rgba4.add(ch * 4 + l) = c[ch];
             }
         }
         return;

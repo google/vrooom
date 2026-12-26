@@ -875,3 +875,121 @@ fn robustness2_null_vertex_binding() {
         [0.0, 0.0, 0.0, 1.0]
     );
 }
+
+#[test]
+fn vertex_fetch_negative_offset_and_large_u32_indices_and_inst_u64() {
+    // Vertex 0 has non-zero canary data; negative vertexOffset must NOT clamp to vertex 0!
+    let mut data = [0u8; 64];
+    for (i, val) in [11.0f32, 22.0, 33.0, 44.0].iter().enumerate() {
+        data[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
+    }
+    let vb = ResolvedVertexBuffer {
+        ptr: data.as_mut_ptr(),
+        size: data.len() as u64,
+    };
+    let binding = VertexBindingDesc {
+        binding: 0,
+        stride: 16,
+        input_rate: sys::VK_VERTEX_INPUT_RATE_VERTEX,
+        divisor: 1,
+    };
+    let mut idxs = [0i64; 64];
+    idxs[0] = -1; // negative vertexOffset -> OOB default!
+    idxs[1] = 0; // valid vertex 0
+    idxs[2] = 0x8000_0000i64; // UINT32 >= 2^31 -> OOB when stride=16
+
+    for (fmt, expected_oob_w) in [
+        (sys::VK_FORMAT_R32G32B32A32_SFLOAT, 0.0f32),
+        (sys::VK_FORMAT_R32G32B32_SFLOAT, 1.0),
+        (sys::VK_FORMAT_R32G32_SFLOAT, 1.0),
+        (sys::VK_FORMAT_R32_SFLOAT, 1.0),
+        (sys::VK_FORMAT_R8G8B8A8_UNORM, 0.0),
+        (sys::VK_FORMAT_R16G16_SFLOAT, 1.0),
+    ] {
+        let attr = VertexAttrDesc {
+            location: 0,
+            binding: 0,
+            format: fmt,
+            offset: 0,
+        };
+        let mut out = [f32::NAN; MAX_VARYING_SCALARS * 64];
+        gather_vertex_inputs_soa_descs(
+            &[Some(binding); 16],
+            &[Some(attr); 16],
+            1,
+            &[vb; 16],
+            &idxs,
+            3,
+            0,
+            0,
+            1,
+            0,
+            &mut out,
+        );
+        // Lane 0 (negative index) and lane 2 (2^31 * 16 OOB) must return OOB defaults, never vertex 0!
+        for lane in [0usize, 2] {
+            assert_eq!(
+                [out[lane], out[64 + lane], out[128 + lane], out[192 + lane]],
+                [0.0, 0.0, 0.0, expected_oob_w],
+                "fmt={fmt} lane={lane} must return OOB default"
+            );
+        }
+    }
+
+    // With stride == 0, UINT32 >= 2^31 is in-bounds (reads offset 0), whereas negative index is STILL OOB!
+    let binding_s0 = VertexBindingDesc {
+        binding: 0,
+        stride: 0,
+        input_rate: sys::VK_VERTEX_INPUT_RATE_VERTEX,
+        divisor: 1,
+    };
+    let attr = VertexAttrDesc {
+        location: 0,
+        binding: 0,
+        format: sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+        offset: 0,
+    };
+    let mut out = [f32::NAN; MAX_VARYING_SCALARS * 64];
+    gather_vertex_inputs_soa_descs(
+        &[Some(binding_s0); 16],
+        &[Some(attr); 16],
+        1,
+        &[vb; 16],
+        &idxs,
+        3,
+        0,
+        0,
+        1,
+        0,
+        &mut out,
+    );
+    assert_eq!([out[0], out[64], out[128], out[192]], [0.0, 0.0, 0.0, 0.0]);
+    assert_eq!([out[2], out[66], out[130], out[194]], [11.0, 22.0, 33.0, 44.0]);
+
+    // Instanced u64 eff_inst: firstInstance = u32::MAX, inst_offset = 1 must NOT wrap to instance 0!
+    let inst_binding = VertexBindingDesc {
+        binding: 0,
+        stride: 16,
+        input_rate: sys::VK_VERTEX_INPUT_RATE_INSTANCE,
+        divisor: 1,
+    };
+    let mut out_inst = [f32::NAN; MAX_VARYING_SCALARS * 64];
+    gather_vertex_inputs_soa_descs(
+        &[Some(inst_binding); 16],
+        &[Some(attr); 16],
+        1,
+        &[vb; 16],
+        &idxs,
+        1,
+        u32::MAX,
+        1,
+        1,
+        0,
+        &mut out_inst,
+    );
+    assert_eq!(
+        [out_inst[0], out_inst[64], out_inst[128], out_inst[192]],
+        [0.0, 0.0, 0.0, 0.0],
+        "firstInstance + inst_offset overflow must not wrap to instance 0"
+    );
+}

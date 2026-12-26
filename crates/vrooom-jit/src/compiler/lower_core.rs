@@ -2999,25 +2999,37 @@ impl<'a> WaveLowerer<'a> {
                         let (base_ptr, size_u64) =
                             self.load_buffer_base_and_size_for_idx(*set, b_lane);
                         let is_null = self.fb.ins().icmp_imm_u(IntCC::Equal, base_ptr, 0);
+                        let not_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
                         let off32 = self.fb.ins().extractlane(off_v, lane);
-                        let off64 = self.fb.ins().sextend(types::I64, off32);
+                        let off64 = self.fb.ins().uextend(types::I64, off32);
+                        let in_b =
+                            self.fb
+                                .ins()
+                                .icmp(IntCC::UnsignedLessThanOrEqual, off64, size_u64);
                         let addr = self.fb.ins().iadd(base_ptr, off64);
                         let end_ptr = self.fb.ins().iadd(base_ptr, size_u64);
-                        out[lane as usize] = self.fb.ins().select(is_null, zero64, addr);
+                        let valid = self.fb.ins().band(not_null, in_b);
+                        out[lane as usize] = self.fb.ins().select(valid, addr, zero64);
                         bases[lane as usize] = self.fb.ins().select(is_null, zero64, base_ptr);
                         ends[lane as usize] = self.fb.ins().select(is_null, zero64, end_ptr);
                     }
                 } else {
                     let (base_ptr, size_u64) = self.load_buffer_base_and_size(*set, *binding, None);
                     let is_null = self.fb.ins().icmp_imm_u(IntCC::Equal, base_ptr, 0);
+                    let not_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
                     let end_ptr = self.fb.ins().iadd(base_ptr, size_u64);
                     let safe_base = self.fb.ins().select(is_null, zero64, base_ptr);
                     let safe_end = self.fb.ins().select(is_null, zero64, end_ptr);
                     for lane in 0..4u8 {
                         let off32 = self.fb.ins().extractlane(off_v, lane);
-                        let off64 = self.fb.ins().sextend(types::I64, off32);
+                        let off64 = self.fb.ins().uextend(types::I64, off32);
+                        let in_b =
+                            self.fb
+                                .ins()
+                                .icmp(IntCC::UnsignedLessThanOrEqual, off64, size_u64);
+                        let valid = self.fb.ins().band(not_null, in_b);
                         let addr = self.fb.ins().iadd(base_ptr, off64);
-                        out[lane as usize] = self.fb.ins().select(is_null, zero64, addr);
+                        out[lane as usize] = self.fb.ins().select(valid, addr, zero64);
                         bases[lane as usize] = safe_base;
                         ends[lane as usize] = safe_end;
                     }
@@ -3029,6 +3041,10 @@ impl<'a> WaveLowerer<'a> {
                     .fb
                     .ins()
                     .icmp_imm_u(IntCC::Equal, self.workgroup_mem_ptr, 0);
+                let not_null = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::NotEqual, self.workgroup_mem_ptr, 0);
                 let zero64 = self.fb.ins().iconst(types::I64, 0);
                 let end_ptr = self
                     .fb
@@ -3043,9 +3059,15 @@ impl<'a> WaveLowerer<'a> {
                 let mut out = [zero64; 4];
                 for lane in 0..4u8 {
                     let off32 = self.fb.ins().extractlane(off_v, lane);
-                    let off64 = self.fb.ins().sextend(types::I64, off32);
+                    let off64 = self.fb.ins().uextend(types::I64, off32);
+                    let in_b = self.fb.ins().icmp(
+                        IntCC::UnsignedLessThanOrEqual,
+                        off64,
+                        self.workgroup_mem_size_u64,
+                    );
+                    let valid = self.fb.ins().band(not_null, in_b);
                     let addr = self.fb.ins().iadd(self.workgroup_mem_ptr, off64);
-                    out[lane as usize] = self.fb.ins().select(is_null, zero64, addr);
+                    out[lane as usize] = self.fb.ins().select(valid, addr, zero64);
                 }
                 Ok((out, Some(([safe_base; 4], [safe_end; 4]))))
             }
@@ -3054,6 +3076,10 @@ impl<'a> WaveLowerer<'a> {
                     .fb
                     .ins()
                     .icmp_imm_u(IntCC::Equal, self.push_const_ptr, 0);
+                let not_null = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::NotEqual, self.push_const_ptr, 0);
                 let zero64 = self.fb.ins().iconst(types::I64, 0);
                 let sz64 = self.fb.ins().uextend(types::I64, self.push_const_size);
                 let end_ptr = self.fb.ins().iadd(self.push_const_ptr, sz64);
@@ -3063,9 +3089,14 @@ impl<'a> WaveLowerer<'a> {
                 let mut out = [zero64; 4];
                 for lane in 0..4u8 {
                     let off32 = self.fb.ins().extractlane(off_v, lane);
-                    let off64 = self.fb.ins().sextend(types::I64, off32);
+                    let off64 = self.fb.ins().uextend(types::I64, off32);
+                    let in_b = self
+                        .fb
+                        .ins()
+                        .icmp(IntCC::UnsignedLessThanOrEqual, off64, sz64);
+                    let valid = self.fb.ins().band(not_null, in_b);
                     let addr = self.fb.ins().iadd(self.push_const_ptr, off64);
-                    out[lane as usize] = self.fb.ins().select(is_null, zero64, addr);
+                    out[lane as usize] = self.fb.ins().select(valid, addr, zero64);
                 }
                 Ok((out, Some(([safe_base; 4], [safe_end; 4]))))
             }

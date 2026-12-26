@@ -2144,3 +2144,67 @@ fn msaa_ds_resolve_bench() {
         );
     }
 }
+
+#[test]
+fn ds_wave_stencil_fallback_nan_updates_hiz() {
+    // Regression test: linear `ds_wave_stencil_impl` must mark NaN depth writes in
+    // `DepthTileSummary` via `accum_z_bounds` (`z_min = 0.0, z_max = 1.0`, or conservative bounds)
+    // so Hi-Z never keeps stale finite bounds after a NaN depth write.
+    let mut ds_buf = vec![0u8; 8 * 8 * 8]; // D32_SFLOAT_S8_UINT (8 bpp)
+    let att = ActiveAttachment {
+        ptr: ds_buf.as_mut_ptr(),
+        width: 8,
+        height: 8,
+        row_stride: 64,
+        bpp: 8,
+        format: sys::VK_FORMAT_D32_SFLOAT_S8_UINT,
+        samples: 1,
+        ..ActiveAttachment::default()
+    };
+    let mut z_vals = [0.5f32; 64];
+    z_vals[0] = f32::NAN;
+    let st_always = StencilFaceState {
+        fail_op: sys::VK_STENCIL_OP_KEEP,
+        pass_op: sys::VK_STENCIL_OP_KEEP,
+        depth_fail_op: sys::VK_STENCIL_OP_KEEP,
+        compare_op: sys::VK_COMPARE_OP_ALWAYS,
+        compare_mask: 0xFF,
+        write_mask: 0xFF,
+        reference: 0,
+    };
+    let f = resolve_ds_wave_fn(
+        sys::VK_FORMAT_D32_SFLOAT_S8_UINT,
+        true,
+        true,
+        sys::VK_COMPARE_OP_ALWAYS,
+        true,
+    )
+    .expect("stencil DS fn");
+    let summary = unsafe {
+        f(
+            &att,
+            0,
+            0,
+            0,
+            1,
+            &z_vals,
+            None,
+            false,
+            false,
+            true,
+            true,
+            sys::VK_COMPARE_OP_ALWAYS,
+            &st_always,
+        )
+    };
+    assert_eq!(summary.surviving_mask, 1);
+    assert!(summary.wrote_any_depth);
+    assert!(
+        summary.written_z_min.is_nan()
+            || summary.written_z_max.is_nan()
+            || (summary.written_z_min <= 0.0 && summary.written_z_max >= 1.0),
+        "NaN depth write under stencil fallback must poison written_z_min/max, got [{}, {}]",
+        summary.written_z_min,
+        summary.written_z_max
+    );
+}

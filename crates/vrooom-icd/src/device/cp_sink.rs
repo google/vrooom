@@ -162,7 +162,7 @@ pub(super) struct PostTransformCache {
     pub(super) screen: Box<[CachedScreenVert; VERT_CACHE_CAP]>,
     pub(super) outcode: Box<[u8; VERT_CACHE_CAP]>,
     pub(super) varyings: Box<[[f32; MAX_VARYING_SCALARS]; VERT_CACHE_CAP]>,
-    pub(super) tag_vidx: Box<[i32; VERT_CACHE_CAP]>,
+    pub(super) tag_vidx: Box<[i64; VERT_CACHE_CAP]>,
     pub(super) tag_gen: Box<[u32; VERT_CACHE_CAP]>,
     pub(super) pin_gen: Box<[u32; VERT_CACHE_CAP]>,
     pub(super) gen: u32,
@@ -195,7 +195,7 @@ impl PostTransformCache {
             .into_boxed_slice()
             .try_into()
             .unwrap();
-        let tag_vidx = vec![0i32; VERT_CACHE_CAP]
+        let tag_vidx = vec![0i64; VERT_CACHE_CAP]
             .into_boxed_slice()
             .try_into()
             .unwrap();
@@ -271,6 +271,7 @@ pub(super) fn get_cp_clip_scratch() -> *mut CpClipScratch {
 /// Reusable zero-alloc vertex-stage SOA scratch storage owned exclusively by the CP thread.
 pub(super) struct VsScratch {
     pub(super) vertex_indices: AlignedI32<64>,
+    pub(super) fetch_indices: [i64; 64],
     pub(super) in_attrs: Box<AlignedF32<{ MAX_VARYING_SCALARS * 64 }>>,
     pub(super) out_pos: AlignedF32<{ 4 * 64 }>,
     pub(super) out_attrs: Box<AlignedF32<{ MAX_VARYING_SCALARS * 64 }>>,
@@ -296,6 +297,7 @@ impl VsScratch {
     pub(super) fn new() -> Self {
         Self {
             vertex_indices: AlignedI32([0; 64]),
+            fetch_indices: [0; 64],
             in_attrs: Box::new(AlignedF32([0.0; MAX_VARYING_SCALARS * 64])),
             out_pos: AlignedF32([0.0; 4 * 64]),
             out_attrs: Box::new(AlignedF32([0.0; MAX_VARYING_SCALARS * 64])),

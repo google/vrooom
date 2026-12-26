@@ -1819,10 +1819,12 @@ pub(super) unsafe fn sample_rgba8_prepared<const BGRA: bool>(
 
     let su = fu - 0.5;
     let sv = fv - 0.5;
-    let x0_raw = fast_floor_i32(su);
-    let y0_raw = fast_floor_i32(sv);
-    let fx = su - (x0_raw as f32);
-    let fy = sv - (y0_raw as f32);
+    let flu = su.floor();
+    let flv = sv.floor();
+    let x0_raw = fast_floor_i32(flu);
+    let y0_raw = fast_floor_i32(flv);
+    let fx = su - flu;
+    let fy = sv - flv;
     let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, addr_u);
     let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, addr_u);
     let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, addr_v);
@@ -1908,10 +1910,12 @@ pub(super) unsafe fn sample_rgba8_srgb_prepared<const BGRA: bool>(
     }
     let su = fu - 0.5;
     let sv = fv - 0.5;
-    let x0_raw = fast_floor_i32(su);
-    let y0_raw = fast_floor_i32(sv);
-    let fx = su - (x0_raw as f32);
-    let fy = sv - (y0_raw as f32);
+    let flu = su.floor();
+    let flv = sv.floor();
+    let x0_raw = fast_floor_i32(flu);
+    let y0_raw = fast_floor_i32(flv);
+    let fx = su - flu;
+    let fy = sv - flv;
     let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, addr_u);
     let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, addr_u);
     let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, addr_v);

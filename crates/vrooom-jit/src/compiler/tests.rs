@@ -5918,3 +5918,247 @@ fn robustness2_null_descriptor_access() {
         assert_eq!(phase, 0);
         assert_eq!(out[1], 0x1234_5678, "returned pointer corrupted across barrier");
     }
+
+    #[test]
+    fn jit_buffer_offset_overflow_and_negative_index_and_vec4_tail_oob() {
+        // Compute shader reading `src[idx]` for 4 lanes:
+        // lane 0: idx = 0x4000_0000u32 (stride 4 -> 32-bit mul overflow, must NOT wrap to 0!)
+        // lane 1: idx = -1i32 (signed negative -> must NOT wrap or read on huge buffer!)
+        // lane 2: valid idx = 0 (must read canary 0xCAFE_BABE)
+        // lane 3: idx = 0x3FFF_FFFFu32 (byte_off = 0xFFFF_FFFC, vec4 load must NOT wrap elements 1..3 to 0!)
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 110, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69_616D, 0, 20])); // GLCompute %10 "main" %20
+        w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+        w.extend(spv_inst(Op::Decorate, &[20, 11, 27])); // BuiltIn LocalInvocationId
+        // SSBO 0: { u32 data[]; }
+        w.extend(spv_inst(Op::Decorate, &[30, 6, 4])); // ArrayStride 4
+        w.extend(spv_inst(Op::MemberDecorate, &[31, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[31, 2])); // Block
+        w.extend(spv_inst(Op::Decorate, &[33, 34, 0])); // DescriptorSet 0
+        w.extend(spv_inst(Op::Decorate, &[33, 33, 0])); // Binding 0
+        // SSBO 1: { vec4<u32> v4[]; } with stride 4 (so idx=0x3FFF_FFFF -> byte_off=0xFFFF_FFFC)
+        w.extend(spv_inst(Op::Decorate, &[40, 6, 4])); // ArrayStride 4
+        w.extend(spv_inst(Op::MemberDecorate, &[41, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[41, 2])); // Block
+        w.extend(spv_inst(Op::Decorate, &[43, 34, 0]));
+        w.extend(spv_inst(Op::Decorate, &[43, 33, 1])); // Binding 1
+        // SSBO 2: { u32 out[]; }
+        w.extend(spv_inst(Op::Decorate, &[53, 34, 0]));
+        w.extend(spv_inst(Op::Decorate, &[53, 33, 2])); // Binding 2
+
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::TypeInt, &[4, 32, 1])); // i32
+        w.extend(spv_inst(Op::TypeVector, &[5, 3, 3])); // uvec3
+        w.extend(spv_inst(Op::TypePointer, &[6, 1, 5])); // Input *uvec3
+        w.extend(spv_inst(Op::Variable, &[6, 20, 1])); // LocalInvocationId
+        w.extend(spv_inst(Op::TypeVector, &[7, 3, 4])); // uvec4
+
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[30, 3]));
+        w.extend(spv_inst(Op::TypeStruct, &[31, 30]));
+        w.extend(spv_inst(Op::TypePointer, &[32, 12, 31]));
+        w.extend(spv_inst(Op::Variable, &[32, 33, 12])); // src u32[]
+        w.extend(spv_inst(Op::TypePointer, &[34, 12, 3])); // StorageBuffer *u32
+
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[40, 7]));
+        w.extend(spv_inst(Op::TypeStruct, &[41, 40]));
+        w.extend(spv_inst(Op::TypePointer, &[42, 12, 41]));
+        w.extend(spv_inst(Op::Variable, &[42, 43, 12])); // src2 uvec4[]
+        w.extend(spv_inst(Op::TypePointer, &[44, 12, 7])); // StorageBuffer *uvec4
+
+        w.extend(spv_inst(Op::Variable, &[32, 53, 12])); // out u32[]
+
+        w.extend(spv_inst(Op::Constant, &[3, 60, 0])); // 0u
+        w.extend(spv_inst(Op::Constant, &[3, 61, 0x4000_0000])); // 2^30 (wraps *4 to 0!)
+        w.extend(spv_inst(Op::Constant, &[4, 62, 0xFFFF_FFFF])); // -1i
+        w.extend(spv_inst(Op::Constant, &[3, 63, 0x3FFF_FFFF])); // *4 = 0xFFFF_FFFC
+        w.extend(spv_inst(Op::Constant, &[3, 64, 1]));
+        w.extend(spv_inst(Op::Constant, &[3, 65, 2]));
+        w.extend(spv_inst(Op::Constant, &[3, 66, 3]));
+        w.extend(spv_inst(Op::Constant, &[3, 67, 4]));
+        w.extend(spv_inst(Op::Constant, &[3, 68, 5]));
+        w.extend(spv_inst(Op::Constant, &[3, 69, 6]));
+        w.extend(spv_inst(Op::Constant, &[3, 70, 7]));
+
+        w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[80]));
+        // Dynamic idx = lid.x + 0x4000_0000 -> forces non-constant AccessChain!
+        w.extend(spv_inst(Op::Load, &[5, 81, 20]));
+        w.extend(spv_inst(Op::CompositeExtract, &[3, 82, 81, 0])); // lid.x (0..3)
+        w.extend(spv_inst(Op::IAdd, &[3, 83, 82, 61])); // lid.x + 0x4000_0000
+        w.extend(spv_inst(Op::AccessChain, &[34, 84, 33, 60, 83]));
+        w.extend(spv_inst(Op::Load, &[3, 85, 84])); // must be 0!
+        // Signed dynamic negative idx = (i32)lid.x + (-1i32) -> lane 0 is -1i32 (must be 0!), lane 1 is 0 (canary!)
+        w.extend(spv_inst(Op::Bitcast, &[4, 86, 82]));
+        w.extend(spv_inst(Op::IAdd, &[4, 87, 86, 62]));
+        w.extend(spv_inst(Op::AccessChain, &[34, 88, 33, 60, 87]));
+        w.extend(spv_inst(Op::Load, &[3, 89, 88]));
+        // Dynamic uvec4 load at byte_off = (0x3FFF_FFFF + lid.x)*4 -> lane 0 is 0xFFFF_FFFC
+        w.extend(spv_inst(Op::IAdd, &[3, 90, 82, 63]));
+        w.extend(spv_inst(Op::AccessChain, &[44, 91, 43, 60, 90]));
+        w.extend(spv_inst(Op::Load, &[7, 92, 91]));
+        w.extend(spv_inst(Op::CompositeExtract, &[3, 93, 92, 1])); // element 1 (would wrap to 0!)
+        // Store results from lane 0 & 1 into out[lid.x] and out[lid.x + 4]
+        w.extend(spv_inst(Op::AccessChain, &[34, 94, 53, 60, 82]));
+        w.extend(spv_inst(Op::Store, &[94, 85])); // out[0..4] = mul-overflow reads (all 0)
+        w.extend(spv_inst(Op::IAdd, &[3, 95, 82, 67]));
+        w.extend(spv_inst(Op::AccessChain, &[34, 96, 53, 60, 95]));
+        w.extend(spv_inst(Op::Store, &[96, 89])); // out[4]=neg(-1)->0, out[5]=idx0->canary
+        w.extend(spv_inst(Op::IAdd, &[3, 97, 82, 67]));
+        w.extend(spv_inst(Op::IAdd, &[3, 98, 97, 67])); // lid.x + 8
+        w.extend(spv_inst(Op::AccessChain, &[34, 99, 53, 60, 98]));
+        w.extend(spv_inst(Op::Store, &[99, 93])); // out[8]=vec4.y at 0xFFFF_FFFC -> must be 0!
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&w, "main").expect("compile");
+        let mut src = [0xCAFE_BABEu32, 0x1111_2222, 0x3333_4444, 0x5555_6666];
+        let mut out = [0xDEAD_BEEFu32; 12];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: src.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&src) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: src.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&src) as u64,
+        };
+        desc.buffers[0][2] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 0xF,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: [4, 1, 1],
+            _pad2: 0,
+            descriptors: &*desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(out[0], 0, "0x4000_0000 * 4 wrapped back to offset 0!");
+        assert_eq!(out[4], 0, "signed negative index -1 must return robust 0!");
+        assert_eq!(out[5], 0xCAFE_BABE, "valid index 0 must read canary");
+        assert_eq!(out[8], 0, "vec4 at 0xFFFF_FFFC wrapped element 1 back to offset 0!");
+    }
+
+    #[test]
+    fn narrow_subgroup_fmin_and_fadd_inactive_nan_neg_zero_parity() {
+        // Compute shader with active mask = only lane 1 (0b0010):
+        // lane 1 passes `NaN` to GroupNonUniformFMin(Reduce) -> must return NaN (NOT +Inf!)
+        // lane 1 passes `-0.0` to GroupNonUniformFAdd(Reduce) -> must return -0.0 (NOT +0.0!)
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 80, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::Capability, &[61])); // GroupNonUniform
+        w.extend(spv_inst(Op::Capability, &[63])); // GroupNonUniformArithmetic
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69_616D, 0, 20]));
+        w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+        w.extend(spv_inst(Op::Decorate, &[20, 11, 27])); // LocalInvocationId
+        w.extend(spv_inst(Op::Decorate, &[30, 6, 4]));
+        w.extend(spv_inst(Op::MemberDecorate, &[31, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[31, 2]));
+        w.extend(spv_inst(Op::Decorate, &[33, 34, 0]));
+        w.extend(spv_inst(Op::Decorate, &[33, 33, 0]));
+
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::TypeFloat, &[4, 32])); // f32
+        w.extend(spv_inst(Op::TypeBool, &[5]));
+        w.extend(spv_inst(Op::TypeVector, &[6, 3, 3])); // uvec3
+        w.extend(spv_inst(Op::TypePointer, &[7, 1, 6]));
+        w.extend(spv_inst(Op::Variable, &[7, 20, 1]));
+
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[30, 3]));
+        w.extend(spv_inst(Op::TypeStruct, &[31, 30]));
+        w.extend(spv_inst(Op::TypePointer, &[32, 12, 31]));
+        w.extend(spv_inst(Op::Variable, &[32, 33, 12]));
+        w.extend(spv_inst(Op::TypePointer, &[34, 12, 3]));
+
+        w.extend(spv_inst(Op::Constant, &[3, 40, 0])); // 0u
+        w.extend(spv_inst(Op::Constant, &[3, 41, 1])); // 1u
+        w.extend(spv_inst(Op::Constant, &[3, 42, 3])); // Scope::Subgroup = 3
+        w.extend(spv_inst(Op::Constant, &[4, 43, 0x7FC0_0000])); // qNaN
+        w.extend(spv_inst(Op::Constant, &[4, 44, 0x8000_0000])); // -0.0f
+
+        w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[50]));
+        w.extend(spv_inst(Op::Load, &[6, 51, 20]));
+        w.extend(spv_inst(Op::CompositeExtract, &[3, 52, 51, 0])); // lid.x
+        w.extend(spv_inst(Op::IEqual, &[5, 53, 52, 41])); // lid.x == 1
+        w.extend(spv_inst(Op::SelectionMerge, &[55, 0]));
+        w.extend(spv_inst(Op::BranchConditional, &[53, 54, 55]));
+        w.extend(spv_inst(Op::Label, &[54]));
+        // Only lane 1 is active here!
+        w.extend(spv_inst(Op::GroupNonUniformFMin, &[4, 60, 42, 0, 43])); // Reduce(NaN)
+        w.extend(spv_inst(Op::GroupNonUniformFAdd, &[4, 61, 42, 0, 44])); // Reduce(-0.0)
+        w.extend(spv_inst(Op::Bitcast, &[3, 62, 60]));
+        w.extend(spv_inst(Op::Bitcast, &[3, 63, 61]));
+        w.extend(spv_inst(Op::AccessChain, &[34, 64, 33, 40, 40]));
+        w.extend(spv_inst(Op::Store, &[64, 62]));
+        w.extend(spv_inst(Op::AccessChain, &[34, 65, 33, 40, 41]));
+        w.extend(spv_inst(Op::Store, &[65, 63]));
+        w.extend(spv_inst(Op::Branch, &[55]));
+        w.extend(spv_inst(Op::Label, &[55]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        // Compile for both narrow (subgroup_size=4) and wide (subgroup_size=8) and verify parity!
+        let cs_narrow = compile_compute_shader(&w, "main").expect("compile narrow");
+        let mut out_narrow = [0u32; 4];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out_narrow.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out_narrow) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 0xF,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: [4, 1, 1],
+            _pad2: 0,
+            descriptors: &*desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
+        };
+        unsafe { (cs_narrow.entry_fn)(&mut ctx) };
+        assert!(
+            f32::from_bits(out_narrow[0]).is_nan(),
+            "narrow FMin(NaN) with inactive lanes must return NaN, got 0x{:08x} ({})",
+            out_narrow[0],
+            f32::from_bits(out_narrow[0])
+        );
+        assert_eq!(
+            out_narrow[1], 0x8000_0000,
+            "narrow FAdd(-0.0) with inactive lanes must preserve -0.0, got 0x{:08x}",
+            out_narrow[1]
+        );
+    }

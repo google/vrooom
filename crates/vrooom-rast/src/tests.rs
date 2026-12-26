@@ -695,8 +695,8 @@ mod tests {
             false,
             8,
             0,
-            1u64 << 1,
-            1u64 << 2,
+            1u128 << 1,
+            1u128 << 2,
             &mut poly,
         );
         assert!(n >= 4 && n <= MAX_CLIP_POLY_VERTS, "got {n} clipped vertices");
@@ -889,8 +889,8 @@ mod tests {
         let vp = Viewport::new(100, 100);
         let flat_nan_bits: u32 = 0xFFFF_FFFF; // -1i32 / u32::MAX (IEEE-754 qNaN payload)
         let flat_nan_payload: u32 = 0x7FC0_1234;
-        let flat_mask: u64 = (1 << 0) | (1 << 1) | (1 << 2);
-        let nopersp_mask: u64 = 1 << 3;
+        let flat_mask: u128 = (1 << 0) | (1 << 1) | (1 << 2);
+        let nopersp_mask: u128 = 1 << 3;
 
         // 1. Unclipped line: flat integer/NaN bit patterns must survive untouched on both endpoints.
         let mut u0 = ClipVertex {
@@ -1029,5 +1029,70 @@ mod tests {
             "D16 box_depth_bounds_msaa ({lo_ms}, {hi_ms}) must bracket quantized clear {d16_clear}"
         );
         pool.free(slot);
+    }
+
+    #[test]
+    fn high_slot_u128_flat_and_nopersp_masks_preserved_in_clip() {
+        let vp = Viewport::new(100, 100);
+        let flat_slot = 80usize; // location 20, component 0 (> 64!)
+        let nopersp_slot = 81usize;
+        let smooth_slot = 82usize;
+        let flat_mask: u128 = 1u128 << flat_slot;
+        let nopersp_mask: u128 = 1u128 << nopersp_slot;
+
+        let mut v0 = ClipVertex { pos: [0.0, 0.0, 0.5, 1.0], ..Default::default() };
+        let mut v1 = ClipVertex { pos: [2.0, 0.0, 0.5, 1.0], ..Default::default() };
+        let mut v2 = ClipVertex { pos: [0.0, 1.0, 0.5, 1.0], ..Default::default() };
+        v0.varyings[flat_slot] = f32::from_bits(0x7FC0_ABCD);
+        v1.varyings[flat_slot] = 999.0;
+        v2.varyings[flat_slot] = 888.0;
+        v0.varyings[nopersp_slot] = 1.0;
+        v1.varyings[nopersp_slot] = 5.0;
+        v2.varyings[nopersp_slot] = 1.0;
+        v0.varyings[smooth_slot] = 0.0;
+        v1.varyings[smooth_slot] = 4.0;
+        v2.varyings[smooth_slot] = 0.0;
+
+        let mut poly = [ClipVertex::default(); MAX_CLIP_POLY_VERTS];
+        let n = clip_triangle_vulkan_with_interp(
+            &v0,
+            &v1,
+            &v2,
+            84,
+            false,
+            false,
+            0,
+            0,
+            flat_mask,
+            nopersp_mask,
+            &mut poly,
+        );
+        assert!(n >= 4);
+        for i in 0..n {
+            assert_eq!(
+                poly[i].varyings[flat_slot].to_bits(),
+                0x7FC0_ABCD,
+                "high-slot flat varying bit pattern lost at vertex {i}"
+            );
+        }
+
+        // Line clipping with high-slot flat & nopersp masks and w0=1, w1=3 (t=0.25, s_nopersp=0.5).
+        let mut l0 = ClipVertex { pos: [0.0, 0.0, 0.5, 1.0], ..Default::default() };
+        let mut l1 = ClipVertex { pos: [6.0, 0.0, 1.5, 3.0], ..Default::default() };
+        l0.varyings[flat_slot] = f32::from_bits(0xFFFF_FFFF);
+        l1.varyings[flat_slot] = 0.0;
+        l0.varyings[nopersp_slot] = 2.0;
+        l1.varyings[nopersp_slot] = 6.0;
+        l0.varyings[smooth_slot] = 0.0;
+        l1.varyings[smooth_slot] = 8.0;
+        let (q, _) = clip_and_expand_line_vulkan_with_interp(
+            &l0, &l1, 84, &vp, 1.0, false, 0, 0, 0, 0.0, flat_mask, nopersp_mask,
+        )
+        .expect("clipped line visible");
+        for ep in &q.endpoint_varyings {
+            assert_eq!(ep[flat_slot].to_bits(), 0xFFFF_FFFF);
+        }
+        assert!((q.endpoint_varyings[1][nopersp_slot] - 4.0).abs() < 1e-4);
+        assert!((q.endpoint_varyings[1][smooth_slot] - 2.0).abs() < 1e-4);
     }
 }

@@ -81,8 +81,8 @@ impl CpTokenSink<'_> {
         active_varyings: usize,
         depth_clamp: bool,
         neg1_to_1: bool,
-        flat_mask: u64,
-        nopersp_mask: u64,
+        flat_mask: u128,
+        nopersp_mask: u128,
         viewport: &Viewport,
         clip_rect: PixelRect,
         cull_mode: CullMode,
@@ -154,8 +154,8 @@ impl CpTokenSink<'_> {
         active_varyings: usize,
         depth_clamp: bool,
         neg1_to_1: bool,
-        flat_mask: u64,
-        nopersp_mask: u64,
+        flat_mask: u128,
+        nopersp_mask: u128,
         viewport: &Viewport,
         clip_rect: PixelRect,
         cull_mode: CullMode,
@@ -1652,20 +1652,21 @@ impl CpTokenSink<'_> {
             } else {
                 1
             };
-            let mut base_vidxs = [0i32; 64];
+            let mut base_vidxs = [0i64; 64];
             for v in 0..vpi {
                 let e = (first_elem as u64) + (v as u64);
                 base_vidxs[v] = if indexed {
                     let raw = unsafe { read_index_val(ib_ptr, ib_size, e, ib_is_u16, ib_is_u8) };
-                    (raw as i32).wrapping_add(vertex_offset)
+                    (raw as i64) + (vertex_offset as i64)
                 } else {
-                    e as i32
+                    e as i64
                 };
             }
             for bi in 0..max_batch {
                 let off = bi * vpi;
                 for v in 0..vpi {
-                    self.state.vs_scratch.vertex_indices.0[off + v] = base_vidxs[v];
+                    self.state.vs_scratch.vertex_indices.0[off + v] = base_vidxs[v] as i32;
+                    self.state.vs_scratch.fetch_indices[off + v] = base_vidxs[v];
                 }
             }
             let mut per_vertex_ready = false;
@@ -1885,9 +1886,9 @@ impl CpTokenSink<'_> {
                             elem_cursor = elem_cursor.saturating_add(3);
                             continue;
                         }
-                        let v0 = (r0 as i32).wrapping_add(vertex_offset);
-                        let v1 = (r1 as i32).wrapping_add(vertex_offset);
-                        let v2 = (r2 as i32).wrapping_add(vertex_offset);
+                        let v0 = (r0 as i64) + (vertex_offset as i64);
+                        let v1 = (r1 as i64) + (vertex_offset as i64);
+                        let v2 = (r2 as i64) + (vertex_offset as i64);
                         let s0 = (v0 as usize) & VERT_CACHE_MASK;
                         let s1 = (v1 as usize) & VERT_CACHE_MASK;
                         let s2 = (v2 as usize) & VERT_CACHE_MASK;
@@ -1899,15 +1900,18 @@ impl CpTokenSink<'_> {
                                 break;
                             }
                             // Shade 3 vertices directly in scratch and emit single triangle.
-                            self.state.vs_scratch.vertex_indices.0[0] = v0;
-                            self.state.vs_scratch.vertex_indices.0[1] = v1;
-                            self.state.vs_scratch.vertex_indices.0[2] = v2;
+                            self.state.vs_scratch.vertex_indices.0[0] = v0 as i32;
+                            self.state.vs_scratch.vertex_indices.0[1] = v1 as i32;
+                            self.state.vs_scratch.vertex_indices.0[2] = v2 as i32;
+                            self.state.vs_scratch.fetch_indices[0] = v0;
+                            self.state.vs_scratch.fetch_indices[1] = v1;
+                            self.state.vs_scratch.fetch_indices[2] = v2;
                             gather_vertex_inputs_soa_descs(
                                 unsafe { &*eff_vbindings_ptr },
                                 unsafe { &*eff_vattrs_ptr },
                                 eff_vattr_count,
                                 &vbs,
-                                &self.state.vs_scratch.vertex_indices.0,
+                                &self.state.vs_scratch.fetch_indices,
                                 3,
                                 first_instance,
                                 inst_off,
@@ -2014,7 +2018,8 @@ impl CpTokenSink<'_> {
                                 vc.tag_gen[sk] = inst_gen;
                                 vc.tag_vidx[sk] = vk;
                                 vc.pin_gen[sk] = cur_pin;
-                                self.state.vs_scratch.vertex_indices.0[miss_count] = vk;
+                                self.state.vs_scratch.vertex_indices.0[miss_count] = vk as i32;
+                                self.state.vs_scratch.fetch_indices[miss_count] = vk;
                                 miss_slots[miss_count] = sk as u16;
                                 miss_count += 1;
                             }
@@ -2041,7 +2046,7 @@ impl CpTokenSink<'_> {
                             unsafe { &*eff_vattrs_ptr },
                             eff_vattr_count,
                             &vbs,
-                            &self.state.vs_scratch.vertex_indices.0,
+                            &self.state.vs_scratch.fetch_indices,
                             miss_count,
                             first_instance,
                             inst_off,
@@ -2309,14 +2314,16 @@ impl CpTokenSink<'_> {
                     };
                     for l in 0..lanes {
                         let e = (first_elem as u64) + (local_v as u64) + (l as u64);
-                        self.state.vs_scratch.vertex_indices.0[l] = if indexed {
+                        let vidx = if indexed {
                             let raw = unsafe {
                                 read_index_val(ib_ptr, ib_size, e, ib_is_u16, ib_is_u8)
                             };
-                            (raw as i32).wrapping_add(vertex_offset)
+                            (raw as i64) + (vertex_offset as i64)
                         } else {
-                            e as i32
+                            e as i64
                         };
+                        self.state.vs_scratch.vertex_indices.0[l] = vidx as i32;
+                        self.state.vs_scratch.fetch_indices[l] = vidx;
                     }
                     let t_vs = if stats_on { Some(Instant::now()) } else { None };
                     gather_vertex_inputs_soa_descs(
@@ -2324,7 +2331,7 @@ impl CpTokenSink<'_> {
                         unsafe { &*eff_vattrs_ptr },
                         eff_vattr_count,
                         &vbs,
-                        &self.state.vs_scratch.vertex_indices.0,
+                        &self.state.vs_scratch.fetch_indices,
                         lanes,
                         first_instance,
                         inst_off,
@@ -2530,14 +2537,15 @@ impl CpTokenSink<'_> {
                         if is_restart {
                             restart_mask |= 1u64 << lane;
                             exec_mask &= !(1u64 << lane);
-                            0
+                            0i64
                         } else {
-                            (raw_u32 as i32).wrapping_add(vertex_offset)
+                            (raw_u32 as i64) + (vertex_offset as i64)
                         }
                     } else {
-                        e as i32
+                        e as i64
                     };
-                    self.state.vs_scratch.vertex_indices.0[lane] = vidx;
+                    self.state.vs_scratch.vertex_indices.0[lane] = vidx as i32;
+                    self.state.vs_scratch.fetch_indices[lane] = vidx;
                     self.state.vs_scratch.out_point_size.0[lane] = 1.0;
                     self.state.vs_scratch.out_viewport_index.0[lane] = 0;
                 }
@@ -2548,7 +2556,7 @@ impl CpTokenSink<'_> {
                     unsafe { &*eff_vattrs_ptr },
                     eff_vattr_count,
                     &vbs,
-                    &self.state.vs_scratch.vertex_indices.0,
+                    &self.state.vs_scratch.fetch_indices,
                     lanes,
                     first_instance,
                     inst_off,
@@ -2782,12 +2790,15 @@ impl CpTokenSink<'_> {
                                     );
                                     let cur_stipple =
                                         if is_strip_topo { stipple_counter } else { 0.0 };
-                                    let (la, lb) = if pipe.provoking_vertex_last {
-                                        (&ring_verts[1], &ring_verts[0])
+                                    // Keep `(v0, v1)` in draw order so line stipple always marches
+                                    // from first to second endpoint; apply `provoking_vertex_last`
+                                    // by sourcing viewport + flat varyings from `ring_verts[1]`.
+                                    let prov = if pipe.provoking_vertex_last {
+                                        &ring_verts[1]
                                     } else {
-                                        (&ring_verts[0], &ring_verts[1])
+                                        &ring_verts[0]
                                     };
-                                    let (l_vp, l_cr) = active_vps.get(la.viewport_index);
+                                    let (l_vp, l_cr) = active_vps.get(prov.viewport_index);
                                     if !l_cr.is_empty() {
                                         let rast_opts = RasterOptions {
                                             depth_clamp: pipe.depth_clamp_enable,
@@ -2798,13 +2809,32 @@ impl CpTokenSink<'_> {
                                             depth_res_r,
                                             prim_id: cur_prim_id,
                                             layer: 0,
-                                            viewport_index: la.viewport_index,
+                                            viewport_index: prov.viewport_index,
                                         };
                                         let (flat_mask, nopersp_mask) = pipe
                                             .fs
                                             .as_ref()
                                             .map(|fs| (fs.flat_varying_mask, fs.nopersp_varying_mask))
                                             .unwrap_or((0, 0));
+                                        let v0_prov;
+                                        let la = if pipe.provoking_vertex_last && flat_mask != 0 {
+                                            let mut c0 = ring_verts[0];
+                                            let n_user =
+                                                active_varyings.min(CLIP_DIST_VARYING_BASE);
+                                            let mut fm = flat_mask;
+                                            while fm != 0 {
+                                                let c = fm.trailing_zeros() as usize;
+                                                fm &= fm - 1;
+                                                if c < n_user {
+                                                    c0.varyings[c] = ring_verts[1].varyings[c];
+                                                }
+                                            }
+                                            v0_prov = c0;
+                                            &v0_prov
+                                        } else {
+                                            &ring_verts[0]
+                                        };
+                                        let lb = &ring_verts[1];
                                         if let Some((q, next_stipple)) =
                                             clip_and_expand_line_vulkan_with_interp(
                                                 la,
