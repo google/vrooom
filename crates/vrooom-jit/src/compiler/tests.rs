@@ -220,6 +220,7 @@ use super::*;
             out_clip_dist: core::ptr::null_mut(),
             out_cull_dist: core::ptr::null_mut(),
             out_viewport_index: core::ptr::null_mut(),
+            out_layer: core::ptr::null_mut(),
             view_index: 0,
         };
         unsafe { (vs.entry_fn)(&mut vs_ctx) };
@@ -431,6 +432,7 @@ use super::*;
             out_clip_dist: core::ptr::null_mut(),
             out_cull_dist: core::ptr::null_mut(),
             out_viewport_index: core::ptr::null_mut(),
+            out_layer: core::ptr::null_mut(),
             view_index: 0,
         };
         unsafe { (vs.entry_fn)(&mut ctx) };
@@ -448,6 +450,60 @@ use super::*;
         assert!((out_attrs[1 * 64] - 0.8 * diff).abs() < 1e-4);
         assert!((out_attrs[2 * 64] - 1.0 * diff).abs() < 1e-4);
         assert!((out_attrs[3 * 64] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn jit_vertex_shader_writes_layer() {
+        let vs_spv = compile_glsl(
+            "vert",
+            r#"
+            #version 450
+            #extension GL_ARB_shader_viewport_layer_array : require
+            layout(location = 0) in vec2 inPos;
+            void main() {
+                gl_Position = vec4(inPos, 0.0, 1.0);
+                gl_Layer = gl_VertexIndex + 2;
+            }
+            "#,
+        );
+        let vs = compile_vertex_shader(&vs_spv, "main").expect("VS Layer output must compile");
+        assert!(vs.writes_layer, "VS that stores gl_Layer must set writes_layer");
+
+        let v_idx = [0i32, 1, 2, 0, 0, 0, 0, 0];
+        let mut in_attrs = vec![0.0f32; MAX_VARYING_SCALARS * 64];
+        let mut out_pos = vec![0.0f32; 4 * 64];
+        let mut out_attrs = vec![0.0f32; MAX_VARYING_SCALARS * 64];
+        let mut out_layer = [0u32; 64];
+        in_attrs[0] = 0.0;
+        in_attrs[64] = -0.5;
+        in_attrs[1] = -0.5;
+        in_attrs[65] = 0.5;
+        in_attrs[2] = 0.5;
+        in_attrs[66] = 0.5;
+        let desc = DescriptorTable::default();
+        let mut vs_ctx = VertexWaveContext {
+            wave_width: 4,
+            instance_index: 0,
+            exec_mask: 0b0111,
+            vertex_indices: v_idx.as_ptr(),
+            in_attrs: in_attrs.as_ptr(),
+            out_pos: out_pos.as_mut_ptr(),
+            out_attrs: out_attrs.as_mut_ptr(),
+            descriptors: &desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            base_vertex: 0,
+            base_instance: 0,
+            draw_index: 0,
+            out_point_size: core::ptr::null_mut(),
+            out_clip_dist: core::ptr::null_mut(),
+            out_cull_dist: core::ptr::null_mut(),
+            out_viewport_index: core::ptr::null_mut(),
+            out_layer: out_layer.as_mut_ptr(),
+            view_index: 0,
+        };
+        unsafe { (vs.entry_fn)(&mut vs_ctx) };
+        assert_eq!(&out_layer[..3], &[2, 3, 4]);
     }
 
     #[test]

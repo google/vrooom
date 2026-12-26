@@ -319,6 +319,7 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_multiview",
     "VK_KHR_device_address_commands",
     "VK_EXT_transform_feedback",
+    "VK_EXT_shader_viewport_index_layer",
     "VK_EXT_descriptor_indexing",
     "VK_KHR_deferred_host_operations",
     "VK_KHR_acceleration_structure",
@@ -1039,6 +1040,18 @@ mod tests {
         assert_eq!(feat.robustBufferAccess2, sys::VK_TRUE);
         assert_eq!(feat.robustImageAccess2, sys::VK_TRUE);
         assert_eq!(feat.nullDescriptor, sys::VK_TRUE);
+    }
+
+    #[test]
+    fn shader_output_layer_feature_is_advertised() {
+        let mut feat: sys::VkPhysicalDeviceVulkan12Features = unsafe { core::mem::zeroed() };
+        feat.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        let end = unsafe {
+            fill_feature_struct_node(&mut feat as *mut _ as *mut sys::VkBaseOutStructure)
+        };
+        assert!(end.is_some());
+        assert_eq!(feat.shaderOutputViewportIndex, sys::VK_TRUE);
+        assert_eq!(feat.shaderOutputLayer, sys::VK_TRUE);
     }
 
     #[test]

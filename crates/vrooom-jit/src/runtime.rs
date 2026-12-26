@@ -149,6 +149,8 @@ pub struct VertexWaveContext {
     pub out_cull_dist: *mut f32,
     /// Optional output `gl_ViewportIndex` SOA (`[64]`, null-safe; `shaderOutputViewportIndex`).
     pub out_viewport_index: *mut u32,
+    /// Optional output `gl_Layer` SOA (`[64]`, null-safe; `shaderOutputLayer`).
+    pub out_layer: *mut u32,
     /// Active multiview `ViewIndex` (`0` when non-multiview).
     pub view_index: u32,
 }
@@ -239,7 +241,9 @@ pub struct GsInVertex {
     pub clip_dist: [f32; 8],
     pub cull_dist: [f32; 8],
     pub point_size: f32,
-    pub _pad: [u32; 3],
+    /// `gl_Layer` written by the vertex shader (`shaderOutputLayer`); `0` otherwise.
+    pub layer: u32,
+    pub _pad: [u32; 2],
 }
 
 impl Default for GsInVertex {
@@ -250,7 +254,8 @@ impl Default for GsInVertex {
             clip_dist: [0.0; 8],
             cull_dist: [0.0; 8],
             point_size: 1.0,
-            _pad: [0; 3],
+            layer: 0,
+            _pad: [0; 2],
         }
     }
 }

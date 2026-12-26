@@ -277,6 +277,7 @@ pub(super) struct VsScratch {
     pub(super) out_clip_dist: AlignedF32<{ 8 * 64 }>,
     pub(super) out_cull_dist: AlignedF32<{ 8 * 64 }>,
     pub(super) out_viewport_index: AlignedU32<64>,
+    pub(super) out_layer: AlignedU32<64>,
     /// Dedicated heap-allocated descriptor table when VS itself performs texture fetches.
     pub(super) vs_descriptors: Box<DescriptorTable>,
     /// Dedicated heap-allocated descriptor table for Geometry Shader invocations.
@@ -302,6 +303,7 @@ impl VsScratch {
             out_clip_dist: AlignedF32([0.0; 8 * 64]),
             out_cull_dist: AlignedF32([0.0; 8 * 64]),
             out_viewport_index: AlignedU32([0; 64]),
+            out_layer: AlignedU32([0; 64]),
             vs_descriptors: Box::new(DescriptorTable::default()),
             gs_descriptors: Box::new(DescriptorTable::default()),
             gs_run_verts: Vec::new(),

@@ -116,6 +116,24 @@ mod tests {
     }
 
     #[test]
+    fn clip_triangle_preserves_layer_and_viewport_index() {
+        let mut v0 = ClipVertex { pos: [0.0, 0.0, -0.5, 1.0], ..Default::default() };
+        let mut v1 = ClipVertex { pos: [-0.5, 0.5, 0.5, 1.0], ..Default::default() };
+        let mut v2 = ClipVertex { pos: [0.5, 0.5, 0.5, 1.0], ..Default::default() };
+        for v in [&mut v0, &mut v1, &mut v2] {
+            v.layer = 3;
+            v.viewport_index = 2;
+        }
+        let mut poly = [ClipVertex::default(); 12];
+        let n = clip_triangle_vulkan(&v0, &v1, &v2, 0, &mut poly);
+        assert_eq!(n, 4);
+        for v in &poly[..n] {
+            assert_eq!(v.layer, 3);
+            assert_eq!(v.viewport_index, 2);
+        }
+    }
+
+    #[test]
     fn clip_and_cull_distances_clip_and_discard() {
         let mut v0 = ClipVertex { pos: [-0.5, -0.5, 0.5, 1.0], ..Default::default() };
         let mut v1 = ClipVertex { pos: [0.5, -0.5, 0.5, 1.0], ..Default::default() };

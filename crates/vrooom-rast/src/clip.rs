@@ -291,6 +291,8 @@ pub fn clip_triangle_vulkan_with_interp(
     fn copy_compact(dst: &mut ClipVertex, src: &ClipVertex, n_var: usize, n_clip: usize) {
         dst.pos = src.pos;
         dst.point_size = src.point_size;
+        dst.viewport_index = src.viewport_index;
+        dst.layer = src.layer;
         dst.varyings[..n_var].copy_from_slice(&src.varyings[..n_var]);
         if n_clip > 0 {
             dst.clip_dist[..n_clip].copy_from_slice(&src.clip_dist[..n_clip]);
@@ -382,6 +384,8 @@ pub fn clip_triangle_vulkan_with_interp(
                     dst.clip_dist[c] = cur.clip_dist[c] + t * (nxt.clip_dist[c] - cur.clip_dist[c]);
                 }
                 dst.point_size = cur.point_size + t * (nxt.point_size - cur.point_size);
+                dst.viewport_index = cur.viewport_index;
+                dst.layer = cur.layer;
                 out_n += 1;
             }
         }
