@@ -16,6 +16,61 @@
 
 use crate::*;
 
+/// Advertised `maxPerSetDescriptors`. A layout within it must be reported as supported.
+const MAX_PER_SET_DESCRIPTORS: u64 = 1024;
+
+/// Descriptor-set slot tables are capped at 1M slots per set in layout creation
+/// and set allocation, so untrusted `u32::MAX` descriptor counts cannot hang
+/// loops or abort via multi-GiB allocation. Layout support past the
+/// `maxPerSetDescriptors` guarantee follows the same bound.
+const MAX_DESC_SET_SLOTS: u64 = 1_048_576;
+
+/// What a list of bindings asks `create_descriptor_set_layout` to record.
+#[derive(Copy, Clone, Default)]
+struct LayoutDemand {
+    /// Count toward `maxPerSetDescriptors`; an inline uniform block counts once.
+    descriptors: u64,
+    dense_slots: u64,
+    dynamic: u64,
+    inline_blocks: u64,
+    /// Slab bytes used, with every block rounded up to the 16-byte block alignment.
+    inline_bytes: u64,
+}
+
+impl LayoutDemand {
+    fn add(&mut self, ty: sys::VkDescriptorType, count: u32) {
+        let count = count as u64;
+        let slots = if ty == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK {
+            let blocks = count.min(1);
+            self.inline_blocks = self.inline_blocks.saturating_add(blocks);
+            self.inline_bytes = self.inline_bytes.saturating_add((count + 15) & !15);
+            blocks
+        } else {
+            if ty == sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                || ty == sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+            {
+                self.dynamic = self.dynamic.saturating_add(count);
+            }
+            count
+        };
+        self.descriptors = self.descriptors.saturating_add(slots);
+        self.dense_slots = self.dense_slots.saturating_add(slots);
+    }
+
+    /// Whether the layout state can record all of it without truncating anything.
+    fn representable(&self) -> bool {
+        let dynamic_slots = DescriptorSetLayoutState::default().dynamic_bindings.len();
+        self.dense_slots <= MAX_DESC_SET_SLOTS
+            && self.dynamic <= dynamic_slots as u64
+            && self.inline_blocks <= MAX_BINDINGS_PER_SET as u64
+            && self.inline_bytes <= MAX_INLINE_UBO_SLAB_BYTES as u64
+    }
+
+    fn supported(&self) -> bool {
+        self.descriptors <= MAX_PER_SET_DESCRIPTORS || self.representable()
+    }
+}
+
 impl VrooomDriver {
     // ------------------------------------------------------------------------
     // Shader Modules, Descriptors & Compute / Graphics Pipelines (Cranelift JIT!)
@@ -298,10 +353,6 @@ impl VrooomDriver {
                         next_dense = next_dense.saturating_add(1);
                     }
                 }
-                // Cap descriptor-set slot tables at 1M slots per set (matching advertised
-                // update-after-bind limits) so untrusted u32::MAX descriptorCount values cannot
-                // hang loops or abort via multi-GiB Vec allocation.
-                const MAX_DESC_SET_SLOTS: usize = 1_048_576;
                 // Pass 2: assign dense slots for all non-inline bindings in ascending `vk_binding` order.
                 for (idx_i, &(b, _)) in sorted_bindings.iter().enumerate() {
                     let is_inline =
@@ -309,7 +360,7 @@ impl VrooomDriver {
                     if !is_inline {
                         dense_bases[idx_i] = next_dense;
                         let capped = (b.descriptorCount as usize)
-                            .min(MAX_DESC_SET_SLOTS.saturating_sub(next_dense));
+                            .min((MAX_DESC_SET_SLOTS as usize).saturating_sub(next_dense));
                         next_dense = next_dense.saturating_add(capped);
                     }
                 }
@@ -328,7 +379,7 @@ impl VrooomDriver {
                         }
                     } else {
                         (b.descriptorCount as usize)
-                            .min(MAX_DESC_SET_SLOTS.saturating_sub(base_slot))
+                            .min((MAX_DESC_SET_SLOTS as usize).saturating_sub(base_slot))
                     };
                     if is_var {
                         state.has_variable_count = true;
@@ -490,8 +541,6 @@ impl VrooomDriver {
             return;
         }
         let info = &*p_create_info;
-        let is_uab = (info.flags & sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)
-            != 0;
         let mut binding_flags_ptr: *const sys::VkDescriptorBindingFlags = core::ptr::null();
         let mut binding_flags_cnt: usize = 0;
         walk_pnext(info.pNext, |node| {
@@ -505,10 +554,8 @@ impl VrooomDriver {
             }
         });
 
-        let mut var_type: Option<sys::VkDescriptorType> = None;
-        let mut other_same_type: u64 = 0;
-        let mut other_total: u64 = 0;
-        let mut other_inline_bytes: usize = 0;
+        let mut others = LayoutDemand::default();
+        let mut variable: Option<sys::VkDescriptorSetLayoutBinding> = None;
         if !info.pBindings.is_null() && info.bindingCount > 0 {
             let mut var_idx: Option<usize> = None;
             for i in 0..info.bindingCount as usize {
@@ -519,75 +566,50 @@ impl VrooomDriver {
                 };
                 if (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0 {
                     var_idx = Some(i);
-                    var_type = Some((*info.pBindings.add(i)).descriptorType);
                 }
             }
             for i in 0..info.bindingCount as usize {
+                let b = *info.pBindings.add(i);
                 if var_idx == Some(i) {
-                    continue;
-                }
-                let b = &*info.pBindings.add(i);
-                if b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK {
-                    let aligned_off = (other_inline_bytes + 15) & !15;
-                    other_inline_bytes = aligned_off.saturating_add(b.descriptorCount as usize);
-                    other_total = other_total.saturating_add(1);
+                    variable = Some(b);
                 } else {
-                    other_total = other_total.saturating_add(b.descriptorCount as u64);
-                    if var_type == Some(b.descriptorType) {
-                        other_same_type = other_same_type.saturating_add(b.descriptorCount as u64);
-                    }
+                    others.add(b.descriptorType, b.descriptorCount);
                 }
             }
         }
 
-        let max_var_count: u32 = match var_type {
-            None => 0,
-            Some(sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) => {
-                let aligned_off = (other_inline_bytes + 15) & !15;
-                let rem = MAX_INLINE_UBO_SLAB_BYTES.saturating_sub(aligned_off);
+        let mut all = others;
+        let mut max_var_count: u32 = 0;
+        if let Some(var) = variable {
+            let is_inline = var.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+            // Support is decided for the requested size; a size of zero stands for one
+            // descriptor, or four bytes of an inline uniform block.
+            let requested = match var.descriptorCount {
+                0 if is_inline => 4,
+                0 => 1,
+                n => n,
+            };
+            all.add(var.descriptorType, requested);
+            max_var_count = if is_inline {
+                let rem = (MAX_INLINE_UBO_SLAB_BYTES as u64).saturating_sub(others.inline_bytes);
                 (rem.min(256) & !3) as u32
-            }
-            Some(dt) => {
-                let set_cap: u64 = if is_uab { 500_000 } else { 1024 };
-                let type_cap: u64 = match dt {
-                    sys::VK_DESCRIPTOR_TYPE_SAMPLER
-                    | sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                    | sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
-                    | sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER => {
-                        if is_uab {
-                            500_000
-                        } else {
-                            512
-                        }
-                    }
-                    sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-                    | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                    | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
-                        if is_uab {
-                            500_000
-                        } else {
-                            256
-                        }
-                    }
-                    sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER => 256,
-                    sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
-                    | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC => 16,
-                    sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT => 8,
-                    _ => {
-                        if is_uab {
-                            500_000
-                        } else {
-                            256
-                        }
-                    }
+            } else {
+                // The largest count for which this query still answers VK_TRUE.
+                let guaranteed = MAX_PER_SET_DESCRIPTORS.saturating_sub(others.descriptors);
+                let capacity = if others.representable() {
+                    MAX_DESC_SET_SLOTS.saturating_sub(others.dense_slots)
+                } else {
+                    0
                 };
-                let by_set = set_cap.saturating_sub(other_total);
-                let by_type = type_cap.saturating_sub(other_same_type);
-                by_set.min(by_type).min(u32::MAX as u64) as u32
-            }
-        };
+                guaranteed.max(capacity) as u32
+            };
+        }
 
-        (*p_support).supported = sys::VK_TRUE;
+        (*p_support).supported = if all.supported() {
+            sys::VK_TRUE
+        } else {
+            sys::VK_FALSE
+        };
         walk_pnext_mut((*p_support).pNext, |node| {
             if (*node).sType
                 == sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT
@@ -890,9 +912,10 @@ impl VrooomDriver {
                             ds.ext_bindings = layout.ext_bindings.clone();
                             layout.total_slots
                         } else {
-                            const MAX_DESC_SET_SLOTS_U32: u32 = 1_048_576;
-                            let capped_var = var_cnt
-                                .min(MAX_DESC_SET_SLOTS_U32.saturating_sub(layout.variable_base_slot));
+                            let capped_var = var_cnt.min(
+                                (MAX_DESC_SET_SLOTS as u32)
+                                    .saturating_sub(layout.variable_base_slot),
+                            );
                             if let Some(ref ext_b) = layout.ext_bindings {
                                 let mut adj = (**ext_b).clone();
                                 for entry in &mut adj {
@@ -2028,4 +2051,507 @@ impl VrooomDriver {
         ds_slot.bump_version();
     }
 
+}
+
+#[cfg(test)]
+mod descriptor_layout_support_tests {
+    use super::*;
+
+    type Bindings<'a> = &'a [(sys::VkDescriptorType, u32)];
+
+    const SAMPLER: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_SAMPLER;
+    const COMBINED: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    const SAMPLED: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    const STORAGE_IMG: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    const UNIFORM_TEXEL: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+    const STORAGE_TEXEL: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+    const UNIFORM: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    const STORAGE: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    const UNIFORM_DYN: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    const STORAGE_DYN: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+    const INPUT: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+    const INLINE: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+
+    /// Advertised `maxPerSetDescriptors`.
+    const GUARANTEED: u32 = 1024;
+
+    /// Slot-table cap in layout creation and set allocation. Spelled out here
+    /// so the tests also run against the unmodified entry point.
+    const SLOT_CAP: u32 = 1_048_576;
+
+    fn dynamic_slots() -> u32 {
+        DescriptorSetLayoutState::default().dynamic_bindings.len() as u32
+    }
+
+    /// Calls `f` with a create info for `list`; `variable` makes the last binding variable-sized.
+    fn with_create_info<R>(
+        list: Bindings,
+        variable: bool,
+        f: impl FnOnce(&sys::VkDescriptorSetLayoutCreateInfo) -> R,
+    ) -> R {
+        let bindings: Vec<sys::VkDescriptorSetLayoutBinding> = list
+            .iter()
+            .enumerate()
+            .map(|(i, &(ty, count))| {
+                let mut b: sys::VkDescriptorSetLayoutBinding = unsafe { core::mem::zeroed() };
+                b.binding = i as u32;
+                b.descriptorType = ty;
+                b.descriptorCount = count;
+                b
+            })
+            .collect();
+        let mut flags: Vec<sys::VkDescriptorBindingFlags> = vec![0; bindings.len()];
+        if variable {
+            *flags.last_mut().unwrap() = sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+        }
+        let mut bf: sys::VkDescriptorSetLayoutBindingFlagsCreateInfo =
+            unsafe { core::mem::zeroed() };
+        bf.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+        bf.bindingCount = flags.len() as u32;
+        bf.pBindingFlags = flags.as_ptr();
+        let mut ci: sys::VkDescriptorSetLayoutCreateInfo = unsafe { core::mem::zeroed() };
+        ci.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        ci.pNext = core::ptr::from_ref(&bf).cast();
+        ci.bindingCount = bindings.len() as u32;
+        ci.pBindings = bindings.as_ptr();
+        f(&ci)
+    }
+
+    /// `(supported, maxVariableDescriptorCount)` from the real entry point.
+    fn query(list: Bindings, variable: bool) -> (bool, u32) {
+        with_create_info(list, variable, |ci| {
+            let mut var: sys::VkDescriptorSetVariableDescriptorCountLayoutSupport =
+                unsafe { core::mem::zeroed() };
+            var.sType =
+                sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT;
+            var.maxVariableDescriptorCount = 0xDEAD_BEEF;
+            let mut support: sys::VkDescriptorSetLayoutSupport = unsafe { core::mem::zeroed() };
+            support.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT;
+            support.pNext = core::ptr::from_mut(&mut var).cast();
+            unsafe {
+                VrooomDriver::get_descriptor_set_layout_support(
+                    core::ptr::null_mut(),
+                    ci,
+                    &mut support,
+                );
+            }
+            (
+                support.supported == sys::VK_TRUE,
+                var.maxVariableDescriptorCount,
+            )
+        })
+    }
+
+    fn supported(list: Bindings) -> bool {
+        query(list, false).0
+    }
+
+    #[test]
+    fn within_guarantee_is_always_supported() {
+        assert!(supported(&[(SAMPLER, 513)]));
+        assert!(supported(&[(UNIFORM_DYN, 17)]));
+        assert!(supported(&[
+            (SAMPLER, 100),
+            (SAMPLED, 200),
+            (STORAGE, 200),
+            (UNIFORM, 200),
+            (STORAGE_IMG, 200),
+            (INPUT, 100),
+            (UNIFORM_DYN, 24),
+        ]));
+        // The guarantee holds even where create cannot record every descriptor.
+        assert!(supported(&[(STORAGE_DYN, dynamic_slots() + 1)]));
+        assert!(supported(&[(INLINE, 4); 17]));
+        assert!(supported(&[(INLINE, 256); 5]));
+    }
+
+    #[test]
+    fn per_stage_and_per_set_type_limits_do_not_gate_support() {
+        assert!(supported(&[(SAMPLED, 1025)]));
+        assert!(supported(&[(SAMPLER, 600), (SAMPLED, 600)]));
+        assert!(supported(&[(STORAGE_IMG, 100_000)]));
+        assert!(supported(&[(INPUT, 2000)]));
+    }
+
+    #[test]
+    fn guarantee_ends_at_advertised_max_per_set_descriptors() {
+        let mut pd = VrooomPhysicalDevice {
+            header: DispatchableHeader::new(),
+            instance: core::ptr::null_mut(),
+            wave_width: WaveWidth::from_env(),
+        };
+        let mut props: sys::VkPhysicalDeviceProperties2 = unsafe { core::mem::zeroed() };
+        let mut mp: sys::VkPhysicalDeviceMaintenance3Properties = unsafe { core::mem::zeroed() };
+        props.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        mp.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+        props.pNext = core::ptr::from_mut(&mut mp).cast();
+        unsafe {
+            VrooomDriver::get_physical_device_properties2(
+                core::ptr::from_mut(&mut pd).cast(),
+                &mut props,
+            );
+        }
+        let n = mp.maxPerSetDescriptors;
+        let dynamic = dynamic_slots() + 1;
+        assert!(supported(&[(SAMPLED, n - dynamic), (UNIFORM_DYN, dynamic)]));
+        assert!(!supported(&[
+            (SAMPLED, n - dynamic + 1),
+            (UNIFORM_DYN, dynamic)
+        ]));
+    }
+
+    #[test]
+    fn dense_total_is_bounded_by_the_slot_table() {
+        let cap = SLOT_CAP;
+        assert!(supported(&[(STORAGE, cap)]));
+        assert!(supported(&[(STORAGE, cap - 1), (SAMPLED, 1)]));
+        assert!(!supported(&[(STORAGE, cap + 1)]));
+        assert!(!supported(&[(STORAGE, u32::MAX)]));
+        assert!(!supported(&[(STORAGE, u32::MAX), (SAMPLED, 1)]));
+        assert!(!supported(&[
+            (STORAGE, u32::MAX),
+            (SAMPLED, u32::MAX),
+            (UNIFORM, u32::MAX)
+        ]));
+    }
+
+    #[test]
+    fn dynamic_descriptors_are_bounded_by_the_slot_table_beyond_the_guarantee() {
+        let cap = dynamic_slots();
+        assert!(supported(&[(SAMPLED, GUARANTEED), (UNIFORM_DYN, cap)]));
+        assert!(!supported(&[(SAMPLED, GUARANTEED), (UNIFORM_DYN, cap + 1)]));
+        assert!(!supported(&[(SAMPLED, GUARANTEED), (STORAGE_DYN, cap + 1)]));
+        // Both dynamic types share the table.
+        assert!(!supported(&[
+            (SAMPLED, GUARANTEED),
+            (UNIFORM_DYN, cap / 2 + 1),
+            (STORAGE_DYN, cap / 2),
+        ]));
+    }
+
+    fn behind_filler(blocks: &[u32]) -> bool {
+        let mut list = vec![(SAMPLED, GUARANTEED)];
+        list.extend(blocks.iter().map(|&bytes| (INLINE, bytes)));
+        supported(&list)
+    }
+
+    #[test]
+    fn inline_blocks_are_bounded_by_the_mask_beyond_the_guarantee() {
+        assert!(behind_filler(&[4; 16]));
+        assert!(!behind_filler(&[4; 17]));
+    }
+
+    #[test]
+    fn inline_bytes_are_bounded_by_the_slab_beyond_the_guarantee() {
+        assert!(behind_filler(&[256; 4]));
+        assert!(!behind_filler(&[256; 5]));
+        // 1016 bytes of data, but blocks start on 16-byte boundaries.
+        assert!(!behind_filler(&[256, 256, 256, 244, 4]));
+        assert!(behind_filler(&[256, 256, 256, 240, 4]));
+    }
+
+    #[test]
+    fn variable_max_covers_every_request_within_the_guarantee() {
+        for (ty, n) in [
+            (SAMPLER, 600),
+            (COMBINED, 600),
+            (SAMPLED, 600),
+            (UNIFORM_TEXEL, 600),
+            (STORAGE_IMG, 300),
+            (STORAGE_TEXEL, 300),
+            (UNIFORM, 300),
+            (STORAGE, 300),
+            (INPUT, 9),
+        ] {
+            let (ok, max) = query(&[(ty, n)], true);
+            assert!(ok);
+            assert!(max >= n, "type {ty}: max {max} below requested {n}");
+        }
+    }
+
+    #[test]
+    fn variable_max_is_the_dense_slot_capacity() {
+        let others = [(UNIFORM, 1); 3];
+        let with = |n| [others[0], others[1], others[2], (SAMPLED, n)];
+        let max = SLOT_CAP - 3;
+        assert_eq!(query(&with(1), true), (true, max));
+        assert_eq!(query(&with(max), true), (true, max));
+        assert!(!query(&with(max + 1), true).0);
+    }
+
+    #[test]
+    fn variable_max_stays_in_the_guaranteed_room_when_others_overflow() {
+        let dynamic = dynamic_slots() + 1;
+        let with = |n| [(UNIFORM_DYN, dynamic), (SAMPLER, n)];
+        let room = GUARANTEED - dynamic;
+        assert_eq!(query(&with(100), true), (true, room));
+        assert_eq!(query(&with(room), true), (true, room));
+        assert!(!query(&with(room + 1), true).0);
+    }
+
+    #[test]
+    fn zero_sized_variable_binding_counts_as_one_descriptor_or_four_bytes() {
+        assert!(supported(&[(STORAGE, SLOT_CAP - 1), (SAMPLED, 0)]));
+        // The zero counts as one, so a full slot table plus a zero-sized
+        // variable binding is past the cap.
+        assert_eq!(query(&[(STORAGE, SLOT_CAP), (SAMPLED, 0)], true), (false, 0));
+        assert_eq!(
+            query(&[(STORAGE, u32::MAX), (SAMPLED, 0)], true),
+            (false, 0)
+        );
+        let full = [
+            (SAMPLED, GUARANTEED),
+            (INLINE, 256),
+            (INLINE, 256),
+            (INLINE, 256),
+            (INLINE, 256),
+            (INLINE, 0),
+        ];
+        assert!(supported(&full));
+        assert_eq!(query(&full, true), (false, 0));
+    }
+
+    #[test]
+    fn inline_variable_max_is_the_remaining_slab() {
+        assert_eq!(query(&[(INLINE, 4)], true), (true, 256));
+        assert_eq!(
+            query(
+                &[
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 128),
+                    (INLINE, 4)
+                ],
+                true
+            ),
+            (true, 128)
+        );
+    }
+
+    #[test]
+    fn variable_answer_is_stable_across_requested_counts() {
+        for ty in [
+            SAMPLER,
+            COMBINED,
+            SAMPLED,
+            STORAGE_IMG,
+            UNIFORM_TEXEL,
+            STORAGE_TEXEL,
+            UNIFORM,
+            STORAGE,
+            INPUT,
+            INLINE,
+        ] {
+            for extra in [0, 3] {
+                let with = |n| {
+                    let mut list = vec![(UNIFORM, 1); extra];
+                    list.push((ty, n));
+                    query(&list, true)
+                };
+                let one = if ty == INLINE { 4 } else { 1 };
+                let (ok, max) = with(one);
+                assert!(ok);
+                assert_eq!(with(0), (true, max), "type {ty}");
+                assert_eq!(with(max), (true, max), "type {ty}");
+                if ty == INLINE {
+                    assert!(max <= 256 && max % 4 == 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_variable_binding_reports_zero() {
+        assert_eq!(query(&[(SAMPLED, 8)], false), (true, 0));
+        assert_eq!(query(&[], false), (true, 0));
+    }
+
+    struct Device {
+        instance: sys::VkInstance,
+        device: sys::VkDevice,
+    }
+
+    impl Device {
+        fn new() -> Self {
+            let mut instance: sys::VkInstance = core::ptr::null_mut();
+            let mut ici: sys::VkInstanceCreateInfo = unsafe { core::mem::zeroed() };
+            ici.sType = sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+            assert_eq!(
+                unsafe { VrooomDriver::create_instance(&ici, core::ptr::null(), &mut instance) },
+                sys::VK_SUCCESS
+            );
+            let mut count = 1u32;
+            let mut pdev: sys::VkPhysicalDevice = core::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    VrooomDriver::enumerate_physical_devices(instance, &mut count, &mut pdev)
+                },
+                sys::VK_SUCCESS
+            );
+            let priority = 1.0f32;
+            let mut qci: sys::VkDeviceQueueCreateInfo = unsafe { core::mem::zeroed() };
+            qci.sType = sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qci.queueCount = 1;
+            qci.pQueuePriorities = &priority;
+            let mut dci: sys::VkDeviceCreateInfo = unsafe { core::mem::zeroed() };
+            dci.sType = sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dci.queueCreateInfoCount = 1;
+            dci.pQueueCreateInfos = &qci;
+            let mut device: sys::VkDevice = core::ptr::null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_device(pdev, &dci, core::ptr::null(), &mut device) },
+                sys::VK_SUCCESS
+            );
+            Self { instance, device }
+        }
+
+        /// Creates a layout and returns its handle with a copy of the recorded state.
+        fn layout(
+            &self,
+            list: Bindings,
+            variable: bool,
+        ) -> (sys::VkDescriptorSetLayout, DescriptorSetLayoutState) {
+            let mut layout: sys::VkDescriptorSetLayout = core::ptr::null_mut();
+            let res = with_create_info(list, variable, |ci| unsafe {
+                VrooomDriver::create_descriptor_set_layout(
+                    self.device,
+                    ci,
+                    core::ptr::null(),
+                    &mut layout,
+                )
+            });
+            assert_eq!(res, sys::VK_SUCCESS);
+            let dev = unsafe { &*(self.device as *const VrooomDevice) };
+            let h = GenHandle::from_raw_handle(layout);
+            let guard = dev.pools.desc_set_layouts.lock().unpoisoned();
+            let state = guard.get(h.slot(), h.generation()).unwrap().clone();
+            (layout, state)
+        }
+
+        /// Allocates one set and returns a copy of its state.
+        fn set(
+            &self,
+            layout: sys::VkDescriptorSetLayout,
+            variable_count: Option<u32>,
+        ) -> DescriptorSetState {
+            let mut pci: sys::VkDescriptorPoolCreateInfo = unsafe { core::mem::zeroed() };
+            pci.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            pci.maxSets = 1;
+            let mut pool: sys::VkDescriptorPool = core::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    VrooomDriver::create_descriptor_pool(
+                        self.device,
+                        &pci,
+                        core::ptr::null(),
+                        &mut pool,
+                    )
+                },
+                sys::VK_SUCCESS
+            );
+            let count = variable_count.unwrap_or(0);
+            let mut vc: sys::VkDescriptorSetVariableDescriptorCountAllocateInfo =
+                unsafe { core::mem::zeroed() };
+            vc.sType =
+                sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO;
+            vc.descriptorSetCount = 1;
+            vc.pDescriptorCounts = &count;
+            let mut ai: sys::VkDescriptorSetAllocateInfo = unsafe { core::mem::zeroed() };
+            ai.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            if variable_count.is_some() {
+                ai.pNext = core::ptr::from_ref(&vc).cast();
+            }
+            ai.descriptorPool = pool;
+            ai.descriptorSetCount = 1;
+            ai.pSetLayouts = &layout;
+            let mut set: sys::VkDescriptorSet = core::ptr::null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::allocate_descriptor_sets(self.device, &ai, &mut set) },
+                sys::VK_SUCCESS
+            );
+            let dev = unsafe { &*(self.device as *const VrooomDevice) };
+            let h = GenHandle::from_raw_handle(set);
+            let guard = dev.pools.desc_sets.lock().unpoisoned();
+            let slot = guard.get(h.slot(), h.generation()).unwrap();
+            let state = slot.inner.read().unpoisoned().clone();
+            state
+        }
+    }
+
+    impl Drop for Device {
+        fn drop(&mut self) {
+            unsafe {
+                VrooomDriver::destroy_device(self.device, core::ptr::null());
+                VrooomDriver::destroy_instance(self.instance, core::ptr::null());
+            }
+        }
+    }
+
+    #[test]
+    fn create_records_every_descriptor_of_supported_layouts() {
+        let dev = Device::new();
+
+        let list = [(SAMPLED, GUARANTEED + 1)];
+        assert!(supported(&list));
+        let (layout, state) = dev.layout(&list, false);
+        assert_eq!(state.total_slots, GUARANTEED + 1);
+        let set = dev.set(layout, None);
+        assert_eq!(set.slot_capacity(), GUARANTEED as usize + 1);
+        assert_eq!(set.map_binding(0, GUARANTEED), GUARANTEED as usize);
+
+        let cap = dynamic_slots();
+        let list = [(SAMPLED, GUARANTEED), (UNIFORM_DYN, cap)];
+        assert!(supported(&list));
+        let (_, state) = dev.layout(&list, false);
+        assert_eq!(state.total_slots, GUARANTEED + cap);
+        assert_eq!(state.dynamic_count, cap as usize);
+        assert_eq!(
+            state.dynamic_bindings[cap as usize - 1],
+            GUARANTEED + cap - 1
+        );
+
+        let mut list = vec![(SAMPLED, GUARANTEED)];
+        list.extend([(INLINE, 256); 4]);
+        assert!(supported(&list));
+        let (_, state) = dev.layout(&list, false);
+        assert_eq!(state.inline_mask.count_ones(), 4);
+        assert_eq!(state.inline_sizes[..4], [256; 4]);
+    }
+
+    #[test]
+    fn create_records_the_reported_variable_max() {
+        let dev = Device::new();
+        let mut list = [(UNIFORM, 1), (UNIFORM, 1), (UNIFORM, 1), (SAMPLED, 1)];
+        let (ok, max) = query(&list, true);
+        assert!(ok);
+        list[3].1 = max;
+        let (layout, state) = dev.layout(&list, true);
+        assert_eq!(state.total_slots, 3 + max);
+        let set = dev.set(layout, Some(max));
+        assert_eq!(set.total_slots, 3 + max);
+        assert_eq!(set.map_binding(3, max - 1), (2 + max) as usize);
+    }
+
+    #[test]
+    fn create_drops_what_support_rejects() {
+        let dev = Device::new();
+
+        let (_, state) = dev.layout(&[(STORAGE, u32::MAX), (SAMPLED, u32::MAX)], false);
+        assert_eq!(state.total_slots, SLOT_CAP);
+
+        let cap = dynamic_slots();
+        let (_, state) = dev.layout(&[(SAMPLED, GUARANTEED), (UNIFORM_DYN, cap + 1)], false);
+        assert_eq!(state.dynamic_count, cap as usize);
+
+        let mut list = vec![(SAMPLED, GUARANTEED)];
+        list.extend([(INLINE, 256); 5]);
+        let (_, state) = dev.layout(&list, false);
+        assert_eq!(state.inline_mask.count_ones(), 4);
+
+        let mut list = vec![(SAMPLED, GUARANTEED)];
+        list.extend([(INLINE, 4); 17]);
+        let (_, state) = dev.layout(&list, false);
+        assert_eq!(state.inline_mask.count_ones(), 16);
+    }
 }
