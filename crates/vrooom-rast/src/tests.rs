@@ -982,4 +982,52 @@ mod tests {
         // Smooth varying uses clip-space t = 0.25 -> 2.0.
         assert!((cq.endpoint_varyings[0][4] - 2.0).abs() < 1e-5, "got {}", cq.endpoint_varyings[0][4]);
     }
+
+    #[test]
+    fn box_depth_bounds_covers_d16_unorm_quantization_margin() {
+        let vp = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 64.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+            negative_one_to_one: false,
+        };
+        let scissor = PixelRect {
+            min_x: 0,
+            min_y: 0,
+            max_x: 64,
+            max_y: 64,
+        };
+        let z = 0.500004f32;
+        let v0 = ClipVertex { pos: [-1.0, -1.0, z, 1.0], ..Default::default() };
+        let v1 = ClipVertex { pos: [1.0, -1.0, z, 1.0], ..Default::default() };
+        let v2 = ClipVertex { pos: [0.0, 1.0, z, 1.0], ..Default::default() };
+        let pool = TriangleSetupPool::<64>::new_boxed();
+        let slot = pool.alloc().unwrap();
+        let tri = unsafe { pool.get_mut(slot) };
+        assert!(tri.build(
+            &v0,
+            &v1,
+            &v2,
+            &vp,
+            scissor,
+            CullMode::None,
+            FrontFace::CounterClockwise,
+            0,
+        ));
+        let d16_clear = 32768.0f32 / 65535.0; // 0.50000763 (quantized D16 value of 0.500004)
+        let (lo, hi) = tri.box_depth_bounds(0, 0, 32, 32, 1.0 / 65_535.0);
+        assert!(
+            lo <= d16_clear && d16_clear <= hi,
+            "D16 box_depth_bounds ({lo}, {hi}) must bracket quantized clear {d16_clear}"
+        );
+        let (lo_ms, hi_ms) = tri.box_depth_bounds_msaa(0, 0, 32, 32, 1.0 / 65_535.0);
+        assert!(
+            lo_ms <= d16_clear && d16_clear <= hi_ms,
+            "D16 box_depth_bounds_msaa ({lo_ms}, {hi_ms}) must bracket quantized clear {d16_clear}"
+        );
+        pool.free(slot);
+    }
 }

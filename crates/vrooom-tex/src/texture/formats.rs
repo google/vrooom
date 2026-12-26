@@ -1732,6 +1732,12 @@ pub(super) fn fast_ceil_i32(x: f32) -> i32 {
     i.saturating_add((x > (i as f32)) as i32)
 }
 
+/// Vulkan §16.9.2 nearest-mipmap level selection (`ceil(lod + 0.5) - 1`, clamped to `[0, max_mip_idx]`).
+#[inline(always)]
+pub(super) fn nearest_mip_from_lod(lod: f32, max_mip_idx: u32) -> u32 {
+    ((fast_ceil_i32(lod + 0.5) - 1).max(0) as u32).min(max_mip_idx)
+}
+
 // A constant coordinate has lambda = -infinity before bias and sampler
 // clamping. Starting at zero would let a positive bias select a coarser mip.
 #[inline(always)]

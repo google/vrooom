@@ -1957,6 +1957,26 @@ unsafe fn sample_wave_compressed_impl(
     let mip_lin = samp.mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR;
 
     let n_quads = ((r.lane_count as usize).min(64)) >> 2;
+    // Per-lane non-uniform Bias (`SAMPLE_FLAG_BIAS` without `SAMPLE_FLAG_UNIFORM_LOD_OFFSET`)
+    // can assign distinct LOD/mip levels within a 2x2 quad; check uniformity BEFORE mutating
+    // the in-place `r.data` I/O buffer and fall back cleanly when divergent.
+    if has_bias && !uniform_lod {
+        let mut qm = r.active_quad_mask;
+        for q in 0..n_quads {
+            if (qm & 1) != 0 {
+                let base = q * 4;
+                let b0 = r.data[3][base].to_bits();
+                if r.data[3][base + 1].to_bits() != b0
+                    || r.data[3][base + 2].to_bits() != b0
+                    || r.data[3][base + 3].to_bits() != b0
+                {
+                    sample_wave_fallback_nonuniform(req);
+                    return;
+                }
+            }
+            qm >>= 1;
+        }
+    }
     let mut qmask = r.active_quad_mask;
     for q in 0..n_quads {
         if (qmask & 1) != 0 {
@@ -1992,7 +2012,7 @@ unsafe fn sample_wave_compressed_impl(
                 (lambda_prime.clamp(0.0, max_mip_f), if lambda_prime <= 0.0 { mag_lin } else { min_lin })
             };
             let q_soa = if max_mip_idx == 0 || !mip_lin {
-                let m = ((lod + 0.5) as u32).min(max_mip_idx);
+                let m = nearest_mip_from_lod(lod, max_mip_idx);
                 sample_quad(img, samp, m, &u, &v, use_linear)
             } else {
                 let m0 = (lod as u32).min(max_mip_idx);

@@ -1943,18 +1943,40 @@ impl<'a> WaveLowerer<'a> {
         if let Some(slot) = ret_slot_opt {
             if let Some((sc, pointee_ty)) = ret_ptr_info {
                 if slot.vars.len() == 4 {
-                    self.define_ptr(
+                    // Materialize SSA `Value`s from callee return variables and register via
+                    // `define_raw_addr_ptr` so fresh caller-scoped `Tracked` variables are
+                    // allocated (the callee's `slot.vars`/`slot.ptr_bounds` spill candidates
+                    // were truncated/scoped to `bar_start..bar_end` above).
+                    let addrs_vals = [
+                        self.fb.use_var(slot.vars[0]),
+                        self.fb.use_var(slot.vars[1]),
+                        self.fb.use_var(slot.vars[2]),
+                        self.fb.use_var(slot.vars[3]),
+                    ];
+                    let bounds_vals = slot.ptr_bounds.map(|(bv, ev)| {
+                        (
+                            [
+                                self.fb.use_var(bv[0]),
+                                self.fb.use_var(bv[1]),
+                                self.fb.use_var(bv[2]),
+                                self.fb.use_var(bv[3]),
+                            ],
+                            [
+                                self.fb.use_var(ev[0]),
+                                self.fb.use_var(ev[1]),
+                                self.fb.use_var(ev[2]),
+                                self.fb.use_var(ev[3]),
+                            ],
+                        )
+                    });
+                    self.define_raw_addr_ptr(
                         rid,
                         ret_ty,
-                        PtrVal::RawAddr {
-                            addrs: [slot.vars[0], slot.vars[1], slot.vars[2], slot.vars[3]],
-                            bounds: slot.ptr_bounds,
-                            pointee_ty,
-                            matrix_stride: 0,
-                            row_major: false,
-                            is_image: slot.ptr_is_image || sc == StorageClass::Image,
-                            is_readonly: slot.ptr_is_readonly || sc == StorageClass::PushConstant,
-                        },
+                        addrs_vals,
+                        bounds_vals,
+                        pointee_ty,
+                        slot.ptr_is_image || sc == StorageClass::Image,
+                        slot.ptr_is_readonly || sc == StorageClass::PushConstant,
                     );
                 }
             } else {

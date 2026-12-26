@@ -5828,3 +5828,93 @@ fn robustness2_null_descriptor_access() {
         unsafe { (cs.entry_fn)(&mut ctx) };
         assert_eq!(out, [10, 0, 42, 99]);
     }
+
+    #[test]
+    fn pointer_returning_helper_survives_caller_control_barrier() {
+        // V6-SEC-3: A helper function returning a VariablePointers StorageBuffer pointer
+        // followed by OpControlBarrier in the caller must allocate caller-scoped spillable
+        // variables via define_raw_addr_ptr (never reuse truncated callee return slot vars).
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 96, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::Capability, &[4441])); // VariablePointersStorageBuffer
+        w.extend(spv_inst(Op::Capability, &[4442])); // VariablePointers
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6e69_616d, 0]));
+        w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+        w.extend(spv_inst(Op::Decorate, &[13, 34, 0])); // set 0
+        w.extend(spv_inst(Op::Decorate, &[13, 33, 0])); // binding 0
+        w.extend(spv_inst(Op::Decorate, &[11, 2])); // Block
+        w.extend(spv_inst(Op::Decorate, &[14, 6, 4])); // ArrayStride 4
+        w.extend(spv_inst(Op::Decorate, &[15, 6, 4])); // ArrayStride 4 on ptr
+        w.extend(spv_inst(Op::MemberDecorate, &[11, 0, 35, 0]));
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::Constant, &[3, 5, 0])); // 0
+        w.extend(spv_inst(Op::Constant, &[3, 6, 1])); // 1
+        w.extend(spv_inst(Op::Constant, &[3, 7, 2])); // Workgroup scope (2)
+        w.extend(spv_inst(Op::Constant, &[3, 8, 264])); // WorkgroupMemory | AcquireRelease
+        w.extend(spv_inst(Op::Constant, &[3, 9, 0x1234_5678]));
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[14, 3]));
+        w.extend(spv_inst(Op::TypeStruct, &[11, 14]));
+        w.extend(spv_inst(Op::TypePointer, &[12, 12, 11])); // StorageBuffer *Block
+        w.extend(spv_inst(Op::TypePointer, &[15, 12, 3])); // StorageBuffer *u32
+        w.extend(spv_inst(Op::TypeFunction, &[16, 15])); // fn() -> StorageBuffer *u32
+        w.extend(spv_inst(Op::Variable, &[12, 13, 12]));
+        // Helper %20: returns &buf.data[1] (no barrier inside helper!)
+        w.extend(spv_inst(Op::Function, &[15, 20, 0, 16]));
+        w.extend(spv_inst(Op::Label, &[21]));
+        w.extend(spv_inst(Op::AccessChain, &[15, 22, 13, 5, 6]));
+        w.extend(spv_inst(Op::ReturnValue, &[22]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+        // main %10: p = call %20(); OpControlBarrier; *p = 0x1234_5678;
+        w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[30]));
+        w.extend(spv_inst(Op::FunctionCall, &[15, 31, 20]));
+        w.extend(spv_inst(Op::ControlBarrier, &[7, 7, 8]));
+        w.extend(spv_inst(Op::Store, &[31, 9]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&w, "main")
+            .expect("pointer-returning helper across caller ControlBarrier must compile");
+        assert!(cs.has_control_barrier && cs.spill_frame_bytes > 0);
+        let mut out = [0u32; 4];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        let mut spill = vec![0u8; cs.spill_frame_bytes];
+        let mut lds = vec![0u8; 64];
+        let mut phase = 0u32;
+        for _ in 0..8 {
+            let mut ctx = ComputeWaveContext {
+                wave_width: 4,
+                local_linear_base: 0,
+                exec_mask: 0xF,
+                workgroup_id: [0, 0, 0],
+                _pad0: 0,
+                num_workgroups: [1, 1, 1],
+                _pad1: 0,
+                local_size: [4, 1, 1],
+                _pad2: 0,
+                descriptors: &*desc,
+                push_constants: core::ptr::null(),
+                push_constants_size: 0,
+                resume_phase: phase,
+                workgroup_mem: lds.as_mut_ptr(),
+                workgroup_mem_size: lds.len() as u32,
+                spill_stride: cs.spill_frame_bytes as u32,
+                spill_ptr: spill.as_mut_ptr(),
+                sg_scratch_write: core::ptr::null_mut(),
+                sg_scratch_read: core::ptr::null(),
+            };
+            phase = unsafe { (cs.entry_fn)(&mut ctx) };
+            if phase == 0 {
+                break;
+            }
+        }
+        assert_eq!(phase, 0);
+        assert_eq!(out[1], 0x1234_5678, "returned pointer corrupted across barrier");
+    }

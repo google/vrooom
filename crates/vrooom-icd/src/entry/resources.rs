@@ -268,6 +268,7 @@ pub(crate) fn scrub_freed_memory_range(
     }
     dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);
     dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+    dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
 }
 
 pub(crate) fn apply_drm_modifier_explicit_layout(
@@ -834,14 +835,20 @@ impl VrooomDriver {
                 let mem_ptr = mem.ptr as u64;
                 let mem_size = mem.size as u64;
                 let was_imported = mem.imported;
+                // Scrub pool references, unregister BDA/AS ranges, and bump `mem_free_epoch`
+                // BEFORE waiting for CP idle so no concurrent submit can observe live pointers
+                // to `mem` while we drain and `munmap` it.
+                #[cfg(feature = "hardened")]
+                scrub_freed_memory_range(dev, mem_ptr, mem_size, Some(h));
+                #[cfg(not(feature = "hardened"))]
+                dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
+                vrooom_jit::unregister_device_memory_range(mem_ptr, mem_size);
                 dev.cp_shared.wait_cp_idle();
                 if mem.is_uncached_external {
                     // Invalidate AFTER CP+workers are idle so no in-flight worker can re-populate
                     // stale texture cache lines before the kernel remaps a new dma-buf at this VA.
                     vrooom_jit::SharedCachePool::invalidate_textures_if_init();
                 }
-                #[cfg(feature = "hardened")]
-                scrub_freed_memory_range(dev, mem_ptr, mem_size, Some(h));
                 dev.cp_shared.graphics_arena.bump_track_epoch();
                 drop(mem);
                 emit_address_binding_report(
@@ -1435,8 +1442,6 @@ impl VrooomDriver {
         let h = GenHandle::from_raw_handle(image);
         dev.pools.remove_object_name(sys::VK_OBJECT_TYPE_IMAGE, h.0);
         if h.matches_kind(HandleKind::Image) {
-            #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
             let removed = dev
                 .pools
                 .images
@@ -1445,23 +1450,37 @@ impl VrooomDriver {
                 .remove(h.slot(), h.generation());
             dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
             if let Some(img) = removed {
+                let removed_m = if let Some(mh) = img.native_buffer_mem {
+                    dev.pools
+                        .memories
+                        .lock()
+                        .unpoisoned()
+                        .remove(mh.slot(), mh.generation())
+                        .map(|m| (mh, m))
+                } else {
+                    None
+                };
+                if let Some((mh, ref m)) = removed_m {
+                    #[cfg(feature = "hardened")]
+                    scrub_freed_memory_range(dev, m.ptr as u64, m.size as u64, Some(mh));
+                    #[cfg(not(feature = "hardened"))]
+                    {
+                        let _ = mh;
+                        dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
+                    }
+                    vrooom_jit::unregister_device_memory_range(m.ptr as u64, m.size as u64);
+                }
+                #[cfg(feature = "hardened")]
+                dev.cp_shared.wait_cp_idle();
+                #[cfg(not(feature = "hardened"))]
+                if removed_m.is_some() {
+                    dev.cp_shared.wait_cp_idle();
+                }
                 if img.is_uncached_external {
                     vrooom_jit::SharedCachePool::invalidate_textures_if_init();
                 }
                 dev.cp_shared.graphics_arena.bump_track_epoch();
-                if let Some(mh) = img.native_buffer_mem {
-                    let removed_m = dev
-                        .pools
-                        .memories
-                        .lock()
-                        .unpoisoned()
-                        .remove(mh.slot(), mh.generation());
-                    if let Some(m) = removed_m {
-                        #[cfg(feature = "hardened")]
-                        scrub_freed_memory_range(dev, m.ptr as u64, m.size as u64, Some(mh));
-                        vrooom_jit::unregister_device_memory_range(m.ptr as u64, m.size as u64);
-                    }
-                }
+                drop(removed_m);
                 if !img.bound_ptr.is_null() && img.bound_size > 0 {
                     emit_address_binding_report(
                         dev,
@@ -2371,48 +2390,65 @@ impl VrooomDriver {
                         let ptr = mem.ptr;
                         let sz = mem.size as u64;
                         let uncached_ext = mem.is_uncached_external;
-                        let mut removed_old: Option<(GenHandle, crate::device::DeviceMemoryState)> =
-                            None;
-                        {
+                        // Maintain strict single-pool lock discipline: insert into `memories`,
+                        // release `memories`, swap `native_buffer_mem` under `images`, release
+                        // `images`, then remove any old memory from `memories`.
+                        let new_mh_opt = {
                             let mut mguard = dev.pools.memories.lock().unpoisoned();
-                            if let Some((mslot, mgen)) = mguard.insert(mem) {
-                                let new_mh =
-                                    GenHandle::pack(HandleKind::DeviceMemory, mslot, mgen);
+                            mguard
+                                .insert(mem)
+                                .map(|(mslot, mgen)| GenHandle::pack(HandleKind::DeviceMemory, mslot, mgen))
+                        };
+                        let mut old_mh_opt: Option<GenHandle> = None;
+                        let mut bound_ok = false;
+                        if let Some(new_mh) = new_mh_opt {
+                            {
                                 let mut imgs = dev.pools.images.lock().unpoisoned();
                                 if let Some(img) = imgs.get_mut(img_h.slot(), img_h.generation()) {
-                                    if let Some(old_mh) = img.native_buffer_mem.replace(new_mh) {
-                                        vrooom_jit::SharedCachePool::invalidate_textures_if_init();
-                                        if let Some(old_m) =
-                                            mguard.remove(old_mh.slot(), old_mh.generation())
-                                        {
-                                            removed_old = Some((old_mh, old_m));
-                                        }
-                                    }
+                                    old_mh_opt = img.native_buffer_mem.replace(new_mh);
                                     img.bound_ptr = ptr;
                                     img.bound_size = sz;
                                     img.bound_mem = Some(new_mh);
                                     img.is_uncached_external = uncached_ext;
                                     dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                                    bound_ok = true;
                                 }
                             }
+                            if !bound_ok {
+                                let _ = dev
+                                    .pools
+                                    .memories
+                                    .lock()
+                                    .unpoisoned()
+                                    .remove(new_mh.slot(), new_mh.generation());
+                            }
                         }
-                        if let Some((old_mh, old_m)) = removed_old {
-                            #[cfg(feature = "hardened")]
-                            {
-                                dev.cp_shared.wait_cp_idle();
+                        if let Some(old_mh) = old_mh_opt {
+                            let removed_old = dev
+                                .pools
+                                .memories
+                                .lock()
+                                .unpoisoned()
+                                .remove(old_mh.slot(), old_mh.generation());
+                            if let Some(old_m) = removed_old {
+                                // Scrub + unregister BEFORE waiting for CP idle, then drop (`munmap`).
+                                #[cfg(feature = "hardened")]
                                 scrub_freed_memory_range(
                                     dev,
                                     old_m.ptr as u64,
                                     old_m.size as u64,
                                     Some(old_mh),
                                 );
+                                #[cfg(not(feature = "hardened"))]
+                                dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
+                                vrooom_jit::unregister_device_memory_range(
+                                    old_m.ptr as u64,
+                                    old_m.size as u64,
+                                );
+                                dev.cp_shared.wait_cp_idle();
+                                vrooom_jit::SharedCachePool::invalidate_textures_if_init();
+                                drop(old_m);
                             }
-                            let _ = old_mh;
-                            vrooom_jit::unregister_device_memory_range(
-                                old_m.ptr as u64,
-                                old_m.size as u64,
-                            );
-                            drop(old_m);
                         }
                     }
                     set_status(sys::VK_SUCCESS, &mut first_err);

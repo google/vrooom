@@ -39,7 +39,8 @@ use crate::abi::{
 use crate::shared_cache::{SharedCachePool, TexTilePin};
 
 use super::formats::{
-    cube_wave_all_interior, decode_ufloat_10, decode_ufloat_11, mip_dim, wrap_fast_2d,
+    cube_wave_all_interior, decode_ufloat_10, decode_ufloat_11, mip_dim, robust_oob_texel,
+    wrap_fast_2d,
 };
 use super::quad_fast::{
     fetch_u32_rolling_tile, fill_wave_default, resolve_nearest_mip_fast, resolve_wave_lod_for_req,
@@ -1734,6 +1735,41 @@ unsafe fn sample_single_mip_wave_impl<
 }
 
 #[inline(always)]
+unsafe fn fill_oob_quad(
+    img: &DescriptorImageBinding,
+    out_r: *mut f32,
+    out_g: *mut f32,
+    out_b: *mut f32,
+    out_a: *mut f32,
+    base: usize,
+) {
+    let c = robust_oob_texel(img, false);
+    for l in 0..4 {
+        *out_r.add(base + l) = c[0];
+        *out_g.add(base + l) = c[1];
+        *out_b.add(base + l) = c[2];
+        *out_a.add(base + l) = c[3];
+    }
+}
+
+#[inline(always)]
+unsafe fn fill_oob_lanes(
+    img: &DescriptorImageBinding,
+    out_r: *mut f32,
+    out_g: *mut f32,
+    out_b: *mut f32,
+    out_a: *mut f32,
+    valid_qmask: u16,
+) {
+    let mut rem = valid_qmask;
+    while rem != 0 {
+        let q = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        fill_oob_quad(img, out_r, out_g, out_b, out_a, q * 4);
+    }
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn run_mipmapped_wave<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR: bool, const ADDR: u8>(
     simd: S,
@@ -1766,6 +1802,7 @@ unsafe fn run_mipmapped_wave<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR: b
 
     if plan.uniform && (!MIP_LINEAR || !plan.any_blend) {
         let Some((bp, mw, mh, st)) = wave_level_info(img, plan.u_m0, layer) else {
+            fill_oob_lanes(img, out_r, out_g, out_b, out_a, valid_qmask);
             return;
         };
         let pow2 = ADDR == ADDR_REPEAT && (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0;
@@ -1799,6 +1836,7 @@ unsafe fn run_mipmapped_wave<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR: b
             wave_level_info(img, plan.u_m0, layer),
             wave_level_info(img, plan.u_m1, layer),
         ) else {
+            fill_oob_lanes(img, out_r, out_g, out_b, out_a, valid_qmask);
             return;
         };
         let pow2 = ADDR == ADDR_REPEAT
@@ -1867,6 +1905,7 @@ unsafe fn run_mipmapped_wave<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR: b
             let uv4 = f32x4::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(b), 4));
             let vv4 = f32x4::from_slice(simd, core::slice::from_raw_parts(v_ptr.add(b), 4));
             let Some((bp0, mw0, mh0, st0)) = wave_level_info(img, plan.m0[q], layer) else {
+                fill_oob_quad(img, out_r, out_g, out_b, out_a, b);
                 continue;
             };
             let c0 = if plan.lin[q] {
@@ -1880,6 +1919,7 @@ unsafe fn run_mipmapped_wave<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR: b
             };
             let res = if MIP_LINEAR && plan.m0[q] != plan.m1[q] {
                 let Some((bp1, mw1, mh1, st1)) = wave_level_info(img, plan.m1[q], layer) else {
+                    fill_oob_quad(img, out_r, out_g, out_b, out_a, b);
                     continue;
                 };
                 let c1 = if plan.lin[q] {
@@ -1924,6 +1964,7 @@ unsafe fn run_mipmapped_wave<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR: b
         let uv = S::f32s::from_slice(simd, &u_rep[..w]);
         let vv = S::f32s::from_slice(simd, &v_rep[..w]);
         let Some((bp0, mw0, mh0, st0)) = wave_level_info(img, plan.m0[q], layer) else {
+            fill_oob_quad(img, out_r, out_g, out_b, out_a, b);
             continue;
         };
         let c0 = if plan.lin[q] {
@@ -1937,6 +1978,7 @@ unsafe fn run_mipmapped_wave<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR: b
         };
         let res = if MIP_LINEAR && plan.m0[q] != plan.m1[q] {
             let Some((bp1, mw1, mh1, st1)) = wave_level_info(img, plan.m1[q], layer) else {
+                fill_oob_quad(img, out_r, out_g, out_b, out_a, b);
                 continue;
             };
             let c1 = if plan.lin[q] {
@@ -2159,6 +2201,8 @@ unsafe fn sample_mip_wave_impl<
                             out_b, out_a, n_lanes, valid_qmask,
                         );
                     }
+                } else {
+                    fill_oob_lanes(img, out_r, out_g, out_b, out_a, valid_qmask);
                 }
                 crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveSimd);
                 return;
@@ -2170,6 +2214,7 @@ unsafe fn sample_mip_wave_impl<
                     rem &= rem - 1;
                     let b = q * 4;
                     let Some((bp, mw, mh, st)) = wave_level_info(img, m0_arr[q] as u32, 0) else {
+                        fill_oob_quad(img, out_r, out_g, out_b, out_a, b);
                         continue;
                     };
                     let uv4 = f32x4::from_slice(simd, core::slice::from_raw_parts(out_r.add(b), 4));

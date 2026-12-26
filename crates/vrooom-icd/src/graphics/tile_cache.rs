@@ -1348,6 +1348,9 @@ impl SuperTileCache {
                         None => return false,
                     }
                 } else {
+                    if (q_start as usize).saturating_add(q_units as usize) > 4 {
+                        return false;
+                    }
                     (
                         pools
                             .color_pool

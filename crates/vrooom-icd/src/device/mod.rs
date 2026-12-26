@@ -323,6 +323,7 @@ impl VrooomDevice {
             shutdown: AtomicBool::new(false),
             next_epoch: AtomicU64::new(1),
             completed_epoch: AtomicU64::new(0),
+            mem_free_epoch: AtomicU64::new(0),
             submitted_count: AtomicU64::new(0),
             completed_submit_seq: AtomicU64::new(0),
             idle_waiters: AtomicU32::new(0),
@@ -384,6 +385,7 @@ impl VrooomDevice {
                     last_gfx_view_ord: 0,
                     cached_desc_epoch: 0,
                     cached_desc_buf_epoch: 0,
+                    cached_mem_free_epoch: 0,
                     cached_gfx_set_versions: [0; MAX_DESCRIPTOR_SETS],
                     push_desc_gfx: core::array::from_fn(|_| DescriptorSetState::default()),
                     push_desc_comp: core::array::from_fn(|_| DescriptorSetState::default()),
@@ -581,6 +583,10 @@ impl VrooomDevice {
                         }
                         cp_state.epoch = pkt.epoch;
                         let has_cmds = pkt.cmd_count > 0 || !pkt.extra_cmds.is_empty();
+                        let cur_mfe = cp_clone.mem_free_epoch.load(Ordering::Acquire);
+                        if cur_mfe != cp_state.cached_mem_free_epoch {
+                            cp_state.invalidate_cached_raw_ptrs(cur_mfe);
+                        }
                         // O(1) generation bump at submission boundary so any external CPU/GPU
                         // updates between vkQueueSubmit calls are always visible without stale tiles.
                         if has_cmds {
@@ -598,6 +604,7 @@ impl VrooomDevice {
                                     for i in 0..pkt.cmd_count {
                                         let cb_ptr = pkt.cmd_buffers[i];
                                         if !cb_ptr.is_null() {
+                                            sink.state.reset_primary_cb_transient_bindings();
                                             let cb = unsafe { &*cb_ptr };
                                             if !cb.tokens.is_empty() {
                                                 count +=
@@ -613,6 +620,7 @@ impl VrooomDevice {
                                     }
                                     for &cb_ptr in &pkt.extra_cmds {
                                         if !cb_ptr.is_null() {
+                                            sink.state.reset_primary_cb_transient_bindings();
                                             let cb = unsafe { &*cb_ptr };
                                             if !cb.tokens.is_empty() {
                                                 count +=
@@ -626,6 +634,7 @@ impl VrooomDevice {
                                             }
                                         }
                                     }
+                                    sink.state.reset_primary_cb_transient_bindings();
                                     sink.flush_pending_rast();
                                     count
                                 },
