@@ -194,10 +194,10 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
         let inv_w = 1.0 / base_w.max(1.0);
         let inv_h = 1.0 / base_h.max(1.0);
         let max_aniso = samp.max_anisotropy.clamp(1.0, 16.0);
-        let dudx = ((u[1] - u[0]) + (u[3] - u[2])) * (0.5 * base_w);
-        let dvdx = ((v[1] - v[0]) + (v[3] - v[2])) * (0.5 * base_h);
-        let dudy = ((u[2] - u[0]) + (u[3] - u[1])) * (0.5 * base_w);
-        let dvdy = ((v[2] - v[0]) + (v[3] - v[1])) * (0.5 * base_h);
+        let dudx = (u[1] - u[0]) * base_w;
+        let dvdx = (v[1] - v[0]) * base_h;
+        let dudy = (u[2] - u[0]) * base_w;
+        let dvdy = (v[2] - v[0]) * base_h;
         let px = (dudx * dudx + dvdx * dvdx).sqrt();
         let py = (dudy * dudy + dvdy * dvdy).sqrt();
         let p_max = px.max(py);
@@ -217,10 +217,10 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
         let bl = footprint_log2(rho);
         (bl, au, av, n)
     } else {
-        let dudx = ((u[1] - u[0]) + (u[3] - u[2])) * (0.5 * base_w);
-        let dvdx = ((v[1] - v[0]) + (v[3] - v[2])) * (0.5 * base_h);
-        let dudy = ((u[2] - u[0]) + (u[3] - u[1])) * (0.5 * base_w);
-        let dvdy = ((v[2] - v[0]) + (v[3] - v[1])) * (0.5 * base_h);
+        let dudx = (u[1] - u[0]) * base_w;
+        let dvdx = (v[1] - v[0]) * base_h;
+        let dudy = (u[2] - u[0]) * base_w;
+        let dvdy = (v[2] - v[0]) * base_h;
         let rho_sq = (dudx * dudx + dvdx * dvdx).max(dudy * dudy + dvdy * dvdy);
         let bl = 0.5 * footprint_log2(rho_sq);
         (bl, 0.0, 0.0, 1u32)
@@ -1684,12 +1684,13 @@ pub unsafe extern "C" fn vrooom_sample_wave_rgba8_aniso<const BGRA: bool, const 
                 r.data[1][base + 2],
                 r.data[1][base + 3],
             ];
-            // Quad-centered derivatives: 2× sqrt + 1× log2 per 2×2 quad (4× less derivative math
-            // and uniform aniso_n / mip across all 4 lanes -> full 4-lane AVX2 tap loop!).
-            let dudx = ((u[1] - u[0]) + (u[3] - u[2])) * (0.5 * base_w);
-            let dvdx = ((v[1] - v[0]) + (v[3] - v[2])) * (0.5 * base_h);
-            let dudy = ((u[2] - u[0]) + (u[3] - u[1])) * (0.5 * base_w);
-            let dvdy = ((v[2] - v[0]) + (v[3] - v[1])) * (0.5 * base_h);
+            // Coarse P0 derivatives (lanes 0/1 use P1-P0, lanes 2/3 reuse the same delta):
+            // uniform aniso_n / mip across all 4 lanes -> full 4-lane AVX2 tap loop, while
+            // remaining one of the two derivative conventions allowed by Vulkan.
+            let dudx = (u[1] - u[0]) * base_w;
+            let dvdx = (v[1] - v[0]) * base_h;
+            let dudy = (u[2] - u[0]) * base_w;
+            let dvdy = (v[2] - v[0]) * base_h;
 
             let px = (dudx * dudx + dvdx * dvdx).sqrt();
             let py = (dudy * dudy + dvdy * dvdy).sqrt();

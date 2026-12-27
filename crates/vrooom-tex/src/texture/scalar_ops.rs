@@ -796,42 +796,25 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             }
             (a, b, [0.0; 4], c, d, [0.0; 4])
         } else {
-            let dudx0 = (u[1] - u[0]) * base_w;
-            let dudx1 = (u[3] - u[2]) * base_w;
-            let dvdx0 = (v[1] - v[0]) * base_h;
-            let dvdx1 = (v[3] - v[2]) * base_h;
-            let dwdx0 = if is_3d {
+            // Coarse P0 derivatives: Vulkan allows an implementation to derive the quad
+            // derivatives either per lane (fine) or from the bottom-left fragment P0 (coarse),
+            // provided it is consistent. Use the same coarse convention as the fast/wave
+            // samplers so non-affine quads do not disagree between paths or OpImageQueryLod.
+            let dudx = (u[1] - u[0]) * base_w;
+            let dvdx = (v[1] - v[0]) * base_h;
+            let dwdx = if is_3d {
                 (w_coord[1] - w_coord[0]) * base_d
             } else {
                 0.0
             };
-            let dwdx1 = if is_3d {
-                (w_coord[3] - w_coord[2]) * base_d
-            } else {
-                0.0
-            };
-            let dudy0 = (u[2] - u[0]) * base_w;
-            let dudy1 = (u[3] - u[1]) * base_w;
-            let dvdy0 = (v[2] - v[0]) * base_h;
-            let dvdy1 = (v[3] - v[1]) * base_h;
-            let dwdy0 = if is_3d {
+            let dudy = (u[2] - u[0]) * base_w;
+            let dvdy = (v[2] - v[0]) * base_h;
+            let dwdy = if is_3d {
                 (w_coord[2] - w_coord[0]) * base_d
             } else {
                 0.0
             };
-            let dwdy1 = if is_3d {
-                (w_coord[3] - w_coord[1]) * base_d
-            } else {
-                0.0
-            };
-            (
-                [dudx0, dudx0, dudx1, dudx1],
-                [dvdx0, dvdx0, dvdx1, dvdx1],
-                [dwdx0, dwdx0, dwdx1, dwdx1],
-                [dudy0, dudy1, dudy0, dudy1],
-                [dvdy0, dvdy1, dvdy0, dvdy1],
-                [dwdy0, dwdy1, dwdy0, dwdy1],
-            )
+            ([dudx; 4], [dvdx; 4], [dwdx; 4], [dudy; 4], [dvdy; 4], [dwdy; 4])
         }
     } else {
         ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4])
@@ -1903,44 +1886,13 @@ pub extern "C" fn vrooom_image_query_lod_quad(
         }
         (a, b, [0.0f32; 4], c, d, [0.0f32; 4])
     } else {
-        (
-            [
-                (u[1] - u[0]) * base_w,
-                (u[1] - u[0]) * base_w,
-                (u[3] - u[2]) * base_w,
-                (u[3] - u[2]) * base_w,
-            ],
-            [
-                (v[1] - v[0]) * base_h,
-                (v[1] - v[0]) * base_h,
-                (v[3] - v[2]) * base_h,
-                (v[3] - v[2]) * base_h,
-            ],
-            [
-                (w[1] - w[0]) * base_d,
-                (w[1] - w[0]) * base_d,
-                (w[3] - w[2]) * base_d,
-                (w[3] - w[2]) * base_d,
-            ],
-            [
-                (u[2] - u[0]) * base_w,
-                (u[3] - u[1]) * base_w,
-                (u[2] - u[0]) * base_w,
-                (u[3] - u[1]) * base_w,
-            ],
-            [
-                (v[2] - v[0]) * base_h,
-                (v[3] - v[1]) * base_h,
-                (v[2] - v[0]) * base_h,
-                (v[3] - v[1]) * base_h,
-            ],
-            [
-                (w[2] - w[0]) * base_d,
-                (w[3] - w[1]) * base_d,
-                (w[2] - w[0]) * base_d,
-                (w[3] - w[1]) * base_d,
-            ],
-        )
+        let dudx = (u[1] - u[0]) * base_w;
+        let dvdx = (v[1] - v[0]) * base_h;
+        let dwdx = (w[1] - w[0]) * base_d;
+        let dudy = (u[2] - u[0]) * base_w;
+        let dvdy = (v[2] - v[0]) * base_h;
+        let dwdy = (w[2] - w[0]) * base_d;
+        ([dudx; 4], [dvdx; 4], [dwdx; 4], [dudy; 4], [dvdy; 4], [dwdy; 4])
     };
 
     // As in `sample_2d_quad_resolved`, only 2D views are filtered anisotropically.

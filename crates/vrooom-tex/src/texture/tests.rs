@@ -2016,3 +2016,87 @@ fn border_color_swizzle_applies_sampler_and_image_mapping() {
     samp.border_swizzle = [4, 6, 2, 1]; // G, A, ONE, ZERO
     assert_eq!(border_color_for_image(&img, &samp), [0.0, 1.0, 1.0, 0.0]);
 }
+
+#[test]
+fn fast_and_wave_samplers_use_coarse_derivatives_consistent_with_query_and_scalar() {
+    use crate::DescriptorTable;
+    let mut pixels: Vec<[u8; 4]> = Vec::new();
+    let mut img = DescriptorImageBinding::default();
+    for mip in 0..5usize {
+        let size = 16usize >> mip;
+        img.mip_offsets[mip] = (pixels.len() * 4) as u64;
+        img.mip_strides[mip] = (size * 4) as u32;
+        pixels.resize(pixels.len() + size * size, [51 * mip as u8, 0, 0, 255]);
+    }
+    img.ptr = pixels.as_mut_ptr().cast();
+    img.size = (pixels.len() * 4) as u64;
+    img.layer_stride = img.size;
+    img.width = 16;
+    img.height = 16;
+    img.depth = 1;
+    img.format = 37; // VK_FORMAT_R8G8B8A8_UNORM
+    img.bpp = 4;
+    img.mip_count = 5;
+    img.layer_count = 1;
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.images[0][0] = img;
+    {
+        let s = &mut desc.samplers[0][0];
+        s.mag_filter = VK_FILTER_LINEAR;
+        s.min_filter = VK_FILTER_LINEAR;
+        s.mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        s.anisotropy_enable = 1;
+        s.max_anisotropy = 16.0;
+    }
+    // Non-affine quad: top row du=4 texels, bottom row du=12, dv/dy=2, dv/dx=0.
+    let u = [0.0f32, 0.25, 0.0, 0.75];
+    let v = [0.0f32, 0.0, 0.125, 0.125];
+    let extra = [0.0f32; 4];
+    let mut q = [1.0f32; 8];
+    vrooom_image_query_lod_quad(&*desc, 0, 0, u.as_ptr(), v.as_ptr(), q.as_mut_ptr());
+    let mut sc = [0.0f32; 64];
+    vrooom_sample_2d_quad(
+        &*desc,
+        0,
+        0,
+        u.as_ptr(),
+        v.as_ptr(),
+        extra.as_ptr(),
+        SAMPLE_FLAG_CONST_OFFSET,
+        sc.as_mut_ptr(),
+    );
+    let mut ff = [0.0f32; 64];
+    unsafe {
+        vrooom_sample_2d_mip_rgba8_fast::<false, false>(
+            &*desc,
+            0,
+            0,
+            u.as_ptr(),
+            v.as_ptr(),
+            extra.as_ptr(),
+            0,
+            ff.as_mut_ptr(),
+        );
+    }
+    let mut req = TexWaveRequest {
+        img: &desc.images[0][0],
+        samp: &desc.samplers[0][0],
+        flags: 0,
+        lane_count: 4,
+        active_quad_mask: 1,
+        lod_offset: 0.0,
+        _pad0: 0,
+        _pad: [0; 8],
+        data: [[0.0; 64]; 4],
+    };
+    req.data[0][..4].copy_from_slice(&u);
+    req.data[1][..4].copy_from_slice(&v);
+    unsafe { select_wave_rgba8_aniso(false, false)(&mut req) };
+    for l in 0..4 {
+        assert!((q[l] - 1.0).abs() < 0.02, "query.x lane {l} = {}", q[l]);
+        assert!((q[4 + l] - 1.0).abs() < 0.02, "query.y lane {l} = {}", q[4 + l]);
+        assert!((sc[l] * 5.0 - 1.0).abs() < 0.1, "scalar lane {l} = {}", sc[l] * 5.0);
+        assert!((ff[l] * 5.0 - 1.0).abs() < 0.1, "fast lane {l} = {}", ff[l] * 5.0);
+        assert!((req.data[0][l] * 5.0 - 1.0).abs() < 0.1, "wave lane {l} = {}", req.data[0][l] * 5.0);
+    }
+}
