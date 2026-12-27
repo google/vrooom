@@ -61,6 +61,20 @@ impl<'a> WaveLowerer<'a> {
             .result_type
             .or_else(|| val_id.and_then(|vid| self.value_type_id(vid)))
             .unwrap_or(ptr_pointee_ty);
+        if let Some(SpirvType::Float { width }) = self.spv.types.get(&elem_ty) {
+            if *width != 32 {
+                return Err(CompileError::Unsupported(
+                    "floating-point atomics require a 32-bit scalar".into(),
+                ));
+            }
+            if inst.op == Op::AtomicFAddEXT
+                && matches!(ptr_val, PtrVal::RawAddr { is_image: true, .. })
+            {
+                return Err(CompileError::Unsupported(
+                    "OpAtomicFAddEXT on image texel pointers is unsupported".into(),
+                ));
+            }
+        }
         let is_u64 = matches!(
             self.spv.types.get(&elem_ty),
             Some(SpirvType::Int { width: 64, .. })

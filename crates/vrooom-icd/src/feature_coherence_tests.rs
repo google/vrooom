@@ -81,6 +81,7 @@ const FEATURE_STRUCTS: &[FeatureStruct] = &[
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, &["VK_KHR_shader_float16_int8"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES, &["VK_KHR_shader_draw_parameters"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES, &["VK_KHR_shader_atomic_int64"]),
+    ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT, &["VK_EXT_shader_atomic_float"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES, &["VK_EXT_scalar_block_layout"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES, &["VK_KHR_uniform_buffer_standard_layout"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES, &["VK_KHR_shader_subgroup_extended_types"]),

@@ -2674,6 +2674,7 @@ pub(super) fn callee_is_side_effect_free(
                 | Op::AtomicIIncrement
                 | Op::AtomicIDecrement
                 | Op::AtomicIAdd
+                | Op::AtomicFAddEXT
                 | Op::AtomicISub
                 | Op::AtomicSMin
                 | Op::AtomicUMin
@@ -2782,6 +2783,7 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
             | Op::AtomicIIncrement
             | Op::AtomicIDecrement
             | Op::AtomicIAdd
+            | Op::AtomicFAddEXT
             | Op::AtomicISub
             | Op::AtomicSMin
             | Op::AtomicUMin
@@ -3410,6 +3412,7 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                     | Op::AtomicIIncrement
                     | Op::AtomicIDecrement
                     | Op::AtomicIAdd
+                    | Op::AtomicFAddEXT
                     | Op::AtomicISub
                     | Op::AtomicSMin
                     | Op::AtomicUMin

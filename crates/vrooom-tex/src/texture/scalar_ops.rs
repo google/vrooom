@@ -2826,6 +2826,7 @@ pub const ATOMIC_OP_UMAX: u32 = 9;
 pub const ATOMIC_OP_AND: u32 = 10;
 pub const ATOMIC_OP_OR: u32 = 11;
 pub const ATOMIC_OP_XOR: u32 = 12;
+pub const ATOMIC_OP_FADD: u32 = 13;
 
 /// Bounds-checked 32-bit SSBO atomic operation callable from Cranelift JIT.
 pub extern "C" fn vrooom_atomic_u32(
@@ -2857,6 +2858,21 @@ pub extern "C" fn vrooom_atomic_u32(
             }
         }
         ATOMIC_OP_IADD => atom.fetch_add(val, Ordering::SeqCst),
+        ATOMIC_OP_FADD => {
+            // Compare bits so NaNs and signed zeros retain their exact old value.
+            let addend = f32::from_bits(val);
+            let mut cur = atom.load(Ordering::SeqCst);
+            loop {
+                let next = (f32::from_bits(cur) + addend).to_bits();
+                match atom.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(prev) => return prev,
+                    Err(actual) => {
+                        cur = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+        }
         ATOMIC_OP_ISUB => atom.fetch_sub(val, Ordering::SeqCst),
         ATOMIC_OP_UMIN => atom.fetch_min(val, Ordering::SeqCst),
         ATOMIC_OP_UMAX => atom.fetch_max(val, Ordering::SeqCst),

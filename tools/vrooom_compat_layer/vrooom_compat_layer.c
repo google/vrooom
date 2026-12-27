@@ -105,6 +105,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_KHR_16bit_storage",
     "VK_KHR_shader_float16_int8",
     "VK_KHR_shader_atomic_int64",
+    "VK_EXT_shader_atomic_float",
     "VK_KHR_shader_subgroup_extended_types",
     "VK_KHR_shader_subgroup_rotate",
     "VK_KHR_shader_maximal_reconvergence",
@@ -321,6 +322,19 @@ static void clamp_features_pnext(void* pNext) {
                 break;
             }
 #endif
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT: {
+                VkPhysicalDeviceShaderAtomicFloatFeaturesEXT* f =
+                    (VkPhysicalDeviceShaderAtomicFloatFeaturesEXT*)s;
+                f->shaderBufferFloat64Atomics = VK_FALSE;
+                f->shaderBufferFloat64AtomicAdd = VK_FALSE;
+                f->shaderSharedFloat64Atomics = VK_FALSE;
+                f->shaderSharedFloat64AtomicAdd = VK_FALSE;
+                f->shaderImageFloat32Atomics = VK_FALSE;
+                f->shaderImageFloat32AtomicAdd = VK_FALSE;
+                f->sparseImageFloat32Atomics = VK_FALSE;
+                f->sparseImageFloat32AtomicAdd = VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT: {
                 VkPhysicalDeviceLineRasterizationFeaturesEXT* f =
                     (VkPhysicalDeviceLineRasterizationFeaturesEXT*)s;

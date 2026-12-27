@@ -785,6 +785,248 @@ fn jit_storage_image_array_length_and_ssbo_atomics() {
     }
 }
 
+mod atomic_float32 {
+    use super::*;
+
+    fn compute(src: &str) -> Result<CompiledComputeShader, CompileError> {
+        let src = format!(
+            "#version 460
+             #extension GL_EXT_shader_atomic_float : require
+             #extension GL_KHR_memory_scope_semantics : require
+             layout(local_size_x = 64) in;
+             {src}"
+        );
+        compile_compute_shader(&compile_glsl("comp", &src), "main")
+    }
+
+    fn binding(values: &mut [f32]) -> DescriptorBufferBinding {
+        DescriptorBufferBinding {
+            ptr: values.as_mut_ptr().cast(),
+            size: std::mem::size_of_val(values) as u64,
+        }
+    }
+
+    fn context(desc: &DescriptorTable) -> ComputeWaveContext {
+        ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 1,
+            local_size: [64, 1, 1],
+            num_workgroups: [1; 3],
+            descriptors: desc,
+            ..unsafe { core::mem::zeroed() }
+        }
+    }
+
+    #[test]
+    fn buffer_add_returns_old_bits() {
+        let cs = compute(
+            "layout(binding=0) buffer B { float x[]; };
+             layout(binding=1) buffer O { float old[]; };
+             void main() {
+                 uint i = gl_LocalInvocationIndex;
+                 old[i] = atomicAdd(x[i], -0.5);
+             }",
+        )
+        .unwrap();
+        let mut desc = Box::new(DescriptorTable::default());
+        for width in [4, 16, 64] {
+            let mut x = [1.75; 64];
+            x[..8].copy_from_slice(&[
+                -0.0,
+                f32::INFINITY,
+                f32::from_bits(0x7f80_1234),
+                1.75,
+                0.0,
+                f32::NEG_INFINITY,
+                f32::NAN,
+                f32::from_bits(1),
+            ]);
+            let before = x;
+            let mut old = [-99.0; 64];
+            desc.buffers[0][0] = binding(&mut x);
+            desc.buffers[0][1] = binding(&mut old);
+            let mut ctx = context(&desc);
+            ctx.wave_width = width;
+            ctx.exec_mask = u64::MAX >> (64 - width);
+            unsafe { (cs.entry_fn)(&mut ctx) };
+            for i in 0..width as usize {
+                assert_eq!(old[i].to_bits(), before[i].to_bits());
+                if before[i].is_nan() {
+                    assert!(x[i].is_nan());
+                } else {
+                    assert_eq!(x[i].to_bits(), (before[i] - 0.5).to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn null_and_short_buffers_return_zero() {
+        let cs = compute(
+            "layout(binding=0) buffer B { float x; };
+             layout(binding=1) buffer O { float old; };
+             void main() { old = atomicAdd(x, 2.5); }",
+        )
+        .unwrap();
+        let mut desc = Box::new(DescriptorTable::default());
+        let mut x = [7.0f32; 2];
+        let ptr = x.as_mut_ptr() as *mut u8;
+        for (ptr, size) in [
+            (core::ptr::null_mut(), 4),
+            (ptr, 0),
+            (ptr, 3),
+            (unsafe { ptr.add(1) }, 4),
+        ] {
+            let mut old = [-99.0];
+            desc.buffers[0][0] = DescriptorBufferBinding { ptr, size };
+            desc.buffers[0][1] = binding(&mut old);
+            unsafe { (cs.entry_fn)(&mut context(&desc)) };
+            assert_eq!(old[0].to_bits(), 0);
+            assert_eq!(x, [7.0; 2]);
+        }
+    }
+
+    #[test]
+    fn shared_and_buffer_load_store_exchange_add() {
+        let cs = compute(
+            "layout(binding=0) buffer B { float x; float outv[4]; };
+             shared float y;
+             void main() {
+                 atomicStore(x, 1.5, gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                             gl_SemanticsRelaxed);
+                 atomicStore(y, -2.5, gl_ScopeWorkgroup, gl_StorageSemanticsShared,
+                             gl_SemanticsRelaxed);
+                 outv[0] = atomicExchange(x, 3.25);
+                 outv[1] = atomicExchange(y, 4.5);
+                 float v = atomicLoad(x, gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                                      gl_SemanticsRelaxed);
+                 outv[2] = atomicAdd(y, v);
+                 outv[3] = atomicLoad(y, gl_ScopeWorkgroup, gl_StorageSemanticsShared,
+                                      gl_SemanticsRelaxed);
+             }",
+        )
+        .unwrap();
+        let mut desc = Box::new(DescriptorTable::default());
+        let mut out = [0.0; 5];
+        desc.buffers[0][0] = binding(&mut out);
+        let mut shared = [0.0f32];
+        let mut ctx = context(&desc);
+        ctx.workgroup_mem = shared.as_mut_ptr().cast();
+        ctx.workgroup_mem_size = 4;
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(out, [3.25, 1.5, -2.5, 4.5, 7.75]);
+        assert_eq!(shared, [7.75]);
+    }
+
+    #[test]
+    fn fragment_helpers_do_not_add() {
+        let spv = compile_glsl(
+            "frag",
+            "#version 460
+            #extension GL_EXT_shader_atomic_float : require
+            layout(binding=0) buffer B { float x; };
+            void main() { atomicAdd(x, 0.25); }",
+        );
+        let fs = compile_fragment_shader(&spv, "main").unwrap();
+        assert!(fs.has_mem_writes);
+        let mut x = [1.0];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = binding(&mut x);
+        let setup = TriangleSetup::default();
+        let mut color = [0.0; 256];
+        let mut depth = [0.0; 64];
+        let mut ctx = FragmentWaveContext {
+            wave_width: 4,
+            exec_mask: 0xf,
+            live_mask: 0x5,
+            tri: &setup,
+            z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
+            out_color: color.as_mut_ptr(),
+            out_depth: depth.as_mut_ptr(),
+            descriptors: &*desc,
+            ..Default::default()
+        };
+        unsafe { (fs.entry_fn)(&mut ctx) };
+        assert_eq!(x, [1.5]);
+    }
+
+    #[test]
+    fn physical_storage_buffer_add() {
+        let cs = compute(
+            "#extension GL_EXT_buffer_reference : require
+             layout(buffer_reference, buffer_reference_align=4) buffer B { float x; };
+             layout(push_constant) uniform P { B addr; };
+             void main() { atomicAdd(addr.x, -0.5); }",
+        )
+        .unwrap();
+        let mut x = [2.25f32];
+        let addr = x.as_mut_ptr() as u64;
+        let desc = Box::new(DescriptorTable::default());
+        let mut ctx = context(&desc);
+        ctx.push_constants = core::ptr::from_ref(&addr).cast();
+        ctx.push_constants_size = 8;
+        crate::runtime::register_device_memory_range(addr, 4);
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        crate::runtime::unregister_device_memory_range(addr, 4);
+        assert_eq!(x, [1.75]);
+        #[cfg(feature = "hardened")]
+        {
+            unsafe { (cs.entry_fn)(&mut ctx) };
+            assert_eq!(x, [1.75], "unregistered BDA must not be written");
+        }
+    }
+
+    #[test]
+    fn rejects_float64_atomics() {
+        for op in [
+            "atomicLoad(x, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed)",
+            "atomicExchange(x, 1.0lf)",
+            "atomicAdd(x, 1.0lf)",
+        ] {
+            let src =
+                format!("layout(binding=0) buffer B {{ double x; }}; void main() {{ {op}; }}");
+            assert!(
+                matches!(compute(&src), Err(CompileError::Unsupported(_))),
+                "{op}"
+            );
+        }
+        // The SPIR-V validator already excludes double stores before lowering.
+        let store = compute(
+            "layout(binding=0) buffer B { double x; };
+             void main() {
+                 atomicStore(x, 1.0lf, gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                             gl_SemanticsRelaxed);
+             }",
+        );
+        assert!(matches!(
+            store,
+            Err(CompileError::Validation(
+                SpirvValidationError::TypeMismatch {
+                    op: Op::AtomicStore,
+                    ..
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn rejects_image_add_and_float2_min_max() {
+        for src in [
+            "layout(binding=0, r32f) uniform image2D img;
+             void main() { imageAtomicAdd(img, ivec2(0), 1.0); }",
+            "#extension GL_EXT_shader_atomic_float2 : require
+             layout(binding=0) buffer B { float x; }; void main() { atomicMin(x, 1.0); }",
+            "#extension GL_EXT_shader_atomic_float2 : require
+             layout(binding=0) buffer B { float x; }; void main() { atomicMax(x, 1.0); }",
+        ] {
+            assert!(
+                matches!(compute(src), Err(CompileError::Unsupported(_))),
+                "{src}"
+            );
+        }
+    }
+}
+
 #[test]
 fn jit_workgroup_lds_barrier_in_loop_and_subgroups_across_waves() {
     let spv = compile_glsl(

@@ -256,6 +256,7 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_16bit_storage",
     "VK_KHR_shader_float16_int8",
     "VK_KHR_shader_atomic_int64",
+    "VK_EXT_shader_atomic_float",
     "VK_KHR_shader_subgroup_extended_types",
     "VK_KHR_uniform_buffer_standard_layout",
     "VK_EXT_scalar_block_layout",
@@ -1103,6 +1104,58 @@ mod tests {
         assert_eq!(feat.robustBufferAccess2, sys::VK_TRUE);
         assert_eq!(feat.robustImageAccess2, sys::VK_TRUE);
         assert_eq!(feat.nullDescriptor, sys::VK_TRUE);
+    }
+
+    #[test]
+    fn atomic_float32_feature_mask_and_device_creation() {
+        assert!(DEVICE_EXTENSIONS.contains(&"VK_EXT_shader_atomic_float"));
+        assert!(!DEVICE_EXTENSIONS.contains(&"VK_EXT_shader_atomic_float2"));
+        let mut f = sys::VkPhysicalDeviceShaderAtomicFloatFeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT,
+            sparseImageFloat32AtomicAdd: sys::VK_TRUE,
+            ..Default::default()
+        };
+        let end = unsafe { fill_feature_struct_node(core::ptr::from_mut(&mut f).cast()) };
+        assert_eq!(
+            end,
+            Some(
+                core::mem::offset_of!(
+                    sys::VkPhysicalDeviceShaderAtomicFloatFeaturesEXT,
+                    sparseImageFloat32AtomicAdd
+                ) + 4
+            )
+        );
+        assert_eq!(
+            [
+                f.shaderBufferFloat32Atomics,
+                f.shaderBufferFloat32AtomicAdd,
+                f.shaderSharedFloat32Atomics,
+                f.shaderSharedFloat32AtomicAdd
+            ],
+            [sys::VK_TRUE; 4]
+        );
+        assert_eq!(
+            [
+                f.shaderBufferFloat64Atomics,
+                f.shaderBufferFloat64AtomicAdd,
+                f.shaderSharedFloat64Atomics,
+                f.shaderSharedFloat64AtomicAdd,
+                f.shaderImageFloat32Atomics,
+                f.shaderImageFloat32AtomicAdd,
+                f.sparseImageFloat32Atomics,
+                f.sparseImageFloat32AtomicAdd
+            ],
+            [sys::VK_FALSE; 8]
+        );
+        let supported = |features: &sys::VkPhysicalDeviceShaderAtomicFloatFeaturesEXT| unsafe {
+            validate_device_create_features(&sys::VkDeviceCreateInfo {
+                pNext: core::ptr::from_ref(features).cast(),
+                ..Default::default()
+            })
+        };
+        assert!(supported(&f));
+        f.sparseImageFloat32AtomicAdd = sys::VK_TRUE;
+        assert!(!supported(&f));
     }
 
     #[test]

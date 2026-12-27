@@ -293,6 +293,14 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             f.shaderDrawParameters = sys::VK_TRUE;
             feat_end!(sys::VkPhysicalDeviceShaderDrawParametersFeatures, shaderDrawParameters)
         }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceShaderAtomicFloatFeaturesEXT>(node);
+            f.shaderBufferFloat32Atomics = sys::VK_TRUE;
+            f.shaderBufferFloat32AtomicAdd = sys::VK_TRUE;
+            f.shaderSharedFloat32Atomics = sys::VK_TRUE;
+            f.shaderSharedFloat32AtomicAdd = sys::VK_TRUE;
+            feat_end!(sys::VkPhysicalDeviceShaderAtomicFloatFeaturesEXT, sparseImageFloat32AtomicAdd)
+        }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceShaderAtomicInt64Features>(node);
             f.shaderBufferInt64Atomics = sys::VK_TRUE;
