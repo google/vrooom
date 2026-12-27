@@ -1126,11 +1126,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             let py = (du_dy[lane] * du_dy[lane] + dv_dy[lane] * dv_dy[lane]).sqrt();
             let p_max = px.max(py);
             let p_min = px.min(py);
-            let eta = if p_min <= 1e-20 {
-                if p_max <= 1e-20 { 1.0 } else { max_aniso }
-            } else {
-                (p_max / p_min).min(max_aniso)
-            };
+            let eta = aniso_ratio(p_max, p_min, max_aniso);
             let aniso_n = (fast_ceil_i32(eta).max(1) as u32).min(16);
             let (ax_u, ax_v) = if px >= py {
                 (du_dx[lane] * inv_w, dv_dx[lane] * inv_h)
@@ -1214,11 +1210,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             let p_max = px.max(py);
             let p_min = px.min(py);
             let max_aniso = samp.max_anisotropy.clamp(1.0, 16.0);
-            let eta = if p_min <= 1e-20 {
-                if p_max <= 1e-20 { 1.0 } else { max_aniso }
-            } else {
-                (p_max / p_min).min(max_aniso)
-            };
+            let eta = aniso_ratio(p_max, p_min, max_aniso);
             aniso_n = (fast_ceil_i32(eta).max(1) as u32).min(16);
             aniso_axis = if px >= py {
                 (du_dx[lane] / base_w, dv_dx[lane] / base_h)
@@ -1879,6 +1871,13 @@ pub extern "C" fn vrooom_image_query_lod_quad(
         )
     };
 
+    // As in `sample_2d_quad_resolved`, only 2D views are filtered anisotropically.
+    let max_aniso = if samp.anisotropy_enable != 0 && !is_1d && !is_3d && !is_cube {
+        samp.max_anisotropy.clamp(1.0, 16.0)
+    } else {
+        1.0
+    };
+
     for lane in 0..4 {
         let rx = dudx[lane] * dudx[lane] + dvdx[lane] * dvdx[lane] + dwdx[lane] * dwdx[lane];
         let ry = dudy[lane] * dudy[lane] + dvdy[lane] * dvdy[lane] + dwdy[lane] * dwdy[lane];
@@ -1886,7 +1885,8 @@ pub extern "C" fn vrooom_image_query_lod_quad(
         let raw_lambda = if rho_sq <= 0.0 {
             f32::NEG_INFINITY
         } else {
-            0.5 * rho_sq.log2() + clamp_lod_bias(samp.mip_lod_bias, 0.0)
+            let eta = aniso_ratio(rho_sq.sqrt(), rx.min(ry).sqrt(), max_aniso);
+            0.5 * rho_sq.log2() - eta.log2() + clamp_lod_bias(samp.mip_lod_bias, 0.0)
         };
         let clamped = raw_lambda.clamp(samp_min_lod, samp_max_lod).clamp(0.0, max_mip);
         // Vulkan Spec §16.9.2: for VK_SAMPLER_MIPMAP_MODE_NEAREST, OpImageQueryLod.x returns

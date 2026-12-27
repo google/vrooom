@@ -1753,6 +1753,16 @@ pub(super) fn footprint_log2(rho: f32) -> f32 {
     }
 }
 
+/// Ratio of anisotropy `eta` for a footprint with major axis `p_max` and minor axis `p_min`.
+#[inline(always)]
+pub(super) fn aniso_ratio(p_max: f32, p_min: f32, max_aniso: f32) -> f32 {
+    if p_min <= 1e-20 {
+        if p_max <= 1e-20 { 1.0 } else { max_aniso }
+    } else {
+        (p_max / p_min).min(max_aniso)
+    }
+}
+
 /// Fast IEEE-754 `log2(x)` for positive `x` (max error < 1e-4, ~6 cycles, zero libm FFI).
 #[inline(always)]
 pub(super) fn fast_log2_f32(x: f32) -> f32 {

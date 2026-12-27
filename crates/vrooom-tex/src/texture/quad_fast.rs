@@ -183,11 +183,7 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
         let py = (dudy * dudy + dvdy * dvdy).sqrt();
         let p_max = px.max(py);
         let p_min = px.min(py);
-        let eta = if p_min <= 1e-20 {
-            if p_max <= 1e-20 { 1.0 } else { max_aniso }
-        } else {
-            (p_max / p_min).min(max_aniso)
-        };
+        let eta = aniso_ratio(p_max, p_min, max_aniso);
         let n = (fast_ceil_i32(eta).max(1) as u32).min(16);
         let (au, av) = if n > 1 {
             if px >= py {
@@ -1619,11 +1615,7 @@ pub unsafe extern "C" fn vrooom_sample_wave_rgba8_aniso<const BGRA: bool, const 
             let py = (dudy * dudy + dvdy * dvdy).sqrt();
             let p_max = px.max(py);
             let p_min = px.min(py);
-            let eta = if p_min <= 1e-20 {
-                if p_max <= 1e-20 { 1.0 } else { max_aniso }
-            } else {
-                (p_max / p_min).min(max_aniso)
-            };
+            let eta = aniso_ratio(p_max, p_min, max_aniso);
             let n = (fast_ceil_i32(eta).max(1) as u32).min(16);
             let (ax_u, ax_v) = if n > 1 {
                 if px >= py {

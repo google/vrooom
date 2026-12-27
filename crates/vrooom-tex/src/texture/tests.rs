@@ -1773,3 +1773,100 @@ fn nearest_mip_from_lod_handles_nan_and_extreme_values() {
     assert_eq!(nearest_mip_from_lod(1e30, 7), 7);
     assert_eq!(nearest_mip_from_lod(f32::INFINITY, 7), 7);
 }
+
+#[test]
+fn query_lod_matches_anisotropic_sampler() {
+    // 16x16 with 5 mips. Every texel of mip N has red = 51 * N, so with linear mip
+    // filtering `red * 5` is the LOD the sampler used.
+    let mut pixels: Vec<[u8; 4]> = Vec::new();
+    let mut img = DescriptorImageBinding::default();
+    for mip in 0..5usize {
+        let size = 16usize >> mip;
+        img.mip_offsets[mip] = (pixels.len() * 4) as u64;
+        img.mip_strides[mip] = (size * 4) as u32;
+        pixels.resize(pixels.len() + size * size, [51 * mip as u8, 0, 0, 255]);
+    }
+    img.ptr = pixels.as_mut_ptr().cast();
+    img.size = (pixels.len() * 4) as u64;
+    img.layer_stride = img.size;
+    img.width = 16;
+    img.height = 16;
+    img.depth = 1;
+    img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img.bpp = 4;
+    img.mip_count = 5;
+    img.layer_count = 1;
+
+    // View type, anisotropyEnable, texels per pixel in x and y, maxAnisotropy, expected
+    // log2(rho_max / eta).
+    let view_2d = 1;
+    for (view_type, enable, dx, dy, max_anisotropy, lod) in [
+        (view_2d, 0, 16.0f32, 1.0f32, 16.0f32, 4.0f32),
+        (view_2d, 1, 16.0, 1.0, 4.0, 2.0),
+        (view_2d, 1, 16.0, 1.0, 16.0, 0.0),
+        (view_2d, 1, 1.0, 16.0, 4.0, 2.0),
+        (view_2d, 1, 8.0, 2.0, 16.0, 1.0),
+        (view_2d, 1, 4.0, 4.0, 16.0, 2.0),
+        (view_2d, 1, 16.0, 0.0, 4.0, 2.0),
+        (VK_IMAGE_VIEW_TYPE_2D_ARRAY, 1, 16.0, 1.0, 4.0, 2.0),
+        // These views are sampled isotropically.
+        (VK_IMAGE_VIEW_TYPE_1D, 1, 16.0, 1.0, 4.0, 4.0),
+        (VK_IMAGE_VIEW_TYPE_3D, 1, 16.0, 1.0, 4.0, 4.0),
+        // On the +Z face a texel is 2/16 wide, so this is a 4 x 0.5 texel footprint.
+        (VK_IMAGE_VIEW_TYPE_CUBE, 1, 8.0, 1.0, 4.0, 2.0),
+    ] {
+        let case = format!("view={view_type} enable={enable} d=({dx}, {dy}) max={max_anisotropy}");
+        let mut desc = Box::new(crate::DescriptorTable::default());
+        img.view_type = view_type;
+        desc.images[0][0] = img;
+        let samp = &mut desc.samplers[0][0];
+        samp.mag_filter = VK_FILTER_LINEAR;
+        samp.min_filter = VK_FILTER_LINEAR;
+        samp.mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        samp.anisotropy_enable = enable;
+        samp.max_anisotropy = max_anisotropy;
+
+        let u = [0.0, dx / 16.0, 0.0, dx / 16.0];
+        let v = [0.0, 0.0, dy / 16.0, dy / 16.0];
+        // Slots 0..4 of the output hold the third coordinate on input.
+        let mut query = [1.0f32; 8];
+        vrooom_image_query_lod_quad(&*desc, 0, 0, u.as_ptr(), v.as_ptr(), query.as_mut_ptr());
+        assert_eq!(query, [lod; 8], "query {case}");
+
+        let check = |path: &str, red: &[f32]| {
+            for r in &red[..4] {
+                assert!((r * 5.0 - lod).abs() < 1e-3, "{path} lod={} {case}", r * 5.0);
+            }
+        };
+        let (u4, v4, extra4) = (u.as_ptr(), v.as_ptr(), [0.0f32; 4]);
+        // The (zero) offset forces the generic path.
+        for (path, flags) in [("quad", 0), ("generic", SAMPLE_FLAG_CONST_OFFSET)] {
+            let mut out = [1.0f32; 64];
+            vrooom_sample_2d_quad(&*desc, 0, 0, u4, v4, extra4.as_ptr(), flags, out.as_mut_ptr());
+            check(path, &out);
+        }
+        // The fast 2D kernels; the wave one is only selected with anisotropy enabled.
+        if view_type == view_2d && enable == 1 {
+            let mut out = [0.0f32; 64];
+            let quad_fast = vrooom_sample_2d_mip_rgba8_fast::<false, false>;
+            unsafe { quad_fast(&*desc, 0, 0, u4, v4, extra4.as_ptr(), 0, out.as_mut_ptr()) };
+            check("quad fast", &out);
+
+            let mut req = TexWaveRequest {
+                img: &desc.images[0][0],
+                samp: &desc.samplers[0][0],
+                flags: 0,
+                lane_count: 4,
+                active_quad_mask: 1,
+                lod_offset: 0.0,
+                _pad0: 0,
+                _pad: [0; 8],
+                data: [[0.0; 64]; 4],
+            };
+            req.data[0][..4].copy_from_slice(&u);
+            req.data[1][..4].copy_from_slice(&v);
+            unsafe { select_wave_rgba8_aniso(false, false)(&mut req) };
+            check("wave", &req.data[0]);
+        }
+    }
+}
