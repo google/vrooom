@@ -1840,6 +1840,16 @@ impl<'a> WaveLowerer<'a> {
                     GlslStd450Op::InterpolateAtCentroid => self.emit_fs_load_centroid_delta(),
                     GlslStd450Op::InterpolateAtOffset => {
                         let off_comps = self.eval_val(args[1])?.as_components();
+                        if off_comps.len() != 2
+                            || off_comps
+                                .iter()
+                                .any(|&v| self.fb.func.dfg.value_type(v) != types::F32X4)
+                        {
+                            return Err(CompileError::Unsupported(format!(
+                                "InterpolateAtOffset offset operand must be a 2-component float vector (got {} component(s))",
+                                off_comps.len()
+                            )));
+                        }
                         let lo = self.splat_f32(-0.5);
                         let hi = self.splat_f32(0.5);
                         let ox0 = self.fb.ins().fmax(off_comps[0], lo);
