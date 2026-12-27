@@ -15,6 +15,7 @@
 //! Command Processor geometry shader execution, transform feedback, indirect draws,
 //! and compute dispatch.
 
+use super::cp_draw::read_index_val;
 use super::*;
 
 /// Resolved array of up to `MAX_VIEWPORTS` (16) viewports and intersected scissor/render-area
@@ -1123,41 +1124,6 @@ impl CpTokenSink<'_> {
         kill: crate::stats::KillStage,
         stats_on: bool,
     ) {
-        #[inline(always)]
-        unsafe fn read_index_val(
-            ib_ptr: *const u8,
-            ib_size: u64,
-            elem_idx: u64,
-            is_u16: bool,
-            is_u8: bool,
-        ) -> u32 {
-            if ib_ptr.is_null() {
-                return 0;
-            }
-            if is_u16 {
-                let off = elem_idx.saturating_mul(2);
-                if off.checked_add(2).is_some_and(|end| end <= ib_size) {
-                    core::ptr::read_unaligned(ib_ptr.add(off as usize) as *const u16) as u32
-                } else {
-                    0
-                }
-            } else if is_u8 {
-                let off = elem_idx;
-                if off < ib_size {
-                    *ib_ptr.add(off as usize) as u32
-                } else {
-                    0
-                }
-            } else {
-                let off = elem_idx.saturating_mul(4);
-                if off.checked_add(4).is_some_and(|end| end <= ib_size) {
-                    core::ptr::read_unaligned(ib_ptr.add(off as usize) as *const u32)
-                } else {
-                    0
-                }
-            }
-        }
-
         let ib_is_u16 = self.state.bound_ib_type == sys::VK_INDEX_TYPE_UINT16 as u32;
         let ib_is_u8 = self.state.bound_ib_type == sys::VK_INDEX_TYPE_UINT8 as u32;
         let desc_ptr_for_gs: *const DescriptorTable =

@@ -60,40 +60,109 @@ fn restart_index_value(index_type: u32) -> u32 {
     }
 }
 
-/// Per-instance pipeline-statistics counts: (input-assembly vertices,
-/// input-assembly primitives).
+/// Reads index-buffer element `e`, zero-extended to 32 bits.
+///
+/// Returns 0 when `ib_ptr` is null (`VK_KHR_robustness2` `nullDescriptor` +
+/// `VK_KHR_maintenance6`) or when the element does not lie entirely within
+/// `ib_size` bytes.
+///
+/// # Safety
+/// `ib_ptr` must be null or valid for reads of `ib_size` bytes.
+#[inline(always)]
+pub(super) unsafe fn read_index_val(
+    ib_ptr: *const u8,
+    ib_size: u64,
+    e: u64,
+    ib_is_u16: bool,
+    ib_is_u8: bool,
+) -> u32 {
+    if ib_ptr.is_null() {
+        return 0;
+    }
+    if ib_is_u16 {
+        let byte_off = e.saturating_mul(2);
+        if byte_off.checked_add(2).is_some_and(|end| end <= ib_size) {
+            core::ptr::read_unaligned(ib_ptr.add(byte_off as usize) as *const u16) as u32
+        } else {
+            0
+        }
+    } else if ib_is_u8 {
+        let byte_off = e;
+        if byte_off < ib_size {
+            *ib_ptr.add(byte_off as usize) as u32
+        } else {
+            0
+        }
+    } else {
+        let byte_off = e.saturating_mul(4);
+        if byte_off.checked_add(4).is_some_and(|end| end <= ib_size) {
+            core::ptr::read_unaligned(ib_ptr.add(byte_off as usize) as *const u32)
+        } else {
+            0
+        }
+    }
+}
+
+/// Per-instance pipeline-statistics counts for an indexed draw with primitive
+/// restart enabled: (input-assembly vertices, input-assembly primitives).
 ///
 /// A primitive-restart index is not a vertex: it invokes no vertex shader
 /// and creates no primitive, and restarting the topology has no effect on
-/// the primitive count (Vulkan Queries). When `indices` and `restart` are
-/// given, vertices exclude restart indices and primitives are summed over
-/// the restart-separated segments, so incomplete primitives discarded by a
-/// restart are not counted. Without them this is the raw-count formula.
-fn pipe_stats_counts(
+/// the primitive count (Vulkan Queries). Vertices exclude restart indices and
+/// primitives are summed over the restart-separated segments, so incomplete
+/// primitives discarded by a restart are not counted.
+///
+/// Streams over the index buffer with O(1) state. Elements past `ib_size`, and
+/// every element of a null index buffer, read as 0, which is never a restart
+/// value, so that tail extends the last segment without being visited. Runtime
+/// is bounded by the in-bounds elements, not by `count`.
+///
+/// # Safety
+/// `ib_ptr` must be null or valid for reads of `ib_size` bytes.
+unsafe fn pipe_stats_restart_counts(
     topology: u32,
-    indices: Option<&[u32]>,
-    restart: Option<u32>,
+    ib_ptr: *const u8,
+    ib_size: u64,
+    index_type: u32,
+    first_elem: u32,
     count: u32,
 ) -> (u64, u64) {
-    match (indices, restart) {
-        (Some(indices), Some(restart)) => {
-            let mut verts = 0u64;
-            let mut prims = 0u64;
-            let mut segment = 0u64;
-            for &index in indices {
-                if index == restart {
-                    prims += prims_for_segment(topology, segment);
-                    segment = 0;
-                } else {
-                    verts += 1;
-                    segment += 1;
-                }
-            }
+    let ib_is_u16 = index_type == sys::VK_INDEX_TYPE_UINT16;
+    let ib_is_u8 = index_type == sys::VK_INDEX_TYPE_UINT8;
+    let restart_val = restart_index_value(index_type);
+    let elem_bytes: u64 = if ib_is_u16 {
+        2
+    } else if ib_is_u8 {
+        1
+    } else {
+        4
+    };
+    let in_bounds_elems = if ib_ptr.is_null() {
+        0
+    } else {
+        ib_size / elem_bytes
+    };
+    // Two u32 values cannot overflow a u64 sum.
+    let first_e = first_elem as u64;
+    let end_e = first_e + count as u64;
+
+    let mut verts = 0u64;
+    let mut prims = 0u64;
+    let mut segment = 0u64;
+    for e in first_e..end_e.min(in_bounds_elems) {
+        if read_index_val(ib_ptr, ib_size, e, ib_is_u16, ib_is_u8) == restart_val {
             prims += prims_for_segment(topology, segment);
-            (verts, prims)
+            segment = 0;
+        } else {
+            verts += 1;
+            segment += 1;
         }
-        _ => (count as u64, prims_for_segment(topology, count as u64)),
     }
+    let tail = end_e.saturating_sub(in_bounds_elems.max(first_e));
+    verts += tail;
+    segment += tail;
+    prims += prims_for_segment(topology, segment);
+    (verts, prims)
 }
 
 impl CpTokenSink<'_> {
@@ -1314,46 +1383,20 @@ impl CpTokenSink<'_> {
             // The index scan runs only while a pipeline-statistics query is
             // active, keeping the inactive path at zero cost.
             let (verts_per_inst, prims_per_inst) = if indexed && eff_prim_restart {
-                let ib_is_u16 = self.state.bound_ib_type == sys::VK_INDEX_TYPE_UINT16 as u32;
-                let ib_is_u8 = self.state.bound_ib_type == sys::VK_INDEX_TYPE_UINT8 as u32;
-                let restart_val = restart_index_value(self.state.bound_ib_type);
-                let mut indices = Vec::with_capacity(count as usize);
-                for e in (first_elem as u64)..(first_elem as u64 + count as u64) {
-                    // Bounds-checked like read_index_val; ib_ptr is non-null
-                    // here (indexed draws with a null index buffer returned
-                    // above), out-of-range elements read as 0 (non-restart).
-                    let raw = unsafe {
-                        if ib_is_u16 {
-                            let byte_off = e.saturating_mul(2);
-                            if byte_off.checked_add(2).is_some_and(|end| end <= ib_size) {
-                                core::ptr::read_unaligned(
-                                    ib_ptr.add(byte_off as usize) as *const u16
-                                ) as u32
-                            } else {
-                                0
-                            }
-                        } else if ib_is_u8 {
-                            if e < ib_size {
-                                *ib_ptr.add(e as usize) as u32
-                            } else {
-                                0
-                            }
-                        } else {
-                            let byte_off = e.saturating_mul(4);
-                            if byte_off.checked_add(4).is_some_and(|end| end <= ib_size) {
-                                core::ptr::read_unaligned(
-                                    ib_ptr.add(byte_off as usize) as *const u32
-                                )
-                            } else {
-                                0
-                            }
-                        }
-                    };
-                    indices.push(raw);
+                // SAFETY: `ib_ptr` is null (with `ib_size == 0`) or valid for
+                // `ib_size` bytes, as resolved from the bound index buffer.
+                unsafe {
+                    pipe_stats_restart_counts(
+                        eff_topology,
+                        ib_ptr,
+                        ib_size,
+                        self.state.bound_ib_type,
+                        first_elem,
+                        count,
+                    )
                 }
-                pipe_stats_counts(eff_topology, Some(&indices), Some(restart_val), count)
             } else {
-                pipe_stats_counts(eff_topology, None, None, count)
+                (count as u64, prims_for_segment(eff_topology, count as u64))
             };
             let ia_verts = verts_per_inst.saturating_mul(instance_count as u64);
             let ia_prims = prims_per_inst.saturating_mul(instance_count as u64);
@@ -1758,41 +1801,6 @@ impl CpTokenSink<'_> {
         let mut prim_id = 0u32;
         let ib_is_u16 = self.state.bound_ib_type == sys::VK_INDEX_TYPE_UINT16 as u32;
         let ib_is_u8 = self.state.bound_ib_type == sys::VK_INDEX_TYPE_UINT8 as u32;
-
-        #[inline(always)]
-        unsafe fn read_index_val(
-            ib_ptr: *const u8,
-            ib_size: u64,
-            e: u64,
-            ib_is_u16: bool,
-            ib_is_u8: bool,
-        ) -> u32 {
-            if ib_ptr.is_null() {
-                return 0;
-            }
-            if ib_is_u16 {
-                let byte_off = e.saturating_mul(2);
-                if byte_off.checked_add(2).is_some_and(|end| end <= ib_size) {
-                    core::ptr::read_unaligned(ib_ptr.add(byte_off as usize) as *const u16) as u32
-                } else {
-                    0
-                }
-            } else if ib_is_u8 {
-                let byte_off = e;
-                if byte_off < ib_size {
-                    *ib_ptr.add(byte_off as usize) as u32
-                } else {
-                    0
-                }
-            } else {
-                let byte_off = e.saturating_mul(4);
-                if byte_off.checked_add(4).is_some_and(|end| end <= ib_size) {
-                    core::ptr::read_unaligned(ib_ptr.add(byte_off as usize) as *const u32)
-                } else {
-                    0
-                }
-            }
-        }
 
         // Fast path: small-to-medium instanced draws (`count <= wave_width`).
         // Packs `wave_width / count` whole instances (`>= 2` when `count <= ww/2 && !uses_instance_index`,
@@ -3399,109 +3407,239 @@ impl CpTokenSink<'_> {
 
 #[cfg(test)]
 mod pipe_stats_tests {
-    use super::{pipe_stats_counts, restart_index_value, sys};
+    use super::{
+        pipe_stats_restart_counts, prims_for_segment, read_index_val, restart_index_value, sys,
+    };
 
     const R32: u32 = 0xFFFF_FFFF;
+    const U8: u32 = sys::VK_INDEX_TYPE_UINT8;
+    const U16: u32 = sys::VK_INDEX_TYPE_UINT16;
+    const U32: u32 = sys::VK_INDEX_TYPE_UINT32;
+
+    const TOPOLOGIES: [u32; 10] = [
+        sys::VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY,
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY,
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY,
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY,
+    ];
+
+    /// Encodes `indices` (truncated to the index type) as index-buffer bytes.
+    fn encode(index_type: u32, indices: &[u32]) -> Vec<u8> {
+        indices
+            .iter()
+            .flat_map(|&i| match index_type {
+                U8 => vec![i as u8],
+                U16 => (i as u16).to_ne_bytes().to_vec(),
+                _ => i.to_ne_bytes().to_vec(),
+            })
+            .collect()
+    }
+
+    fn counts(topology: u32, ib: &[u8], index_type: u32, first: u32, count: u32) -> (u64, u64) {
+        // SAFETY: the pointer and size describe the live slice.
+        unsafe {
+            pipe_stats_restart_counts(
+                topology,
+                ib.as_ptr(),
+                ib.len() as u64,
+                index_type,
+                first,
+                count,
+            )
+        }
+    }
+
+    /// Counts for a whole uint32 index buffer.
+    fn counts_u32(topology: u32, indices: &[u32]) -> (u64, u64) {
+        counts(
+            topology,
+            &encode(U32, indices),
+            U32,
+            0,
+            indices.len() as u32,
+        )
+    }
 
     #[test]
     fn restart_strip_excludes_restart_index() {
         // [0,1,2,R,3,4,5]: two triangles, six vertices. Raw count gives 7/5.
-        let indices = [0, 1, 2, R32, 3, 4, 5];
-        assert_eq!(
-            pipe_stats_counts(
-                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
-                Some(&indices),
-                Some(R32),
-                7
-            ),
-            (6, 2)
-        );
+        let strip = sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        assert_eq!(counts_u32(strip, &[0, 1, 2, R32, 3, 4, 5]), (6, 2));
     }
 
     #[test]
     fn restart_discards_incomplete_primitive() {
         // Triangle list [0,1,R,2,3,4]: first segment is incomplete.
-        let indices = [0, 1, R32, 2, 3, 4];
-        assert_eq!(
-            pipe_stats_counts(
-                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-                Some(&indices),
-                Some(R32),
-                6
-            ),
-            (5, 1)
-        );
+        let list = sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        assert_eq!(counts_u32(list, &[0, 1, R32, 2, 3, 4]), (5, 1));
     }
 
     #[test]
     fn restart_fan_and_line_strip_segments() {
-        let fan = [0, 1, 2, R32, 3, 4, 5, 6];
-        assert_eq!(
-            pipe_stats_counts(
-                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,
-                Some(&fan),
-                Some(R32),
-                8
-            ),
-            (7, 3)
-        );
-        let lines = [0, 1, 2, R32, 3, 4];
-        assert_eq!(
-            pipe_stats_counts(
-                sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
-                Some(&lines),
-                Some(R32),
-                6
-            ),
-            (5, 3)
-        );
+        let fan = sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+        assert_eq!(counts_u32(fan, &[0, 1, 2, R32, 3, 4, 5, 6]), (7, 3));
+        let lines = sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+        assert_eq!(counts_u32(lines, &[0, 1, 2, R32, 3, 4]), (5, 3));
     }
 
     #[test]
     fn restart_edges_and_consecutive() {
         // Leading, trailing and consecutive restarts create empty segments.
+        let strip = sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
         let indices = [R32, 0, 1, 2, R32, R32, 3, 4, 5, R32];
-        assert_eq!(
-            pipe_stats_counts(
-                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
-                Some(&indices),
-                Some(R32),
-                10
-            ),
-            (6, 2)
-        );
-        let only = [R32, R32];
-        assert_eq!(
-            pipe_stats_counts(
-                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
-                Some(&only),
-                Some(R32),
-                2
-            ),
-            (0, 0)
-        );
+        assert_eq!(counts_u32(strip, &indices), (6, 2));
+        assert_eq!(counts_u32(strip, &[R32, R32]), (0, 0));
     }
 
     #[test]
     fn restart_value_depends_on_index_type() {
-        // u16 restart value must match 0xFFFF, not 0xFFFFFFFF.
-        let indices = [0u32, 1, 2, 0xFFFF, 3, 4, 5];
-        assert_eq!(
-            pipe_stats_counts(
-                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
-                Some(&indices),
-                Some(0xFFFF),
-                7
-            ),
-            (6, 2)
-        );
+        let strip = sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        for (index_type, restart) in [(U8, 0xFF), (U16, 0xFFFF), (U32, R32)] {
+            let ib = encode(index_type, &[0, 1, 2, restart, 3, 4, 5]);
+            assert_eq!(
+                counts(strip, &ib, index_type, 0, 7),
+                (6, 2),
+                "type {index_type}"
+            );
+        }
+        // A narrower type's restart value is an ordinary index in a wider type.
+        let ib = encode(U16, &[0, 1, 2, 0xFF, 3, 4, 5]);
+        assert_eq!(counts(strip, &ib, U16, 0, 7), (7, 5));
+        assert_eq!(counts_u32(strip, &[0, 1, 2, 0xFFFF, 3, 4, 5]), (7, 5));
     }
 
     #[test]
     fn restart_index_value_by_type() {
-        assert_eq!(restart_index_value(sys::VK_INDEX_TYPE_UINT8), 0xFF);
-        assert_eq!(restart_index_value(sys::VK_INDEX_TYPE_UINT16), 0xFFFF);
-        assert_eq!(restart_index_value(sys::VK_INDEX_TYPE_UINT32), 0xFFFF_FFFF);
+        assert_eq!(restart_index_value(U8), 0xFF);
+        assert_eq!(restart_index_value(U16), 0xFFFF);
+        assert_eq!(restart_index_value(U32), 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn first_elem_skips_leading_indices() {
+        // From element 2: [2,R,3,4,5] is 4 vertices and one triangle.
+        let strip = sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        for (index_type, restart) in [(U8, 0xFF), (U16, 0xFFFF), (U32, R32)] {
+            let ib = encode(index_type, &[0, 1, 2, restart, 3, 4, 5]);
+            assert_eq!(
+                counts(strip, &ib, index_type, 2, 5),
+                (4, 1),
+                "type {index_type}"
+            );
+            // `count` ends before the buffer does.
+            assert_eq!(
+                counts(strip, &ib, index_type, 4, 2),
+                (2, 0),
+                "type {index_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn oob_tail_extends_open_segment() {
+        let strip = sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        // Two in-bounds indices plus one zero read complete a triangle.
+        assert_eq!(counts(strip, &encode(U32, &[7, 8]), U32, 0, 3), (3, 1));
+        // A restart as the last in-bounds element starts the tail's segment.
+        assert_eq!(
+            counts(strip, &encode(U32, &[7, 8, 9, R32]), U32, 0, 8),
+            (7, 3)
+        );
+        // `first_elem` beyond the buffer: every element is a zero read.
+        assert_eq!(counts(strip, &encode(U32, &[R32, R32]), U32, 9, 4), (4, 2));
+        // A trailing partial element is out of bounds.
+        assert_eq!(counts(strip, &[0xFF; 5], U16, 0, 3), (1, 0));
+        assert_eq!(counts(strip, &[0xFF; 7], U32, 0, 4), (3, 1));
+    }
+
+    #[test]
+    fn huge_count_is_bounded_by_index_buffer_size() {
+        // Work must not scale with `count`: per-element iteration here would
+        // visit 2^32 elements for each combination.
+        let max = u32::MAX as u64;
+        for topology in TOPOLOGIES {
+            for (index_type, restart) in [(U8, 0xFF), (U16, 0xFFFF), (U32, R32)] {
+                let ib = encode(index_type, &[0, 1, 2, restart, 3]);
+                let want = prims_for_segment(topology, 3) + prims_for_segment(topology, max - 4);
+                assert_eq!(
+                    counts(topology, &ib, index_type, 0, u32::MAX),
+                    (max - 1, want)
+                );
+                // `first_elem + count` exceeds u32.
+                let want = prims_for_segment(topology, max);
+                assert_eq!(
+                    counts(topology, &ib, index_type, u32::MAX, u32::MAX),
+                    (max, want)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn null_or_empty_index_buffer_reads_zero() {
+        for topology in TOPOLOGIES {
+            for index_type in [U8, U16, U32] {
+                for (first, count) in [(0, 0), (0, 13), (5, 13), (0, u32::MAX)] {
+                    let want = (count as u64, prims_for_segment(topology, count as u64));
+                    // SAFETY: a null index buffer is never dereferenced.
+                    let null = unsafe {
+                        let ib_ptr = core::ptr::null();
+                        pipe_stats_restart_counts(topology, ib_ptr, 0, index_type, first, count)
+                    };
+                    assert_eq!(null, want, "null, topology {topology}");
+                    assert_eq!(counts(topology, &[], index_type, first, count), want);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_matches_per_element_decode() {
+        // Restart-heavy bytes at a 1-byte misaligned address; sizes include
+        // partial trailing elements.
+        let mut bytes = vec![0u8];
+        for i in 0..40u8 {
+            bytes.extend(if i % 3 == 0 { [0xFF; 4] } else { [1, 0, i, 0] });
+        }
+        for topology in TOPOLOGIES {
+            for index_type in [U8, U16, U32] {
+                for size in 0..=48usize {
+                    let ib = &bytes[1..1 + size];
+                    for first in [0u32, 1, 3, 11, 60] {
+                        for count in [0u32, 1, 2, 7, 30, 64] {
+                            let (mut verts, mut prims, mut segment) = (0u64, 0u64, 0u64);
+                            for e in first as u64..first as u64 + count as u64 {
+                                // SAFETY: the pointer and size describe `ib`.
+                                let index = unsafe {
+                                    let (is_u16, is_u8) = (index_type == U16, index_type == U8);
+                                    read_index_val(ib.as_ptr(), size as u64, e, is_u16, is_u8)
+                                };
+                                if index == restart_index_value(index_type) {
+                                    prims += prims_for_segment(topology, segment);
+                                    segment = 0;
+                                } else {
+                                    verts += 1;
+                                    segment += 1;
+                                }
+                            }
+                            prims += prims_for_segment(topology, segment);
+                            assert_eq!(
+                                counts(topology, ib, index_type, first, count),
+                                (verts, prims),
+                                "topology {topology} type {index_type} size {size} \
+                                 first {first} count {count}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -3527,8 +3665,8 @@ mod pipe_stats_tests {
             ),
         ] {
             assert_eq!(
-                pipe_stats_counts(topology, None, None, count),
-                (count as u64, prims),
+                prims_for_segment(topology, count),
+                prims,
                 "topology {topology}"
             );
         }
