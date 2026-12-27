@@ -1079,6 +1079,71 @@ mod tests {
     }
 
     #[test]
+    fn rgba4_opaque_black_swizzle_advertise_matches_border_wiring() {
+        // Cross-struct coherence: the extensions are enumerated, their feature
+        // structs report TRUE, and the maintenance10 property must agree with
+        // the border replacement wiring (RGBA order, then view swizzle), which
+        // never swaps the first channel with alpha for 4444 formats.
+        for ext in [
+            "VK_EXT_4444_formats",
+            "VK_EXT_custom_border_color",
+            "VK_EXT_border_color_swizzle",
+            "VK_KHR_maintenance10",
+        ] {
+            assert!(DEVICE_EXTENSIONS.contains(&ext), "{ext} must be enumerated");
+        }
+        let mut f4444 = sys::VkPhysicalDevice4444FormatsFeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT,
+            ..Default::default()
+        };
+        assert!(
+            unsafe { fill_feature_struct_node(core::ptr::from_mut(&mut f4444).cast()) }.is_some()
+        );
+        assert_eq!(f4444.formatA4R4G4B4, sys::VK_TRUE);
+        assert_eq!(f4444.formatA4B4G4R4, sys::VK_TRUE);
+
+        let mut custom = sys::VkPhysicalDeviceCustomBorderColorFeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
+            ..Default::default()
+        };
+        assert!(
+            unsafe { fill_feature_struct_node(core::ptr::from_mut(&mut custom).cast()) }.is_some()
+        );
+        assert_eq!(custom.customBorderColors, sys::VK_TRUE);
+        assert_eq!(custom.customBorderColorWithoutFormat, sys::VK_TRUE);
+
+        let mut swizzle = sys::VkPhysicalDeviceBorderColorSwizzleFeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT,
+            ..Default::default()
+        };
+        assert!(
+            unsafe { fill_feature_struct_node(core::ptr::from_mut(&mut swizzle).cast()) }.is_some()
+        );
+        assert_eq!(swizzle.borderColorSwizzle, sys::VK_TRUE);
+        assert_eq!(swizzle.borderColorSwizzleFromImage, sys::VK_TRUE);
+
+        let mut pd = VrooomPhysicalDevice {
+            header: DispatchableHeader::new(),
+            instance: core::ptr::null_mut(),
+            wave_width: WaveWidth::from_env(),
+            device_type: sys::VK_PHYSICAL_DEVICE_TYPE_CPU,
+        };
+        let mut props: sys::VkPhysicalDeviceProperties2 = unsafe { core::mem::zeroed() };
+        let mut m10: sys::VkPhysicalDeviceMaintenance10PropertiesKHR =
+            unsafe { core::mem::zeroed() };
+        props.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        m10.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_10_PROPERTIES_KHR;
+        props.pNext = core::ptr::from_mut(&mut m10).cast();
+        unsafe {
+            VrooomDriver::get_physical_device_properties2(
+                core::ptr::from_mut(&mut pd).cast(),
+                &mut props,
+            );
+        }
+        assert_eq!(m10.rgba4OpaqueBlackSwizzled, sys::VK_TRUE);
+    }
+
+    #[test]
     fn shader_output_layer_feature_is_advertised() {
         let mut feat: sys::VkPhysicalDeviceVulkan12Features = unsafe { core::mem::zeroed() };
         feat.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;

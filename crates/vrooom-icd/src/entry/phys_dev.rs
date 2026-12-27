@@ -2136,7 +2136,10 @@ impl VrooomDriver {
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_10_PROPERTIES_KHR => {
                 let m10 = zero_out_struct::<sys::VkPhysicalDeviceMaintenance10PropertiesKHR>(node);
-                m10.rgba4OpaqueBlackSwizzled = sys::VK_FALSE;
+                // border_color_for_image replaces the border texel in RGBA order and
+                // then applies the view swizzle, so opaque black is never channel-swapped
+                // for the 4444 formats; report that instead of the conservative FALSE.
+                m10.rgba4OpaqueBlackSwizzled = sys::VK_TRUE;
                 m10.resolveSrgbFormatAppliesTransferFunction = sys::VK_TRUE;
                 m10.resolveSrgbFormatSupportsTransferFunctionControl = sys::VK_FALSE;
             }

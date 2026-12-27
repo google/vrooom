@@ -1957,6 +1957,102 @@ mod tests {
     use super::encode_ufloat_n;
 
     #[test]
+    fn border_color_4444_opaque_black_custom_and_swizzle() {
+        use super::border_color_for_image;
+        use crate::abi::{DescriptorImageBinding, DescriptorSamplerBinding};
+
+        // (format, packed bits for RGBA nibbles r=15, g=8, b=4, a=2)
+        let cases = [
+            (super::super::VK_FORMAT_R4G4B4A4_UNORM_PACK16, 0xF842u16),
+            (super::super::VK_FORMAT_B4G4R4A4_UNORM_PACK16, 0x48F2u16),
+            (super::super::VK_FORMAT_A4R4G4B4_UNORM_PACK16, 0x2F84u16),
+            (super::super::VK_FORMAT_A4B4G4R4_UNORM_PACK16, 0x248Fu16),
+        ];
+        for (format, packed) in cases {
+            // Round-trip: write then read returns the same RGBA nibbles and
+            // the exact packed layout for this channel order.
+            let mut texel = [0u8; 2];
+            let write = super::resolve_texel_write_fn(format);
+            let read = super::resolve_texel_read_fn(format);
+            unsafe {
+                write(
+                    texel.as_mut_ptr(),
+                    [1.0, 8.0 / 15.0, 4.0 / 15.0, 2.0 / 15.0],
+                );
+            }
+            assert_eq!(u16::from_le_bytes(texel), packed, "format {format}");
+            let got = unsafe { read(texel.as_ptr()) };
+            for (got, want) in got.iter().zip([1.0, 8.0 / 15.0, 4.0 / 15.0, 2.0 / 15.0]) {
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "format {format}: {got} != {want}"
+                );
+            }
+
+            // Opaque black border: alpha stays in alpha, first channel stays
+            // zero, for every 4444 channel order (no first/alpha swap).
+            let img = DescriptorImageBinding {
+                format,
+                ..Default::default()
+            };
+            let samp = DescriptorSamplerBinding {
+                border_color: 2, // VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
+                ..Default::default()
+            };
+            assert_eq!(
+                border_color_for_image(&img, &samp),
+                [0.0, 0.0, 0.0, 1.0],
+                "format {format}"
+            );
+
+            // Custom float border with an identity view returns the color as
+            // given; a BGRA view swizzle (5, 4, 3, 6) then remaps it once.
+            let samp = DescriptorSamplerBinding {
+                border_color: 1_000_287_003, // VK_BORDER_COLOR_FLOAT_CUSTOM_EXT
+                custom_border: [
+                    1.0f32.to_bits(),
+                    0.5f32.to_bits(),
+                    0.25f32.to_bits(),
+                    0.75f32.to_bits(),
+                ],
+                ..Default::default()
+            };
+            assert_eq!(
+                border_color_for_image(&img, &samp),
+                [1.0, 0.5, 0.25, 0.75],
+                "format {format}"
+            );
+            let img = DescriptorImageBinding {
+                format,
+                swizzle: [5, 4, 3, 6],
+                ..Default::default()
+            };
+            assert_eq!(
+                border_color_for_image(&img, &samp),
+                [0.25, 0.5, 1.0, 0.75],
+                "format {format}"
+            );
+
+            // Opaque black under an AAAA view swizzle replicates alpha; this
+            // only holds if alpha was in the alpha channel before swizzling.
+            let img = DescriptorImageBinding {
+                format,
+                swizzle: [6, 6, 6, 6],
+                ..Default::default()
+            };
+            let samp = DescriptorSamplerBinding {
+                border_color: 2,
+                ..Default::default()
+            };
+            assert_eq!(
+                border_color_for_image(&img, &samp),
+                [1.0, 1.0, 1.0, 1.0],
+                "format {format}"
+            );
+        }
+    }
+
+    #[test]
     fn encode_ufloat_n_saturates_finite_overflow() {
         // 11-bit (6 mantissa bits): max finite is 65024.0 (0x7BF), +Inf is 0x7C0.
         // 10-bit (5 mantissa bits): max finite is 64512.0 (0x3DF), +Inf is 0x3E0.
