@@ -126,6 +126,20 @@ pub struct SamplerCacheKey {
     pub is_uncached_ro: bool,
     pub has_pixel_stride: bool,
     pub border_swizzle_non_id: bool,
+    /// The sampler's `border_swizzle` applies and names another mapping than the view swizzle.
+    pub border_swizzle_mismatch: bool,
+}
+
+/// A `VkComponentMapping` with every `R`, `G`, `B`, `A` in its own position stored as `IDENTITY`.
+#[inline]
+fn canonical_swizzle(swizzle: [u8; 4]) -> [u8; 4] {
+    core::array::from_fn(|i| {
+        if usize::from(swizzle[i]) == i + 3 {
+            0
+        } else {
+            swizzle[i]
+        }
+    })
 }
 
 impl SamplerCacheKey {
@@ -136,32 +150,14 @@ impl SamplerCacheKey {
     ) -> Self {
         let is_stencil = img.format == 127 /* VK_FORMAT_S8_UINT */
             || ((img.aspect_mask & 0x4) != 0 && (img.aspect_mask & 0x2) == 0);
+        let swizzle = canonical_swizzle(img.swizzle);
+        let border_swizzle = canonical_swizzle(samp.border_swizzle);
+        let border_swizzle_enable = samp.border_swizzle_enable != 0;
         Self {
             format: img.format,
             is_stencil,
             view_type: img.view_type,
-            swizzle: [
-                if img.swizzle[0] == 3 {
-                    0
-                } else {
-                    img.swizzle[0]
-                },
-                if img.swizzle[1] == 4 {
-                    0
-                } else {
-                    img.swizzle[1]
-                },
-                if img.swizzle[2] == 5 {
-                    0
-                } else {
-                    img.swizzle[2]
-                },
-                if img.swizzle[3] == 6 {
-                    0
-                } else {
-                    img.swizzle[3]
-                },
-            ],
+            swizzle,
             mag_filter: samp.mag_filter,
             min_filter: samp.min_filter,
             mipmap_mode: samp.mipmap_mode,
@@ -187,11 +183,8 @@ impl SamplerCacheKey {
                 && SharedCachePool::is_tex_cache_enabled()
                 && SharedCachePool::try_global().is_some(),
             has_pixel_stride: u32::from(img.plane_pixel_strides[0]) > img.bpp,
-            border_swizzle_non_id: samp.border_swizzle_enable != 0
-                && !(matches!(samp.border_swizzle[0], 0 | 3)
-                    && matches!(samp.border_swizzle[1], 0 | 4)
-                    && matches!(samp.border_swizzle[2], 0 | 5)
-                    && matches!(samp.border_swizzle[3], 0 | 6)),
+            border_swizzle_non_id: border_swizzle_enable && border_swizzle != [0; 4],
+            border_swizzle_mismatch: border_swizzle_enable && border_swizzle != swizzle,
         }
     }
 
@@ -227,6 +220,7 @@ impl SamplerCacheKey {
         h.update_u8(u8::from(self.is_uncached_ro));
         h.update_u8(u8::from(self.has_pixel_stride));
         h.update_u8(u8::from(self.border_swizzle_non_id));
+        h.update_u8(u8::from(self.border_swizzle_mismatch));
         h.finalize()
     }
 }
@@ -429,7 +423,8 @@ fn can_jit_specialize_inline(key: &SamplerCacheKey) -> bool {
         || key.is_stencil
         || key.ycbcr_enable
         || key.layout_kind != 0
-        || (has_border && (!matches!(key.border_color, 0 | 2 | 4) || key.border_swizzle_non_id))
+        // The kernel maps border taps through the view swizzle.
+        || (has_border && (!matches!(key.border_color, 0 | 2 | 4) || key.border_swizzle_mismatch))
         || key.is_dref
         || key.is_arrayed
         || key.has_offset
@@ -2670,6 +2665,7 @@ mod tests {
             } else {
                 assert!(
                     (fast[i].is_nan() && scalar[i].is_nan())
+                        || fast[i] == scalar[i] // infinities
                         || (fast[i] - scalar[i]).abs() <= tolerance,
                     "scalar: {ctx}: {} vs {}",
                     fast[i],
@@ -2775,9 +2771,17 @@ mod tests {
                     swizzle,
                     swizzle_sampler(filter, false, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE),
                 );
-                // Texel centers: bilinear weights are 0, so `Inf * 0` never enters the blend.
-                let uv = ([0.25, 0.75, 0.25, 0.75], [0.25, 0.25, 0.25, 0.25]);
+                // Texel centers, one lane per texel of the 2×2 image.
+                let uv = ([0.25, 0.75, 0.25, 0.75], [0.25, 0.25, 0.75, 0.75]);
                 assert_swizzle_parity(&mut table, &SWIZZLE_SITE, uv, [0.0; 4], 0);
+                if filter == 0 {
+                    // Lane `n` reads the special value planted in channel `n` of texel `n`.
+                    table.images[0][0].swizzle = [0; 4];
+                    let t = assert_swizzle_parity(&mut table, &SWIZZLE_SITE, uv, [0.0; 4], 0);
+                    assert!(t[0].is_nan() && t[5].is_nan());
+                    assert_eq!(t[10], f32::INFINITY);
+                    assert_eq!(t[15].to_bits(), (-0.0f32).to_bits());
+                }
             }
         }
     }
@@ -2941,8 +2945,97 @@ mod tests {
         assert_eq!(out, [1, 1, 1, 1, 0, 0, 0, 0, 7, 7, 7, 7, 9, 9, 9, 9]);
     }
 
+    /// With `border_swizzle_enable` the scalar sampler maps border texels through the sampler's
+    /// `border_swizzle` instead of the view swizzle. The kernel maps every tap through the view
+    /// swizzle, so it may only be used when the two name the same mapping.
+    fn border_color_swizzle_cases() {
+        let argb = [6, 3, 4, 5];
+        // (view swizzle, border swizzle, kernel allowed)
+        let cases = [
+            // Identity sampler swizzle on a swizzled view.
+            (argb, [0; 4], false),
+            (argb, [3, 4, 5, 6], false),
+            ([5, 4, 3, 2], [0; 4], false),
+            // Different mappings.
+            (argb, [5, 4, 3, 6], false),
+            ([0; 4], argb, false),
+            // The same mapping, also when spelled differently.
+            ([0; 4], [3, 4, 5, 6], true),
+            (argb, argb, true),
+            ([3, 3, 3, 3], [0, 3, 3, 3], true),
+            ([5, 4, 3, 2], [5, 4, 3, 2], true),
+        ];
+        let cache = SamplerHelperCache::new();
+        let refs = Mutex::new(HashMap::new());
+        // Every helper stays alive, so a cache key that ignored the sampler mapping would reuse one.
+        let mut alive = Vec::new();
+        for (format, bpp) in [
+            (VK_FORMAT_R8G8B8A8_UNORM, 4),
+            (VK_FORMAT_B8G8R8A8_UNORM, 4),
+            (VK_FORMAT_R8_UNORM, 1),
+            (VK_FORMAT_R8G8_UNORM, 2),
+        ] {
+            let mut texels = swizzle_texels(8, bpp, 1);
+            // Opaque black first: it shows a wrong mapping most directly.
+            for border_color in [2, 0, 4] {
+                for filter in [0, VK_FILTER_LINEAR] {
+                    for (swizzle, border_swizzle, kernel) in cases {
+                        let mut samp =
+                            swizzle_sampler(filter, false, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
+                        samp.border_color = border_color;
+                        samp.border_swizzle_enable = 1;
+                        samp.border_swizzle = border_swizzle;
+                        let table = swizzle_table(
+                            texels.as_mut_ptr(),
+                            texels.len(),
+                            (format, bpp),
+                            (8, 1),
+                            swizzle,
+                            samp,
+                        );
+                        let key = SamplerCacheKey::from_bindings(
+                            &table.images[0][0],
+                            &table.samplers[0][0],
+                            &SWIZZLE_SITE,
+                        );
+                        let helper = cache.get_or_compile_for_shader(key, &refs);
+                        let ctx = format!(
+                            "format {format} border {border_color} view {swizzle:?} sampler {border_swizzle:?}"
+                        );
+                        // Fully inside, straddling the edge, and fully outside.
+                        for (u, v) in [(0.5, 0.5), (-0.03125, 0.96875), (-2.0, 3.0)] {
+                            let uv = swizzle_quad(u, v, 0.0625);
+                            let out = swizzle_call(helper.entry_fn, &table, uv, [0.0; 4], 0);
+                            let scalar =
+                                swizzle_call(fallback_specialized_sample, &table, uv, [0.0; 4], 0);
+                            for i in 0..16 {
+                                assert!(
+                                    (out[i] - scalar[i]).abs() <= 1e-6,
+                                    "{ctx} uv {uv:?} component {} lane {}: {} vs {}",
+                                    i / 4,
+                                    i % 4,
+                                    out[i],
+                                    scalar[i]
+                                );
+                            }
+                        }
+                        assert_eq!(helper.is_jit_specialized, kernel, "{ctx}");
+                        alive.push(helper);
+                    }
+                }
+            }
+        }
+        // Distinct keys carry distinct content tags.
+        for (i, a) in alive.iter().enumerate() {
+            for b in &alive[..i] {
+                assert_eq!(a.key == b.key, a.state_hash == b.state_hash);
+            }
+        }
+    }
+
     #[test]
     fn quad_swizzle_border() {
+        border_color_swizzle_cases();
         for (format, bpp) in [
             (VK_FORMAT_R8G8B8A8_UNORM, 4),
             (VK_FORMAT_B8G8R8A8_UNORM, 4),
