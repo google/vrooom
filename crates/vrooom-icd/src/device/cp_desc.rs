@@ -125,6 +125,7 @@ impl CpTokenSink<'_> {
                 ds.inline_offsets = dsl.inline_offsets;
                 ds.inline_sizes = dsl.inline_sizes;
                 ds.inline_mask = dsl.inline_mask;
+                ds.inline_declared_mask = dsl.inline_declared_mask;
                 if let Some(ref ext_imm) = dsl.ext_immutable_samplers {
                     for &(slot, imm) in ext_imm.iter() {
                         ds.write_immutable_sampler(slot as usize, imm);

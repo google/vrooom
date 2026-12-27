@@ -632,6 +632,9 @@ pub struct DescriptorSetLayoutState {
     pub inline_offsets: [u16; MAX_BINDINGS_PER_SET],
     pub inline_sizes: [u16; MAX_BINDINGS_PER_SET],
     pub inline_mask: u16,
+    /// Every slot declared as `VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK` by the layout,
+    /// whether or not it currently holds bytes (a variable inline block may have count 0).
+    pub inline_declared_mask: u16,
     pub has_immutable_samplers: bool,
 }
 
@@ -655,6 +658,7 @@ impl Default for DescriptorSetLayoutState {
             inline_offsets: [0; MAX_BINDINGS_PER_SET],
             inline_sizes: [0; MAX_BINDINGS_PER_SET],
             inline_mask: 0,
+            inline_declared_mask: 0,
             has_immutable_samplers: false,
         }
     }
@@ -709,6 +713,8 @@ pub struct DescriptorSetState {
     pub inline_offsets: [u16; MAX_BINDINGS_PER_SET],
     pub inline_sizes: [u16; MAX_BINDINGS_PER_SET],
     pub inline_mask: u16,
+    /// Slots whose descriptor type is inline uniform block in the set layout.
+    pub inline_declared_mask: u16,
     /// Per-set copy-on-write inline uniform block storage (lazily allocated only when
     /// `inline_mask != 0`). Snapshotted by `Arc` clone into `ComputeDispatchState` /
     /// `GraphicsDrawState` so concurrent host descriptor updates never race in-flight workers
@@ -812,6 +818,7 @@ impl Clone for DescriptorSetState {
             inline_offsets: self.inline_offsets,
             inline_sizes: self.inline_sizes,
             inline_mask: self.inline_mask,
+            inline_declared_mask: self.inline_declared_mask,
             inline_ubo: self.inline_ubo.clone(),
         }
     }
@@ -843,6 +850,7 @@ impl DescriptorSetState {
         self.ext = None;
         self.total_slots = 0;
         self.inline_mask = 0;
+        self.inline_declared_mask = 0;
         self.inline_ubo = None;
     }
 
@@ -1260,6 +1268,7 @@ impl Default for DescriptorSetState {
             inline_offsets: [0; MAX_BINDINGS_PER_SET],
             inline_sizes: [0; MAX_BINDINGS_PER_SET],
             inline_mask: 0,
+            inline_declared_mask: 0,
             inline_ubo: None,
         }
     }

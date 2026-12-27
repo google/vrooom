@@ -32,6 +32,8 @@ struct LayoutDemand {
     inline_blocks: u64,
     /// Slab bytes used, with every block rounded up to the 16-byte block alignment.
     inline_bytes: u64,
+    /// Largest single inline block requested.
+    inline_max_block: u64,
 }
 
 impl LayoutDemand {
@@ -41,6 +43,7 @@ impl LayoutDemand {
             let blocks = count.min(1);
             self.inline_blocks = self.inline_blocks.saturating_add(blocks);
             self.inline_bytes = self.inline_bytes.saturating_add((count + 15) & !15);
+            self.inline_max_block = self.inline_max_block.max(count);
             blocks
         } else {
             if ty == sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
@@ -54,17 +57,24 @@ impl LayoutDemand {
         self.dense_slots = self.dense_slots.saturating_add(slots);
     }
 
+    /// Whether every inline block fits the bounded per-set slab, mask and block limit.
+    fn inline_fits(&self) -> bool {
+        self.inline_blocks <= MAX_BINDINGS_PER_SET as u64
+            && self.inline_bytes <= MAX_INLINE_UBO_SLAB_BYTES as u64
+            && self.inline_max_block <= MAX_INLINE_UNIFORM_BLOCK_SIZE as u64
+    }
+
     /// Whether the layout state can record all of it without truncating anything.
     fn representable(&self) -> bool {
         let dynamic_slots = DescriptorSetLayoutState::default().dynamic_bindings.len();
         self.dense_slots <= MAX_DESC_SET_SLOTS
             && self.dynamic <= dynamic_slots as u64
-            && self.inline_blocks <= MAX_BINDINGS_PER_SET as u64
-            && self.inline_bytes <= MAX_INLINE_UBO_SLAB_BYTES as u64
+            && self.inline_fits()
     }
 
     fn supported(&self) -> bool {
-        self.descriptors <= MAX_PER_SET_DESCRIPTORS as u64 || self.representable()
+        self.inline_fits()
+            && (self.descriptors <= MAX_PER_SET_DESCRIPTORS as u64 || self.representable())
     }
 }
 
@@ -324,6 +334,25 @@ impl VrooomDriver {
             }
             sorted_bindings.sort_by_key(|(b, _)| b.binding);
 
+            // Inline storage is a bounded per-set slab. Refuse layouts whose inline blocks
+            // cannot all be recorded instead of silently dropping blocks past the slab/mask.
+            let mut inline_demand = LayoutDemand::default();
+            for &(b, fl) in &sorted_bindings {
+                if b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK {
+                    let is_var =
+                        (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0;
+                    let requested = if is_var && b.descriptorCount == 0 {
+                        4
+                    } else {
+                        b.descriptorCount
+                    };
+                    inline_demand.add(b.descriptorType, requested);
+                }
+            }
+            if !inline_demand.inline_fits() {
+                return sys::VK_ERROR_INITIALIZATION_FAILED;
+            }
+
             let mut used_mask: u16 = 0;
             let mut needs_remap = false;
             let mut total_slots_u64: u64 = 0;
@@ -426,6 +455,7 @@ impl VrooomDriver {
                     }
                     if is_inline {
                         if (b.descriptorCount > 0 || is_var) && base_slot < MAX_BINDINGS_PER_SET {
+                            state.inline_declared_mask |= 1u16 << base_slot;
                             let sz = (b.descriptorCount as usize).min(MAX_INLINE_UBO_SLAB_BYTES);
                             let aligned_off = (next_inline_off + 15) & !15;
                             if aligned_off.saturating_add(sz) <= MAX_INLINE_UBO_SLAB_BYTES {
@@ -504,6 +534,7 @@ impl VrooomDriver {
                     };
 
                     if is_inline && b.descriptorCount > 0 && base_slot < MAX_BINDINGS_PER_SET {
+                        state.inline_declared_mask |= 1u16 << base_slot;
                         let sz = (b.descriptorCount as usize).min(MAX_INLINE_UBO_SLAB_BYTES);
                         let aligned_off = (next_inline_off + 15) & !15;
                         if aligned_off.saturating_add(sz) <= MAX_INLINE_UBO_SLAB_BYTES {
@@ -635,13 +666,8 @@ impl VrooomDriver {
             // the guaranteed room, or the recordable capacity past it,
             // whichever is larger.
             max_var_count = if is_inline {
-                let guaranteed = if others.descriptors < MAX_PER_SET_DESCRIPTORS as u64 {
-                    MAX_INLINE_UNIFORM_BLOCK_SIZE as u64
-                } else {
-                    0
-                };
-                // Past the guarantee, slab room only counts when another
-                // inline block can actually be recorded.
+                // Inline storage is bounded by the slab, mask and advertised block size
+                // even inside the maxPerSetDescriptors guarantee.
                 let capacity = if others.representable()
                     && others.dense_slots < MAX_DESC_SET_SLOTS
                     && others.inline_blocks < MAX_BINDINGS_PER_SET as u64
@@ -652,7 +678,7 @@ impl VrooomDriver {
                 } else {
                     0
                 };
-                guaranteed.max(capacity) as u32
+                capacity as u32
             } else {
                 let guaranteed =
                     (MAX_PER_SET_DESCRIPTORS as u64).saturating_sub(others.descriptors);
@@ -1008,6 +1034,7 @@ impl VrooomDriver {
                         ds.sparse_bindings = layout.sparse_bindings;
                     }
                     ds.inline_mask = layout.inline_mask;
+                    ds.inline_declared_mask = layout.inline_declared_mask;
                     if layout.inline_mask != 0 {
                         ds.inline_offsets = layout.inline_offsets;
                         ds.inline_sizes = layout.inline_sizes;
@@ -1687,6 +1714,10 @@ impl VrooomDriver {
             dst: &mut DescriptorSetState,
             c: &sys::VkCopyDescriptorSet,
         ) {
+            #[inline]
+            fn declared_inline(ds: &DescriptorSetState, slot: usize) -> bool {
+                slot < MAX_BINDINGS_PER_SET && (ds.inline_declared_mask & (1u16 << slot)) != 0
+            }
             let fast_linear = src_ref.ext.is_none()
                 && dst.ext.is_none()
                 && src_ref.ext_bindings.is_none()
@@ -1694,7 +1725,9 @@ impl VrooomDriver {
                 && src_ref.sparse_count == 0
                 && dst.sparse_count == 0
                 && src_ref.inline_mask == 0
-                && dst.inline_mask == 0;
+                && dst.inline_mask == 0
+                && src_ref.inline_declared_mask == 0
+                && dst.inline_declared_mask == 0;
             if fast_linear {
                 let s_base = (c.srcBinding as usize).saturating_add(c.srcArrayElement as usize);
                 let d_base = (c.dstBinding as usize).saturating_add(c.dstArrayElement as usize);
@@ -1708,32 +1741,54 @@ impl VrooomDriver {
             }
             let s0 = src_ref.map_binding(c.srcBinding, 0);
             let d0 = dst.map_binding(c.dstBinding, 0);
-            if s0 < MAX_BINDINGS_PER_SET
-                && d0 < MAX_BINDINGS_PER_SET
-                && (src_ref.inline_mask & (1u16 << s0)) != 0
-                && (dst.inline_mask & (1u16 << d0)) != 0
-            {
-                if let Some(ref src_slab) = src_ref.inline_ubo {
-                    let s_base = src_ref.inline_offsets[s0] as usize;
-                    let s_off = c.srcArrayElement as usize;
-                    let d_off = c.dstArrayElement as usize;
-                    let s_sz = src_ref.inline_sizes[s0] as usize;
-                    let d_sz = dst.inline_sizes[d0] as usize;
-                    if s_off < s_sz && d_off < d_sz {
-                        let copy_len = (c.descriptorCount as usize)
-                            .min(s_sz - s_off)
-                            .min(d_sz - d_off);
-                        if copy_len > 0
-                            && s_base.saturating_add(s_off).saturating_add(copy_len)
-                                <= MAX_INLINE_UBO_SLAB_BYTES
-                        {
+            let s_inline = declared_inline(src_ref, s0);
+            let d_inline = declared_inline(dst, d0);
+            if s_inline || d_inline {
+                // Inline uniform block contents are owned bytes, not a raw buffer pointer.
+                if !(s_inline && d_inline) {
+                    return;
+                }
+                let s_bit = 1u16 << s0;
+                let d_bit = 1u16 << d0;
+                if (dst.inline_mask & d_bit) == 0 {
+                    return;
+                }
+                let d_base = dst.inline_offsets[d0] as usize;
+                let d_sz = dst.inline_sizes[d0] as usize;
+                let d_off = c.dstArrayElement as usize;
+                if d_off >= d_sz || d_base.saturating_add(d_sz) > MAX_INLINE_UBO_SLAB_BYTES {
+                    return;
+                }
+                let s_active = (src_ref.inline_mask & s_bit) != 0;
+                let s_base = src_ref.inline_offsets[s0] as usize;
+                let s_off = c.srcArrayElement as usize;
+                let s_sz = src_ref.inline_sizes[s0] as usize;
+                let s_remaining = if s_active {
+                    s_sz.saturating_sub(s_off)
+                } else {
+                    MAX_INLINE_UBO_SLAB_BYTES.saturating_sub(s_off)
+                };
+                let mut copy_len = (c.descriptorCount as usize)
+                    .min(d_sz - d_off)
+                    .min(s_remaining);
+                if s_active && s_base.saturating_add(s_sz) <= MAX_INLINE_UBO_SLAB_BYTES {
+                    copy_len = copy_len.min(
+                        MAX_INLINE_UBO_SLAB_BYTES.saturating_sub(s_base.saturating_add(s_off)),
+                    );
+                    if copy_len > 0 {
+                        if let Some(ref src_slab) = src_ref.inline_ubo {
                             dst.write_inline_ubo(
                                 d0,
                                 d_off,
                                 &src_slab[s_base + s_off..s_base + s_off + copy_len],
                             );
+                            return;
                         }
                     }
+                }
+                if copy_len > 0 {
+                    let zeros = [0u8; MAX_INLINE_UBO_SLAB_BYTES];
+                    dst.write_inline_ubo(d0, d_off, &zeros[..copy_len]);
                 }
                 return;
             }
@@ -1746,6 +1801,9 @@ impl VrooomDriver {
                     dst.map_binding(c.dstBinding, c.dstArrayElement.saturating_add(d as u32));
                 if s_idx >= src_cap || d_idx >= dst_cap {
                     break;
+                }
+                if declared_inline(src_ref, s_idx) || declared_inline(dst, d_idx) {
+                    continue;
                 }
                 dst.copy_slot_from(d_idx, src_ref, s_idx);
             }
@@ -2409,8 +2467,9 @@ mod descriptor_layout_support_tests {
         ]));
         // The guarantee holds even where create cannot record every descriptor.
         assert!(supported(&[(STORAGE_DYN, dynamic_slots() + 1)]));
-        assert!(supported(&[(INLINE, 4); 17]));
-        assert!(supported(&[(INLINE, 256); 5]));
+        // Inline storage is bounded by the inline slab/mask, not maxPerSetDescriptors.
+        assert!(!supported(&[(INLINE, 4); 17]));
+        assert!(!supported(&[(INLINE, 256); 5]));
     }
 
     #[test]
@@ -2600,7 +2659,7 @@ mod descriptor_layout_support_tests {
                 ],
                 true
             ),
-            (true, 256)
+            (false, 0)
         );
         assert_eq!(
             query(
@@ -2613,7 +2672,7 @@ mod descriptor_layout_support_tests {
                 ],
                 true
             ),
-            (true, 256)
+            (false, 128)
         );
         assert_eq!(
             query(
@@ -2626,14 +2685,13 @@ mod descriptor_layout_support_tests {
                 ],
                 true
             ),
-            (true, 256)
+            (false, 0)
         );
-        // Boundary: 1023 other descriptors leave the variable block inside
-        // the guarantee; 1024 put it past the guarantee with a full slab.
+        // Boundary: four fixed blocks already occupy the whole slab.
         let mut list = vec![(SAMPLED, GUARANTEED - 5)];
         list.extend([(INLINE, 256); 4]);
         list.push((INLINE, 4));
-        assert_eq!(query(&list, true), (true, 256));
+        assert_eq!(query(&list, true), (false, 0));
         list[0].1 += 1;
         assert_eq!(query(&list, true), (false, 0));
     }
@@ -2818,12 +2876,12 @@ mod descriptor_layout_support_tests {
             Self { instance, device }
         }
 
-        /// Creates a layout and returns its handle with a copy of the recorded state.
-        fn layout(
+        /// Calls the real layout creation entry point, returning its result verbatim.
+        fn layout_result(
             &self,
             list: Bindings,
             variable: bool,
-        ) -> (sys::VkDescriptorSetLayout, DescriptorSetLayoutState) {
+        ) -> (sys::VkResult, sys::VkDescriptorSetLayout) {
             let mut layout: sys::VkDescriptorSetLayout = core::ptr::null_mut();
             let res = with_create_info(list, variable, |ci| unsafe {
                 VrooomDriver::create_descriptor_set_layout(
@@ -2833,6 +2891,16 @@ mod descriptor_layout_support_tests {
                     &mut layout,
                 )
             });
+            (res, layout)
+        }
+
+        /// Creates a layout and returns its handle with a copy of the recorded state.
+        fn layout(
+            &self,
+            list: Bindings,
+            variable: bool,
+        ) -> (sys::VkDescriptorSetLayout, DescriptorSetLayoutState) {
+            let (res, layout) = self.layout_result(list, variable);
             assert_eq!(res, sys::VK_SUCCESS);
             let dev = unsafe { &*(self.device as *const VrooomDevice) };
             let h = GenHandle::from_raw_handle(layout);
@@ -2958,13 +3026,15 @@ mod descriptor_layout_support_tests {
 
         let mut list = vec![(SAMPLED, GUARANTEED)];
         list.extend([(INLINE, 256); 5]);
-        let (_, state) = dev.layout(&list, false);
-        assert_eq!(state.inline_mask.count_ones(), 4);
+        let (res, layout) = dev.layout_result(&list, false);
+        assert_eq!(res, sys::VK_ERROR_INITIALIZATION_FAILED);
+        assert!(layout.is_null());
 
         let mut list = vec![(SAMPLED, GUARANTEED)];
         list.extend([(INLINE, 4); 17]);
-        let (_, state) = dev.layout(&list, false);
-        assert_eq!(state.inline_mask.count_ones(), 16);
+        let (res, layout) = dev.layout_result(&list, false);
+        assert_eq!(res, sys::VK_ERROR_INITIALIZATION_FAILED);
+        assert!(layout.is_null());
     }
 
     #[test]
@@ -3063,4 +3133,31 @@ mod descriptor_layout_support_tests {
         assert_eq!(layered.layeredApiCount, 0);
         assert_eq!(layered.pLayeredApis, sentinel_ptr);
     }
+    #[test]
+    fn inline_layouts_are_recorded_or_rejected() {
+        let dev = Device::new();
+        // Five 256-byte blocks exceed the 1024-byte slab and must be refused.
+        let five = [(INLINE, 256); 5];
+        assert!(!supported(&five));
+        let (res, layout) = dev.layout_result(&five, false);
+        assert_eq!(res, sys::VK_ERROR_INITIALIZATION_FAILED);
+        assert!(layout.is_null());
+        // A packed layout that fits the slab is recorded in full, including the
+        // fifth block that a raw copy path used to lose from inline_mask.
+        let packed = [
+            (INLINE, 256),
+            (INLINE, 256),
+            (INLINE, 256),
+            (INLINE, 240),
+            (INLINE, 4),
+        ];
+        assert!(supported(&packed));
+        let (layout, state) = dev.layout(&packed, false);
+        assert_eq!(state.inline_mask, 0x1f);
+        assert_eq!(state.inline_declared_mask, 0x1f);
+        let set = dev.set(layout, None);
+        assert_eq!(set.inline_mask, 0x1f);
+        assert_eq!(set.inline_declared_mask, 0x1f);
+    }
+
 }
