@@ -471,20 +471,37 @@ impl CpTokenSink<'_> {
             .as_ref()
             .map(|fs| (fs.flat_varying_mask, fs.nopersp_varying_mask))
             .unwrap_or((0, 0));
-        let poly_n = clip_triangle_vulkan_guard_band(
-            tv0,
-            tv1,
-            tv2,
-            active_varyings,
-            eff_depth_clamp_enable,
-            viewport.negative_one_to_one,
-            clip_dist_count,
-            cull_dist_count,
-            flat_mask,
-            nopersp_mask,
-            clip_poly,
-        );
-        if poly_n < 3 {
+        // Outline modes need the clipped polygon itself, not the guard-band one.
+        let poly_n = if eff_polygon_mode == sys::VK_POLYGON_MODE_FILL {
+            clip_triangle_vulkan_guard_band(
+                tv0,
+                tv1,
+                tv2,
+                active_varyings,
+                eff_depth_clamp_enable,
+                viewport.negative_one_to_one,
+                clip_dist_count,
+                cull_dist_count,
+                flat_mask,
+                nopersp_mask,
+                clip_poly,
+            )
+        } else {
+            clip_polygon_outline_vulkan(
+                tv0,
+                tv1,
+                tv2,
+                active_varyings,
+                viewport,
+                eff_depth_clamp_enable,
+                clip_dist_count,
+                cull_dist_count,
+                flat_mask,
+                nopersp_mask,
+                clip_poly,
+            )
+        };
+        if poly_n == 0 {
             if stats_on {
                 crate::stats::STATS
                     .tris_clipped_out
@@ -571,61 +588,38 @@ impl CpTokenSink<'_> {
                 CullMode::FrontAndBack => true,
             };
             if !culled {
-                let poly_bias = if rast_opts.depth_bias_enable && bias_det.abs() > 1e-20 {
-                    let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
-                    let sz0 = z_bias + (p0.pos[2] / p0.pos[3]) * z_scale;
-                    let sz1 = z_bias + (p1.pos[2] / p1.pos[3]) * z_scale;
-                    let sz2 = z_bias + (p2.pos[2] / p2.pos[3]) * z_scale;
-                    let inv_det = 1.0 / bias_det;
-                    let db1_dx = (sy2 - sy0) * inv_det;
-                    let db1_dy = -(sx2 - sx0) * inv_det;
-                    let db2_dx = -(sy1 - sy0) * inv_det;
-                    let db2_dy = (sx1 - sx0) * inv_det;
-                    let dz_dx = db1_dx * (sz1 - sz0) + db2_dx * (sz2 - sz0);
-                    let dz_dy = db1_dy * (sz1 - sz0) + db2_dy * (sz2 - sz0);
-                    compute_depth_bias_offset(rast_opts, sz0, sz1, sz2, dz_dx, dz_dy)
-                } else {
-                    0.0
-                };
+                let poly_bias =
+                    if rast_opts.depth_bias_enable && poly_n >= 3 && bias_det.abs() > 1e-20 {
+                        let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
+                        let sz0 = z_bias + (p0.pos[2] / p0.pos[3]) * z_scale;
+                        let sz1 = z_bias + (p1.pos[2] / p1.pos[3]) * z_scale;
+                        let sz2 = z_bias + (p2.pos[2] / p2.pos[3]) * z_scale;
+                        let inv_det = 1.0 / bias_det;
+                        let db1_dx = (sy2 - sy0) * inv_det;
+                        let db1_dy = -(sx2 - sx0) * inv_det;
+                        let db2_dx = -(sy1 - sy0) * inv_det;
+                        let db2_dy = (sx1 - sx0) * inv_det;
+                        let dz_dx = db1_dx * (sz1 - sz0) + db2_dx * (sz2 - sz0);
+                        let dz_dy = db1_dy * (sz1 - sz0) + db2_dy * (sz2 - sz0);
+                        compute_depth_bias_offset(rast_opts, sz0, sz1, sz2, dz_dx, dz_dy)
+                    } else {
+                        0.0
+                    };
                 let quad_opts = RasterOptions {
                     depth_bias_enable: false,
                     ..*rast_opts
                 };
-                let (e1, e2);
-                let (v1_poly, v2_poly) = if flat_mask != 0 {
-                    let mut c1 = *tv1;
-                    let mut c2 = *tv2;
-                    let n_user = active_varyings.min(CLIP_DIST_VARYING_BASE);
-                    let mut fm = flat_mask;
-                    while fm != 0 {
-                        let c = fm.trailing_zeros() as usize;
-                        fm &= fm - 1;
-                        if c < n_user {
-                            c1.varyings[c] = tv0.varyings[c];
-                            c2.varyings[c] = tv0.varyings[c];
-                        }
-                    }
-                    e1 = c1;
-                    e2 = c2;
-                    (&e1, &e2)
-                } else {
-                    (tv1, tv2)
-                };
                 if eff_polygon_mode == sys::VK_POLYGON_MODE_LINE {
-                    for (ea, eb) in [(tv0, v1_poly), (v1_poly, v2_poly), (v2_poly, tv0)] {
-                        if let Some((mut q, _)) = clip_and_expand_line_vulkan_with_interp(
-                            ea,
-                            eb,
-                            active_varyings,
+                    // Two vertices make one edge, not a closed loop.
+                    let edges = if poly_n == 2 { 1 } else { poly_n };
+                    for i in 0..edges {
+                        if let Some((mut q, _)) = expand_clipped_line_vulkan(
+                            &clip_poly[i],
+                            &clip_poly[(i + 1) % poly_n],
                             viewport,
                             eff_line_width,
-                            eff_depth_clamp_enable,
-                            clip_dist_count,
-                            cull_dist_count,
                             pipe.line_rasterization_mode,
                             0.0,
-                            flat_mask,
-                            nopersp_mask,
                         ) {
                             q.is_front_facing = is_front;
                             if poly_bias != 0.0 {
@@ -644,14 +638,10 @@ impl CpTokenSink<'_> {
                         }
                     }
                 } else {
-                    for pv in [tv0, v1_poly, v2_poly] {
-                        if let Some(mut q) = expand_point_vulkan(
-                            pv,
-                            viewport,
-                            eff_depth_clamp_enable,
-                            clip_dist_count,
-                            cull_dist_count,
-                        ) {
+                    for pv in &clip_poly[..poly_n] {
+                        if let Some(mut q) =
+                            expand_clipped_point_vulkan(pv, viewport, eff_depth_clamp_enable)
+                        {
                             q.is_front_facing = is_front;
                             if poly_bias != 0.0 {
                                 for c in &mut q.corners {

@@ -150,6 +150,8 @@ static VkQueue queue;
 static VkCommandBuffer cb;
 static VkPipeline pipeline;
 static VkPipeline pipeline_static;
+static VkPipeline pipeline_clip;
+static BufAlloc vb_clip;
 static VkPipelineLayout pipe_layout;
 static BufAlloc vb;
 static BufAlloc readback;
@@ -790,11 +792,128 @@ static int wm_run(const VkGraphicsPipelineCreateInfo* base, VkCommandPool pool,
     return rc;
 }
 
+typedef struct {
+    float pos[4], color[4], clip_cull[2];
+} ClipVertex;
+
+typedef struct {
+    int x, y;
+    uint8_t r, g, b;
+} Texel;
+
+// One render pass: FILL in red, LINE in green, POINT in blue over the same
+// clipped triangle, switching only the dynamic polygonMode between draws.
+static int draw_clipped_modes(int clamp, uint32_t first, const char* name,
+                              const Texel* want, int count) {
+    VkRenderingAttachmentInfo color_att = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = color_img.view,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+    };
+    VkRenderingAttachmentInfo depth_att = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = depth_img.view,
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue = {.depthStencil = {.depth = 1.0f, .stencil = 0}},
+    };
+    VkRenderingInfo ri = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, {W, H}},
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &color_att,
+        .pDepthAttachment = &depth_att,
+    };
+    VkBufferImageCopy region = {
+        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .imageExtent = {W, H, 1},
+    };
+    VkViewport vp = {0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f};
+    VkRect2D sc = {{0, 0}, {W, H}};
+    VkDeviceSize vb_off = 0;
+    const VkPolygonMode modes[3] = {VK_POLYGON_MODE_FILL, VK_POLYGON_MODE_LINE,
+                                    VK_POLYGON_MODE_POINT};
+    VK_CHECK(vkResetCommandBuffer(cb, 0));
+    VK_CHECK(vkBeginCommandBuffer(
+        cb, &(VkCommandBufferBeginInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
+    vkCmdBeginRendering(cb, &ri);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_clip);
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdBindVertexBuffers(cb, 0, 1, &vb_clip.buf, &vb_off);
+    pfn_set_depth_clamp(cb, clamp ? VK_TRUE : VK_FALSE);
+    for (uint32_t i = 0; i < 3; i++) {
+        pfn_set_polygon_mode(cb, modes[i]);
+        vkCmdDraw(cb, 3, 1, first + 3 * i, 0);
+    }
+    vkCmdEndRendering(cb);
+    vkCmdCopyImageToBuffer(cb, color_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           readback.buf, 1, &region);
+    VK_CHECK(vkEndCommandBuffer(cb));
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateFence(dev, &fci, NULL, &fence));
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cb,
+    };
+    VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
+    VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+    vkDestroyFence(dev, fence, NULL);
+    int rc = 0;
+    for (int i = 0; i < count; i++) {
+        const uint8_t* px =
+            (const uint8_t*)readback.mapped + ((size_t)want[i].y * W + want[i].x) * 4;
+        if (px[0] != want[i].r || px[1] != want[i].g || px[2] != want[i].b) {
+            fprintf(stderr, "FAIL: %s (%d,%d) got %u,%u,%u want %u,%u,%u\n", name, want[i].x,
+                    want[i].y, px[0], px[1], px[2], want[i].r, want[i].g, want[i].b);
+            rc = 1;
+        }
+    }
+    printf("case %-28s %s\n", name, rc ? "FAIL" : "ok");
+    return rc;
+}
+
+static int draw_clipped_cases(void) {
+    // Vertices 0..8 cross the left plane at (0,20) and (0,44). Vertices 9..17
+    // cross the near plane at (32,20) and (32,44) unless depth is clamped.
+    ClipVertex* v = (ClipVertex*)vb_clip.mapped;
+    for (int geom = 0; geom < 2; geom++) {
+        float dx = (float)geom;
+        float z0 = geom ? -0.5f : 0.5f;
+        const float pos[3][4] = {{dx - 1.75f, 0.0f, z0, 1.0f},
+                                 {dx - 0.25f, -0.75f, 0.5f, 1.0f},
+                                 {dx - 0.25f, 0.75f, 0.5f, 1.0f}};
+        for (int i = 0; i < 9; i++, v++) {
+            memcpy(v->pos, pos[i % 3], sizeof(v->pos));
+            for (int c = 0; c < 3; c++) {
+                v->color[c] = c == i / 3 ? 1.0f : 0.0f;
+            }
+            v->color[3] = 1.0f;
+            v->clip_cull[0] = v->clip_cull[1] = 1.0f;
+        }
+    }
+    const Texel xy[] = {{12, 32, 255, 0, 0}, {0, 32, 0, 255, 0}, {0, 20, 0, 0, 255},
+                        {0, 44, 0, 0, 255},  {24, 8, 0, 0, 255}};
+    const Texel near_clip[] = {{44, 32, 255, 0, 0}, {32, 32, 0, 255, 0}, {32, 20, 0, 0, 255},
+                               {32, 44, 0, 0, 255}, {8, 32, 0, 0, 0}};
+    const Texel near_clamp[] = {{32, 32, 255, 0, 0}, {32, 20, 0, 255, 0}, {8, 32, 0, 0, 255}};
+    int rc = draw_clipped_modes(0, 0, "toggle_clipped_xy", xy, 5);
+    rc |= draw_clipped_modes(0, 9, "toggle_clipped_near", near_clip, 5);
+    rc |= draw_clipped_modes(1, 9, "toggle_clamped_near", near_clamp, 3);
+    return rc;
+}
+
 int main(int argc, char** argv) {
-    if (argc < 5) {
+    if (argc < 7) {
         fprintf(stderr,
                 "Usage: %s <tri.vert.spv> <tri.frag.spv> <eds3_mrt.frag.spv> "
-                "<eds3_layer.geom.spv>\n",
+                "<eds3_layer.geom.spv> <clip_cull.vert.spv> <color.frag.spv>\n",
                 argv[0]);
         return 1;
     }
@@ -911,6 +1030,9 @@ int main(int argc, char** argv) {
     enabled.geometryShader = VK_TRUE;
     enabled.independentBlend = VK_TRUE;
     enabled.logicOp = VK_TRUE;
+    enabled.wideLines = VK_TRUE;
+    enabled.shaderClipDistance = VK_TRUE;
+    enabled.shaderCullDistance = VK_TRUE;
     const char* dev_exts[] = {VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME};
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -1071,6 +1193,40 @@ int main(int argc, char** argv) {
         .layout = pipe_layout,
     };
     VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipeline));
+
+    // Static FILL again, with a clip/cull distance shader and a wide line.
+    VkShaderModule clip_mods[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkPipelineShaderStageCreateInfo clip_stages[2] = {stages[0], stages[1]};
+    for (int i = 0; i < 2; i++) {
+        size_t sz = 0;
+        uint32_t* code = read_spv(argv[5 + i], &sz);
+        VkShaderModuleCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sz,
+            .pCode = code,
+        };
+        VK_CHECK(vkCreateShaderModule(dev, &ci, NULL, &clip_mods[i]));
+        free(code);
+        clip_stages[i].module = clip_mods[i];
+    }
+    VkVertexInputBindingDescription cbind = {0, sizeof(ClipVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription cattrs[3] = {
+        {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(ClipVertex, pos)},
+        {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(ClipVertex, color)},
+        {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(ClipVertex, clip_cull)},
+    };
+    VkPipelineVertexInputStateCreateInfo cvi = vi;
+    cvi.pVertexBindingDescriptions = &cbind;
+    cvi.vertexAttributeDescriptionCount = 3;
+    cvi.pVertexAttributeDescriptions = cattrs;
+    VkPipelineRasterizationStateCreateInfo wide = rs;
+    wide.lineWidth = 2.0f;
+    VkGraphicsPipelineCreateInfo cgpci = gpci;
+    cgpci.pStages = clip_stages;
+    cgpci.pVertexInputState = &cvi;
+    cgpci.pRasterizationState = &wide;
+    VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &cgpci, NULL, &pipeline_clip));
+    vb_clip = create_buf(dev, 18 * sizeof(ClipVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     // Second pipeline with only viewport/scissor dynamic: CB isolation is
     // tested spec-validly (no unset EDS3 dynamic draw, VUID 07620/07621).
     VkDynamicState dyn_static[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
@@ -1109,6 +1265,7 @@ int main(int argc, char** argv) {
     // that sets neither must use the static FILL + clamp off.
     rc |= draw_case(VK_POLYGON_MODE_LINE, 1, 0.5f, "set_line_clamp_on", 0, 1);
     rc |= draw_toggle_case();
+    rc |= draw_clipped_cases();
     rc |= draw_case(-2, -1, 0.5f, "static_pipe_after_dynamic", 1, 1);
     rc |= draw_case(-2, -1, 1.5f, "static_pipe_noclamp", 0, 0);
     gpci.pDynamicState = &dyn;
@@ -1117,6 +1274,12 @@ int main(int argc, char** argv) {
         return 1;
     }
     vkDestroyPipeline(dev, pipeline, NULL);
+    vkDestroyPipeline(dev, pipeline_clip, NULL);
+    vkDestroyShaderModule(dev, clip_mods[0], NULL);
+    vkDestroyShaderModule(dev, clip_mods[1], NULL);
+    vkUnmapMemory(dev, vb_clip.mem);
+    vkDestroyBuffer(dev, vb_clip.buf, NULL);
+    vkFreeMemory(dev, vb_clip.mem, NULL);
     vkDestroyPipeline(dev, pipeline_static, NULL);
     vkDestroyPipelineLayout(dev, pipe_layout, NULL);
     vkDestroyShaderModule(dev, vs_mod, NULL);

@@ -1414,4 +1414,91 @@ mod tests {
         assert!((q.endpoint_varyings[1][nopersp_slot] - 4.0).abs() < 1e-4);
         assert!((q.endpoint_varyings[1][smooth_slot] - 2.0).abs() < 1e-4);
     }
+
+    /// Outline clip of the triangle `(x0, 0, z0)`, `(x0 + 1.5, -0.75)`, `(x0 + 1.5, 0.75)`.
+    fn outline(x0: f32, z0: f32, clip0: f32, depth_clamp: bool) -> Vec<ClipVertex> {
+        let mut v =
+            [[x0, 0.0, z0], [x0 + 1.5, -0.75, 0.5], [x0 + 1.5, 0.75, 0.5]].map(|p| ClipVertex {
+                pos: [p[0], p[1], p[2], 1.0],
+                clip_dist: [1.0; 8],
+                ..Default::default()
+            });
+        v[0].clip_dist[0] = clip0;
+        v[0].varyings[0] = f32::from_bits(0xFFFF_FFFF);
+        let mut poly = [ClipVertex::default(); MAX_CLIP_POLY_VERTS];
+        let vp = Viewport::new(64, 64);
+        let n = clip_polygon_outline_vulkan(
+            &v[0],
+            &v[1],
+            &v[2],
+            1,
+            &vp,
+            depth_clamp,
+            1,
+            0,
+            1,
+            0,
+            &mut poly,
+        );
+        poly[..n].to_vec()
+    }
+
+    #[test]
+    fn outline_clip_ignores_guard_band_and_keeps_flat_bits() {
+        // Left frustum plane, user plane, and no clipping at all.
+        for (x0, clip0, verts) in [(-1.75, 1.0, 4), (-0.75, -1.0, 4), (-0.75, 1.0, 3)] {
+            let poly = outline(x0, 0.5, clip0, false);
+            assert_eq!(poly.len(), verts, "x0={x0} clip0={clip0}");
+            for v in &poly {
+                assert_eq!(v.varyings[0].to_bits(), 0xFFFF_FFFF);
+            }
+        }
+        let left = outline(-1.75, 0.5, 1.0, false);
+        assert_eq!(left.iter().filter(|v| v.pos[0] == -1.0).count(), 2);
+    }
+
+    #[test]
+    fn outline_clip_adds_z_boundary_only_without_depth_clamp() {
+        for z0 in [-0.5, 1.5] {
+            assert_eq!(outline(-0.75, z0, 1.0, false).len(), 4, "z0={z0}");
+            assert_eq!(outline(-0.75, z0, 1.0, true).len(), 3, "z0={z0}");
+        }
+    }
+
+    #[test]
+    fn outline_clip_merges_on_plane_duplicates() {
+        // (-1, -0.75) is on the left plane, (-1.75, 0) outside it.
+        let v = [[-1.0, -0.75], [-1.75, 0.0], [-0.25, 0.0]].map(|p| ClipVertex {
+            pos: [p[0], p[1], 0.5, 1.0],
+            ..Default::default()
+        });
+        let mut poly = [ClipVertex::default(); MAX_CLIP_POLY_VERTS];
+        let vp = Viewport::new(64, 64);
+        let mut clip = |a: &ClipVertex, b: &ClipVertex, c: &ClipVertex| {
+            clip_polygon_outline_vulkan(a, b, c, 0, &vp, false, 0, 0, 0, 0, &mut poly)
+        };
+        assert_eq!(clip(&v[0], &v[1], &v[2]), 3);
+        // Coincident vertices of a triangle that needs no clipping are not touched.
+        assert_eq!(clip(&v[2], &v[2], &v[0]), 3);
+        // An edge on the plane with the third vertex outside leaves one segment.
+        let mut top = v[0];
+        top.pos[1] = 0.75;
+        assert_eq!(clip(&v[0], &v[1], &top), 2);
+    }
+
+    #[test]
+    fn clipped_expanders_keep_vertices_off_plane_by_rounding() {
+        let vp = Viewport::new(64, 64);
+        let mut a = ClipVertex {
+            pos: [-1.0000001, -0.5, -1e-8, 1.0],
+            point_size: 4.0,
+            ..Default::default()
+        };
+        a.clip_dist[0] = -1e-8;
+        let mut b = a;
+        b.pos[1] = 0.5;
+        assert!(expand_point_vulkan(&a, &vp, false, 1, 0).is_none());
+        assert!(expand_clipped_point_vulkan(&a, &vp, false).is_some());
+        assert!(expand_clipped_line_vulkan(&a, &b, &vp, 1.0, 0, 0.0).is_some());
+    }
 }

@@ -916,6 +916,48 @@ static int test_points_lines_polymode_and_restart(const Ctx* c) {
     CHECK_EQ(px[(56 * W + 32) * 4 + 2], 255, "POLYGON_MODE_POINT corner2 drawn");
     CHECK_EQ(px[(8 * W + 32) * 4 + 2], 0, "POLYGON_MODE_POINT edge midpoint empty");
 
+    // (-24,32) -> (24,8) -> (24,56) crosses x=0 at y=20 and y=44.
+    // Moving the triangle right by 32 and cutting it with ClipDistance
+    // produces the same boundary at x=32, now entirely inside the frustum.
+    for (int user = 0; user <= 1; ++user) {
+        int x = user ? 32 : 0;
+        float dx = user ? 1.0f : 0.0f;
+        v[0] = (ClipCullVert){{dx - 1.75f, 0, 0.5f, 1}, {0, 0, 1, 1}, {user ? -1 : 1, 1}};
+        v[1] = (ClipCullVert){{dx - 0.25f, -0.75f, 0.5f, 1}, {0, 0, 1, 1}, {1, -1}};
+        v[2] = (ClipCullVert){{dx - 0.25f,  0.75f, 0.5f, 1}, {0, 0, 1, 1}, {1, -1}};
+        // Only the last draw has all three CullDistance values negative.
+        for (int pass = 0; pass < 3; ++pass) {
+            if (pass == 2) v[0].clip_cull[1] = -1;
+            VK_CHECK(vkBeginCommandBuffer(cb, &bi));
+            vkCmdBeginRendering(cb, &ri);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pass == 0 ? pipe_poly_line : pipe_poly_point);
+            vkCmdBindVertexBuffers(cb, 0, 1, &vbo.buf, &zero);
+            vkCmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+            vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+            vkCmdSetLineWidth(cb, 2.0f);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+            vkCmdEndRendering(cb);
+            VK_CHECK(vkEndCommandBuffer(cb));
+            submit_and_wait(c, cb);
+            readback_rgba8(c, &rt, px);
+            if (pass == 0) {
+                CHECK_EQ(px[(32 * W + x) * 4 + 2], 255, user ? "LINE ClipDistance boundary" : "LINE left clip boundary");
+                CHECK_EQ(px[(32 * W + x + 12) * 4 + 2], 0, "LINE clipped interior empty");
+                CHECK_EQ(px[(32 * W + x + 24) * 4 + 2], 255, "LINE mixed CullDistance keeps far edge");
+            } else if (pass == 1) {
+                CHECK_EQ(px[(20 * W + x) * 4 + 2], 255, user ? "POINT ClipDistance top" : "POINT left clip top");
+                CHECK_EQ(px[(44 * W + x) * 4 + 2], 255, user ? "POINT ClipDistance bottom" : "POINT left clip bottom");
+                CHECK_EQ(px[(8 * W + x + 24) * 4 + 2], 255, "POINT inside vertex 1 kept");
+                CHECK_EQ(px[(56 * W + x + 24) * 4 + 2], 255, "POINT inside vertex 2 kept");
+                CHECK_EQ(px[(32 * W + x) * 4 + 2], 0, "POINT no clamped outside vertex");
+                if (user) CHECK_EQ(px[(32 * W + 8) * 4 + 2], 0, "POINT outside ClipDistance absent");
+            } else {
+                CHECK_EQ(px[(20 * W + x) * 4 + 2], 0, "POINT all-negative CullDistance rejects boundary");
+                CHECK_EQ(px[(8 * W + x + 24) * 4 + 2], 0, "POINT all-negative CullDistance rejects original");
+            }
+        }
+    }
+
     // --- 3d: Indexed TRIANGLE_STRIP with primitiveRestartEnable (0xFFFF) ---
     // Left quad [4..20] (ndc x -0.875..-0.375), Right quad [44..60] (ndc x 0.375..0.875), y [-0.5..0.5]
     v[0] = (ClipCullVert){{-0.875f, -0.5f, 0.5f, 1.0f}, {1, 1, 0, 1}, {1, 1}};

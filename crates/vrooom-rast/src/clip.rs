@@ -420,6 +420,76 @@ pub fn clip_triangle_vulkan_with_interp(
     out_cnt
 }
 
+/// Full clip for `VK_POLYGON_MODE_LINE` / `POINT`, which rasterize the edges and vertices of the
+/// clipped polygon, so the guard band does not apply. Every output vertex carries the provoking
+/// vertex bits of the `flat` varyings. When clipping was needed, coincident neighbours left by
+/// on-plane corners are merged, and the result may then have fewer than 3 vertices.
+#[allow(clippy::too_many_arguments)]
+pub fn clip_polygon_outline_vulkan(
+    v0: &ClipVertex,
+    v1: &ClipVertex,
+    v2: &ClipVertex,
+    active_varyings: usize,
+    viewport: &Viewport,
+    depth_clamp: bool,
+    clip_dist_count: usize,
+    cull_dist_count: usize,
+    flat_mask: u128,
+    nopersp_mask: u128,
+    out_poly: &mut [ClipVertex],
+) -> usize {
+    let neg1 = viewport.negative_one_to_one;
+    let n = clip_triangle_vulkan_with_interp(
+        v0,
+        v1,
+        v2,
+        active_varyings,
+        depth_clamp,
+        neg1,
+        clip_dist_count,
+        cull_dist_count,
+        flat_mask,
+        nopersp_mask,
+        out_poly,
+    );
+    let mut fm = flat_mask;
+    while fm != 0 {
+        let c = fm.trailing_zeros() as usize;
+        fm &= fm - 1;
+        if c < active_varyings.min(MAX_VARYING_SCALARS) {
+            for v in &mut out_poly[..n] {
+                v.varyings[c] = v0.varyings[c];
+            }
+        }
+    }
+    let n_clip = clip_dist_count.min(MAX_CLIP_DISTANCES);
+    let inside = [v0, v1, v2].iter().all(|v| {
+        clip_outcode_opts(v.pos, depth_clamp, neg1) == 0
+            && v.clip_dist[..n_clip].iter().all(|&d| d >= 0.0)
+    });
+    if inside {
+        return n;
+    }
+    // Merge below one 24.8 sub-pixel step.
+    let same = |a: &ClipVertex, b: &ClipVertex| {
+        let d = |k: usize| (a.pos[k] / a.pos[3] - b.pos[k] / b.pos[3]).abs();
+        d(0) * viewport.width.abs() <= 1.0 / 128.0
+            && d(1) * viewport.height.abs() <= 1.0 / 128.0
+            && d(2) <= 1e-6
+    };
+    let mut m = 0;
+    for i in 0..n {
+        if m == 0 || !same(&out_poly[m - 1], &out_poly[i]) {
+            out_poly[m] = out_poly[i];
+            m += 1;
+        }
+    }
+    if m > 1 && same(&out_poly[m - 1], &out_poly[0]) {
+        m -= 1;
+    }
+    m
+}
+
 /// Screen-space expanded quad (2 triangles) for a clipped point sprite or thick line segment.
 #[derive(Copy, Clone, Debug)]
 pub struct ExpandedQuadVerts {
@@ -476,7 +546,37 @@ pub fn expand_point_vulkan(
             return None;
         }
     }
-    let q = 1.0 / w;
+    let mut pt_vars = v.varyings;
+    let clip_n = clip_dist_count.min(MAX_CLIP_DISTANCES);
+    pt_vars[CLIP_DIST_VARYING_BASE..CLIP_DIST_VARYING_BASE + clip_n]
+        .copy_from_slice(&v.clip_dist[..clip_n]);
+    let cull_n = cull_dist_count.min(MAX_CULL_DISTANCES);
+    pt_vars[CULL_DIST_VARYING_BASE..CULL_DIST_VARYING_BASE + cull_n]
+        .copy_from_slice(&v.cull_dist[..cull_n]);
+    Some(point_quad(v, viewport, depth_clamp, pt_vars))
+}
+
+/// Point sprite for a vertex of an already clipped polygon. No clip or cull test is repeated:
+/// a created vertex lies on its plane only up to rounding, the primitive was culled as a whole,
+/// and `varyings` already carries the interpolated clip and cull distances.
+pub fn expand_clipped_point_vulkan(
+    v: &ClipVertex,
+    viewport: &Viewport,
+    depth_clamp: bool,
+) -> Option<ExpandedQuadVerts> {
+    if v.pos[3] <= 0.0 || !v.point_size.is_finite() {
+        return None;
+    }
+    Some(point_quad(v, viewport, depth_clamp, v.varyings))
+}
+
+fn point_quad(
+    v: &ClipVertex,
+    viewport: &Viewport,
+    depth_clamp: bool,
+    pt_vars: [f32; MAX_VARYING_SCALARS],
+) -> ExpandedQuadVerts {
+    let q = 1.0 / v.pos[3];
     let cx = viewport.x + (v.pos[0] * q * 0.5 + 0.5) * viewport.width;
     let cy = viewport.y + (v.pos[1] * q * 0.5 + 0.5) * viewport.height;
     let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
@@ -493,14 +593,7 @@ pub fn expand_point_vulkan(
     let max_x = cx + half;
     let min_y = cy - half;
     let max_y = cy + half;
-    let mut pt_vars = v.varyings;
-    let clip_n = clip_dist_count.min(MAX_CLIP_DISTANCES);
-    pt_vars[CLIP_DIST_VARYING_BASE..CLIP_DIST_VARYING_BASE + clip_n]
-        .copy_from_slice(&v.clip_dist[..clip_n]);
-    let cull_n = cull_dist_count.min(MAX_CULL_DISTANCES);
-    pt_vars[CULL_DIST_VARYING_BASE..CULL_DIST_VARYING_BASE + cull_n]
-        .copy_from_slice(&v.cull_dist[..cull_n]);
-    Some(ExpandedQuadVerts {
+    ExpandedQuadVerts {
         corners: [
             [min_x, min_y, cz, q],
             [min_x, max_y, cz, q],
@@ -514,7 +607,7 @@ pub fn expand_point_vulkan(
         point_min_x: min_x,
         point_min_y: min_y,
         point_inv_size: 1.0 / size,
-    })
+    }
 }
 
 /// Clip a line segment against frustum + user clip/cull planes and expand into a thick-line quad
@@ -703,8 +796,47 @@ pub fn clip_and_expand_line_vulkan_with_interp(
         }
         (pos, vars)
     };
-    let (p0c, var0) = interp_vert(t0);
-    let (p1c, var1) = interp_vert(t1);
+    line_quad(
+        interp_vert(t0),
+        interp_vert(t1),
+        viewport,
+        line_width,
+        line_mode,
+        stipple_base,
+    )
+}
+
+/// Thick-line quad for an edge of an already clipped polygon, without repeating the clip or cull
+/// tests (see [`expand_clipped_point_vulkan`]).
+pub fn expand_clipped_line_vulkan(
+    v0: &ClipVertex,
+    v1: &ClipVertex,
+    viewport: &Viewport,
+    line_width: f32,
+    line_mode: u32,
+    stipple_base: f32,
+) -> Option<(ExpandedQuadVerts, f32)> {
+    line_quad(
+        (v0.pos, v0.varyings),
+        (v1.pos, v1.varyings),
+        viewport,
+        line_width,
+        line_mode,
+        stipple_base,
+    )
+}
+
+/// Clip-space position and varyings of one line endpoint.
+type LineEnd = ([f32; 4], [f32; MAX_VARYING_SCALARS]);
+
+fn line_quad(
+    (p0c, var0): LineEnd,
+    (p1c, var1): LineEnd,
+    viewport: &Viewport,
+    line_width: f32,
+    line_mode: u32,
+    stipple_base: f32,
+) -> Option<(ExpandedQuadVerts, f32)> {
     if p0c[3] <= 0.0 || p1c[3] <= 0.0 {
         return None;
     }
