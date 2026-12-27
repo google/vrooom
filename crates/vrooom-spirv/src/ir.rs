@@ -26,6 +26,11 @@ use crate::{
 
 mod untyped;
 
+/// Native storage reserved per `OpTypeRayQueryKHR` value by the JIT.
+pub const RAY_QUERY_KHR_STORAGE_BYTES: u64 = 3520;
+/// Scalar-equivalents charged for one `OpTypeRayQueryKHR` value against the local budget.
+pub const RAY_QUERY_KHR_STORAGE_SCALARS: u64 = 880;
+
 #[derive(Clone, Debug)]
 pub enum SpirvType {
     Void,
@@ -1516,6 +1521,7 @@ impl SpirvModule {
         let res = match self.types.get(&ty_id) {
             Some(SpirvType::Int { width, .. }) | Some(SpirvType::Float { width }) => width / 8,
             Some(SpirvType::Bool) => 4,
+            Some(SpirvType::RayQueryKHR) => RAY_QUERY_KHR_STORAGE_BYTES as u32,
             Some(SpirvType::Pointer {
                 storage_class: StorageClass::PhysicalStorageBuffer,
                 ..
@@ -1531,11 +1537,11 @@ impl SpirvModule {
                 len_const_id,
                 stride,
             }) => {
-                let elem_sz = if *stride != 0 {
-                    *stride
-                } else {
-                    self.type_byte_size_memo(*elem_ty, depth + 1, size_memo, align_memo, &mut sub)
-                };
+                let natural = self
+                    .type_byte_size_memo(*elem_ty, depth + 1, size_memo, align_memo, &mut sub);
+                // Never let an explicit ArrayStride shrink an element below its natural size
+                // in the budget arithmetic; the JIT sizes ray-query arrays from element count.
+                let elem_sz = if *stride != 0 { (*stride).max(natural) } else { natural };
                 let len = match self.consts.get(len_const_id) {
                     Some(SpirvConst::Scalar { bits, .. }) => *bits as u32,
                     _ => 0,
@@ -1613,6 +1619,7 @@ impl SpirvModule {
             | Some(SpirvType::Float { .. })
             | Some(SpirvType::Bool)
             | Some(SpirvType::Pointer { .. }) => 1,
+            Some(SpirvType::RayQueryKHR) => RAY_QUERY_KHR_STORAGE_SCALARS,
             Some(SpirvType::Vector { elem_ty, count }) => self
                 .type_scalar_count_memo(*elem_ty, depth + 1, memo, &mut sub)
                 .saturating_mul(*count as u64),
@@ -6825,4 +6832,54 @@ mod tests {
         .validate_for_jit()
         .is_err());
     }
+    #[test]
+    fn ray_query_khr_is_charged_in_private_and_local_budgets() {
+        assert_eq!(RAY_QUERY_KHR_STORAGE_BYTES, 3520);
+        assert_eq!(RAY_QUERY_KHR_STORAGE_SCALARS * 4, RAY_QUERY_KHR_STORAGE_BYTES);
+        let build_private = |count: u32, stride: Option<u32>| -> Vec<u32> {
+            let mut w = base_header(10);
+            if let Some(st) = stride {
+                w.extend(mk_inst(Op::Decorate, &[4, Decoration::ArrayStride as u32, st]));
+            }
+            w.extend(mk_inst(Op::TypeRayQueryKHR, &[1]));
+            w.extend(mk_inst(Op::TypeInt, &[2, 32, 0]));
+            w.extend(mk_inst(Op::Constant, &[2, 3, count]));
+            w.extend(mk_inst(Op::TypeArray, &[4, 1, 3]));
+            w.extend(mk_inst(Op::TypePointer, &[5, StorageClass::Private as u32, 4]));
+            w.extend(mk_inst(Op::Variable, &[5, 6, StorageClass::Private as u32]));
+            w
+        };
+        for count in [1u32, 8, 148] {
+            let m = SpirvModule::from_words(&build_private(count, None)).expect("parse rq private");
+            assert_eq!(m.validate_for_jit(), Ok(()), "rq[{count}] should fit local budgets");
+        }
+        let m_scalar = SpirvModule::from_words(&build_private(150, None)).expect("parse rq 150");
+        assert_eq!(m_scalar.validate_for_jit(), Err(SpirvValidationError::LocalMemoryTooLarge(132_000)));
+        let m = SpirvModule::from_words(&build_private(18000, None)).expect("parse rq 18000");
+        assert_eq!(m.type_byte_size(4), 18000 * RAY_QUERY_KHR_STORAGE_BYTES as u32);
+        assert_eq!(m.validate_for_jit(), Err(SpirvValidationError::LocalMemoryTooLarge(63_360_000)));
+        let m_stride = SpirvModule::from_words(&build_private(18000, Some(8))).expect("parse rq stride");
+        assert_eq!(m_stride.validate_for_jit(), Err(SpirvValidationError::LocalMemoryTooLarge(63_360_000)));
+        let build_local = |count: u32| -> Vec<u32> {
+            let mut w = base_header(16);
+            w.extend(mk_inst(Op::TypeVoid, &[1]));
+            w.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+            w.extend(mk_inst(Op::Function, &[1, 3, 0, 2]));
+            w.extend(mk_inst(Op::TypeRayQueryKHR, &[5]));
+            w.extend(mk_inst(Op::TypeInt, &[6, 32, 0]));
+            w.extend(mk_inst(Op::Constant, &[6, 7, count]));
+            w.extend(mk_inst(Op::TypeArray, &[8, 5, 7]));
+            w.extend(mk_inst(Op::TypePointer, &[9, StorageClass::Function as u32, 8]));
+            w.extend(mk_inst(Op::Variable, &[9, 10, StorageClass::Function as u32]));
+            w.extend(mk_inst(Op::Label, &[4]));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            w
+        };
+        let m_local = SpirvModule::from_words(&build_local(18000)).expect("parse local rq 18000");
+        assert_eq!(m_local.validate_for_jit(), Err(SpirvValidationError::LocalMemoryTooLarge(63_360_000)));
+        let m_local_small = SpirvModule::from_words(&build_local(2)).expect("parse local rq 2");
+        assert_eq!(m_local_small.validate_for_jit(), Ok(()));
+    }
+
 }

@@ -1494,7 +1494,11 @@ impl<'a> WaveLowerer<'a> {
         &mut self,
         count: usize,
     ) -> Result<RayQueryStorage, CompileError> {
-        const MAX_RQ_STORAGE_BYTES: usize = 64 * 1024 * 1024;
+        // Each ray-query array element occupies 3,520 bytes of native stack/spill storage.
+        // Keep a single shader's ray-query storage below typical thread stack sizes even if
+        // module validation is skipped or extended: 1 MiB covers every array accepted by the
+        // 131,072-scalar validator budget (148 elements = 520,960 bytes).
+        const MAX_RQ_STORAGE_BYTES: usize = 1024 * 1024;
         let total = count
             .max(1)
             .checked_mul(crate::rt::RAY_QUERY_QUAD_BYTES)

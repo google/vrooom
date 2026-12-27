@@ -420,6 +420,14 @@ pub fn cached_native_isa(opt_level: &str) -> Result<OwnedTargetIsa, CompileError
         flag_builder
             .set("use_colocated_libcalls", "false")
             .map_err(|e| e.to_string())?;
+        // Defense in depth for large JIT frames: probe each guard-page sized stack step
+        // before moving rsp past it. Inline strategy needs no external symbol.
+        flag_builder
+            .set("enable_probestack", "true")
+            .map_err(|e| e.to_string())?;
+        flag_builder
+            .set("probestack_strategy", "inline")
+            .map_err(|e| e.to_string())?;
         if !verify_ir_enabled() {
             flag_builder
                 .set("enable_verifier", "false")

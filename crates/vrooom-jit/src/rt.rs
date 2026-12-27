@@ -1940,6 +1940,11 @@ pub struct RayQueryLane {
 
 /// Byte size of one 4-lane SIMD quad of `RayQueryLane` states.
 pub const RAY_QUERY_QUAD_BYTES: usize = size_of::<RayQueryLane>() * 4;
+// The SPIR-V local-memory budget charges the same per-element storage that the
+// JIT allocates for `rayQueryEXT` arrays; keep both definitions in lockstep.
+const _: () = assert!(
+    RAY_QUERY_QUAD_BYTES == vrooom_spirv::ir::RAY_QUERY_KHR_STORAGE_BYTES as usize
+);
 
 const RQ_STATE_INIT: u32 = 1 << 0;
 const RQ_STATE_DONE: u32 = 1 << 1;
