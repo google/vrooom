@@ -2094,9 +2094,25 @@ fn fast_and_wave_samplers_use_coarse_derivatives_consistent_with_query_and_scala
     unsafe { select_wave_rgba8_aniso(false, false)(&mut req) };
     for l in 0..4 {
         assert!((q[l] - 1.0).abs() < 0.02, "query.x lane {l} = {}", q[l]);
-        assert!((q[4 + l] - 1.0).abs() < 0.02, "query.y lane {l} = {}", q[4 + l]);
-        assert!((sc[l] * 5.0 - 1.0).abs() < 0.1, "scalar lane {l} = {}", sc[l] * 5.0);
-        assert!((ff[l] * 5.0 - 1.0).abs() < 0.1, "fast lane {l} = {}", ff[l] * 5.0);
-        assert!((req.data[0][l] * 5.0 - 1.0).abs() < 0.1, "wave lane {l} = {}", req.data[0][l] * 5.0);
+        assert!(
+            (q[4 + l] - 1.0).abs() < 0.02,
+            "query.y lane {l} = {}",
+            q[4 + l]
+        );
+        assert!(
+            (sc[l] * 5.0 - 1.0).abs() < 0.1,
+            "scalar lane {l} = {}",
+            sc[l] * 5.0
+        );
+        assert!(
+            (ff[l] * 5.0 - 1.0).abs() < 0.1,
+            "fast lane {l} = {}",
+            ff[l] * 5.0
+        );
+        assert!(
+            (req.data[0][l] * 5.0 - 1.0).abs() < 0.1,
+            "wave lane {l} = {}",
+            req.data[0][l] * 5.0
+        );
     }
 }

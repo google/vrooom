@@ -814,7 +814,9 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             } else {
                 0.0
             };
-            ([dudx; 4], [dvdx; 4], [dwdx; 4], [dudy; 4], [dvdy; 4], [dwdy; 4])
+            (
+                [dudx; 4], [dvdx; 4], [dwdx; 4], [dudy; 4], [dvdy; 4], [dwdy; 4],
+            )
         }
     } else {
         ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4])
@@ -1892,7 +1894,9 @@ pub extern "C" fn vrooom_image_query_lod_quad(
         let dudy = (u[2] - u[0]) * base_w;
         let dvdy = (v[2] - v[0]) * base_h;
         let dwdy = (w[2] - w[0]) * base_d;
-        ([dudx; 4], [dvdx; 4], [dwdx; 4], [dudy; 4], [dvdy; 4], [dwdy; 4])
+        (
+            [dudx; 4], [dvdx; 4], [dwdx; 4], [dudy; 4], [dvdy; 4], [dwdy; 4],
+        )
     };
 
     // As in `sample_2d_quad_resolved`, only 2D views are filtered anisotropically.
