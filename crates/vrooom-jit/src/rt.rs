@@ -1026,18 +1026,25 @@ pub unsafe fn build_blas_ext(
                 let Some(aabb_base_addr) = data.checked_add(primitive_offset as u64) else {
                     continue;
                 };
-                let step = (stride as usize).max(24);
+                // Use the actual AABB stride: `stride` is the byte distance between
+                // consecutive 24-byte AABB records (overlap when stride < 24 is harmless).
+                // Inflating it to 24 made valid stride=8/16 arrays read past their end.
+                let Ok(step) = usize::try_from(stride) else {
+                    continue;
+                };
                 let Some(aabb_span) = (primitive_count as u64)
                     .checked_sub(1)
-                    .and_then(|n| n.checked_mul(step as u64))
+                    .and_then(|n| n.checked_mul(stride))
                     .and_then(|b| b.checked_add(24))
                 else {
                     continue;
                 };
-                if !check_addr(aabb_base_addr, aabb_span) {
+                if aabb_span > isize::MAX as u64
+                    || aabb_base_addr.checked_add(aabb_span).is_none()
+                    || !check_addr(aabb_base_addr, aabb_span)
+                {
                     continue;
                 }
-                let base = aabb_base_addr as *const u8;
                 let mut pflags = PRIM_FLAG_AABB;
                 if (geometry_flags & GEOM_FLAG_OPAQUE) != 0 {
                     pflags |= PRIM_FLAG_OPAQUE;
@@ -1056,7 +1063,13 @@ pub unsafe fn build_blas_ext(
                 }
 
                 for prim_idx in 0..prim_count {
-                    let p = base.add((prim_idx as usize) * step) as *const f32;
+                    let Some(off) = (prim_idx as usize).checked_mul(step) else {
+                        continue;
+                    };
+                    let Some(p_addr) = aabb_base_addr.checked_add(off as u64) else {
+                        continue;
+                    };
+                    let p = p_addr as *const f32;
                     let bmin = [
                         core::ptr::read_unaligned(p),
                         core::ptr::read_unaligned(p.add(1)),
@@ -4352,4 +4365,69 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn aabb_stride_8_and_16_use_exact_span_and_do_not_skip_geometry() {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        assert!(page >= 4096);
+        for stride in [8u64, 16u64] {
+            for primitive_offset in [0u32, 16u32] {
+                let count = 100u32;
+                let span = stride * (count as u64 - 1) + 24;
+                let len = primitive_offset as u64 + span;
+                let len_usize = len as usize;
+                let pages = len_usize.div_ceil(page);
+                let map_len = (pages + 1) * page;
+                let base = unsafe {
+                    libc::mmap(
+                        core::ptr::null_mut(),
+                        map_len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                assert_ne!(base, libc::MAP_FAILED, "mmap failed");
+                let guard = unsafe { (base as *mut u8).add(pages * page) };
+                assert_eq!(
+                    unsafe {
+                        libc::mprotect(guard as *mut libc::c_void, page, libc::PROT_NONE)
+                    },
+                    0,
+                    "mprotect failed"
+                );
+                let data = unsafe { guard.sub(len_usize) };
+                for k in 0..(len_usize / 4) {
+                    unsafe {
+                        core::ptr::write_unaligned((data as *mut f32).add(k), k as f32);
+                    }
+                }
+                crate::runtime::register_device_memory_range(base as u64, (pages * page) as u64);
+                let (blas_sz, _, _) = calc_build_sizes(false, count as u64);
+                let mut dst = vec![0u8; blas_sz as usize];
+                let geoms = [BlasGeomInput::Aabbs {
+                    geometry_index: 0,
+                    geometry_flags: GEOM_FLAG_OPAQUE,
+                    data: data as u64,
+                    stride,
+                    primitive_count: count,
+                    primitive_offset,
+                }];
+                unsafe {
+                    build_blas_ext(dst.as_mut_ptr(), blas_sz, 0, &geoms, false);
+                }
+                let hdr = unsafe { core::ptr::read_unaligned(dst.as_ptr() as *const AsHeader) };
+                crate::runtime::unregister_device_memory_range(base as u64, (pages * page) as u64);
+                unsafe {
+                    libc::munmap(base, map_len);
+                }
+                assert_eq!(hdr.magic, AS_MAGIC_BLAS);
+                assert_eq!(
+                    hdr.prim_count, count,
+                    "stride={stride} offset={primitive_offset}: all valid overlapping AABBs must be kept"
+                );
+            }
+        }
+    }
+
 }
