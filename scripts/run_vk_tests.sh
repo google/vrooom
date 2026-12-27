@@ -220,6 +220,7 @@ run_local_suite() {
 
     local tests=(
         loader_smoke
+        feature_coherence_smoke
         compute_smoke
         triangle_smoke
         depth_bounds_smoke
@@ -286,6 +287,8 @@ run_local_suite() {
             case "$t" in
                 loader_smoke)
                     cmd=("$bin_dir/loader_smoke") ;;
+                feature_coherence_smoke)
+                    cmd=("$bin_dir/feature_coherence_smoke") ;;
                 compute_smoke)
                     cmd=("$bin_dir/compute_smoke" "$spv_dir/pass1.comp.spv" "$spv_dir/pass2.comp.spv") ;;
                 triangle_smoke)

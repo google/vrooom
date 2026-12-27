@@ -1046,7 +1046,7 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             let f = zero_out_struct::<android::VkPhysicalDeviceExternalFormatResolveFeaturesANDROID>(
                 node,
             );
-            f.external_format_resolve = sys::VK_TRUE;
+            f.external_format_resolve = sys::VkBool32::from(cfg!(target_os = "android"));
             feat_end!(
                 android::VkPhysicalDeviceExternalFormatResolveFeaturesANDROID,
                 external_format_resolve

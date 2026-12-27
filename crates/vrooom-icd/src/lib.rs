@@ -1033,6 +1033,9 @@ vrooom_vk::delegate_vulkan_driver!(VrooomDriver {
 });
 
 #[cfg(test)]
+mod feature_coherence_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
