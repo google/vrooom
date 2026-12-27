@@ -685,6 +685,16 @@ pub struct CmdSetColorWriteEnablePayload {
     pub disable_mask: u32,
 }
 
+/// `vkCmdSetColorBlend{Enable,Equation}EXT`, ranged like [`CmdSetColorWriteMaskPayload`].
+/// An equation is `[src, dst, op]` for color, then the same for alpha.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct CmdSetColorBlendPayload<T> {
+    pub first_attachment: u32,
+    pub attachment_count: u32,
+    pub values: [T; 8],
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CmdPushDescriptorSetHeader {

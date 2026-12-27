@@ -13,10 +13,11 @@
 // limitations under the License.
 
 // VK_EXT_extended_dynamic_state3 subset: depthClampEnable, polygonMode,
-// colorWriteMask, sampleMask, alphaToCoverageEnable, alphaToOneEnable and
-// logicOpEnable are advertised and wired. Dynamic values must override the
-// static pipeline state on the next draw, and a fresh command buffer that
-// never sets them must fall back to the static state (no stale leak).
+// colorWriteMask, colorBlendEnable, colorBlendEquation, sampleMask,
+// alphaToCoverageEnable, alphaToOneEnable and logicOpEnable are advertised and
+// wired. Dynamic values must override the static pipeline state on the next
+// draw, and a fresh command buffer that never sets them must fall back to the
+// static state (no stale leak).
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1482,6 +1483,202 @@ static int lo_cases(const VkGraphicsPipelineCreateInfo* base, VkShaderModule mrt
     return rc;
 }
 
+// ---------------------------------------------------------------------------
+// vkCmdSetColorBlendEnableEXT / vkCmdSetColorBlendEquationEXT cases, with the
+// same clear color and white triangle. KEEP leaves the destination RGB and takes
+// source alpha; INVERT writes 1 - destination RGB and keeps destination alpha.
+// ---------------------------------------------------------------------------
+#define BL_EQ(sc, dc, sa, da)                                                  \
+    {VK_BLEND_FACTOR_##sc, VK_BLEND_FACTOR_##dc, VK_BLEND_OP_ADD,              \
+     VK_BLEND_FACTOR_##sa, VK_BLEND_FACTOR_##da, VK_BLEND_OP_ADD}
+
+static const VkColorBlendEquationEXT BL_KEEP = BL_EQ(ZERO, ONE, ONE, ZERO);
+static const VkColorBlendEquationEXT BL_INVERT = BL_EQ(ONE_MINUS_DST_COLOR, ZERO, ZERO, ONE);
+static const VkColorBlendEquationEXT BL_SRC = BL_EQ(ONE, ZERO, ONE, ZERO);
+static const VkColorBlendEquationEXT BL_DUAL = BL_EQ(ONE_MINUS_SRC1_COLOR, SRC1_COLOR, ONE, ZERO);
+static const uint8_t BL_KEPT[4] = {51, 102, 153, 255};
+static const uint8_t BL_INVERTED[4] = {204, 153, 102, 204};
+static const uint8_t BL_DUAL_OUT[4] = {255, 102, 255, 255};
+
+// Fragment shader writing white to index 0 and (0,1,0,1) to index 1.
+static const uint32_t BL_DUAL_SPV[] = {
+    0x07230203, 0x00010000, 0x000d000b, 0x0000000f, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0007000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x0000000c, 0x00030010,
+    0x00000004, 0x00000007, 0x00040047, 0x00000009, 0x00000020, 0x00000000, 0x00040047, 0x00000009,
+    0x0000001e, 0x00000000, 0x00040047, 0x0000000c, 0x00000020, 0x00000001, 0x00040047, 0x0000000c,
+    0x0000001e, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016,
+    0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00040020, 0x00000008,
+    0x00000003, 0x00000007, 0x0004003b, 0x00000008, 0x00000009, 0x00000003, 0x0004002b, 0x00000006,
+    0x0000000a, 0x3f800000, 0x0007002c, 0x00000007, 0x0000000b, 0x0000000a, 0x0000000a, 0x0000000a,
+    0x0000000a, 0x0004003b, 0x00000008, 0x0000000c, 0x00000003, 0x0004002b, 0x00000006, 0x0000000d,
+    0x00000000, 0x0007002c, 0x00000007, 0x0000000e, 0x0000000d, 0x0000000a, 0x0000000d, 0x0000000a,
+    0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0003003e,
+    0x00000009, 0x0000000b, 0x0003003e, 0x0000000c, 0x0000000e, 0x000100fd, 0x00010038,
+};
+
+static PFN_vkCmdSetColorBlendEnableEXT pfn_set_blend_enable;
+static PFN_vkCmdSetColorBlendEquationEXT pfn_set_blend_equation;
+static PFN_vkCmdSetRenderingAttachmentLocationsKHR pfn_set_locations;
+static VkPipeline bl_one, bl_two, bl_gs, bl_dual, bl_remap;
+static const uint32_t BL_SWAPPED[2] = {1, 0};
+static const VkRenderingAttachmentLocationInfo BL_LOCATIONS = {
+    .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO,
+    .colorAttachmentCount = 2,
+    .pColorAttachmentLocations = BL_SWAPPED,
+};
+
+static void bl_set(uint32_t first, VkBool32 on, const VkColorBlendEquationEXT* eq) {
+    pfn_set_blend_enable(cb, first, 1, &on);
+    pfn_set_blend_equation(cb, first, 1, eq);
+}
+
+// bl_two and bl_remap also take the write mask dynamically.
+static int bl_begin(uint32_t colors, VkPipeline pipe) {
+    const VkColorComponentFlags all[2] = {WM_ALL, WM_ALL};
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(colors, 0);
+    wm_bind(cb, pipe);
+    if (colors == 2) pfn_set_write_mask(cb, 0, 2, all);
+    return 0;
+}
+
+// Draws, submits and checks target (or layer) 0 and, if given, 1.
+static int bl_end(uint32_t colors, const char* name, const uint8_t* want0, const uint8_t* want1) {
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    if (wm_submit(colors)) return 1;
+    return wm_expect(name, 0, want0) | (want1 ? wm_expect(name, 1, want1) : 0);
+}
+
+static int bl_cases(int is_vrooom) {
+    const VkBool32 on[12] = {VK_TRUE, VK_TRUE}, off = VK_FALSE;
+    const VkColorBlendEquationEXT keep[2] = {BL_KEEP, BL_KEEP};
+    const VkColorBlendEquationEXT mixed[12] = {BL_KEEP, BL_INVERT};
+    int rc = 0;
+
+    if (bl_begin(1, bl_one)) return 1;
+    bl_set(0, VK_TRUE, &BL_INVERT);
+    rc |= bl_end(1, "blend_equation_applies", BL_INVERTED, NULL);
+    // Two draws in one render pass: each setter must invalidate the state slot.
+    if (bl_begin(1, bl_one)) return 1;
+    bl_set(0, VK_TRUE, &BL_KEEP);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    pfn_set_blend_equation(cb, 0, 1, &BL_SRC);
+    rc |= bl_end(1, "blend_equation_toggle_same_rp", WM_WHITE, NULL);
+    if (bl_begin(1, bl_one)) return 1;
+    bl_set(0, VK_TRUE, &BL_KEEP);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    pfn_set_blend_enable(cb, 0, 1, &off);
+    rc |= bl_end(1, "blend_enable_toggle_same_rp", WM_WHITE, NULL);
+
+    if (bl_begin(2, bl_two)) return 1;
+    pfn_set_blend_enable(cb, 0, 2, on);
+    pfn_set_blend_equation(cb, 0, 2, keep);
+    pfn_set_blend_equation(cb, 1, 1, &BL_INVERT);
+    rc |= bl_end(2, "blend_equation_first_attachment", BL_KEPT, BL_INVERTED);
+    if (bl_begin(2, bl_two)) return 1;
+    pfn_set_blend_enable(cb, 0, 2, on);
+    pfn_set_blend_equation(cb, 0, 2, keep);
+    pfn_set_blend_enable(cb, 1, 1, &off);
+    rc |= bl_end(2, "blend_enable_first_attachment", BL_KEPT, WM_WHITE);
+    // State follows the attachment index, not the shader output location.
+    if (bl_begin(2, bl_remap)) return 1;
+    pfn_set_locations(cb, &BL_LOCATIONS);
+    pfn_set_blend_enable(cb, 0, 2, on);
+    pfn_set_blend_equation(cb, 0, 2, mixed);
+    rc |= bl_end(2, "blend_remapped_locations", BL_KEPT, BL_INVERTED);
+
+    if (bl_begin(1, bl_one)) return 1;
+    bl_set(0, VK_TRUE, &BL_KEEP);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    wm_bind(cb, wm_one_fixed);
+    rc |= bl_end(1, "blend_static_pipe_after_dynamic", WM_WHITE, NULL);
+    if (bl_begin(0, bl_gs)) return 1;
+    bl_set(0, VK_TRUE, &BL_INVERT);
+    rc |= bl_end(0, "blend_gs_layer", WM_CLEAR, BL_INVERTED);
+    if (bl_begin(1, bl_dual)) return 1;
+    bl_set(0, VK_TRUE, &BL_DUAL);
+    rc |= bl_end(1, "blend_dual_source", BL_DUAL_OUT, NULL);
+    if (!is_vrooom) return rc;
+
+    // Out-of-range ranges are invalid usage; the driver must clamp or ignore them.
+    if (bl_begin(2, bl_two)) return 1;
+    pfn_set_blend_enable(cb, 0, 12, on);
+    pfn_set_blend_equation(cb, 0, 12, mixed);
+    pfn_set_blend_enable(cb, 8, 4, &on[2]);
+    pfn_set_blend_equation(cb, UINT32_MAX, 2, keep);
+    pfn_set_blend_enable(cb, 1, 0, &off);
+    rc |= bl_end(2, "blend_clamp", BL_KEPT, BL_INVERTED);
+    // Driver fallback only (drawing without setting the state is invalid usage):
+    // nothing set by the previous command buffer may survive.
+    if (bl_begin(1, bl_one)) return 1;
+    bl_set(0, VK_FALSE, &BL_INVERT);
+    rc |= bl_end(1, "blend_unset_prior", WM_WHITE, NULL);
+    if (bl_begin(1, bl_one)) return 1;
+    rc |= bl_end(1, "blend_unset_uses_static", BL_KEPT, NULL);
+    return rc;
+}
+
+// `base` is the two-stage create info of the write mask cases.
+static void bl_create(const VkGraphicsPipelineCreateInfo* base, VkShaderModule mrt,
+                      VkShaderModule geom) {
+    VkPipelineColorBlendAttachmentState cba = {
+        VK_TRUE,  VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD,
+        VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, WM_ALL};
+    VkPipelineColorBlendStateCreateInfo cbs = *base->pColorBlendState;
+    cbs.pAttachments = &cba;
+    const VkDynamicState states[5] = {
+        VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+        VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
+        VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT};
+    VkPipelineDynamicStateCreateInfo dyn = *base->pDynamicState;
+    dyn.dynamicStateCount = 4;
+    dyn.pDynamicStates = states;
+    VkShaderModuleCreateInfo smci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof(BL_DUAL_SPV),
+        .pCode = BL_DUAL_SPV,
+    };
+    VkShaderModule dual = VK_NULL_HANDLE;
+    VkPipelineShaderStageCreateInfo stages[3] = {base->pStages[0], base->pStages[1],
+                                                 base->pStages[1]};
+    stages[2].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+    stages[2].module = geom;
+    VkGraphicsPipelineCreateInfo ci = *base;
+    ci.pStages = stages;
+    ci.pColorBlendState = &cbs;
+    ci.pDynamicState = &dyn;
+    VkResult res = vkCreateShaderModule(dev, &smci, NULL, &dual);
+    res |= vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &bl_one);
+    ci.stageCount = 3;
+    res |= vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &bl_gs);
+    ci.stageCount = 2;
+    stages[1].module = dual;
+    res |= vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &bl_dual);
+
+    // All three states dynamic: pAttachments is ignored and may be NULL.
+    stages[1].module = mrt;
+    cbs.attachmentCount = 2;
+    cbs.pAttachments = NULL;
+    dyn.dynamicStateCount = 5;
+    const VkFormat fmts[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM};
+    VkPipelineRenderingCreateInfo prci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = 2,
+        .pColorAttachmentFormats = fmts,
+    };
+    ci.pNext = &prci;
+    res |= vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &bl_two);
+    VkRenderingAttachmentLocationInfo locations = BL_LOCATIONS;
+    prci.pNext = &locations;
+    res |= vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &bl_remap);
+    vkDestroyShaderModule(dev, dual, NULL);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "FAIL: blend pipeline creation\n");
+        exit(1);
+    }
+}
+
 // `base` is the pipeline create info of the depth/polygon cases.
 static int wm_run(const VkGraphicsPipelineCreateInfo* base, VkCommandPool pool,
                   const char* mrt_path, const char* geom_path, const char* alpha_path,
@@ -1536,6 +1733,7 @@ static int wm_run(const VkGraphicsPipelineCreateInfo* base, VkCommandPool pool,
     ci.stageCount = 3;
     VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &wm_gs));
     ci.stageCount = 2;
+    bl_create(&ci, mrt, geom);
 
     stages[1].module = mrt;
     cbs.attachmentCount = 2;
@@ -1593,6 +1791,9 @@ static int wm_run(const VkGraphicsPipelineCreateInfo* base, VkCommandPool pool,
         rc |= wm_clamp();
         rc |= wm_unset_uses_static();
     }
+    rc |= bl_cases(is_vrooom);
+    VkPipeline bl_all[5] = {bl_one, bl_two, bl_gs, bl_dual, bl_remap};
+    for (int i = 0; i < 5; i++) vkDestroyPipeline(dev, bl_all[i], NULL);
     rc |= ms_run(base, alpha_path, geom_path, is_vrooom, run_neg);
     rc |= cwe_run(&ci, geom, is_vrooom, run_neg);
     rc |= lo_cases(&ci, mrt, geom, is_vrooom, run_neg);
@@ -1763,7 +1964,7 @@ int main(int argc, char** argv) {
     VkPhysicalDevice pd = VK_NULL_HANDLE;
     VK_CHECK(vkEnumeratePhysicalDevices(inst, &pd_count, &pd));
 
-    // Extension must be enumerated and exactly the six wired feature bits set.
+    // Extension must be enumerated and exactly the nine wired feature bits set.
     uint32_t ext_count = 0;
     VK_CHECK(vkEnumerateDeviceExtensionProperties(pd, NULL, &ext_count, NULL));
     VkExtensionProperties* exts = calloc(ext_count, sizeof(*exts));
@@ -1809,17 +2010,21 @@ int main(int argc, char** argv) {
     if (eds3.extendedDynamicState3DepthClampEnable != VK_TRUE ||
         eds3.extendedDynamicState3PolygonMode != VK_TRUE ||
         eds3.extendedDynamicState3ColorWriteMask != VK_TRUE ||
+        eds3.extendedDynamicState3ColorBlendEnable != VK_TRUE ||
+        eds3.extendedDynamicState3ColorBlendEquation != VK_TRUE ||
         eds3.extendedDynamicState3SampleMask != VK_TRUE ||
         eds3.extendedDynamicState3AlphaToCoverageEnable != VK_TRUE ||
         eds3.extendedDynamicState3AlphaToOneEnable != VK_TRUE ||
-        eds3.extendedDynamicState3LogicOpEnable != VK_TRUE || (is_vrooom && ntrue != 7)) {
+        eds3.extendedDynamicState3LogicOpEnable != VK_TRUE || (is_vrooom && ntrue != 9)) {
         fprintf(stderr,
                 "FAIL: feature EDS3 depthClamp=%u polygonMode=%u colorWriteMask=%u "
-                "sampleMask=%u alphaToCoverage=%u alphaToOne=%u logicOpEnable=%u true_bits=%zu "
-                "(want 7 bits)\n",
+                "colorBlendEnable=%u colorBlendEquation=%u sampleMask=%u alphaToCoverage=%u "
+                "alphaToOne=%u logicOpEnable=%u true_bits=%zu (want 9 bits)\n",
                 eds3.extendedDynamicState3DepthClampEnable,
                 eds3.extendedDynamicState3PolygonMode,
                 eds3.extendedDynamicState3ColorWriteMask,
+                eds3.extendedDynamicState3ColorBlendEnable,
+                eds3.extendedDynamicState3ColorBlendEquation,
                 eds3.extendedDynamicState3SampleMask,
                 eds3.extendedDynamicState3AlphaToCoverageEnable,
                 eds3.extendedDynamicState3AlphaToOneEnable,
@@ -1875,12 +2080,19 @@ int main(int argc, char** argv) {
         .extendedDynamicState3DepthClampEnable = VK_TRUE,
         .extendedDynamicState3PolygonMode = VK_TRUE,
         .extendedDynamicState3ColorWriteMask = VK_TRUE,
+        .extendedDynamicState3ColorBlendEnable = VK_TRUE,
+        .extendedDynamicState3ColorBlendEquation = VK_TRUE,
         .extendedDynamicState3SampleMask = VK_TRUE,
         .extendedDynamicState3AlphaToCoverageEnable = VK_TRUE,
         .extendedDynamicState3AlphaToOneEnable = VK_TRUE,
         .extendedDynamicState3LogicOpEnable = VK_TRUE,
     };
     cwe.pNext = &eds3_on;
+    VkPhysicalDeviceDynamicRenderingLocalReadFeatures local_read = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES,
+        .pNext = &cwe,
+        .dynamicRenderingLocalRead = VK_TRUE,
+    };
     VkPhysicalDeviceFeatures enabled = {0};
     enabled.depthClamp = VK_TRUE;
     enabled.fillModeNonSolid = VK_TRUE;
@@ -1891,14 +2103,16 @@ int main(int argc, char** argv) {
     enabled.shaderClipDistance = VK_TRUE;
     enabled.shaderCullDistance = VK_TRUE;
     enabled.alphaToOne = VK_TRUE;
+    enabled.dualSrcBlend = VK_TRUE;
     const char* dev_exts[] = {VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
-                              VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME};
+                              VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME,
+                              VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME};
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .pNext = &cwe,
+        .pNext = &local_read,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
-        .enabledExtensionCount = 2,
+        .enabledExtensionCount = 3,
         .ppEnabledExtensionNames = dev_exts,
         .pEnabledFeatures = &enabled,
     };
@@ -1920,9 +2134,16 @@ int main(int argc, char** argv) {
         dev, "vkCmdSetAlphaToOneEnableEXT");
     pfn_set_logic_enable = (PFN_vkCmdSetLogicOpEnableEXT)vkGetDeviceProcAddr(
         dev, "vkCmdSetLogicOpEnableEXT");
+    pfn_set_blend_enable = (PFN_vkCmdSetColorBlendEnableEXT)vkGetDeviceProcAddr(
+        dev, "vkCmdSetColorBlendEnableEXT");
+    pfn_set_blend_equation = (PFN_vkCmdSetColorBlendEquationEXT)vkGetDeviceProcAddr(
+        dev, "vkCmdSetColorBlendEquationEXT");
+    pfn_set_locations = (PFN_vkCmdSetRenderingAttachmentLocationsKHR)vkGetDeviceProcAddr(
+        dev, "vkCmdSetRenderingAttachmentLocationsKHR");
     if (!pfn_set_polygon_mode || !pfn_set_depth_clamp || !pfn_set_write_mask ||
         !pfn_set_write_enable ||
-        !pfn_set_sample_mask || !pfn_set_a2c || !pfn_set_a2o || !pfn_set_logic_enable) {
+        !pfn_set_sample_mask || !pfn_set_a2c || !pfn_set_a2o || !pfn_set_logic_enable ||
+        !pfn_set_blend_enable || !pfn_set_blend_equation || !pfn_set_locations) {
         fprintf(stderr, "FAIL: EDS3 entry points not resolved\n");
         return 1;
     }
@@ -2170,6 +2391,8 @@ int main(int argc, char** argv) {
     vkFreeMemory(dev, readback.mem, NULL);
     vkDestroyDevice(dev, NULL);
     vkDestroyInstance(inst, NULL);
-    printf("PASS: EDS3 depthClamp, polygonMode, colorWriteMask, sampleMask, alphaToCoverage, alphaToOne, logicOpEnable, colorWriteEnable\n");
+    printf("PASS: EDS3 depthClamp, polygonMode, colorWriteMask, colorBlendEnable, "
+           "colorBlendEquation, sampleMask, alphaToCoverage, alphaToOne, logicOpEnable, "
+           "colorWriteEnable\n");
     return 0;
 }

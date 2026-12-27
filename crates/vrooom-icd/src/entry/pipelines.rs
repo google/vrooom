@@ -199,6 +199,8 @@ fn dynamic_state_bits(state: sys::VkDynamicState) -> u64 {
         sys::VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT => DYN_ALPHA_TO_COVERAGE_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT => DYN_ALPHA_TO_ONE_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT => DYN_COLOR_WRITE_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT => DYN_COLOR_BLEND_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT => DYN_COLOR_BLEND_EQUATION_EXT,
         sys::VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT => DYN_VIEWPORT | DYN_VIEWPORT_WITH_COUNT,
         sys::VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT => DYN_SCISSOR | DYN_SCISSOR_WITH_COUNT,
         _ => 0,
@@ -682,7 +684,9 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
             if !dyn_blend_constants {
                 part.static_blend_constants = Some(cbs.blendConstants);
             }
-            if cbs.attachmentCount > 0 && !cbs.pAttachments.is_null() {
+            let ignored = (part.dynamic_state_mask & DYN_BLEND_ATTACHMENT_STATE)
+                == DYN_BLEND_ATTACHMENT_STATE;
+            if !ignored && cbs.attachmentCount > 0 && !cbs.pAttachments.is_null() {
                 part.color_blend_count = (cbs.attachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
                 for bi in 0..part.color_blend_count {
                     let att = &*cbs.pAttachments.add(bi);
@@ -1277,14 +1281,20 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
         if !dynamic(DYN_COLOR_WRITE_ENABLE_EXT) {
             fnv1a_update(&mut h, &[static_color_write_disable(cb)]);
         }
-        for a in checked_raw_slice(cb.pAttachments, count).unwrap_or_default() {
-            fnv1a_update(&mut h, &a.blendEnable.to_le_bytes());
-            fnv1a_update(&mut h, &(a.srcColorBlendFactor as u32).to_le_bytes());
-            fnv1a_update(&mut h, &(a.dstColorBlendFactor as u32).to_le_bytes());
-            fnv1a_update(&mut h, &a.colorBlendOp.to_le_bytes());
-            fnv1a_update(&mut h, &a.srcAlphaBlendFactor.to_le_bytes());
-            fnv1a_update(&mut h, &a.dstAlphaBlendFactor.to_le_bytes());
-            fnv1a_update(&mut h, &a.alphaBlendOp.to_le_bytes());
+        let ignored = (effective_dyn & DYN_BLEND_ATTACHMENT_STATE) == DYN_BLEND_ATTACHMENT_STATE;
+        let read = if ignored { 0 } else { count };
+        for a in checked_raw_slice(cb.pAttachments, read).unwrap_or_default() {
+            if !dynamic(DYN_COLOR_BLEND_ENABLE_EXT) {
+                fnv1a_update(&mut h, &a.blendEnable.to_le_bytes());
+            }
+            if !dynamic(DYN_COLOR_BLEND_EQUATION_EXT) {
+                fnv1a_update(&mut h, &(a.srcColorBlendFactor as u32).to_le_bytes());
+                fnv1a_update(&mut h, &(a.dstColorBlendFactor as u32).to_le_bytes());
+                fnv1a_update(&mut h, &a.colorBlendOp.to_le_bytes());
+                fnv1a_update(&mut h, &a.srcAlphaBlendFactor.to_le_bytes());
+                fnv1a_update(&mut h, &a.dstAlphaBlendFactor.to_le_bytes());
+                fnv1a_update(&mut h, &a.alphaBlendOp.to_le_bytes());
+            }
             if !dynamic(DYN_COLOR_WRITE_MASK_EXT) {
                 fnv1a_update(&mut h, &a.colorWriteMask.to_le_bytes());
             }

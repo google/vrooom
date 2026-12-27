@@ -965,6 +965,11 @@ pub const DYN_ALPHA_TO_COVERAGE_ENABLE_EXT: u64 = 1 << 34;
 pub const DYN_ALPHA_TO_ONE_ENABLE_EXT: u64 = 1 << 35;
 pub const DYN_COLOR_WRITE_ENABLE_EXT: u64 = 1 << 36;
 pub const DYN_LOGIC_OP_ENABLE_EXT: u64 = 1 << 37;
+pub const DYN_COLOR_BLEND_ENABLE_EXT: u64 = 1 << 38;
+pub const DYN_COLOR_BLEND_EQUATION_EXT: u64 = 1 << 39;
+/// With all of these dynamic, `pAttachments` is ignored and may dangle.
+pub const DYN_BLEND_ATTACHMENT_STATE: u64 =
+    DYN_COLOR_BLEND_ENABLE_EXT | DYN_COLOR_BLEND_EQUATION_EXT | DYN_COLOR_WRITE_MASK_EXT;
 
 #[derive(Clone)]
 pub struct RawStageDesc {

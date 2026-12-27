@@ -2306,6 +2306,76 @@ impl VrooomDriver {
             .push_pod(CmdOpcode::SetColorWriteEnableEXT, 0, &payload);
     }
 
+    /// Shared recorder of the ranged color blend setters.
+    unsafe fn record_color_blend<S, T: Copy + Default>(
+        command_buffer: sys::VkCommandBuffer,
+        opcode: CmdOpcode,
+        first_attachment: u32,
+        attachment_count: u32,
+        p_values: *const S,
+        convert: impl Fn(&S) -> T,
+    ) {
+        let first = first_attachment as usize;
+        if command_buffer.is_null() || first >= MAX_COLOR_ATTACHMENTS {
+            return;
+        }
+        let count = (attachment_count as usize).min(MAX_COLOR_ATTACHMENTS - first);
+        let Some(values) = checked_raw_slice(p_values, count) else {
+            return;
+        };
+        let mut payload = CmdSetColorBlendPayload {
+            first_attachment,
+            attachment_count: count as u32,
+            values: [T::default(); MAX_COLOR_ATTACHMENTS],
+        };
+        for (dst, value) in payload.values.iter_mut().zip(values) {
+            *dst = convert(value);
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(opcode, 0, &payload);
+    }
+
+    pub(crate) unsafe fn cmd_set_color_blend_enable_ext(
+        command_buffer: sys::VkCommandBuffer,
+        first_attachment: u32,
+        attachment_count: u32,
+        p_color_blend_enables: *const sys::VkBool32,
+    ) {
+        Self::record_color_blend(
+            command_buffer,
+            CmdOpcode::SetColorBlendEnableEXT,
+            first_attachment,
+            attachment_count,
+            p_color_blend_enables,
+            |&enable| u8::from(enable != 0),
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_color_blend_equation_ext(
+        command_buffer: sys::VkCommandBuffer,
+        first_attachment: u32,
+        attachment_count: u32,
+        p_color_blend_equations: *const sys::VkColorBlendEquationEXT,
+    ) {
+        Self::record_color_blend(
+            command_buffer,
+            CmdOpcode::SetColorBlendEquationEXT,
+            first_attachment,
+            attachment_count,
+            p_color_blend_equations,
+            |e| {
+                [
+                    e.srcColorBlendFactor,
+                    e.dstColorBlendFactor,
+                    e.colorBlendOp,
+                    e.srcAlphaBlendFactor,
+                    e.dstAlphaBlendFactor,
+                    e.alphaBlendOp,
+                ]
+            },
+        );
+    }
+
     pub(crate) unsafe fn cmd_set_depth_bias_enable(
         command_buffer: sys::VkCommandBuffer,
         depth_bias_enable: sys::VkBool32,

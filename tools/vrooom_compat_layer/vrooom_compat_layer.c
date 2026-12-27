@@ -365,8 +365,8 @@ static void clamp_features_pnext(void* pNext) {
                 VkPhysicalDeviceExtendedDynamicState3FeaturesEXT* f =
                     (VkPhysicalDeviceExtendedDynamicState3FeaturesEXT*)s;
                 /* VROOOM wires only depthClampEnable, polygonMode, colorWriteMask,
-                 * sampleMask, alphaToCoverageEnable, alphaToOneEnable and
-                 * logicOpEnable. */
+                 * colorBlendEnable, colorBlendEquation, sampleMask, alphaToCoverageEnable,
+                 * alphaToOneEnable and logicOpEnable. */
                 VkBool32 keep_clamp = f->extendedDynamicState3DepthClampEnable;
                 VkBool32 keep_poly = f->extendedDynamicState3PolygonMode;
                 VkBool32 keep_write_mask = f->extendedDynamicState3ColorWriteMask;
@@ -374,6 +374,8 @@ static void clamp_features_pnext(void* pNext) {
                 VkBool32 keep_a2c = f->extendedDynamicState3AlphaToCoverageEnable;
                 VkBool32 keep_a2o = f->extendedDynamicState3AlphaToOneEnable;
                 VkBool32 keep_logic = f->extendedDynamicState3LogicOpEnable;
+                VkBool32 keep_blend = f->extendedDynamicState3ColorBlendEnable;
+                VkBool32 keep_equation = f->extendedDynamicState3ColorBlendEquation;
                 VkBool32* bits = (VkBool32*)((char*)f + offsetof(
                     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
                     extendedDynamicState3TessellationDomainOrigin));
@@ -391,6 +393,8 @@ static void clamp_features_pnext(void* pNext) {
                 f->extendedDynamicState3AlphaToCoverageEnable = keep_a2c;
                 f->extendedDynamicState3AlphaToOneEnable = keep_a2o;
                 f->extendedDynamicState3LogicOpEnable = keep_logic;
+                f->extendedDynamicState3ColorBlendEnable = keep_blend;
+                f->extendedDynamicState3ColorBlendEquation = keep_equation;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT: {
