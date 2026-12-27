@@ -958,6 +958,60 @@ static int test_points_lines_polymode_and_restart(const Ctx* c) {
         }
     }
 
+    // A triangle with only an edge or a corner on the ClipDistance plane (x=32) and the rest
+    // outside clips to a segment or a point, which has no area. Culling still follows the
+    // winding of the unclipped triangle.
+    static const VkCullModeFlags culls[3] = {VK_CULL_MODE_NONE, VK_CULL_MODE_BACK_BIT, VK_CULL_MODE_FRONT_BIT};
+    static const int probe_y[3] = {8, 32, 56};
+    int wrong = 0;
+    for (int cull = 0; cull < 3; ++cull) {
+        for (int point = 0; point <= 1; ++point) {
+            VkPipeline pipe = VK_NULL_HANDLE;
+            rs.polygonMode = point ? VK_POLYGON_MODE_POINT : VK_POLYGON_MODE_LINE;
+            rs.cullMode = culls[cull];
+            VK_CHECK(vkCreateGraphicsPipelines(c->dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipe));
+            // `kept` corners lie on the plane: 2 leave a segment, 1 a point, 0 nothing.
+            for (int kept = 0; kept <= 2; ++kept) {
+                for (int front = 0; front <= 1; ++front) {
+                    ClipCullVert a = {{0, -0.75f, 0.5f, 1}, {0, 0, 1, 1}, {kept >= 1 ? 0.0f : -1.0f, 1}};
+                    ClipCullVert b = {{0, 0.75f, 0.5f, 1}, {0, 0, 1, 1}, {kept >= 2 ? 0.0f : -1.0f, 1}};
+                    // a, b, third is counter-clockwise on screen, which is the front face here.
+                    v[0] = front ? a : b;
+                    v[1] = front ? b : a;
+                    v[2] = (ClipCullVert){{0.75f, 0, 0.5f, 1}, {0, 0, 1, 1}, {-1, 1}};
+                    VK_CHECK(vkBeginCommandBuffer(cb, &bi));
+                    vkCmdBeginRendering(cb, &ri);
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+                    vkCmdBindVertexBuffers(cb, 0, 1, &vbo.buf, &zero);
+                    vkCmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+                    vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+                    vkCmdSetLineWidth(cb, 2.0f);
+                    vkCmdDraw(cb, 3, 1, 0, 0);
+                    vkCmdEndRendering(cb);
+                    VK_CHECK(vkEndCommandBuffer(cb));
+                    submit_and_wait(c, cb);
+                    readback_rgba8(c, &rt, px);
+                    int culled = culls[cull] == (front ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_BACK_BIT);
+                    for (int k = 0; k < 3; ++k) {
+                        // Line endpoints depend on the coverage rules, so only the middle counts.
+                        if (!point && kept == 2 && k != 1) continue;
+                        int want = !culled && (point ? (k == 0 && kept >= 1) || (k == 2 && kept == 2)
+                                                     : k == 1 && kept == 2);
+                        int got = px[(probe_y[k] * W + 32) * 4 + 2];
+                        if (got != (want ? 255 : 0)) {
+                            fprintf(stderr, "  %s cull=%u kept=%d %s y=%d: got %d\n",
+                                    point ? "POINT" : "LINE", (unsigned)culls[cull], kept,
+                                    front ? "front" : "back", probe_y[k], got);
+                            ++wrong;
+                        }
+                    }
+                }
+            }
+            vkDestroyPipeline(c->dev, pipe, NULL);
+        }
+    }
+    CHECK_EQ(wrong, 0, "facing of polygons clipped to a segment or point");
+
     // --- 3d: Indexed TRIANGLE_STRIP with primitiveRestartEnable (0xFFFF) ---
     // Left quad [4..20] (ndc x -0.875..-0.375), Right quad [44..60] (ndc x 0.375..0.875), y [-0.5..0.5]
     v[0] = (ClipCullVert){{-0.875f, -0.5f, 0.5f, 1.0f}, {1, 1, 0, 1}, {1, 1}};

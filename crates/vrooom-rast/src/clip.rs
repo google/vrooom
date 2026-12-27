@@ -16,8 +16,9 @@
 //! up to 8 user `ClipDistance` planes) and Vulkan point/line quad expanders.
 
 use crate::{
-    clip_outcode_opts, ClipVertex, Viewport, CLIP_DIST_VARYING_BASE, CULL_DIST_VARYING_BASE,
-    MAX_CLIP_DISTANCES, MAX_CULL_DISTANCES, MAX_VARYING_SCALARS,
+    clip_outcode_opts, compute_depth_bias_offset, ClipVertex, FrontFace, RasterOptions, Viewport,
+    CLIP_DIST_VARYING_BASE, CULL_DIST_VARYING_BASE, MAX_CLIP_DISTANCES, MAX_CULL_DISTANCES,
+    MAX_VARYING_SCALARS,
 };
 
 /// Maximum vertices produced when clipping a triangle against 6 frustum planes + 8 user
@@ -456,7 +457,7 @@ pub fn clip_polygon_outline_vulkan(
     while fm != 0 {
         let c = fm.trailing_zeros() as usize;
         fm &= fm - 1;
-        if c < active_varyings.min(MAX_VARYING_SCALARS) {
+        if c < active_varyings.min(CLIP_DIST_VARYING_BASE) {
             for v in &mut out_poly[..n] {
                 v.varyings[c] = v0.varyings[c];
             }
@@ -488,6 +489,91 @@ pub fn clip_polygon_outline_vulkan(
         m -= 1;
     }
     m
+}
+
+/// Facing of a triangle from its unclipped clip-space positions. The determinant of `(x, y, w)`
+/// has the sign of the framebuffer area of whatever part survives clipping, and keeps it when that
+/// part is only a segment or a point. Vulkan allows the clipped or the unclipped polygon's area,
+/// and a zero-area triangle is back-facing.
+pub fn triangle_is_front_facing(
+    p0: [f32; 4],
+    p1: [f32; 4],
+    p2: [f32; 4],
+    viewport: &Viewport,
+    front_face: FrontFace,
+) -> bool {
+    let [[x0, y0, w0], [x1, y1, w1], [x2, y2, w2]] =
+        [p0, p1, p2].map(|p| [p[0], p[1], p[3]].map(f64::from));
+    let det = x0 * (y1 * w2 - y2 * w1) - y0 * (x1 * w2 - x2 * w1) + w0 * (x1 * y2 - x2 * y1);
+    // A negative viewport height flips the winding on screen.
+    let area = det * f64::from(viewport.width) * f64::from(viewport.height);
+    match front_face {
+        FrontFace::CounterClockwise => area < 0.0,
+        FrontFace::Clockwise => area > 0.0,
+    }
+}
+
+/// Edges drawn in `VK_POLYGON_MODE_LINE` for a clipped polygon of `poly_n` vertices: a point has
+/// none, and two vertices make one edge, not a closed loop.
+pub const fn clipped_polygon_edge_count(poly_n: usize) -> usize {
+    match poly_n {
+        0 | 1 => 0,
+        2 => 1,
+        _ => poly_n,
+    }
+}
+
+/// Depth-bias offset shared by the edges or vertices of a clipped polygon, taken from its first
+/// vertex and the fan triangle with the largest screen area. `poly` holds exactly the polygon's
+/// vertices; fewer than 3 define no slope and get no offset.
+pub fn clipped_polygon_depth_bias(
+    poly: &[ClipVertex],
+    viewport: &Viewport,
+    rast_opts: &RasterOptions,
+) -> f32 {
+    if !rast_opts.depth_bias_enable || poly.len() < 3 {
+        return 0.0;
+    }
+    let screen = |v: &ClipVertex| {
+        (
+            viewport.x + (v.pos[0] / v.pos[3] * 0.5 + 0.5) * viewport.width,
+            viewport.y + (v.pos[1] / v.pos[3] * 0.5 + 0.5) * viewport.height,
+        )
+    };
+    let p0 = &poly[0];
+    let (sx0, sy0) = screen(p0);
+    let mut best_fi = 1usize;
+    let mut best_abs_det = -1.0f32;
+    for fi in 1..(poly.len() - 1) {
+        let (sxa, sya) = screen(&poly[fi]);
+        let (sxb, syb) = screen(&poly[fi + 1]);
+        let d_sub = (sxa - sx0) * (syb - sy0) - (sya - sy0) * (sxb - sx0);
+        if d_sub.abs() > best_abs_det {
+            best_abs_det = d_sub.abs();
+            best_fi = fi;
+        }
+    }
+    let p1 = &poly[best_fi];
+    let p2 = &poly[best_fi + 1];
+    let (sx1, sy1) = screen(p1);
+    let (sx2, sy2) = screen(p2);
+    let bias_det = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
+    if bias_det.abs() > 1e-20 {
+        let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
+        let sz0 = z_bias + (p0.pos[2] / p0.pos[3]) * z_scale;
+        let sz1 = z_bias + (p1.pos[2] / p1.pos[3]) * z_scale;
+        let sz2 = z_bias + (p2.pos[2] / p2.pos[3]) * z_scale;
+        let inv_det = 1.0 / bias_det;
+        let db1_dx = (sy2 - sy0) * inv_det;
+        let db1_dy = -(sx2 - sx0) * inv_det;
+        let db2_dx = -(sy1 - sy0) * inv_det;
+        let db2_dy = (sx1 - sx0) * inv_det;
+        let dz_dx = db1_dx * (sz1 - sz0) + db2_dx * (sz2 - sz0);
+        let dz_dy = db1_dy * (sz1 - sz0) + db2_dy * (sz2 - sz0);
+        compute_depth_bias_offset(rast_opts, sz0, sz1, sz2, dz_dx, dz_dy)
+    } else {
+        0.0
+    }
 }
 
 /// Screen-space expanded quad (2 triangles) for a clipped point sprite or thick line segment.

@@ -96,12 +96,13 @@ use vrooom_jit::{
 };
 use vrooom_rast::{
     clip_and_expand_line_vulkan_with_interp, clip_outcode_opts, clip_polygon_outline_vulkan,
-    clip_triangle_vulkan_guard_band, compute_depth_bias_offset, evaluate_supertile_conservative,
-    expand_clipped_line_vulkan, expand_clipped_point_vulkan, expand_point_vulkan,
-    precheck_triangle, precheck_triangle_from_wave, precheck_triangle_pretransformed,
-    pretransform_wave_soa, ClipVertex, CullMode, ExpandedQuadVerts, Fixed24_8, FrontFace,
-    PixelRect, PretransformedWave, RasterOptions, SampleLocations, SuperTileCover, Viewport,
-    CLIP_DIST_VARYING_BASE, CULL_DIST_VARYING_BASE, MAX_VARYING_SCALARS,
+    clip_triangle_vulkan_guard_band, clipped_polygon_depth_bias, clipped_polygon_edge_count,
+    evaluate_supertile_conservative, expand_clipped_line_vulkan, expand_clipped_point_vulkan,
+    expand_point_vulkan, precheck_triangle, precheck_triangle_from_wave,
+    precheck_triangle_pretransformed, pretransform_wave_soa, triangle_is_front_facing, ClipVertex,
+    CullMode, ExpandedQuadVerts, Fixed24_8, FrontFace, PixelRect, PretransformedWave,
+    RasterOptions, SampleLocations, SuperTileCover, Viewport, CLIP_DIST_VARYING_BASE,
+    CULL_DIST_VARYING_BASE, MAX_VARYING_SCALARS,
 };
 use vrooom_sched::{
     box_zeroed_array, morton_st_idx, morton_tile_idx, BinTriRef, BoundedRing, CachePadded,

@@ -548,39 +548,10 @@ impl CpTokenSink<'_> {
                 }
             }
         } else {
-            // Compute polygon signed area across the full clipped fan (`clip_poly[0..poly_n]`)
-            // so degenerate clipped corners never misclassify facing.
-            let p0 = &clip_poly[0];
-            let sx0 = viewport.x + (p0.pos[0] / p0.pos[3] * 0.5 + 0.5) * viewport.width;
-            let sy0 = viewport.y + (p0.pos[1] / p0.pos[3] * 0.5 + 0.5) * viewport.height;
-            let mut det = 0.0f32;
-            let mut best_fi = 1usize;
-            let mut best_abs_det = -1.0f32;
-            for fi in 1..(poly_n - 1) {
-                let pa = &clip_poly[fi];
-                let pb = &clip_poly[fi + 1];
-                let sxa = viewport.x + (pa.pos[0] / pa.pos[3] * 0.5 + 0.5) * viewport.width;
-                let sya = viewport.y + (pa.pos[1] / pa.pos[3] * 0.5 + 0.5) * viewport.height;
-                let sxb = viewport.x + (pb.pos[0] / pb.pos[3] * 0.5 + 0.5) * viewport.width;
-                let syb = viewport.y + (pb.pos[1] / pb.pos[3] * 0.5 + 0.5) * viewport.height;
-                let d_sub = (sxa - sx0) * (syb - sy0) - (sya - sy0) * (sxb - sx0);
-                det += d_sub;
-                if d_sub.abs() > best_abs_det {
-                    best_abs_det = d_sub.abs();
-                    best_fi = fi;
-                }
-            }
-            let p1 = &clip_poly[best_fi];
-            let p2 = &clip_poly[best_fi + 1];
-            let sx1 = viewport.x + (p1.pos[0] / p1.pos[3] * 0.5 + 0.5) * viewport.width;
-            let sy1 = viewport.y + (p1.pos[1] / p1.pos[3] * 0.5 + 0.5) * viewport.height;
-            let sx2 = viewport.x + (p2.pos[0] / p2.pos[3] * 0.5 + 0.5) * viewport.width;
-            let sy2 = viewport.y + (p2.pos[1] / p2.pos[3] * 0.5 + 0.5) * viewport.height;
-            let bias_det = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
-            let is_front = match front_face {
-                FrontFace::CounterClockwise => det < 0.0,
-                FrontFace::Clockwise => det > 0.0,
-            };
+            // Facing comes from the unclipped triangle: clipping can leave a segment or a point,
+            // which has no area of its own.
+            let is_front =
+                triangle_is_front_facing(tv0.pos, tv1.pos, tv2.pos, viewport, front_face);
             let culled = match cull_mode {
                 CullMode::None => false,
                 CullMode::Front => is_front,
@@ -588,34 +559,17 @@ impl CpTokenSink<'_> {
                 CullMode::FrontAndBack => true,
             };
             if !culled {
-                let poly_bias =
-                    if rast_opts.depth_bias_enable && poly_n >= 3 && bias_det.abs() > 1e-20 {
-                        let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
-                        let sz0 = z_bias + (p0.pos[2] / p0.pos[3]) * z_scale;
-                        let sz1 = z_bias + (p1.pos[2] / p1.pos[3]) * z_scale;
-                        let sz2 = z_bias + (p2.pos[2] / p2.pos[3]) * z_scale;
-                        let inv_det = 1.0 / bias_det;
-                        let db1_dx = (sy2 - sy0) * inv_det;
-                        let db1_dy = -(sx2 - sx0) * inv_det;
-                        let db2_dx = -(sy1 - sy0) * inv_det;
-                        let db2_dy = (sx1 - sx0) * inv_det;
-                        let dz_dx = db1_dx * (sz1 - sz0) + db2_dx * (sz2 - sz0);
-                        let dz_dy = db1_dy * (sz1 - sz0) + db2_dy * (sz2 - sz0);
-                        compute_depth_bias_offset(rast_opts, sz0, sz1, sz2, dz_dx, dz_dy)
-                    } else {
-                        0.0
-                    };
+                let poly = &clip_poly[..poly_n];
+                let poly_bias = clipped_polygon_depth_bias(poly, viewport, rast_opts);
                 let quad_opts = RasterOptions {
                     depth_bias_enable: false,
                     ..*rast_opts
                 };
                 if eff_polygon_mode == sys::VK_POLYGON_MODE_LINE {
-                    // Two vertices make one edge, not a closed loop.
-                    let edges = if poly_n == 2 { 1 } else { poly_n };
-                    for i in 0..edges {
+                    for i in 0..clipped_polygon_edge_count(poly_n) {
                         if let Some((mut q, _)) = expand_clipped_line_vulkan(
-                            &clip_poly[i],
-                            &clip_poly[(i + 1) % poly_n],
+                            &poly[i],
+                            &poly[(i + 1) % poly_n],
                             viewport,
                             eff_line_width,
                             pipe.line_rasterization_mode,
@@ -638,7 +592,7 @@ impl CpTokenSink<'_> {
                         }
                     }
                 } else {
-                    for pv in &clip_poly[..poly_n] {
+                    for pv in poly {
                         if let Some(mut q) =
                             expand_clipped_point_vulkan(pv, viewport, eff_depth_clamp_enable)
                         {
