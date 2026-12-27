@@ -10150,3 +10150,332 @@ fn rejects_store_type_mismatch_copy_memory_call_and_untyped_stale_pointees() {
         );
     }
 }
+
+/// GLSL.std.450 `S*` ops read their operands as signed and `U*` ops as unsigned, whatever the
+/// `OpTypeInt` signedness says.
+mod glsl_int_ext_signedness {
+    use super::*;
+
+    /// How an operand reaches the op.
+    #[derive(Clone, Copy, Debug)]
+    enum Src {
+        /// `OpSConvert` to a signed type.
+        Signed,
+        /// `OpUConvert` to an unsigned type.
+        Unsigned,
+        /// `OpUConvert`, then `OpBitcast` to the signed type of the same width.
+        Bitcast,
+    }
+    const SRCS: [Src; 3] = [Src::Signed, Src::Unsigned, Src::Bitcast];
+
+    #[derive(Clone, Copy, Debug)]
+    enum Glsl {
+        SAbs = 5,
+        SSign = 7,
+        UMin = 38,
+        SMin = 39,
+        UMax = 41,
+        SMax = 42,
+        UClamp = 44,
+        SClamp = 45,
+    }
+
+    /// `main` with `LocalSize 8`: reads three `uvec2` per invocation, converts them to the `width`
+    /// types picked by `srcs`, applies `op`, and writes the low 32 bits of both result components.
+    /// The result type has the signedness of the first operand. With `ldexp`, the words written are
+    /// `ldexp(1.0, result)` instead, which uses the result lanes as they are.
+    fn module(op: Glsl, width: u32, srcs: &[Src], ldexp: bool) -> Vec<u32> {
+        let i = spv_inst;
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 200, 0];
+        w.extend(i(Op::Capability, &[1]));
+        match width {
+            8 => w.extend(i(Op::Capability, &[39])),
+            16 => w.extend(i(Op::Capability, &[22])),
+            64 => w.extend(i(Op::Capability, &[11])),
+            _ => {}
+        }
+        // "GLSL.std.450"
+        w.extend(i(
+            Op::ExtInstImport,
+            &[90, 0x4C53_4C47, 0x6474_732E, 0x3035_342E, 0],
+        ));
+        w.extend(i(Op::MemoryModel, &[0, 1]));
+        w.extend(i(Op::EntryPoint, &[5, 40, 0x6e69_616d, 0, 17, 13, 14]));
+        w.extend(i(Op::ExecutionMode, &[40, 17, 8, 1, 1]));
+        w.extend(i(Op::Decorate, &[17, 11, 29])); // BuiltIn LocalInvocationIndex
+        w.extend(i(Op::Decorate, &[9, 6, 4]));
+        w.extend(i(Op::Decorate, &[10, 2]));
+        w.extend(i(Op::MemberDecorate, &[10, 0, 35, 0]));
+        for (id, binding) in [(13, 0), (14, 1)] {
+            w.extend(i(Op::Decorate, &[id, 34, 0]));
+            w.extend(i(Op::Decorate, &[id, 33, binding]));
+        }
+        w.extend(i(Op::TypeVoid, &[1]));
+        w.extend(i(Op::TypeFunction, &[2, 1]));
+        w.extend(i(Op::TypeInt, &[3, 32, 0]));
+        w.extend(i(Op::TypeFloat, &[7, 32]));
+        w.extend(i(Op::TypeInt, &[4, 32, 1]));
+        w.extend(i(Op::TypeVector, &[5, 3, 2]));
+        w.extend(i(Op::TypeVector, &[6, 4, 2]));
+        // Unsigned and signed scalar/vec2 types of the tested width.
+        let (uvec, ivec) = if width == 32 {
+            (5, 6)
+        } else {
+            w.extend(i(Op::TypeInt, &[20, width, 0]));
+            w.extend(i(Op::TypeInt, &[21, width, 1]));
+            w.extend(i(Op::TypeVector, &[22, 20, 2]));
+            w.extend(i(Op::TypeVector, &[23, 21, 2]));
+            (22, 23)
+        };
+        w.extend(i(Op::TypeRuntimeArray, &[9, 3]));
+        w.extend(i(Op::TypeStruct, &[10, 9]));
+        w.extend(i(Op::TypePointer, &[11, 12, 10]));
+        w.extend(i(Op::TypePointer, &[12, 12, 3]));
+        w.extend(i(Op::TypePointer, &[16, 1, 3]));
+        w.extend(i(Op::Variable, &[11, 13, 12]));
+        w.extend(i(Op::Variable, &[11, 14, 12]));
+        w.extend(i(Op::Variable, &[16, 17, 1]));
+        for v in 0..8 {
+            w.extend(i(Op::Constant, &[3, 30 + v, v]));
+        }
+        w.extend(i(Op::Constant, &[7, 38, 1.0_f32.to_bits()]));
+        w.extend(i(Op::Function, &[1, 40, 0, 2]));
+        w.extend(i(Op::Label, &[41]));
+        w.extend(i(Op::Load, &[3, 42, 17]));
+        w.extend(i(Op::IMul, &[3, 43, 42, 36])); // tid * 6
+        let mut next = 100;
+        let mut id = || {
+            next += 1;
+            next
+        };
+        let mut args = Vec::new();
+        for (operand, &src) in srcs.iter().enumerate() {
+            let mut comps = [0; 2];
+            for (c, comp) in comps.iter_mut().enumerate() {
+                let (index, ptr) = (id(), id());
+                *comp = id();
+                let offset = 30 + (operand * 2 + c) as u32;
+                w.extend(i(Op::IAdd, &[3, index, 43, offset]));
+                w.extend(i(Op::AccessChain, &[12, ptr, 13, 30, index]));
+                w.extend(i(Op::Load, &[3, *comp, ptr]));
+            }
+            let raw = id();
+            w.extend(i(Op::CompositeConstruct, &[5, raw, comps[0], comps[1]]));
+            // At width 32 there is nothing to convert, only a signedness to change.
+            let mut value = raw;
+            if width != 32 {
+                let (convert, ty) = match src {
+                    Src::Signed => (Op::SConvert, ivec),
+                    _ => (Op::UConvert, uvec),
+                };
+                value = id();
+                w.extend(i(convert, &[ty, value, raw]));
+            }
+            if matches!((src, width), (Src::Bitcast, _) | (Src::Signed, 32)) {
+                let unsigned = value;
+                value = id();
+                w.extend(i(Op::Bitcast, &[ivec, value, unsigned]));
+            }
+            args.push(value);
+        }
+        let (result_ty, elem_ty) = match (srcs[0], width) {
+            (Src::Unsigned, 32) => (uvec, 3),
+            (_, 32) => (ivec, 4),
+            (Src::Unsigned, _) => (uvec, 20),
+            _ => (ivec, 21),
+        };
+        let result = id();
+        let mut ext = vec![result_ty, result, 90, op as u32];
+        ext.extend(args);
+        w.extend(i(Op::ExtInst, &ext));
+        w.extend(i(Op::IMul, &[3, 44, 42, 32])); // tid * 2
+        for c in 0..2u32 {
+            let (elem, word, index, ptr) = (id(), id(), id(), id());
+            w.extend(i(Op::CompositeExtract, &[elem_ty, elem, result, c]));
+            if ldexp {
+                let power = id();
+                w.extend(i(Op::ExtInst, &[7, power, 90, 53, 38, elem]));
+                w.extend(i(Op::Bitcast, &[3, word, power]));
+            } else if width == 32 {
+                w.extend(i(Op::Bitcast, &[3, word, elem]));
+            } else {
+                w.extend(i(Op::UConvert, &[3, word, elem]));
+            }
+            w.extend(i(Op::IAdd, &[3, index, 44, 30 + c]));
+            w.extend(i(Op::AccessChain, &[12, ptr, 14, 30, index]));
+            w.extend(i(Op::Store, &[ptr, word]));
+        }
+        w.extend(i(Op::Return, &[]));
+        w.extend(i(Op::FunctionEnd, &[]));
+        w
+    }
+
+    fn run(cs: &CompiledComputeShader, input: &[u32], out: &mut [u32]) {
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: input.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(input) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr().cast(),
+            size: core::mem::size_of_val(out) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 16,
+            exec_mask: 0xFF,
+            local_size: cs.local_size,
+            num_workgroups: [1; 3],
+            descriptors: &*desc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+    }
+
+    /// The reference result, computed in 64 bits from the operand bit patterns.
+    fn reference(op: Glsl, width: u32, bits: &[u64]) -> u64 {
+        let mask = u64::MAX >> (64 - width);
+        let s = |n: usize| ((bits[n] << (64 - width)) as i64) >> (64 - width);
+        let u = |n: usize| bits[n];
+        let r = match op {
+            Glsl::SAbs => s(0).wrapping_abs() as u64,
+            Glsl::SSign => s(0).signum() as u64,
+            Glsl::SMin => s(0).min(s(1)) as u64,
+            Glsl::SMax => s(0).max(s(1)) as u64,
+            Glsl::UMin => u(0).min(u(1)),
+            Glsl::UMax => u(0).max(u(1)),
+            Glsl::SClamp => s(0).max(s(1)).min(s(2)) as u64,
+            Glsl::UClamp => u(0).max(u(1)).min(u(2)),
+        };
+        r & mask
+    }
+
+    /// Runs `op` over every ordered pair of boundary values of `width` for the given sources.
+    fn check(op: Glsl, width: u32, srcs: &[Src]) {
+        let low = width.min(32);
+        let mask = u32::MAX >> (32 - low);
+        let min = 1u32 << (low - 1);
+        let values = [0, 1, 2, min - 1, min, min + 1, mask - 1, mask];
+        // The `width`-bit pattern an operand holds after its conversion from `u32`.
+        let widen = |src: Src, v: u32| match (width, src) {
+            (64, Src::Signed) => v as i32 as u64,
+            _ => u64::from(v),
+        };
+        let cs = compile_compute_shader(&module(op, width, srcs, false), "main").unwrap();
+        for rotate in 0..8 {
+            let mut input = [0u32; 8 * 6];
+            for tid in 0..8 {
+                for c in 0..2 {
+                    let n = tid + 3 * c;
+                    let mut v = [
+                        values[n % 8],
+                        values[(n + rotate) % 8],
+                        values[(n + 2 * rotate + 3) % 8],
+                    ];
+                    // Clamp is undefined for `minVal > maxVal`.
+                    let key = |x: u32| match op {
+                        Glsl::SClamp => i64::from(((x << (32 - low)) as i32) >> (32 - low)),
+                        _ => i64::from(x),
+                    };
+                    if matches!(op, Glsl::SClamp | Glsl::UClamp) && key(v[1]) > key(v[2]) {
+                        v.swap(1, 2);
+                    }
+                    for (operand, &x) in v.iter().enumerate() {
+                        input[tid * 6 + operand * 2 + c] = x;
+                    }
+                }
+            }
+            let mut out = [0xDEAD_BEEF_u32; 16];
+            run(&cs, &input, &mut out);
+            for tid in 0..8 {
+                for c in 0..2 {
+                    let bits: Vec<u64> = srcs
+                        .iter()
+                        .enumerate()
+                        .map(|(n, &src)| widen(src, input[tid * 6 + n * 2 + c]))
+                        .collect();
+                    let expected = reference(op, width, &bits) as u32;
+                    assert_eq!(
+                        out[tid * 2 + c],
+                        expected,
+                        "{op:?} i{width} {srcs:?} operands {bits:#x?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_small(op: Glsl, arity: u32) {
+        for width in [8, 16] {
+            for combo in 0..3usize.pow(arity) {
+                let srcs: Vec<Src> = (0..arity)
+                    .map(|n| SRCS[combo / 3usize.pow(n) % 3])
+                    .collect();
+                check(op, width, &srcs);
+            }
+        }
+    }
+
+    #[test]
+    fn small_int_smin_smax_read_operands_as_signed() {
+        check_small(Glsl::SMin, 2);
+        check_small(Glsl::SMax, 2);
+    }
+
+    #[test]
+    fn small_int_sclamp_reads_operands_as_signed() {
+        check_small(Glsl::SClamp, 3);
+    }
+
+    #[test]
+    fn small_int_sabs_ssign_read_operands_as_signed() {
+        check_small(Glsl::SAbs, 1);
+        check_small(Glsl::SSign, 1);
+    }
+
+    #[test]
+    fn small_int_umin_umax_uclamp_read_operands_as_unsigned() {
+        check_small(Glsl::UMin, 2);
+        check_small(Glsl::UMax, 2);
+        check_small(Glsl::UClamp, 3);
+    }
+
+    #[test]
+    fn wide_int_ext_ops_keep_their_lanes() {
+        for (op, arity) in [
+            (Glsl::SAbs, 1),
+            (Glsl::SSign, 1),
+            (Glsl::SMin, 2),
+            (Glsl::SMax, 2),
+            (Glsl::UMin, 2),
+            (Glsl::UMax, 2),
+            (Glsl::SClamp, 3),
+            (Glsl::UClamp, 3),
+        ] {
+            check(op, 32, &[Src::Signed; 3][..arity]);
+            check(op, 32, &[Src::Unsigned; 3][..arity]);
+            check(op, 64, &[Src::Signed; 3][..arity]);
+        }
+    }
+
+    #[test]
+    fn small_int_ext_results_are_reextended_to_the_result_type() {
+        for width in [8, 16] {
+            for (op, arity) in [
+                (Glsl::SAbs, 1),
+                (Glsl::UMin, 2),
+                (Glsl::UMax, 2),
+                (Glsl::UClamp, 3),
+            ] {
+                let spv = module(op, width, &[Src::Signed; 3][..arity], true);
+                let cs = compile_compute_shader(&spv, "main").unwrap();
+                let mut out = [u32::MAX; 16];
+                // Every operand is MIN, and so is each result: `ldexp(1.0, MIN)` is far below one.
+                run(&cs, &[1 << (width - 1); 48], &mut out);
+                assert!(
+                    out.iter().all(|&x| f32::from_bits(x) < 1.0),
+                    "{op:?} i{width}: {out:#x?}"
+                );
+            }
+        }
+    }
+}

@@ -593,6 +593,20 @@ impl<'a> WaveLowerer<'a> {
         val
     }
 
+    /// Operand of an op whose opcode, not the operand type, fixes how 8/16-bit values are read.
+    fn eval_int_operand(
+        &mut self,
+        id: u32,
+        res_ty: u32,
+        signed: bool,
+    ) -> Result<SimdVal, CompileError> {
+        let val = self.eval_val(id)?;
+        let Some((w, _)) = self.int_scalar_info(res_ty) else {
+            return Ok(val);
+        };
+        Ok(self.map_unary(&val, |s, v| s.normalize_small_int_vec(v, w, signed)))
+    }
+
     pub(super) fn emit_shift(&mut self, inst: &SpirvInst, kind: u8) -> Result<(), CompileError> {
         // kind: 0 = shl, 1 = ushr, 2 = sshr
         let (rt, rid) = self.inst_result_pair(inst)?;
@@ -793,8 +807,9 @@ impl<'a> WaveLowerer<'a> {
                 self.map_unary(&a, |s, v| s.fb.ins().fabs(v))
             }
             GlslStd450Op::SAbs => {
-                let a = self.eval_val(args[0])?;
-                self.map_unary(&a, |s, v| s.fb.ins().iabs(v))
+                let a = self.eval_int_operand(args[0], res_ty, true)?;
+                let r = self.map_unary(&a, |s, v| s.fb.ins().iabs(v));
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::Sqrt => {
                 let a = self.eval_val(args[0])?;
@@ -841,8 +856,8 @@ impl<'a> WaveLowerer<'a> {
                 })
             }
             GlslStd450Op::SSign => {
-                let a = self.eval_val(args[0])?;
-                self.map_unary(&a, |s, v| {
+                let a = self.eval_int_operand(args[0], res_ty, true)?;
+                let r = self.map_unary(&a, |s, v| {
                     if s.fb.func.dfg.value_type(v) == types::I64 {
                         let z = s.fb.ins().iconst(types::I64, 0);
                         let p1 = s.fb.ins().iconst(types::I64, 1);
@@ -860,7 +875,8 @@ impl<'a> WaveLowerer<'a> {
                         let r1 = s.masked_select(gt, p1, z);
                         s.masked_select(lt, m1, r1)
                     }
-                })
+                });
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::Radians => {
                 let a = self.eval_val(args[0])?;
@@ -926,20 +942,28 @@ impl<'a> WaveLowerer<'a> {
                 })
             }
             GlslStd450Op::SMin => {
-                let (a, b) = (self.eval_val(args[0])?, self.eval_val(args[1])?);
-                self.map_binary(&a, &b, |s, x, y| s.fb.ins().smin(x, y))
+                let a = self.eval_int_operand(args[0], res_ty, true)?;
+                let b = self.eval_int_operand(args[1], res_ty, true)?;
+                let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().smin(x, y));
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::SMax => {
-                let (a, b) = (self.eval_val(args[0])?, self.eval_val(args[1])?);
-                self.map_binary(&a, &b, |s, x, y| s.fb.ins().smax(x, y))
+                let a = self.eval_int_operand(args[0], res_ty, true)?;
+                let b = self.eval_int_operand(args[1], res_ty, true)?;
+                let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().smax(x, y));
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::UMin => {
-                let (a, b) = (self.eval_val(args[0])?, self.eval_val(args[1])?);
-                self.map_binary(&a, &b, |s, x, y| s.fb.ins().umin(x, y))
+                let a = self.eval_int_operand(args[0], res_ty, false)?;
+                let b = self.eval_int_operand(args[1], res_ty, false)?;
+                let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().umin(x, y));
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::UMax => {
-                let (a, b) = (self.eval_val(args[0])?, self.eval_val(args[1])?);
-                self.map_binary(&a, &b, |s, x, y| s.fb.ins().umax(x, y))
+                let a = self.eval_int_operand(args[0], res_ty, false)?;
+                let b = self.eval_int_operand(args[1], res_ty, false)?;
+                let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().umax(x, y));
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::FClamp => {
                 let (x, lo, hi) = (
@@ -973,21 +997,23 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::SClamp => {
                 let (x, lo, hi) = (
-                    self.eval_val(args[0])?,
-                    self.eval_val(args[1])?,
-                    self.eval_val(args[2])?,
+                    self.eval_int_operand(args[0], res_ty, true)?,
+                    self.eval_int_operand(args[1], res_ty, true)?,
+                    self.eval_int_operand(args[2], res_ty, true)?,
                 );
                 let t = self.map_binary(&x, &lo, |s, a, b| s.fb.ins().smax(a, b));
-                self.map_binary(&t, &hi, |s, a, b| s.fb.ins().smin(a, b))
+                let r = self.map_binary(&t, &hi, |s, a, b| s.fb.ins().smin(a, b));
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::UClamp => {
                 let (x, lo, hi) = (
-                    self.eval_val(args[0])?,
-                    self.eval_val(args[1])?,
-                    self.eval_val(args[2])?,
+                    self.eval_int_operand(args[0], res_ty, false)?,
+                    self.eval_int_operand(args[1], res_ty, false)?,
+                    self.eval_int_operand(args[2], res_ty, false)?,
                 );
                 let t = self.map_binary(&x, &lo, |s, a, b| s.fb.ins().umax(a, b));
-                self.map_binary(&t, &hi, |s, a, b| s.fb.ins().umin(a, b))
+                let r = self.map_binary(&t, &hi, |s, a, b| s.fb.ins().umin(a, b));
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::Step => {
                 let (edge, x) = (self.eval_val(args[0])?, self.eval_val(args[1])?);
