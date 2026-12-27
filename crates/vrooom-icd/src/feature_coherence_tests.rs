@@ -192,7 +192,7 @@ const NO_FEATURE_STRUCT: &[&str] = &[
     "VK_EXT_memory_budget", "VK_KHR_external_fence", "VK_KHR_external_fence_fd",
     "VK_KHR_swapchain_mutable_format", "VK_GOOGLE_display_timing",
     "VK_EXT_shader_viewport_index_layer", "VK_KHR_deferred_host_operations",
-    "VK_EXT_hdr_metadata", "VK_ANDROID_native_buffer", "VK_ANDROID_external_memory_android_hardware_buffer",
+    "VK_ANDROID_native_buffer", "VK_ANDROID_external_memory_android_hardware_buffer",
 ];
 
 /// The `VkBool32` members VROOOM reports for `s_type`, if it answers it.
