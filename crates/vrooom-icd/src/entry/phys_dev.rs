@@ -616,6 +616,11 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
                 extendedDynamicState2PatchControlPoints
             )
         }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceMultiDrawFeaturesEXT>(node);
+            f.multiDraw = sys::VK_TRUE;
+            feat_end!(sys::VkPhysicalDeviceMultiDrawFeaturesEXT, multiDraw)
+        }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceExtendedDynamicState3FeaturesEXT>(node);
             // Only the wired subset is advertised; every other EDS3 bit stays FALSE.
@@ -1940,6 +1945,10 @@ impl VrooomDriver {
                     node,
                 );
                 p.dynamicPrimitiveTopologyUnrestricted = sys::VK_FALSE;
+            }
+            sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT => {
+                let p = zero_out_struct::<sys::VkPhysicalDeviceMultiDrawPropertiesEXT>(node);
+                p.maxMultiDrawCount = 2048;
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES => {
                 let _ = zero_out_struct::<sys::VkPhysicalDeviceProtectedMemoryProperties>(node);

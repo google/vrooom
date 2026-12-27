@@ -125,6 +125,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_EXT_shader_stencil_export",
     "VK_EXT_index_type_uint8",
     "VK_KHR_index_type_uint8",
+    "VK_EXT_multi_draw",
     "VK_EXT_primitive_topology_list_restart",
     "VK_EXT_4444_formats",
     "VK_EXT_depth_clip_control",

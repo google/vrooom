@@ -114,6 +114,7 @@ const FEATURE_STRUCTS: &[FeatureStruct] = &[
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES, &["VK_KHR_dynamic_rendering_local_read"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES, &["VK_KHR_global_priority", "VK_EXT_global_priority_query"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES, &["VK_KHR_index_type_uint8", "VK_EXT_index_type_uint8"]),
+    ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT, &["VK_EXT_multi_draw"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT, &["VK_EXT_primitive_topology_list_restart"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT, &["VK_EXT_4444_formats"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT, &["VK_EXT_depth_clip_control"]),

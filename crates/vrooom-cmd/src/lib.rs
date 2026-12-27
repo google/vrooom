@@ -721,6 +721,27 @@ pub struct CmdDrawIndexedPayload {
     pub _pad: u32,
 }
 
+/// Largest number of `VK_EXT_multi_draw` entries carried by one token.
+pub const MULTI_DRAW_TOKEN_MAX: u32 = 1024;
+
+/// Header of a `DrawMulti*EXT` token, followed by `draw_count` [`CmdMultiDrawEntry`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CmdDrawMultiPayload {
+    pub instance_count: u32,
+    pub first_instance: u32,
+    pub first_draw_index: u32,
+    pub draw_count: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CmdMultiDrawEntry {
+    pub first: u32,
+    pub count: u32,
+    pub vertex_offset: i32,
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CmdDrawIndirectPayload {
