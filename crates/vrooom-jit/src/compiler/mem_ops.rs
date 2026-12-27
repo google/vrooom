@@ -3116,10 +3116,28 @@ impl<'a> WaveLowerer<'a> {
                     Some(SpirvType::Struct { member_tys, .. }) => member_tys.clone(),
                     _ => Vec::new(),
                 };
+                let expected = self.type_component_types(struct_ty);
+                let types_match = comps.len() == expected.len()
+                    && comps
+                        .iter()
+                        .zip(expected.iter())
+                        .all(|(&cv, &et)| self.fb.func.dfg.value_type(cv) == et);
+                if !types_match {
+                    return Err(CompileError::Unsupported(format!(
+                        "OpStore to stage Block type %{struct_ty} expects {} component(s), got {} with matching scalar/vector types",
+                        expected.len(),
+                        comps.len()
+                    )));
+                }
                 let mut cursor = 0usize;
                 for (m, mty) in member_tys.into_iter().enumerate() {
                     let count = self.type_component_types(mty).len();
-                    let slice = &comps[cursor..(cursor + count).min(comps.len())];
+                    let end = cursor.saturating_add(count).min(comps.len());
+                    let Some(slice) = comps.get(cursor..end) else {
+                        return Err(CompileError::Unsupported(format!(
+                            "OpStore to stage Block type %{struct_ty} has an invalid member range"
+                        )));
+                    };
                     cursor += count;
                     let sub_ptr = if let Some(&bi) =
                         self.spv.member_builtins.get(&(struct_ty, m as u32))
