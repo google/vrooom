@@ -20,9 +20,11 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    BuiltIn, Decoration, ExecutionMode, ExecutionModel, GlslStd450Op, Op, SpirvDecodeError,
-    SpirvHeader, SpirvModuleView, StorageClass,
+    BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, GlslStd450Op, Op,
+    SpirvDecodeError, SpirvHeader, SpirvModuleView, StorageClass,
 };
+
+mod untyped;
 
 #[derive(Clone, Debug)]
 pub enum SpirvType {
@@ -58,6 +60,7 @@ pub enum SpirvType {
         is_block: bool,
         is_buffer_block: bool,
     },
+    /// `pointee_ty` is 0 for `OpTypeUntypedPointerKHR`.
     Pointer {
         storage_class: StorageClass,
         pointee_ty: u32,
@@ -121,6 +124,7 @@ pub struct Decorations {
     pub stream: Option<u32>,
     pub block: bool,
     pub buffer_block: bool,
+    pub aliased: bool,
     pub flat: bool,
     pub no_perspective: bool,
     pub centroid: bool,
@@ -292,6 +296,8 @@ pub struct SpirvModule {
     pub functions: HashMap<u32, SpirvFunction>,
     pub has_control_barrier: bool,
     pub uses_float_controls: bool,
+    /// The module declares the `UntypedPointersKHR` capability.
+    pub untyped_pointers: bool,
 }
 
 /// Convert IEEE-754 binary16 bits to `f32`.
@@ -457,6 +463,7 @@ impl SpirvModule {
                 }
                 Decoration::Block => entry.block = true,
                 Decoration::BufferBlock => entry.buffer_block = true,
+                Decoration::Aliased => entry.aliased = true,
                 Decoration::Flat => entry.flat = true,
                 Decoration::NoPerspective => entry.no_perspective = true,
                 Decoration::Centroid => entry.centroid = true,
@@ -564,6 +571,7 @@ impl SpirvModule {
             functions: HashMap::new(),
             has_control_barrier: false,
             uses_float_controls: false,
+            untyped_pointers: false,
         };
 
         let mut local_sizes: HashMap<u32, [u32; 3]> = HashMap::new();
@@ -584,6 +592,7 @@ impl SpirvModule {
         let mut val_types: HashMap<u32, u32> = HashMap::new();
         let mut cur_func: Option<SpirvFunction> = None;
         let mut cur_block: Option<SpirvBlock> = None;
+        let mut untyped_ptr_types: HashSet<u32> = HashSet::new();
         let mut max_seen_id: u32 = 0;
 
         for inst_res in view.instructions() {
@@ -599,6 +608,11 @@ impl SpirvModule {
                 }
             }
             match inst.op {
+                Op::Capability => {
+                    if ops.first() == Some(&(Capability::UntypedPointersKHR as u32)) {
+                        module.untyped_pointers = true;
+                    }
+                }
                 Op::ExtInstImport => {
                     if ops.len() >= 2 {
                         let id = ops[0];
@@ -826,7 +840,8 @@ impl SpirvModule {
                         },
                     );
                 }
-                Op::TypePointer if ops.len() >= 3 => {
+                // Pointee 0 is invalid here and stands for an untyped pointer in `SpirvType`.
+                Op::TypePointer if ops.len() >= 3 && ops[2] != untyped::UNTYPED_POINTEE => {
                     if let Some(sc) = StorageClass::from_u32(ops[1]) {
                         module.types.insert(
                             ops[0],
@@ -836,6 +851,22 @@ impl SpirvModule {
                             },
                         );
                     }
+                }
+                Op::TypeUntypedPointerKHR if ops.len() >= 2 => {
+                    let Some(sc) = StorageClass::from_u32(ops[1]) else {
+                        return Err(SpirvDecodeError::InvalidUntypedPointer {
+                            id: ops[0],
+                            reason: "unknown storage class",
+                        });
+                    };
+                    module.types.insert(
+                        ops[0],
+                        SpirvType::Pointer {
+                            storage_class: sc,
+                            pointee_ty: untyped::UNTYPED_POINTEE,
+                        },
+                    );
+                    untyped_ptr_types.insert(ops[0]);
                 }
                 Op::TypeFunction if ops.len() >= 2 => {
                     module.types.insert(
@@ -931,14 +962,25 @@ impl SpirvModule {
                         .consts
                         .insert(ops[1], SpirvConst::Undef { ty_id: ops[0] });
                 }
-                Op::Variable if ops.len() >= 3 => {
+                Op::Variable | Op::UntypedVariableKHR if ops.len() >= 3 => {
                     let ptr_ty = ops[0];
                     let id = ops[1];
                     let sc = StorageClass::from_u32(ops[2]).unwrap_or(StorageClass::Function);
-                    let init = ops.get(3).copied();
-                    let pointee_ty = match module.types.get(&ptr_ty) {
-                        Some(SpirvType::Pointer { pointee_ty, .. }) => *pointee_ty,
-                        _ => 0,
+                    // An untyped variable has its Data Type before the initializer.
+                    let (pointee_ty, init) = if inst.op == Op::UntypedVariableKHR {
+                        if !untyped_ptr_types.contains(&ptr_ty) {
+                            return Err(SpirvDecodeError::InvalidUntypedPointer {
+                                id,
+                                reason: "an untyped variable needs an untyped pointer type",
+                            });
+                        }
+                        (ops.get(3).copied().unwrap_or(0), ops.get(4).copied())
+                    } else {
+                        let pointee_ty = match module.types.get(&ptr_ty) {
+                            Some(SpirvType::Pointer { pointee_ty, .. }) => *pointee_ty,
+                            _ => 0,
+                        };
+                        (pointee_ty, ops.get(3).copied())
                     };
                     let var = SpirvVar {
                         id,
@@ -1344,6 +1386,7 @@ impl SpirvModule {
                 var.decorations = d.clone();
             }
         }
+        untyped::lower_untyped_pointers(&mut module, &untyped_ptr_types)?;
 
         Ok(module)
     }
@@ -1598,6 +1641,17 @@ impl SpirvModule {
         self.entry_points
             .iter()
             .find(|ep| ep.model == model && ep.name == name)
+    }
+
+    /// Whether a Workgroup variable starts at offset 0 of the workgroup memory, on top of the
+    /// other such variables (VK_KHR_workgroup_memory_explicit_layout), instead of owning a range.
+    /// Several Block variables always alias, except that `SPV_KHR_untyped_pointers` lets modules
+    /// leave out `Aliased` on those that do not.
+    pub fn workgroup_var_aliases(&self, var: &SpirvVar) -> bool {
+        matches!(
+            self.types.get(&var.pointee_ty),
+            Some(SpirvType::Struct { is_block: true, .. })
+        ) && (var.decorations.aliased || !self.untyped_pointers)
     }
 
     pub fn const_as_u32(&self, id: u32) -> Option<u32> {
@@ -2253,7 +2307,8 @@ impl SpirvModule {
                 SpirvType::Pointer { pointee_ty, .. } => {
                     // Pointer types may legally form self-referential physical storage structs
                     // (e.g. linked lists via BDA), so verify existence without recursing.
-                    if !types.contains_key(pointee_ty) {
+                    // An untyped pointer has no pointee to verify.
+                    if *pointee_ty != untyped::UNTYPED_POINTEE && !types.contains_key(pointee_ty) {
                         return Err(SpirvValidationError::UndefinedType(*pointee_ty));
                     }
                 }
@@ -2473,8 +2528,9 @@ impl SpirvModule {
         }
         for (&gid, gv) in &self.global_vars {
             check_id(gid)?;
+            // Not the pointee of `ptr_ty`, which an untyped variable does not have.
             let pointee = match self.types.get(&gv.ptr_ty) {
-                Some(SpirvType::Pointer { pointee_ty, .. }) => *pointee_ty,
+                Some(SpirvType::Pointer { .. }) => gv.pointee_ty,
                 _ => return Err(SpirvValidationError::InvalidType(gv.ptr_ty)),
             };
             match gv.storage_class {
@@ -2487,10 +2543,7 @@ impl SpirvModule {
                         &mut align_memo,
                         &mut trunc,
                     ) as u64;
-                    let is_block_struct = matches!(
-                        self.types.get(&pointee),
-                        Some(SpirvType::Struct { is_block: true, .. })
-                    );
+                    let is_block_struct = self.workgroup_var_aliases(gv);
                     if is_block_struct {
                         max_block_lds = max_block_lds.max(sz);
                     } else {

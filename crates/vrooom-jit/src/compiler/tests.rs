@@ -7273,6 +7273,1378 @@ fn jit_workgroup_many_small_vars_and_vec_alignment() {
     assert_eq!(&out[8..11], &[50, 60, 70]);
 }
 
+mod untyped_pointers;
+
+mod copy_memory_sized {
+    use super::*;
+    use vrooom_spirv::Decoration;
+
+    // Raw SPIR-V so the compiler sees opcode 64, including copies whose byte count
+    // differs from the u32 pointee. Fixed ids:
+    //   %3 u32, %4 u64, %5 = 0, %6 = 4, %7 = 7, %24 = 16, %25 = 1, %42 bool
+    //   %13/%14/%15: StorageBuffer source / target / sizes blocks (binding 0/1/2)
+    //   %18 lane, %19 = lane * 4, %20 = &source[%19], %21 = &target[%19]
+    #[derive(Default)]
+    struct Shader {
+        fragment: bool,
+        /// Vertex (0) or Geometry (3) execution model instead of `fragment` or compute.
+        model: Option<u32>,
+        decorations: Vec<Vec<u32>>,
+        declarations: Vec<Vec<u32>>,
+        locals: Vec<Vec<u32>>,
+        body: Vec<Vec<u32>>,
+        functions: Vec<Vec<u32>>,
+    }
+
+    fn op(o: Op, ops: &[u32]) -> Vec<u32> {
+        spv_inst(o, ops)
+    }
+
+    fn copy(dst: u32, src: u32, size: u32) -> Vec<u32> {
+        op(Op::CopyMemorySized, &[dst, src, size])
+    }
+
+    impl Shader {
+        fn words(&self) -> Vec<u32> {
+            let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 200, 0];
+            // Shader, Int64, Int8, Int16, GroupNonUniform, VariablePointers{StorageBuffer},
+            // PhysicalStorageBufferAddresses, UntypedPointersKHR (permits OpCopyMemorySized).
+            for cap in [1, 11, 39, 22, 61, 4441, 4442, 5347, 4473] {
+                w.extend(op(Op::Capability, &[cap]));
+            }
+            if self.model == Some(3) {
+                w.extend(op(Op::Capability, &[2])); // Geometry
+            }
+            let mut ext = b"SPV_KHR_untyped_pointers".to_vec();
+            ext.resize((ext.len() / 4 + 1) * 4, 0);
+            let ext: Vec<u32> = ext
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            w.extend(op(Op::Extension, &ext));
+            w.extend(op(Op::MemoryModel, &[5348, 1])); // PhysicalStorageBuffer64 GLSL450
+            let (model, builtin) = if self.fragment {
+                (4, BuiltIn::SubgroupLocalInvocationId)
+            } else {
+                (5, BuiltIn::LocalInvocationIndex)
+            };
+            let (model, builtin) = match self.model {
+                Some(model) => (model, BuiltIn::SubgroupLocalInvocationId),
+                None => (model, builtin),
+            };
+            let mut entry = vec![model, 40, 0x6e69616d, 0, 13, 14, 15, 17];
+            entry.extend(
+                self.declarations
+                    .iter()
+                    .filter(|i| i[0] & 0xffff == Op::Variable as u32)
+                    .map(|i| i[2]),
+            );
+            w.extend(op(Op::EntryPoint, &entry));
+            if self.fragment {
+                w.extend(op(Op::ExecutionMode, &[40, 7])); // OriginUpperLeft
+            } else if self.model == Some(3) {
+                // Triangles in, triangle strip of at most 3 vertices out.
+                for mode in [&[40, 22][..], &[40, 29], &[40, 26, 3]] {
+                    w.extend(op(Op::ExecutionMode, mode));
+                }
+            } else if self.model.is_none() {
+                w.extend(op(Op::ExecutionMode, &[40, 17, 64, 1, 1]));
+            }
+            w.extend(op(Op::Decorate, &[17, 11, builtin as u32]));
+            if self.fragment {
+                w.extend(op(Op::Decorate, &[17, 14])); // Flat
+            }
+            w.extend(op(Op::Decorate, &[9, 6, 4])); // ArrayStride
+            w.extend(op(Op::Decorate, &[10, 2])); // Block
+            w.extend(op(Op::MemberDecorate, &[10, 0, 35, 0]));
+            for id in 13..=15 {
+                w.extend(op(Op::Decorate, &[id, 34, 0]));
+                w.extend(op(Op::Decorate, &[id, 33, id - 13]));
+            }
+            w.extend(self.decorations.iter().flatten());
+            w.extend(op(Op::TypeVoid, &[1]));
+            w.extend(op(Op::TypeFunction, &[2, 1]));
+            w.extend(op(Op::TypeInt, &[3, 32, 0]));
+            w.extend(op(Op::TypeInt, &[4, 64, 0]));
+            w.extend(op(Op::TypeBool, &[42]));
+            for (id, v) in [(5, 0), (6, 4), (7, 7), (8, 256), (24, 16), (25, 1)] {
+                w.extend(op(Op::Constant, &[3, id, v]));
+            }
+            w.extend(op(Op::TypeArray, &[9, 3, 8]));
+            w.extend(op(Op::TypeStruct, &[10, 9]));
+            w.extend(op(Op::TypePointer, &[11, 12, 10]));
+            w.extend(op(Op::TypePointer, &[12, 12, 3]));
+            for id in 13..=15 {
+                w.extend(op(Op::Variable, &[11, id, 12]));
+            }
+            w.extend(op(Op::TypePointer, &[16, 1, 3]));
+            w.extend(op(Op::Variable, &[16, 17, 1]));
+            w.extend(self.declarations.iter().flatten());
+            w.extend(op(Op::Function, &[1, 40, 0, 2]));
+            w.extend(op(Op::Label, &[41]));
+            w.extend(self.locals.iter().flatten());
+            w.extend(op(Op::Load, &[3, 18, 17]));
+            w.extend(op(Op::IMul, &[3, 19, 18, 6]));
+            w.extend(op(Op::AccessChain, &[12, 20, 13, 5, 19]));
+            w.extend(op(Op::AccessChain, &[12, 21, 14, 5, 19]));
+            w.extend(self.body.iter().flatten());
+            w.extend(op(Op::Return, &[]));
+            w.extend(op(Op::FunctionEnd, &[]));
+            w.extend(self.functions.iter().flatten());
+            w
+        }
+
+        fn compute(&self) -> CompiledComputeShader {
+            compile_compute_shader(&self.words(), "main").unwrap()
+        }
+
+        fn compile_error(&self) -> String {
+            match compile_compute_shader(&self.words(), "main") {
+                Err(CompileError::Unsupported(msg)) => msg,
+                Err(other) => panic!("expected Unsupported, got {other:?}"),
+                Ok(_) => panic!("expected the compile to fail"),
+            }
+        }
+    }
+
+    /// `body` only, no extra declarations.
+    fn compute(body: Vec<Vec<u32>>) -> CompiledComputeShader {
+        Shader {
+            body,
+            ..Default::default()
+        }
+        .compute()
+    }
+
+    /// Load `sizes[lane]` into %51.
+    fn load_lane_size() -> Vec<Vec<u32>> {
+        vec![
+            op(Op::AccessChain, &[12, 50, 15, 5, 18]),
+            op(Op::Load, &[3, 51, 50]),
+        ]
+    }
+
+    fn buffers(src: &mut [u8], dst: &mut [u8], sizes: &mut [u32]) -> Box<DescriptorTable> {
+        let mut desc = Box::new(DescriptorTable::default());
+        for (binding, data) in [src, dst].into_iter().enumerate() {
+            desc.buffers[0][binding] = DescriptorBufferBinding {
+                ptr: data.as_mut_ptr(),
+                size: data.len() as u64,
+            };
+        }
+        desc.buffers[0][2] = DescriptorBufferBinding {
+            ptr: sizes.as_mut_ptr().cast(),
+            size: core::mem::size_of_val(sizes) as u64,
+        };
+        desc
+    }
+
+    fn context(desc: &DescriptorTable) -> ComputeWaveContext {
+        ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 1,
+            local_size: [64, 1, 1],
+            num_workgroups: [1; 3],
+            descriptors: desc,
+            ..unsafe { core::mem::zeroed() }
+        }
+    }
+
+    fn pattern<const N: usize>() -> [u8; N] {
+        std::array::from_fn(|i| (i % 251) as u8 + 1)
+    }
+
+    /// Lane `i` owns `dst[16i..16i+16]` and must hold `lens[i]` copied bytes, then 0xff.
+    fn assert_lanes(dst: &[u8], src: &[u8], lens: &[usize], what: &str) {
+        for (i, record) in dst.chunks_exact(16).enumerate() {
+            let n = lens.get(i).copied().unwrap_or(0);
+            assert_eq!(&record[..n], &src[16 * i..16 * i + n], "{what}, lane {i}");
+            assert!(record[n..].iter().all(|&b| b == 0xff), "{what}, lane {i}");
+        }
+    }
+
+    #[test]
+    fn prepass_lists_value_operands_only() {
+        // Target, Source and Size are ids; memory operand masks and literals are not.
+        let mut inst = SpirvInst {
+            op: Op::CopyMemorySized,
+            result_type: None,
+            result_id: None,
+            operands: vec![21, 20, 7, 2, 128, 2, 128],
+        };
+        let mut slots = Vec::new();
+        assert!(spirv_inst_id_operand_indices(&inst, &mut slots));
+        assert_eq!(slots, [0, 1, 2]);
+        inst.operands.truncate(2);
+        assert!(!spirv_inst_id_operand_indices(&inst, &mut slots));
+    }
+
+    #[test]
+    fn input_ids_exclude_literals() {
+        let ids = |op, result: Option<(u32, u32)>, operands: &[u32]| {
+            let inst = SpirvInst {
+                op,
+                result_type: result.map(|r| r.0),
+                result_id: result.map(|r| r.1),
+                operands: operands.to_vec(),
+            };
+            let mut ids = Vec::new();
+            spirv_inst_input_ids(&inst, &mut ids);
+            let mut slots = Vec::new();
+            assert!(spirv_inst_id_operand_indices(&inst, &mut slots));
+            let by_slot: Vec<u32> = slots.iter().map(|&i| operands[i]).collect();
+            assert_eq!(ids, by_slot, "{op:?}: the two operand tables disagree");
+            ids
+        };
+        // `Aligned 128` for the target, then for the source.
+        assert_eq!(
+            ids(Op::CopyMemorySized, None, &[21, 20, 7, 2, 128, 2, 128]),
+            [21, 20, 7]
+        );
+        assert_eq!(
+            ids(Op::CopyMemory, None, &[21, 20, 2, 128, 2, 128]),
+            [21, 20]
+        );
+        assert_eq!(ids(Op::Store, None, &[21, 20, 2, 128]), [21, 20]);
+        // Member index 1.
+        assert_eq!(ids(Op::ArrayLength, Some((3, 9)), &[3, 9, 13, 1]), [13]);
+    }
+
+    #[test]
+    fn constant_unaligned_tail_and_direction() {
+        // Target Aligned 1, source Volatile|Aligned|Nontemporal 1.
+        let cs = compute(vec![op(Op::CopyMemorySized, &[21, 20, 7, 2, 1, 7, 1])]);
+        let mut src = *b"0123456789ab";
+        let mut dst = [0xcc; 12];
+        let desc = buffers(&mut src[1..], &mut dst[3..], &mut []);
+        unsafe { (cs.entry_fn)(&mut context(&desc)) };
+        assert_eq!(&src, b"0123456789ab");
+        assert_eq!(&dst, b"\xcc\xcc\xcc1234567\xcc\xcc");
+    }
+
+    #[test]
+    fn constant_size_is_not_the_pointee_size() {
+        let src: [u8; 1024] = pattern();
+        // Larger than the u32 pointee.
+        let cs = compute(vec![copy(21, 20, 24)]);
+        let (mut s, mut dst) = (src, [0xff; 1024]);
+        let desc = buffers(&mut s, &mut dst, &mut []);
+        unsafe { (cs.entry_fn)(&mut context(&desc)) };
+        assert_eq!(dst[..16], src[..16]);
+        assert!(dst[16..].iter().all(|&b| b == 0xff));
+
+        // Smaller than a whole `uint[256]` pointee.
+        let cs = Shader {
+            declarations: vec![op(Op::TypePointer, &[100, 12, 9])],
+            body: vec![
+                op(Op::AccessChain, &[100, 101, 13, 5]),
+                op(Op::AccessChain, &[100, 102, 14, 5]),
+                copy(102, 101, 7),
+            ],
+            ..Default::default()
+        }
+        .compute();
+        let mut dst = [0xff; 1024];
+        let desc = buffers(&mut s, &mut dst, &mut []);
+        unsafe { (cs.entry_fn)(&mut context(&desc)) };
+        assert_eq!(dst[..7], src[..7]);
+        assert!(dst[7..].iter().all(|&b| b == 0xff));
+    }
+
+    #[test]
+    fn runtime_divergent_sizes_and_exec_mask() {
+        let mut body = load_lane_size();
+        body.push(copy(21, 20, 51));
+        let cs = compute(body);
+        let mut src: [u8; 1024] = pattern();
+        let mut sizes: [u32; 64] = std::array::from_fn(|i| [0, 12, 3, 15, 1, 16, 5, 8][i % 8]);
+        for width in [4, 16, 64] {
+            let mut dst = [0xff; 1024];
+            let desc = buffers(&mut src, &mut dst, &mut sizes);
+            let mut ctx = context(&desc);
+            ctx.wave_width = width;
+            ctx.exec_mask = 0xbfbf_bfbf_bfbf_bfbf;
+            unsafe { (cs.entry_fn)(&mut ctx) };
+            let lens: Vec<usize> = (0..width as usize)
+                .map(|i| sizes[i] as usize * (ctx.exec_mask >> i & 1) as usize)
+                .collect();
+            assert_lanes(&dst, &src, &lens, &format!("width {width}"));
+        }
+    }
+
+    #[test]
+    fn divergent_branch_masked_lanes_do_not_write() {
+        let cs = compute(vec![
+            op(Op::BitwiseAnd, &[3, 50, 18, 25]),
+            op(Op::IEqual, &[42, 51, 50, 5]),
+            op(Op::SelectionMerge, &[53, 0]),
+            op(Op::BranchConditional, &[51, 52, 53]),
+            op(Op::Label, &[52]),
+            copy(21, 20, 24),
+            op(Op::Branch, &[53]),
+            op(Op::Label, &[53]),
+        ]);
+        let mut src: [u8; 256] = pattern();
+        let mut dst = [0xff; 256];
+        let desc = buffers(&mut src, &mut dst, &mut []);
+        let mut ctx = context(&desc);
+        ctx.wave_width = 16;
+        ctx.exec_mask = 0xffff;
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        let lens: Vec<usize> = (0..16).map(|i| if i % 2 == 0 { 16 } else { 0 }).collect();
+        assert_lanes(&dst, &src, &lens, "branch");
+    }
+
+    fn run_fragment(shader: &Shader, live_mask: u64, sizes: &mut [u32]) -> [u8; 64] {
+        let fs = compile_fragment_shader(&shader.words(), "main").unwrap();
+        assert!(fs.has_mem_writes);
+        let mut src = [42; 64];
+        let mut dst = [99; 64];
+        let desc = buffers(&mut src, &mut dst, sizes);
+        let setup = TriangleSetup::default();
+        let mut color = [0.0; 256];
+        let mut depth = [0.0; 64];
+        let mut ctx = FragmentWaveContext {
+            wave_width: 4,
+            exec_mask: 0xf,
+            live_mask,
+            tri: &setup,
+            z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
+            out_color: color.as_mut_ptr(),
+            out_depth: depth.as_mut_ptr(),
+            descriptors: &*desc,
+            ..Default::default()
+        };
+        unsafe { (fs.entry_fn)(&mut ctx) };
+        dst
+    }
+
+    #[test]
+    fn fragment_helper_lanes_do_not_write() {
+        let shader = Shader {
+            fragment: true,
+            body: vec![copy(21, 20, 6)],
+            ..Default::default()
+        };
+        let mut expected = [99; 64];
+        expected[..4].fill(42);
+        expected[32..36].fill(42);
+        assert_eq!(run_fragment(&shader, 0b0101, &mut []), expected);
+    }
+
+    #[test]
+    fn fragment_runtime_sizes_skip_helper_lanes() {
+        let mut body = load_lane_size();
+        body.push(copy(21, 20, 51));
+        let shader = Shader {
+            fragment: true,
+            body,
+            ..Default::default()
+        };
+        let mut expected = [99; 64];
+        expected[16..21].fill(42);
+        expected[48..57].fill(42);
+        assert_eq!(run_fragment(&shader, 0b1010, &mut [3, 5, 7, 9]), expected);
+    }
+
+    #[test]
+    fn size_64_bit_is_not_truncated() {
+        // 0x1_0000_0003 bytes, as a constant and as a runtime value: both reach the end of
+        // the 16-byte target descriptor instead of stopping after 3 bytes.
+        let big = op(Op::Constant, &[4, 100, 3, 1]);
+        for body in [
+            vec![copy(21, 20, 100)],
+            vec![
+                op(Op::UConvert, &[4, 52, 18]),
+                op(Op::IAdd, &[4, 53, 52, 100]),
+                copy(21, 20, 53),
+            ],
+        ] {
+            let cs = Shader {
+                declarations: vec![big.clone()],
+                body,
+                ..Default::default()
+            }
+            .compute();
+            let mut src: [u8; 64] = pattern();
+            let mut dst = [0xff; 64];
+            let mut desc = buffers(&mut src, &mut dst, &mut []);
+            desc.buffers[0][1].size = 16;
+            unsafe { (cs.entry_fn)(&mut context(&desc)) };
+            assert_lanes(&dst, &src, &[16], "u64 size");
+        }
+    }
+
+    #[test]
+    fn runtime_64_bit_divergent_sizes() {
+        let mut body = load_lane_size();
+        body.push(op(Op::UConvert, &[4, 52, 51]));
+        body.push(copy(21, 20, 52));
+        let cs = compute(body);
+        let mut src: [u8; 64] = pattern();
+        let mut dst = [0xff; 64];
+        let mut sizes = [0, 1, 9, 16];
+        let desc = buffers(&mut src, &mut dst, &mut sizes);
+        let mut ctx = context(&desc);
+        ctx.exec_mask = 0xf;
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_lanes(&dst, &src, &[0, 1, 9, 16], "u64 divergent");
+    }
+
+    #[test]
+    fn narrow_signed_runtime_size_is_unsigned() {
+        // A run-time Size is unsigned: int8 0xC8 is 200 bytes, int16 0x9C40 is 40000.
+        for (width, bytes) in [(8, 200u32), (16, 40_000)] {
+            let mut body = load_lane_size();
+            body.push(op(Op::SConvert, &[100, 52, 51]));
+            body.push(copy(21, 20, 52));
+            let cs = Shader {
+                declarations: vec![op(Op::TypeInt, &[100, width, 1])],
+                body,
+                ..Default::default()
+            }
+            .compute();
+            let mut src: Vec<u8> = (0..0x1_0000).map(|i| (i % 251) as u8).collect();
+            let mut dst = vec![0xff; 0x1_0000];
+            let mut sizes = [bytes; 4];
+            let desc = buffers(&mut src, &mut dst, &mut sizes);
+            unsafe { (cs.entry_fn)(&mut context(&desc)) };
+            let n = bytes as usize;
+            assert_eq!(dst[..n], src[..n], "int{width}");
+            assert!(dst[n..].iter().all(|&b| b == 0xff), "int{width}");
+        }
+    }
+
+    #[test]
+    fn descriptor_bounds_discard_writes_and_read_zero() {
+        let cs = compute(vec![copy(21, 20, 24)]);
+        let mut src: [u8; 32] = pattern();
+        let run = |src: &mut [u8], src_size: u64, dst_size: u64, null_src: bool, null_dst: bool| {
+            let mut dst = [0xcc; 32];
+            let mut desc = buffers(src, &mut dst, &mut []);
+            desc.buffers[0][0].size = src_size;
+            desc.buffers[0][1].size = dst_size;
+            if null_src {
+                desc.buffers[0][0] = DescriptorBufferBinding {
+                    ptr: core::ptr::null_mut(),
+                    size: 0,
+                };
+            }
+            if null_dst {
+                desc.buffers[0][1] = DescriptorBufferBinding {
+                    ptr: core::ptr::null_mut(),
+                    size: 0,
+                };
+            }
+            unsafe { (cs.entry_fn)(&mut context(&desc)) };
+            dst
+        };
+        let src_copy = src;
+        let expect = |copied: usize, zeroed: usize| {
+            let mut e = [0xcc; 32];
+            e[..copied].copy_from_slice(&src_copy[..copied]);
+            e[copied..copied + zeroed].fill(0);
+            e
+        };
+        assert_eq!(run(&mut src, 32, 10, false, false), expect(10, 0));
+        assert_eq!(run(&mut src, 6, 32, false, false), expect(6, 10));
+        assert_eq!(run(&mut src, 32, 32, true, false), expect(0, 16));
+        assert_eq!(run(&mut src, 32, 32, false, true), expect(0, 0));
+    }
+
+    #[test]
+    fn workgroup_memory_round_trip() {
+        let cs = Shader {
+            declarations: vec![
+                op(Op::TypeArray, &[100, 3, 8]),
+                op(Op::TypePointer, &[101, 4, 100]),
+                op(Op::Variable, &[101, 102, 4]),
+                op(Op::TypePointer, &[103, 4, 3]),
+            ],
+            body: vec![
+                op(Op::AccessChain, &[103, 104, 102, 19]),
+                copy(104, 20, 24),
+                copy(21, 104, 7),
+            ],
+            ..Default::default()
+        }
+        .compute();
+        let mut src: [u8; 64] = pattern();
+        let mut dst = [0xff; 64];
+        let mut lds = vec![0xaau8; 4096];
+        let desc = buffers(&mut src, &mut dst, &mut []);
+        let mut ctx = context(&desc);
+        ctx.exec_mask = 0xf;
+        ctx.workgroup_mem = lds.as_mut_ptr();
+        ctx.workgroup_mem_size = lds.len() as u32;
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(lds[..64], src);
+        assert!(lds[64..].iter().all(|&b| b == 0xaa));
+        assert_lanes(&dst, &src, &[7; 4], "workgroup");
+    }
+
+    #[test]
+    fn values_live_across_a_workgroup_barrier() {
+        // Both pointers and the run-time Size are defined before the barrier, used after it.
+        let mut body = load_lane_size();
+        body.extend([
+            op(Op::AccessChain, &[103, 104, 102, 19]),
+            copy(104, 20, 24),
+            op(Op::ControlBarrier, &[105, 105, 106]),
+            copy(21, 104, 51),
+        ]);
+        let cs = Shader {
+            declarations: vec![
+                op(Op::TypeArray, &[100, 3, 8]),
+                op(Op::TypePointer, &[101, 4, 100]),
+                op(Op::Variable, &[101, 102, 4]),
+                op(Op::TypePointer, &[103, 4, 3]),
+                op(Op::Constant, &[3, 105, 2]),     // Workgroup scope
+                op(Op::Constant, &[3, 106, 0x108]), // AcquireRelease | WorkgroupMemory
+            ],
+            body,
+            ..Default::default()
+        }
+        .compute();
+        assert!(
+            cs.spill_frame_bytes > 0,
+            "barrier shader must be a coroutine"
+        );
+        let mut src: [u8; 1024] = pattern();
+        let mut sizes: [u32; 64] = std::array::from_fn(|i| [0, 12, 3, 15, 1, 16, 5, 8][i % 8]);
+        for wave_width in [4, 16, 64] {
+            let mut dst = [0xff; 1024];
+            let mut lds = vec![0u8; 4096];
+            let mut spill = vec![0u128; 64 * cs.spill_frame_bytes / 16];
+            let desc = buffers(&mut src, &mut dst, &mut sizes);
+            let mut phase = 0;
+            loop {
+                let mut next_phase = 0;
+                for base in (0..64).step_by(wave_width as usize) {
+                    let mut ctx = context(&desc);
+                    ctx.wave_width = wave_width;
+                    ctx.local_linear_base = base;
+                    ctx.exec_mask = u64::MAX >> (64 - wave_width);
+                    ctx.resume_phase = phase;
+                    ctx.workgroup_mem = lds.as_mut_ptr();
+                    ctx.workgroup_mem_size = lds.len() as u32;
+                    ctx.spill_stride = cs.spill_frame_bytes as u32;
+                    ctx.spill_ptr = unsafe {
+                        spill
+                            .as_mut_ptr()
+                            .cast::<u8>()
+                            .add(base as usize / 4 * cs.spill_frame_bytes)
+                    };
+                    next_phase |= unsafe { (cs.entry_fn)(&mut ctx) };
+                }
+                if next_phase == 0 {
+                    break;
+                }
+                phase = next_phase;
+            }
+            let lens: Vec<usize> = sizes.iter().map(|&n| n as usize).collect();
+            assert_lanes(&dst, &src, &lens, &format!("barrier width {wave_width}"));
+        }
+    }
+
+    #[test]
+    fn overlapping_ranges_behave_like_memmove() {
+        let cs = compute(vec![
+            op(Op::AccessChain, &[12, 50, 13, 5, 25]),
+            copy(50, 20, 24),
+        ]);
+        let mut buf: [u8; 32] = pattern();
+        let mut expected = buf;
+        expected.copy_within(0..16, 4);
+        let desc = buffers(&mut buf, &mut [], &mut []);
+        unsafe { (cs.entry_fn)(&mut context(&desc)) };
+        assert_eq!(buf, expected);
+    }
+
+    #[test]
+    fn uniform_block_source() {
+        let cs = Shader {
+            decorations: vec![
+                op(Op::Decorate, &[100, 2]),
+                op(Op::MemberDecorate, &[100, 0, 35, 0]),
+                op(Op::Decorate, &[102, 34, 0]),
+                op(Op::Decorate, &[102, 33, 3]),
+            ],
+            declarations: vec![
+                op(Op::TypeStruct, &[100, 3]),
+                op(Op::TypePointer, &[101, 2, 100]),
+                op(Op::Variable, &[101, 102, 2]),
+                op(Op::TypePointer, &[103, 2, 3]),
+            ],
+            body: vec![op(Op::AccessChain, &[103, 104, 102, 5]), copy(21, 104, 7)],
+            ..Default::default()
+        }
+        .compute();
+        let mut ubo: [u8; 16] = pattern();
+        let mut dst = [0xff; 64];
+        let mut desc = buffers(&mut [], &mut dst, &mut []);
+        desc.buffers[0][3] = DescriptorBufferBinding {
+            ptr: ubo.as_mut_ptr(),
+            size: 16,
+        };
+        unsafe { (cs.entry_fn)(&mut context(&desc)) };
+        assert_eq!(dst[..7], ubo[..7]);
+        assert!(dst[7..].iter().all(|&b| b == 0xff));
+    }
+
+    #[test]
+    fn push_constant_source_reads_zero_past_the_range() {
+        let cs = Shader {
+            decorations: vec![
+                op(Op::Decorate, &[100, 6, 4]),
+                op(Op::Decorate, &[101, 2]),
+                op(Op::MemberDecorate, &[101, 0, 35, 0]),
+            ],
+            declarations: vec![
+                op(Op::Constant, &[3, 105, 20]),
+                op(Op::TypeArray, &[100, 3, 6]),
+                op(Op::TypeStruct, &[101, 100]),
+                op(Op::TypePointer, &[102, 9, 101]),
+                op(Op::Variable, &[102, 103, 9]),
+                op(Op::TypePointer, &[104, 9, 3]),
+            ],
+            body: vec![
+                op(Op::AccessChain, &[104, 106, 103, 5, 5]),
+                copy(21, 106, 105),
+            ],
+            ..Default::default()
+        }
+        .compute();
+        let pc: [u8; 16] = pattern();
+        let mut dst = [0xff; 64];
+        let desc = buffers(&mut [], &mut dst, &mut []);
+        let mut ctx = context(&desc);
+        ctx.push_constants = pc.as_ptr();
+        ctx.push_constants_size = 16;
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(dst[..16], pc);
+        assert_eq!(dst[16..20], [0; 4]);
+        assert!(dst[20..].iter().all(|&b| b == 0xff));
+    }
+
+    #[test]
+    fn variable_pointer_select_source() {
+        let cs = compute(vec![
+            op(Op::AccessChain, &[12, 50, 15, 5, 19]),
+            op(Op::BitwiseAnd, &[3, 51, 18, 25]),
+            op(Op::IEqual, &[42, 52, 51, 5]),
+            op(Op::Select, &[12, 53, 52, 20, 50]),
+            copy(21, 53, 24),
+        ]);
+        let mut src: [u8; 64] = pattern();
+        let mut dst = [0xff; 64];
+        let mut other: [u32; 16] = std::array::from_fn(|i| 0x8000_0000 + i as u32);
+        let desc = buffers(&mut src, &mut dst, &mut other);
+        let mut ctx = context(&desc);
+        ctx.exec_mask = 0xf;
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        for lane in 0..4 {
+            let at = 16 * lane..16 * lane + 16;
+            if lane % 2 == 0 {
+                assert_eq!(dst[at.clone()], src[at], "lane {lane}");
+            } else {
+                let words: Vec<u8> = other[4 * lane..4 * lane + 4]
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect();
+                assert_eq!(dst[at], words[..], "lane {lane}");
+            }
+        }
+    }
+
+    fn physical_storage_buffer_shader(size_id: u32) -> Shader {
+        Shader {
+            decorations: vec![
+                op(Op::Decorate, &[100, 2]),
+                op(Op::MemberDecorate, &[100, 0, 35, 0]),
+                op(Op::MemberDecorate, &[100, 1, 35, 8]),
+            ],
+            declarations: vec![
+                op(Op::Constant, &[3, 106, 4096]),
+                op(Op::TypeStruct, &[100, 4, 4]),
+                op(Op::TypePointer, &[101, 9, 100]),
+                op(Op::Variable, &[101, 102, 9]),
+                op(Op::TypePointer, &[103, 9, 4]),
+                op(Op::TypePointer, &[104, 5349, 3]),
+            ],
+            body: vec![
+                op(Op::AccessChain, &[103, 110, 102, 5]),
+                op(Op::Load, &[4, 111, 110]),
+                op(Op::ConvertUToPtr, &[104, 112, 111]),
+                op(Op::AccessChain, &[103, 113, 102, 25]),
+                op(Op::Load, &[4, 114, 113]),
+                op(Op::ConvertUToPtr, &[104, 115, 114]),
+                op(Op::CopyMemorySized, &[115, 112, size_id, 2, 4, 2, 4]),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn physical_storage_buffer_copy() {
+        #[repr(C, align(8))]
+        struct Aligned([u8; 64]);
+        let mut src = Aligned(pattern());
+        let mut dst = Aligned([0xff; 64]);
+        let pc = [src.0.as_mut_ptr() as u64, dst.0.as_mut_ptr() as u64];
+        crate::runtime::register_device_memory_range(pc[0], 64);
+        crate::runtime::register_device_memory_range(pc[1], 64);
+        let run = |size_id: u32| {
+            let cs = physical_storage_buffer_shader(size_id).compute();
+            let desc = Box::new(DescriptorTable::default());
+            let mut ctx = context(&desc);
+            ctx.push_constants = pc.as_ptr().cast();
+            ctx.push_constants_size = 16;
+            unsafe { (cs.entry_fn)(&mut ctx) };
+        };
+        run(7);
+        assert_eq!(dst.0[..7], src.0[..7]);
+        assert!(dst.0[7..].iter().all(|&b| b == 0xff));
+        // Under `hardened` a range that leaves the allocation is rejected as a whole. Without
+        // it a device address has no bounds, so this half is meaningless (and unsafe).
+        #[cfg(feature = "hardened")]
+        {
+            dst.0.fill(0xff);
+            run(106);
+            assert!(dst.0.iter().all(|&b| b == 0xff));
+        }
+        crate::runtime::unregister_device_memory_range(pc[0], 64);
+        crate::runtime::unregister_device_memory_range(pc[1], 64);
+    }
+
+    #[test]
+    fn inside_called_function() {
+        let cs = Shader {
+            declarations: vec![op(Op::TypeFunction, &[100, 1, 12, 12, 3])],
+            body: vec![op(Op::FunctionCall, &[1, 110, 101, 21, 20, 7])],
+            functions: vec![
+                op(Op::Function, &[1, 101, 0, 100]),
+                op(Op::FunctionParameter, &[12, 102]),
+                op(Op::FunctionParameter, &[12, 103]),
+                op(Op::FunctionParameter, &[3, 104]),
+                op(Op::Label, &[105]),
+                copy(102, 103, 104),
+                op(Op::Return, &[]),
+                op(Op::FunctionEnd, &[]),
+            ],
+            ..Default::default()
+        }
+        .compute();
+        let mut src: [u8; 64] = pattern();
+        let mut dst = [0xff; 64];
+        let desc = buffers(&mut src, &mut dst, &mut []);
+        let mut ctx = context(&desc);
+        ctx.exec_mask = 0xf;
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_lanes(&dst, &src, &[7; 4], "call");
+    }
+
+    #[test]
+    fn inside_loop_with_induction_size() {
+        // for (i = 0; i < 4; i++) copy(&dst[4*lane + i], &src[4*lane + i], i + 1);
+        let shader = Shader {
+            declarations: vec![op(Op::TypePointer, &[100, 7, 3])],
+            locals: vec![op(Op::Variable, &[100, 101, 7])],
+            body: vec![
+                op(Op::Store, &[101, 5]),
+                op(Op::Branch, &[110]),
+                op(Op::Label, &[110]),
+                op(Op::LoopMerge, &[114, 113, 0]),
+                op(Op::Branch, &[111]),
+                op(Op::Label, &[111]),
+                op(Op::Load, &[3, 120, 101]),
+                op(Op::ULessThan, &[42, 121, 120, 6]),
+                op(Op::BranchConditional, &[121, 112, 114]),
+                op(Op::Label, &[112]),
+                op(Op::Load, &[3, 122, 101]),
+                op(Op::IAdd, &[3, 123, 122, 25]),
+                op(Op::IAdd, &[3, 124, 19, 122]),
+                op(Op::AccessChain, &[12, 125, 13, 5, 124]),
+                op(Op::AccessChain, &[12, 126, 14, 5, 124]),
+                copy(126, 125, 123),
+                op(Op::Branch, &[113]),
+                op(Op::Label, &[113]),
+                op(Op::Load, &[3, 127, 101]),
+                op(Op::IAdd, &[3, 128, 127, 25]),
+                op(Op::Store, &[101, 128]),
+                op(Op::Branch, &[110]),
+                op(Op::Label, &[114]),
+            ],
+            ..Default::default()
+        };
+        let cs = shader.compute();
+        let mut src: [u8; 64] = pattern();
+        let mut dst = [0xff; 64];
+        let desc = buffers(&mut src, &mut dst, &mut []);
+        let mut ctx = context(&desc);
+        ctx.exec_mask = 0xf;
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        for (i, word) in dst.chunks_exact(4).enumerate() {
+            let n = i % 4 + 1;
+            assert_eq!(word[..n], src[4 * i..4 * i + n], "word {i}");
+            assert!(word[n..].iter().all(|&b| b == 0xff), "word {i}");
+        }
+
+        // Only fragment shaders are unrolled, after which Size has to follow the cloned ids.
+        let shader = Shader {
+            fragment: true,
+            ..shader
+        };
+        let mut module = vrooom_spirv::SpirvModule::from_words(&shader.words()).unwrap();
+        unroll_small_const_loops(&mut module, 40);
+        assert!(module.functions[&40]
+            .blocks
+            .iter()
+            .all(|b| b.merge.is_none()));
+        let dst = run_fragment(&shader, 0xf, &mut []);
+        for (i, word) in dst.chunks_exact(4).enumerate() {
+            let n = i % 4 + 1;
+            assert!(word[..n].iter().all(|&b| b == 42), "fragment word {i}");
+            assert!(word[n..].iter().all(|&b| b == 99), "fragment word {i}");
+        }
+    }
+
+    #[test]
+    fn unsupported_operands_fail_to_compile() {
+        let no_bytes = "no byte-addressable backing";
+        let read_only = "target storage class is read-only";
+
+        // Function and Private variables are SSA-lowered.
+        for (storage, local) in [(7, true), (6, false)] {
+            let var = op(Op::Variable, &[100, 101, storage]);
+            for (dst, src) in [(101, 20), (21, 101)] {
+                let shader = Shader {
+                    declarations: std::iter::once(op(Op::TypePointer, &[100, storage, 3]))
+                        .chain((!local).then(|| var.clone()))
+                        .collect(),
+                    locals: local.then(|| var.clone()).into_iter().collect(),
+                    body: vec![copy(dst, src, 6)],
+                    ..Default::default()
+                };
+                let msg = shader.compile_error();
+                assert!(msg.contains(no_bytes), "storage {storage}: {msg}");
+            }
+        }
+
+        // Builtin input.
+        let msg = Shader {
+            body: vec![copy(21, 17, 6)],
+            ..Default::default()
+        }
+        .compile_error();
+        assert!(msg.contains(no_bytes), "{msg}");
+
+        // UniformConstant (opaque image) and image texel pointers.
+        let image = |body: Vec<Vec<u32>>| Shader {
+            decorations: vec![
+                op(Op::Decorate, &[102, 34, 0]),
+                op(Op::Decorate, &[102, 33, 3]),
+            ],
+            declarations: vec![
+                op(Op::TypeImage, &[100, 3, 1, 0, 0, 0, 2, 33]),
+                op(Op::TypePointer, &[101, 0, 100]),
+                op(Op::Variable, &[101, 102, 0]),
+                op(Op::TypeVector, &[103, 3, 2]),
+                op(Op::ConstantNull, &[103, 104]),
+                op(Op::TypePointer, &[105, 11, 3]),
+            ],
+            body,
+            ..Default::default()
+        };
+        let texel = op(Op::ImageTexelPointer, &[105, 106, 102, 104, 5]);
+        for body in [
+            vec![copy(21, 102, 6)],
+            vec![copy(102, 20, 6)],
+            vec![texel.clone(), copy(21, 106, 6)],
+            vec![texel.clone(), copy(106, 20, 6)],
+        ] {
+            let msg = image(body).compile_error();
+            assert!(msg.contains(no_bytes), "{msg}");
+        }
+
+        // Push constants and uniform blocks can be read but never written.
+        for storage in [9, 2] {
+            let mut decorations = vec![
+                op(Op::Decorate, &[100, 2]),
+                op(Op::MemberDecorate, &[100, 0, 35, 0]),
+            ];
+            if storage == 2 {
+                decorations.push(op(Op::Decorate, &[102, 34, 0]));
+                decorations.push(op(Op::Decorate, &[102, 33, 3]));
+            }
+            let msg = Shader {
+                decorations,
+                declarations: vec![
+                    op(Op::TypeStruct, &[100, 3]),
+                    op(Op::TypePointer, &[101, storage, 100]),
+                    op(Op::Variable, &[101, 102, storage]),
+                    op(Op::TypePointer, &[103, storage, 3]),
+                ],
+                body: vec![op(Op::AccessChain, &[103, 104, 102, 5]), copy(104, 20, 6)],
+                ..Default::default()
+            }
+            .compile_error();
+            assert!(msg.contains(read_only), "storage {storage}: {msg}");
+        }
+
+        // Size must be an integer scalar.
+        let msg = Shader {
+            declarations: vec![
+                op(Op::TypeFloat, &[100, 32]),
+                op(Op::Constant, &[100, 101, 0x4080_0000]),
+            ],
+            body: vec![copy(21, 20, 101)],
+            ..Default::default()
+        }
+        .compile_error();
+        assert!(msg.contains("Size must be an integer scalar"), "{msg}");
+    }
+
+    #[test]
+    fn zero_size_accesses_nothing() {
+        // Run-time zero is valid and copies nothing; an OpConstant zero is invalid SPIR-V but
+        // must not turn into a write either.
+        let zero_runtime = vec![op(Op::ISub, &[3, 52, 18, 18]), copy(21, 20, 52)];
+        for body in [zero_runtime, vec![copy(21, 20, 5)]] {
+            let cs = compute(body);
+            let mut src = [42; 64];
+            let mut dst = [99; 64];
+            let desc = buffers(&mut src, &mut dst, &mut []);
+            let mut ctx = context(&desc);
+            ctx.exec_mask = 0xf;
+            unsafe { (cs.entry_fn)(&mut ctx) };
+            assert_eq!(dst, [99; 64]);
+        }
+    }
+
+    /// `uniform Block { uint v; } %102` at binding 3; %103 points to `uint` in Uniform memory.
+    fn uniform_shader(struct_decoration: Decoration) -> Shader {
+        Shader {
+            decorations: vec![
+                op(Op::Decorate, &[100, struct_decoration as u32]),
+                op(Op::MemberDecorate, &[100, 0, 35, 0]),
+                op(Op::Decorate, &[102, 34, 0]),
+                op(Op::Decorate, &[102, 33, 3]),
+            ],
+            declarations: vec![
+                op(Op::TypeStruct, &[100, 3]),
+                op(Op::TypePointer, &[101, 2, 100]),
+                op(Op::Variable, &[101, 102, 2]),
+                op(Op::TypePointer, &[103, 2, 3]),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn read_only_pointer_stays_read_only_through_select_and_calls() {
+        // A runtime condition, so nothing folds the select away.
+        let select = |cond: u32, id: u32| {
+            [
+                op(Op::IEqual, &[42, cond, 18, 5]),
+                op(Op::Select, &[103, id, cond, 104, 104]),
+            ]
+        };
+        let chain = op(Op::AccessChain, &[103, 104, 102, 5]);
+        let returns_its_argument = [
+            op(Op::Function, &[103, 121, 0, 120]),
+            op(Op::FunctionParameter, &[103, 122]),
+            op(Op::Label, &[123]),
+            op(Op::ReturnValue, &[122]),
+            op(Op::FunctionEnd, &[]),
+        ];
+        // Too long to be inlined, so the pointer really goes through a return value.
+        let mut long_helper = returns_its_argument.to_vec();
+        long_helper.splice(
+            3..3,
+            (0..400).map(|i| {
+                op(
+                    Op::IAdd,
+                    &[3, 130 + i, if i == 0 { 5 } else { 129 + i }, 25],
+                )
+            }),
+        );
+        let routes = [
+            ("access chain", vec![chain.clone()], vec![], 104),
+            (
+                "select",
+                [vec![chain.clone()], select(105, 106).to_vec()].concat(),
+                vec![],
+                106,
+            ),
+            (
+                "call",
+                vec![chain.clone(), op(Op::FunctionCall, &[103, 106, 121, 104])],
+                returns_its_argument.to_vec(),
+                106,
+            ),
+            (
+                "long call",
+                vec![chain.clone(), op(Op::FunctionCall, &[103, 106, 121, 104])],
+                long_helper,
+                106,
+            ),
+        ];
+        for (route, mut body, functions, target) in routes {
+            body.push(copy(target, 20, 6));
+            for (decoration, read_only) in
+                [(Decoration::Block, true), (Decoration::BufferBlock, false)]
+            {
+                let mut shader = uniform_shader(decoration);
+                shader
+                    .declarations
+                    .push(op(Op::TypeFunction, &[120, 103, 103]));
+                shader.body = body.clone();
+                shader.functions = functions.clone();
+                let mut words = shader.words();
+                words[3] = 1000;
+                match compile_compute_shader(&words, "main") {
+                    Err(CompileError::Unsupported(msg)) if read_only => {
+                        assert!(msg.contains("read-only"), "{route}: {msg}")
+                    }
+                    Err(e) => panic!("{route}, {decoration:?}: {e:?}"),
+                    Ok(_) => assert!(!read_only, "{route}: wrote to a uniform block"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_only_pointer_cannot_enter_a_phi() {
+        let mut shader = uniform_shader(Decoration::Block);
+        shader.body = vec![
+            op(Op::AccessChain, &[103, 104, 102, 5]),
+            op(Op::IEqual, &[42, 105, 18, 5]),
+            op(Op::SelectionMerge, &[111, 0]),
+            op(Op::BranchConditional, &[105, 110, 111]),
+            op(Op::Label, &[110]),
+            op(Op::Branch, &[111]),
+            op(Op::Label, &[111]),
+            op(Op::Phi, &[103, 106, 104, 41, 104, 110]),
+            copy(106, 20, 6),
+        ];
+        assert!(compile_compute_shader(&shader.words(), "main").is_err());
+    }
+
+    #[test]
+    fn workgroup_memory_only_in_compute() {
+        let workgroup = |body: Vec<Vec<u32>>| Shader {
+            declarations: vec![
+                op(Op::TypePointer, &[101, 4, 9]),
+                op(Op::Variable, &[101, 102, 4]),
+                op(Op::TypePointer, &[103, 4, 3]),
+            ],
+            body: [
+                vec![
+                    op(Op::AccessChain, &[103, 104, 102, 5]),
+                    op(Op::IEqual, &[42, 105, 18, 5]),
+                    op(Op::Select, &[103, 106, 105, 104, 104]),
+                ],
+                body,
+            ]
+            .concat(),
+            ..Default::default()
+        };
+        let compile = |shader: &Shader, stage: &str| {
+            let words = shader.words();
+            match stage {
+                "vertex" => compile_vertex_shader(&words, "main").map(|_| ()),
+                "geometry" => compile_geometry_shader(&words, "main").map(|_| ()),
+                "fragment" => compile_fragment_shader(&words, "main").map(|_| ()),
+                _ => compile_compute_shader(&words, "main").map(|_| ()),
+            }
+        };
+        for (stage, model, fragment) in [
+            ("vertex", Some(0), false),
+            ("geometry", Some(3), false),
+            ("fragment", None, true),
+            ("compute", None, false),
+        ] {
+            let with_stage = |shader: Shader| Shader {
+                model,
+                fragment,
+                ..shader
+            };
+            // The harness itself is valid in every stage.
+            let control = with_stage(Shader {
+                body: vec![copy(21, 20, 6)],
+                ..Default::default()
+            });
+            compile(&control, stage).unwrap_or_else(|e| panic!("{stage} control: {e:?}"));
+            // Directly and through a select, which hides the storage class of the pointer value.
+            for (dst, src) in [(104, 20), (21, 104), (106, 20), (21, 106)] {
+                let result = compile(&with_stage(workgroup(vec![copy(dst, src, 6)])), stage);
+                if stage == "compute" {
+                    result.unwrap_or_else(|e| panic!("{stage} {dst} <- {src}: {e:?}"));
+                } else {
+                    assert!(
+                        matches!(result, Err(CompileError::Unsupported(_))),
+                        "{stage} {dst} <- {src}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn size_that_does_not_match_its_type_fails_to_compile() {
+        // OpCopyObject must keep the type, but nothing has checked that before the JIT.
+        let wide = op(Op::UConvert, &[4, 52, 18]);
+        for (what, body) in [
+            ("u32 as u64", vec![op(Op::CopyObject, &[4, 53, 18])]),
+            (
+                "u64 as u32",
+                vec![wide.clone(), op(Op::CopyObject, &[3, 53, 52])],
+            ),
+            (
+                "uvec2 as u32",
+                vec![
+                    op(Op::CompositeConstruct, &[100, 54, 18, 18]),
+                    op(Op::CopyObject, &[3, 53, 54]),
+                ],
+            ),
+            (
+                "float as u32",
+                vec![
+                    op(Op::ConvertUToF, &[101, 54, 18]),
+                    op(Op::CopyObject, &[3, 53, 54]),
+                ],
+            ),
+        ] {
+            let shader = Shader {
+                declarations: vec![
+                    op(Op::TypeVector, &[100, 3, 2]),
+                    op(Op::TypeFloat, &[101, 32]),
+                ],
+                body: [body, vec![copy(21, 20, 53)]].concat(),
+                ..Default::default()
+            };
+            let words = shader.words();
+            match std::panic::catch_unwind(|| compile_compute_shader(&words, "main").map(|_| ())) {
+                Ok(Err(CompileError::Unsupported(msg))) => {
+                    assert!(
+                        msg.contains("does not match its declared type"),
+                        "{what}: {msg}"
+                    );
+                }
+                // A validator that knows OpCopyObject gets there first.
+                Ok(Err(CompileError::Validation(_))) => {}
+                Ok(other) => panic!("{what}: {other:?}"),
+                Err(_) => panic!("{what}: the compiler panicked"),
+            }
+        }
+    }
+
+    /// Run a fragment shader writing `%104`, lane `i`'s element of a legacy `Uniform` +
+    /// `BufferBlock` SSBO, with lanes 1 and 3 as helpers. Returns `has_mem_writes` and the SSBO.
+    fn run_legacy_ssbo_fragment(write: &[Vec<u32>]) -> (bool, [u8; 16]) {
+        let mut shader = uniform_shader(Decoration::BufferBlock);
+        shader.fragment = true;
+        // `uint[256]` instead of one `uint`.
+        shader.declarations[0] = op(Op::TypeStruct, &[100, 9]);
+        shader
+            .declarations
+            .push(op(Op::TypePointer, &[107, 7, 103]));
+        shader.locals = vec![op(Op::Variable, &[107, 108, 7])];
+        shader.body = vec![op(Op::AccessChain, &[103, 104, 102, 5, 18])];
+        shader.body.extend_from_slice(write);
+        let fs = compile_fragment_shader(&shader.words(), "main").unwrap();
+        let mut src = [42; 64];
+        let mut dst = [99; 16];
+        let mut desc = buffers(&mut src, &mut [], &mut []);
+        desc.buffers[0][3] = DescriptorBufferBinding {
+            ptr: dst.as_mut_ptr(),
+            size: 16,
+        };
+        let setup = TriangleSetup::default();
+        let mut color = [0.0; 256];
+        let mut depth = [0.0; 64];
+        let mut ctx = FragmentWaveContext {
+            wave_width: 4,
+            exec_mask: 0xf,
+            live_mask: 0b0101,
+            tri: &setup,
+            z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
+            out_color: color.as_mut_ptr(),
+            out_depth: depth.as_mut_ptr(),
+            descriptors: &*desc,
+            ..Default::default()
+        };
+        unsafe { (fs.entry_fn)(&mut ctx) };
+        (fs.has_mem_writes, dst)
+    }
+
+    #[test]
+    fn fragment_writes_to_legacy_ssbo_respect_helper_lanes() {
+        let mut expected = [99; 16];
+        expected[..4].fill(42);
+        expected[8..12].fill(42);
+        let mut wrong = Vec::new();
+        for (what, write) in [
+            ("sized, access chain", vec![copy(104, 20, 6)]),
+            (
+                "sized, pointer access chain",
+                vec![
+                    op(Op::InBoundsPtrAccessChain, &[103, 111, 104, 5]),
+                    copy(111, 20, 6),
+                ],
+            ),
+            (
+                "sized, loaded pointer",
+                vec![
+                    op(Op::Store, &[108, 104]),
+                    op(Op::Load, &[103, 111, 108]),
+                    copy(111, 20, 6),
+                ],
+            ),
+            (
+                "OpStore, pointer access chain",
+                vec![
+                    op(Op::InBoundsPtrAccessChain, &[103, 111, 104, 5]),
+                    op(Op::Load, &[3, 112, 20]),
+                    op(Op::Store, &[111, 112]),
+                ],
+            ),
+            ("OpCopyMemory", vec![op(Op::CopyMemory, &[104, 20])]),
+        ] {
+            // `has_mem_writes` is what turns early depth tests off.
+            if run_legacy_ssbo_fragment(&write) != (true, expected) {
+                wrong.push(what);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// Run `copy(BDA dst, BDA src, %size_id)`; `dst` may instead be the binding 1 descriptor.
+    fn run_device_address_copy(size: &[Vec<u32>], src: u64, dst: Result<u64, &mut [u8]>) {
+        let mut shader = physical_storage_buffer_shader(120);
+        shader.declarations.extend_from_slice(size);
+        let target = if dst.is_ok() { 115 } else { 21 };
+        *shader.body.last_mut().unwrap() = op(Op::CopyMemorySized, &[target, 112, 120, 2, 4, 2, 4]);
+        let cs = shader.compute();
+        let (address, bound) = match dst {
+            Ok(address) => (address, &mut [][..]),
+            Err(bound) => (0, bound),
+        };
+        let desc = buffers(&mut [], bound, &mut []);
+        let pc = [src, address];
+        let mut ctx = context(&desc);
+        ctx.push_constants = pc.as_ptr().cast();
+        ctx.push_constants_size = 16;
+        unsafe { (cs.entry_fn)(&mut ctx) };
+    }
+
+    #[test]
+    fn oversized_length_still_copies_what_the_target_holds() {
+        // The source is exactly as long as the target; Size is far past both.
+        let mut src: [u8; 16] = pattern();
+        let mut dst = [0xff; 64];
+        let address = src.as_mut_ptr() as u64;
+        crate::runtime::register_device_memory_range(address, 16);
+        run_device_address_copy(
+            &[op(Op::Constant, &[3, 120, 4096])],
+            address,
+            Err(&mut dst[..16]),
+        );
+        crate::runtime::unregister_device_memory_range(address, 16);
+        assert_eq!(dst[..16], src);
+        assert!(dst[16..].iter().all(|&b| b == 0xff));
+    }
+
+    #[test]
+    fn length_past_isize_max_writes_nothing() {
+        let mut src: [u8; 64] = pattern();
+        let mut dst = [0xff; 64];
+        let addresses = [src.as_mut_ptr() as u64, dst.as_mut_ptr() as u64];
+        for address in addresses {
+            crate::runtime::register_device_memory_range(address, 64);
+        }
+        // -1, and the first length that is too long.
+        for size in [[u32::MAX, u32::MAX], [0, 0x8000_0000]] {
+            run_device_address_copy(
+                &[op(Op::Constant, &[4, 120, size[0], size[1]])],
+                addresses[0],
+                Ok(addresses[1]),
+            );
+        }
+        for address in addresses {
+            crate::runtime::unregister_device_memory_range(address, 64);
+        }
+        assert_eq!(dst, [0xff; 64]);
+    }
+
+    #[cfg(feature = "hardened")]
+    #[test]
+    fn copies_spend_loop_fuel() {
+        // One strip has 1M units of 64 bytes: the first copy uses them up, the second gets none.
+        const FUEL_BYTES: usize = 64_000_000;
+        const LEN: usize = FUEL_BYTES + (1 << 20);
+        let shader = Shader {
+            declarations: vec![
+                op(Op::Constant, &[3, 100, LEN as u32]),
+                op(Op::Constant, &[3, 101, 1]),
+            ],
+            body: vec![
+                op(Op::AccessChain, &[12, 50, 15, 5, 5]),
+                copy(21, 20, 100),
+                copy(50, 20, 6),
+            ],
+            ..Default::default()
+        };
+        let cs = shader.compute();
+        let mut src = vec![7u8; LEN];
+        let mut dst = vec![0u8; LEN];
+        let mut after = [0xffff_ffff_u32];
+        let desc = buffers(&mut src, &mut dst, &mut after);
+        unsafe { (cs.entry_fn)(&mut context(&desc)) };
+        assert!(dst[..FUEL_BYTES].iter().all(|&b| b == 7));
+        assert!(dst[FUEL_BYTES..].iter().all(|&b| b == 0));
+        assert_eq!(after, [0xffff_ffff]);
+    }
+
+    #[test]
+    fn small_copies_leave_the_fuel_for_loops() {
+        // 256 iterations with a 4-byte copy each, far below the limit even when charged.
+        let shader = Shader {
+            declarations: vec![op(Op::TypePointer, &[100, 7, 3])],
+            locals: vec![op(Op::Variable, &[100, 101, 7])],
+            body: vec![
+                op(Op::Store, &[101, 5]),
+                op(Op::Branch, &[110]),
+                op(Op::Label, &[110]),
+                op(Op::LoopMerge, &[114, 113, 0]),
+                op(Op::Branch, &[111]),
+                op(Op::Label, &[111]),
+                op(Op::Load, &[3, 120, 101]),
+                op(Op::ULessThan, &[42, 121, 120, 8]),
+                op(Op::BranchConditional, &[121, 112, 114]),
+                op(Op::Label, &[112]),
+                op(Op::AccessChain, &[12, 125, 13, 5, 120]),
+                op(Op::AccessChain, &[12, 126, 14, 5, 120]),
+                copy(126, 125, 6),
+                op(Op::Branch, &[113]),
+                op(Op::Label, &[113]),
+                op(Op::IAdd, &[3, 128, 120, 25]),
+                op(Op::Store, &[101, 128]),
+                op(Op::Branch, &[110]),
+                op(Op::Label, &[114]),
+            ],
+            ..Default::default()
+        };
+        let cs = shader.compute();
+        let mut src: [u8; 1024] = pattern();
+        let mut dst = [0xff; 1024];
+        let desc = buffers(&mut src, &mut dst, &mut []);
+        unsafe { (cs.entry_fn)(&mut context(&desc)) };
+        assert_eq!(dst, src);
+    }
+}
+
     #[test]
     fn cross_stage_workgroup_and_builtin_isolation_and_null_composite_insert() {
         use vrooom_spirv::{BuiltIn, Decoration, ExecutionModel, StorageClass};

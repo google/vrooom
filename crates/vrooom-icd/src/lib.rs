@@ -334,6 +334,7 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_shader_quad_control",
     "VK_KHR_compute_shader_derivatives",
     "VK_KHR_workgroup_memory_explicit_layout",
+    "VK_KHR_shader_untyped_pointers",
     "VK_KHR_variable_pointers",
     "VK_KHR_multiview",
     "VK_KHR_device_address_commands",
@@ -1063,6 +1064,18 @@ mod tests {
         assert_eq!(feat.robustBufferAccess2, sys::VK_TRUE);
         assert_eq!(feat.robustImageAccess2, sys::VK_TRUE);
         assert_eq!(feat.nullDescriptor, sys::VK_TRUE);
+    }
+
+    #[test]
+    fn untyped_pointers_extension_and_feature() {
+        assert!(DEVICE_EXTENSIONS.contains(&"VK_KHR_shader_untyped_pointers"));
+        let mut feat = sys::VkPhysicalDeviceShaderUntypedPointersFeaturesKHR {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_UNTYPED_POINTERS_FEATURES_KHR,
+            ..Default::default()
+        };
+        let node = core::ptr::from_mut(&mut feat).cast();
+        assert!(unsafe { fill_feature_struct_node(node) }.is_some());
+        assert_eq!(feat.shaderUntypedPointers, sys::VK_TRUE);
     }
 
     #[test]

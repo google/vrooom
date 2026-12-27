@@ -53,6 +53,7 @@ pub(super) struct MathHelperIds {
     pub(super) rq_confirm: FuncId,
     pub(super) rq_generate: FuncId,
     pub(super) rq_get: FuncId,
+    pub(super) copy_memory_sized: FuncId,
     #[cfg(feature = "workload-hist")]
     pub(super) hist_inline_sample: FuncId,
     #[cfg(feature = "workload-hist")]
@@ -98,6 +99,7 @@ pub(super) struct MathHelperRefs {
     pub(super) rq_confirm: FuncRef,
     pub(super) rq_generate: FuncRef,
     pub(super) rq_get: FuncRef,
+    pub(super) copy_memory_sized: FuncRef,
     #[cfg(feature = "workload-hist")]
     pub(super) hist_inline_sample: FuncRef,
     #[cfg(feature = "workload-hist")]
@@ -382,6 +384,13 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         .declare_function("vrooom_idot_accsat_64", Linkage::Import, &idot_accsat_sig)
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
 
+    let mut copy_sized_sig = Signature::new(cc);
+    copy_sized_sig.params.extend([AbiParam::new(types::I64); 8]);
+    copy_sized_sig.returns.push(AbiParam::new(types::I64));
+    let copy_memory_sized = module
+        .declare_function("vrooom_copy_memory_sized", Linkage::Import, &copy_sized_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+
     #[cfg(feature = "hardened")]
     let hardened_check_bda = {
         let mut sig = Signature::new(cc);
@@ -531,6 +540,7 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         rq_confirm,
         rq_generate,
         rq_get,
+        copy_memory_sized,
         #[cfg(feature = "workload-hist")]
         hist_inline_sample,
         #[cfg(feature = "workload-hist")]
@@ -594,6 +604,7 @@ pub(super) fn import_math_helpers(
     let hist_inline_sample = module.declare_func_in_func(ids.hist_inline_sample, func);
     #[cfg(feature = "workload-hist")]
     let hist_inline_img_op = module.declare_func_in_func(ids.hist_inline_img_op, func);
+    let copy_memory_sized = module.declare_func_in_func(ids.copy_memory_sized, func);
     #[cfg(feature = "hardened")]
     let hardened_check_bda = module.declare_func_in_func(ids.hardened_check_bda, func);
     #[cfg(feature = "hardened")]
@@ -633,6 +644,7 @@ pub(super) fn import_math_helpers(
         rq_confirm,
         rq_generate,
         rq_get,
+        copy_memory_sized,
         #[cfg(feature = "workload-hist")]
         hist_inline_sample,
         #[cfg(feature = "workload-hist")]

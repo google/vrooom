@@ -571,12 +571,10 @@ pub(super) fn spirv_inst_input_ids(inst: &SpirvInst, out: &mut Vec<u32>) {
                 out.push(ops[2]);
             }
         }
-        Op::Store => {
-            if ops.len() > 1 {
-                out.push(ops[0]);
-                out.push(ops[1]);
-            }
-        }
+        // Only the leading operands are ids: memory operand masks and alignments are literals.
+        Op::Store | Op::CopyMemory => out.extend(ops.iter().take(2)),
+        Op::CopyMemorySized => out.extend(ops.iter().take(3)),
+        Op::ArrayLength => out.extend(ops.get(2)),
         Op::FunctionCall => {
             if ops.len() > 3 {
                 out.extend_from_slice(&ops[3..]);
@@ -659,8 +657,13 @@ pub(super) fn spirv_inst_id_operand_indices(inst: &SpirvInst, out: &mut Vec<usiz
         | Op::ControlBarrier
         | Op::MemoryBarrier
         | Op::LifetimeStart
-        | Op::LifetimeStop
-        | Op::CopyMemorySized => return false,
+        | Op::LifetimeStop => return false,
+        Op::CopyMemorySized => {
+            if ops.len() < 3 {
+                return false;
+            }
+            out.extend(0..3);
+        }
         Op::ImageFetch | Op::ImageRead | Op::ImageSparseFetch | Op::ImageSparseRead => {
             if ops.len() < 4 {
                 return false;
@@ -732,6 +735,13 @@ pub(super) fn spirv_inst_id_operand_indices(inst: &SpirvInst, out: &mut Vec<usiz
             }
             out.push(0);
             out.push(1);
+        }
+        // The member index is a literal, not an id to renumber.
+        Op::ArrayLength => {
+            if ops.len() < 4 {
+                return false;
+            }
+            out.push(2);
         }
         Op::FunctionCall => {
             if ops.len() < 3 {
@@ -2488,12 +2498,13 @@ pub(super) fn callee_is_side_effect_free(spv: &SpirvModule, func_id: u32, visite
                         }
                     }
                 }
-                Op::Store => {
+                Op::Store | Op::CopyMemory => {
                     if !inst.operands.first().is_some_and(|p| local_ptrs.contains(p)) {
                         return false;
                     }
                 }
-                Op::DemoteToHelperInvocation
+                Op::CopyMemorySized
+                | Op::DemoteToHelperInvocation
                 | Op::EmitVertex
                 | Op::EndPrimitive
                 | Op::EmitStreamVertex
@@ -2596,7 +2607,9 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
             id_to_inst.insert(rid, idx);
         }
         match inst.op {
-            Op::DemoteToHelperInvocation
+            Op::CopyMemory
+            | Op::CopyMemorySized
+            | Op::DemoteToHelperInvocation
             | Op::ImageWrite
             | Op::AtomicLoad
             | Op::AtomicStore
@@ -3197,7 +3210,10 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                         info.needs_live_mask = true;
                         info.reads_helper_invocation = true;
                     }
+                    // `OpCopyMemorySized` never targets Function, Private or Output memory (it fails
+                    // to compile), so unlike `OpStore` it needs no pointer provenance.
                     Op::ImageWrite
+                    | Op::CopyMemorySized
                     | Op::AtomicLoad
                     | Op::AtomicStore
                     | Op::AtomicExchange
@@ -3284,6 +3300,7 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                             Op::AccessChain
                             | Op::InBoundsAccessChain
                             | Op::PtrAccessChain
+                            | Op::InBoundsPtrAccessChain
                             | Op::CopyObject
                             | Op::Select
                             | Op::Phi
@@ -3304,7 +3321,7 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                                     }
                                 }
                             }
-                            Op::Store => {
+                            Op::Store | Op::CopyMemory => {
                                 if inst
                                     .operands
                                     .first()

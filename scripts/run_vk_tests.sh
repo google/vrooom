@@ -233,6 +233,7 @@ run_local_suite() {
         geometry_smoke
         shader_output_layer_smoke
         msaa_smoke
+        untyped_pointers_smoke
     )
 
     echo "[setup] Compiling ${#tests[@]} local C E2E tests ..."
@@ -307,6 +308,8 @@ run_local_suite() {
                     cmd=("$bin_dir/shader_output_layer_smoke" "$spv_dir/layer_output.vert.spv" "$spv_dir/layer_output.frag.spv") ;;
                 msaa_smoke)
                     cmd=("$bin_dir/msaa_smoke" "$spv_dir/msaa_quad.vert.spv" "$spv_dir/msaa_solid.frag.spv" "$spv_dir/msaa_sample_rate.frag.spv" "$spv_dir/msaa_fetch.frag.spv") ;;
+                untyped_pointers_smoke)
+                    cmd=("$bin_dir/untyped_pointers_smoke") ;;
             esac
 
             local logfile="$WORKDIR/${d}_${t}.log"

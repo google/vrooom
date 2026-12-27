@@ -211,6 +211,38 @@ impl PtrVal {
     /// Return a copy of this pointer with its `pointee_ty` updated while preserving
     /// storage class, buffer/workgroup identity, and bounds provenance (for pointer `OpBitcast`).
     pub(super) fn with_pointee_ty(mut self, new_pointee: u32) -> Self {
+        // The matrix layout describes the old pointee, e.g. the stride between the components of
+        // a row-major column. Any other type at the same address is laid out on its own terms.
+        match &mut self {
+            PtrVal::Buffer {
+                pointee_ty,
+                matrix_stride,
+                row_major,
+                ..
+            }
+            | PtrVal::PushConstant {
+                pointee_ty,
+                matrix_stride,
+                row_major,
+                ..
+            }
+            | PtrVal::Workgroup {
+                pointee_ty,
+                matrix_stride,
+                row_major,
+                ..
+            }
+            | PtrVal::RawAddr {
+                pointee_ty,
+                matrix_stride,
+                row_major,
+                ..
+            } if *pointee_ty != new_pointee => {
+                *matrix_stride = 0;
+                *row_major = false;
+            }
+            _ => {}
+        }
         match &mut self {
             PtrVal::Local { pointee_ty, .. }
             | PtrVal::Builtin { pointee_ty, .. }
@@ -864,33 +896,30 @@ impl<'a> WaveLowerer<'a> {
         }
 
         // Lay out all StorageClass::Workgroup (shared / LDS) variables deterministically.
-        // Per VK_KHR_workgroup_memory_explicit_layout: all Block-decorated Workgroup globals
+        // Per VK_KHR_workgroup_memory_explicit_layout: aliasing Block-decorated Workgroup globals
         // share the same workgroup storage starting at byte offset 0.
-        let mut wg_globals: Vec<(u32, u32)> = spv
+        let mut wg_globals: Vec<(u32, u32, bool)> = spv
             .global_vars
             .values()
             .filter(|gv| gv.storage_class == StorageClass::Workgroup)
-            .map(|gv| (gv.id, gv.pointee_ty))
+            .map(|gv| (gv.id, gv.pointee_ty, spv.workgroup_var_aliases(gv)))
             .collect();
-        wg_globals.sort_unstable_by_key(|&(id, _)| id);
+        wg_globals.sort_unstable_by_key(|&(id, ..)| id);
         let mut lds_var_offsets = HashMap::new();
         let mut block_max = 0u32;
-        for &(gv_id, pointee_ty) in &wg_globals {
-            if matches!(
-                spv.types.get(&pointee_ty),
-                Some(SpirvType::Struct { is_block: true, .. })
-            ) {
+        for &(gv_id, pointee_ty, aliases) in &wg_globals {
+            if aliases {
                 lds_var_offsets.insert(gv_id, 0);
                 let sz = spv.type_byte_size(pointee_ty).max(4);
                 block_max = block_max.max(sz);
             }
         }
-        // Non-Block variables are aligned to their type base alignment, not a
+        // The other variables are aligned to their type base alignment, not a
         // blanket 16 bytes: padding beyond base alignment counts against
         // maxComputeSharedMemorySize (VUID-RuntimeSpirv-Workgroup-06530), so
         // blanket padding can push a valid shader past the 64 KiB LDS backing.
         let mut lds_cur = block_max;
-        for (gv_id, pointee_ty) in wg_globals {
+        for (gv_id, pointee_ty, _) in wg_globals {
             if lds_var_offsets.contains_key(&gv_id) {
                 continue;
             }

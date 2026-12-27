@@ -4367,6 +4367,8 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
 
+            Op::CopyMemorySized => self.emit_copy_memory_sized(inst),
+
             Op::CompositeConstruct => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let mut comps = Vec::new();

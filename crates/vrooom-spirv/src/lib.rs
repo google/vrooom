@@ -39,6 +39,8 @@ pub enum SpirvDecodeError {
     TooFewOperands { offset: usize, op: Op, word_count: usize, min_words: usize },
     UnknownOpcode { offset: usize, raw_opcode: u16 },
     DecorationBudgetExceeded { offset: usize },
+    /// `SPV_KHR_untyped_pointers` is used in an invalid or unsupported way; `id` is the closest id.
+    InvalidUntypedPointer { id: u32, reason: &'static str },
     InvalidConstituentId { offset: usize },
 }
 

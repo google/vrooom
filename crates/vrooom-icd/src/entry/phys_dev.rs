@@ -906,6 +906,14 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
                 workgroupMemoryExplicitLayout16BitAccess
             )
         }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_UNTYPED_POINTERS_FEATURES_KHR => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceShaderUntypedPointersFeaturesKHR>(node);
+            f.shaderUntypedPointers = sys::VK_TRUE;
+            feat_end!(
+                sys::VkPhysicalDeviceShaderUntypedPointersFeaturesKHR,
+                shaderUntypedPointers
+            )
+        }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceVertexAttributeDivisorFeatures>(node);
             f.vertexAttributeInstanceRateDivisor = sys::VK_TRUE;

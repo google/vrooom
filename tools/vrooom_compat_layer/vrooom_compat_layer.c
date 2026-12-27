@@ -167,6 +167,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_EXT_present_timing",
     "VK_GOOGLE_display_timing",
     "VK_KHR_workgroup_memory_explicit_layout",
+    "VK_KHR_shader_untyped_pointers",
     "VK_KHR_variable_pointers",
     "VK_KHR_multiview",
     "VK_KHR_device_address_commands",
