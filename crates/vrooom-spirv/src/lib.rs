@@ -14,6 +14,8 @@
 
 //! Spec-driven SPIR-V grammar tables and zero-allocation streaming binary decoder.
 
+use std::collections::HashSet;
+
 pub mod generated;
 pub mod ir;
 
@@ -53,6 +55,10 @@ pub enum SpirvDecodeError {
     },
     DecorationBudgetExceeded {
         offset: usize,
+    },
+    DuplicateResultId {
+        offset: usize,
+        id: u32,
     },
     /// `SPV_KHR_untyped_pointers` is used in an invalid or unsupported way; `id` is the closest id.
     InvalidUntypedPointer {
@@ -142,6 +148,7 @@ impl<'a> SpirvModuleView<'a> {
         InstructionIter {
             words: self.words,
             cursor: 5,
+            seen_result_ids: HashSet::new(),
         }
     }
 }
@@ -149,6 +156,7 @@ impl<'a> SpirvModuleView<'a> {
 pub struct InstructionIter<'a> {
     words: &'a [u32],
     cursor: usize,
+    seen_result_ids: HashSet<u32>,
 }
 
 impl<'a> Iterator for InstructionIter<'a> {
@@ -186,11 +194,18 @@ impl<'a> Iterator for InstructionIter<'a> {
                         min_words,
                     }));
                 }
-                Some(Ok(InstructionView {
+                let view = InstructionView {
                     offset,
                     op,
                     words: &self.words[offset..offset + word_count],
-                }))
+                };
+                if let Some(id) = view.result_id() {
+                    if !self.seen_result_ids.insert(id) {
+                        self.cursor = self.words.len();
+                        return Some(Err(SpirvDecodeError::DuplicateResultId { offset, id }));
+                    }
+                }
+                Some(Ok(view))
             }
             None => Some(Err(SpirvDecodeError::UnknownOpcode { offset, raw_opcode })),
         }
@@ -234,5 +249,39 @@ mod tests {
         assert_eq!(ops[3].op, Op::FAdd);
         assert_eq!(ops[3].result_type(), Some(2));
         assert_eq!(ops[3].result_id(), Some(3));
+    }
+
+    #[test]
+    fn decoder_rejects_duplicate_result_ids_including_types() {
+        let inst = |op: Op, operands: &[u32]| -> Vec<u32> {
+            let wc = (operands.len() + 1) as u32;
+            let mut out = vec![(wc << 16) | (op as u16 as u32)];
+            out.extend_from_slice(operands);
+            out
+        };
+        let mut binary = vec![SPIRV_MAGIC, 0x0001_0600, 0, 16, 0];
+        binary.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+        binary.extend(inst(Op::TypeVoid, &[1]));
+        binary.extend(inst(Op::TypeFloat, &[2, 32]));
+        binary.extend(inst(Op::TypeInt, &[2, 32, 0]));
+        let err = SpirvModuleView::parse(&binary)
+            .expect("header")
+            .instructions()
+            .find_map(Result::err)
+            .expect("duplicate type id must be rejected");
+        assert!(matches!(err, SpirvDecodeError::DuplicateResultId { id: 2, .. }), "got {err:?}");
+
+        let mut binary = vec![SPIRV_MAGIC, 0x0001_0600, 0, 16, 0];
+        binary.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+        binary.extend(inst(Op::TypeVoid, &[1]));
+        binary.extend(inst(Op::TypeInt, &[2, 32, 0]));
+        binary.extend(inst(Op::Constant, &[2, 3, 1]));
+        binary.extend(inst(Op::Constant, &[2, 3, 1]));
+        let err = SpirvModuleView::parse(&binary)
+            .expect("header")
+            .instructions()
+            .find_map(Result::err)
+            .expect("duplicate value id must be rejected");
+        assert!(matches!(err, SpirvDecodeError::DuplicateResultId { id: 3, .. }), "got {err:?}");
     }
 }

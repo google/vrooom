@@ -6802,12 +6802,12 @@ mod tests {
             &[
                 mk_inst(Op::TypeImage, &[15, 5, 1, 0, 0, 0, 1, 0]),
                 mk_inst(Op::ConstantNull, &[15, 16]),
-                mk_inst(Op::TypeVector, &[17, 4, 2]),
-                mk_inst(Op::ConstantNull, &[17, 18]),
-                mk_inst(Op::TypeVector, &[19, 6, 2]),
-                mk_inst(Op::ConstantNull, &[19, 20]),
+                mk_inst(Op::TypeVector, &[22, 4, 2]),
+                mk_inst(Op::ConstantNull, &[22, 23]),
+                mk_inst(Op::TypeVector, &[24, 6, 2]),
+                mk_inst(Op::ConstantNull, &[24, 25]),
             ],
-            &[mk_inst(Op::ImageFetch, &[8, 30, 16, 18, 0x0010, 13])],
+            &[mk_inst(Op::ImageFetch, &[8, 30, 23, 25, 0x0010, 13])],
         ))
         .unwrap()
         .validate_for_jit()
@@ -6816,10 +6816,10 @@ mod tests {
             &[
                 mk_inst(Op::TypeImage, &[15, 5, 1, 0, 0, 0, 1, 0]),
                 mk_inst(Op::ConstantNull, &[15, 16]),
-                mk_inst(Op::TypeVector, &[19, 6, 2]),
-                mk_inst(Op::ConstantNull, &[19, 20]),
+                mk_inst(Op::TypeVector, &[22, 6, 2]),
+                mk_inst(Op::ConstantNull, &[22, 23]),
             ],
-            &[mk_inst(Op::ImageFetch, &[8, 30, 16, 20])],
+            &[mk_inst(Op::ImageFetch, &[8, 30, 16, 23])],
         ))
         .unwrap()
         .validate_for_jit()
