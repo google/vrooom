@@ -8911,6 +8911,25 @@ mod copy_memory_sized {
                 ],
             ),
             ("OpCopyMemory", vec![op(Op::CopyMemory, &[104, 20])]),
+            // Provenance breaks through a function-local pointer variable: the loaded
+            // pointer must still classify as a memory write, or helper lanes write.
+            (
+                "OpStore, loaded pointer",
+                vec![
+                    op(Op::Store, &[108, 104]),
+                    op(Op::Load, &[103, 111, 108]),
+                    op(Op::Load, &[3, 112, 20]),
+                    op(Op::Store, &[111, 112]),
+                ],
+            ),
+            (
+                "OpCopyMemory, loaded pointer",
+                vec![
+                    op(Op::Store, &[108, 104]),
+                    op(Op::Load, &[103, 111, 108]),
+                    op(Op::CopyMemory, &[111, 20]),
+                ],
+            ),
         ] {
             // `has_mem_writes` is what turns early depth tests off.
             if run_legacy_ssbo_fragment(&write) != (true, expected) {

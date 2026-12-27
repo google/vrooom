@@ -3337,6 +3337,13 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
     }
 
     // Propagate buffer pointer provenance to detect SSBO/BDA writes without false positives on read-only UBOs.
+    // Seed by pointer type as well as provenance: provenance breaks when a pointer is stored
+    // to a function-local variable and loaded back, or returned from a function call, which
+    // left `OpStore`/`OpCopyMemory` through a loaded legacy `BufferBlock` pointer (storage
+    // class `Uniform`) unclassified, so helper lanes wrote and early fragment tests stayed on.
+    // A writable `Uniform` pointer is a `BufferBlock` (stores to a uniform block are invalid),
+    // `Image`/`AtomicCounter`/`Workgroup`/`CrossWorkgroup` stores are observable, and
+    // `Generic` may alias observable storage. `Function`/`Private`/`Output` stay excluded.
     if !info.has_mem_writes {
         for &fid in &reachable_funcs {
             let f = &spv.functions[&fid];
@@ -3347,7 +3354,13 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                             spv.types.get(&rt),
                             Some(SpirvType::Pointer {
                                 storage_class: StorageClass::PhysicalStorageBuffer
-                                    | StorageClass::StorageBuffer,
+                                    | StorageClass::StorageBuffer
+                                    | StorageClass::Uniform
+                                    | StorageClass::Image
+                                    | StorageClass::AtomicCounter
+                                    | StorageClass::Workgroup
+                                    | StorageClass::CrossWorkgroup
+                                    | StorageClass::Generic,
                                 ..
                             })
                         ) {
