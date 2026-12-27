@@ -16,7 +16,9 @@
 //! compile error instead of panicking while slicing components for the member.
 
 use vrooom_jit::{compile_vertex_shader, CompileError};
-use vrooom_spirv::{Decoration, ExecutionModel, Op, SpirvModule, SPIRV_MAGIC};
+use vrooom_spirv::{
+    Decoration, ExecutionModel, Op, SpirvModule, SpirvValidationError, SPIRV_MAGIC,
+};
 
 fn inst(op: Op, ops: &[u32]) -> Vec<u32> {
     let wc = (ops.len() + 1) as u32;
@@ -37,8 +39,7 @@ const DEC_BLOCK: u32 = Decoration::Block as u32;
 const DEC_OFFSET: u32 = Decoration::Offset as u32;
 
 fn short_stage_block_store_spv() -> Vec<u32> {
-    let (void, fnty, f32ty, blk, ptr_out, var_out, c_one, func, lbl) =
-        (1, 2, 3, 4, 5, 6, 7, 8, 9);
+    let (void, fnty, f32ty, blk, ptr_out, var_out, c_one, func, lbl) = (1, 2, 3, 4, 5, 6, 7, 8, 9);
     let mut w = header(20);
     add(&mut w, Op::Capability, &[1]);
     add(&mut w, Op::MemoryModel, &[0, 1]);
@@ -75,14 +76,14 @@ fn short_stage_block_store_spv() -> Vec<u32> {
 }
 
 #[test]
-fn short_stage_block_output_store_returns_unsupported() {
+fn short_stage_block_output_store_returns_error_without_panic() {
     let w = short_stage_block_store_spv();
-    assert_eq!(
+    assert!(matches!(
         SpirvModule::from_words(&w)
             .expect("parse short store module")
             .validate_for_jit(),
-        Ok(())
-    );
+        Err(SpirvValidationError::TypeMismatch { op: Op::Store, .. })
+    ));
     let result = std::panic::catch_unwind(|| compile_vertex_shader(&w, "main"));
     assert!(
         result.is_ok(),
@@ -93,7 +94,11 @@ fn short_stage_block_output_store_returns_unsupported() {
         .err()
         .expect("short Block Output store must be rejected");
     assert!(
-        matches!(err, CompileError::Unsupported(_)),
+        matches!(
+            err,
+            CompileError::Validation(SpirvValidationError::TypeMismatch { op: Op::Store, .. })
+                | CompileError::Unsupported(_)
+        ),
         "unexpected {err:?}"
     );
 }

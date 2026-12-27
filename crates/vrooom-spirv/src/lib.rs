@@ -18,14 +18,14 @@ pub mod generated;
 pub mod ir;
 
 pub use generated::grammar;
-pub use ir::{
-    BlockTerminator, Decorations, EntryPoint, GeomInputTopology, GeomOutputTopology, MergeInfo,
-    SpirvBlock, SpirvConst, SpirvFunction, SpirvInst, SpirvModule, SpirvType,
-    SpirvValidationError, SpirvVar, MAX_GEOMETRY_INVOCATIONS, MAX_GEOMETRY_OUTPUT_VERTICES,
-};
 pub use grammar::{
     BuiltIn, Capability, Decoration, Dim, ExecutionMode, ExecutionModel, GlslStd450Op, Op, OpInfo,
     StorageClass, SPIRV_MAGIC,
+};
+pub use ir::{
+    BlockTerminator, Decorations, EntryPoint, GeomInputTopology, GeomOutputTopology, MergeInfo,
+    SpirvBlock, SpirvConst, SpirvFunction, SpirvInst, SpirvModule, SpirvType, SpirvValidationError,
+    SpirvVar, MAX_GEOMETRY_INVOCATIONS, MAX_GEOMETRY_OUTPUT_VERTICES,
 };
 
 /// Errors produced when validating or iterating a raw SPIR-V word stream.
@@ -34,14 +34,34 @@ pub enum SpirvDecodeError {
     TooShort,
     InvalidMagic(u32),
     InvalidSchema(u32),
-    ZeroWordCount { offset: usize },
-    TruncatedInstruction { offset: usize, word_count: usize },
-    TooFewOperands { offset: usize, op: Op, word_count: usize, min_words: usize },
-    UnknownOpcode { offset: usize, raw_opcode: u16 },
-    DecorationBudgetExceeded { offset: usize },
+    ZeroWordCount {
+        offset: usize,
+    },
+    TruncatedInstruction {
+        offset: usize,
+        word_count: usize,
+    },
+    TooFewOperands {
+        offset: usize,
+        op: Op,
+        word_count: usize,
+        min_words: usize,
+    },
+    UnknownOpcode {
+        offset: usize,
+        raw_opcode: u16,
+    },
+    DecorationBudgetExceeded {
+        offset: usize,
+    },
     /// `SPV_KHR_untyped_pointers` is used in an invalid or unsupported way; `id` is the closest id.
-    InvalidUntypedPointer { id: u32, reason: &'static str },
-    InvalidConstituentId { offset: usize },
+    InvalidUntypedPointer {
+        id: u32,
+        reason: &'static str,
+    },
+    InvalidConstituentId {
+        offset: usize,
+    },
 }
 
 /// Parsed 5-word SPIR-V binary header.

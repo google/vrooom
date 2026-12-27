@@ -57,6 +57,7 @@ pub struct DeviceMemoryState {
     tracked_budget_key: SharedBudgetKey,
     pub imported: bool,
     pub is_uncached_external: bool,
+    range_registered: AtomicBool,
 }
 
 unsafe impl Send for DeviceMemoryState {}
@@ -82,7 +83,10 @@ type IoctlRequest = libc::c_int;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 enum SharedBudgetKey {
     None,
-    Fd { dev: u64, ino: u64 },
+    Fd {
+        dev: u64,
+        ino: u64,
+    },
     #[cfg(target_os = "android")]
     Ahb(u64),
 }
@@ -196,6 +200,7 @@ impl DeviceMemoryState {
             tracked_budget_key: SharedBudgetKey::None,
             imported: false,
             is_uncached_external: false,
+            range_registered: AtomicBool::new(true),
         })
     }
 
@@ -217,7 +222,11 @@ impl DeviceMemoryState {
             return None;
         }
         unsafe {
-            let _ = libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK);
+            let _ = libc::fcntl(
+                fd,
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
+            );
         }
         let ptr = unsafe {
             libc::mmap(
@@ -262,6 +271,7 @@ impl DeviceMemoryState {
             tracked_budget_key: budget_key,
             imported: false,
             is_uncached_external: false,
+            range_registered: AtomicBool::new(true),
         })
     }
 
@@ -269,8 +279,55 @@ impl DeviceMemoryState {
         if fd < 0 {
             return None;
         }
+        // Protect imported memfds against peer `ftruncate` shrink (`SIGBUS` on access) BEFORE
+        // calling `fstat` / `lseek`, so the size read below cannot be shrunk between check and seal.
+        // Non-memfd descriptors (dma-buf / regular files) return -1/EINVAL from `F_GET_SEALS`.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let seals = {
+            let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+            if seals >= 0 && (seals & libc::F_SEAL_SHRINK) == 0 {
+                let _ = unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) };
+                #[cfg(feature = "hardened")]
+                {
+                    let seals2 = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+                    if seals2 < 0 || (seals2 & libc::F_SEAL_SHRINK) == 0 {
+                        crate::stats::log_anomaly(
+                            "import_fd",
+                            &format!("rejecting unsealed memfd fd={fd} (missing F_SEAL_SHRINK)"),
+                        );
+                        return None;
+                    }
+                }
+            }
+            seals
+        };
         let mut st: libc::stat = unsafe { core::mem::zeroed() };
         let fstat_ok = unsafe { libc::fstat(fd, &mut st) } == 0;
+        // In hardened mode, reject unsealable regular files (which a peer could asynchronously
+        // `ftruncate` to trigger `SIGBUS`), while permitting immutable kernel `dma-buf` FDs
+        // (`ANON_INODE_FS_MAGIC = 0x09041934`) and character devices (e.g. Android ashmem).
+        #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "hardened"))]
+        if seals < 0 && fstat_ok && (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+            const ANON_INODE_FS_MAGIC: i64 = 0x0904_1934;
+            let mut sfs: libc::statfs = unsafe { core::mem::zeroed() };
+            let is_anon_inode = unsafe { libc::fstatfs(fd, &mut sfs) } == 0
+                && (sfs.f_type as i64) == ANON_INODE_FS_MAGIC;
+            if !is_anon_inode {
+                crate::stats::log_anomaly(
+                    "import_fd",
+                    &format!(
+                        "rejecting unsealable regular file fd={fd} (f_type={:#x}) in hardened mode",
+                        sfs.f_type
+                    ),
+                );
+                return None;
+            }
+        }
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            not(feature = "hardened")
+        ))]
+        let _ = seals;
         let (mut file_size, mem_id, budget_key) = if fstat_ok {
             let key = if st.st_ino != 0 {
                 SharedBudgetKey::Fd {
@@ -281,7 +338,11 @@ impl DeviceMemoryState {
                 SharedBudgetKey::None
             };
             (
-                if st.st_size > 0 { st.st_size as usize } else { 0 },
+                if st.st_size > 0 {
+                    st.st_size as usize
+                } else {
+                    0
+                },
                 st.st_ino as u64,
                 key,
             )
@@ -298,26 +359,6 @@ impl DeviceMemoryState {
         // Reject 0-byte regular files/memfds so `mmap` never maps pages past EOF (SIGBUS).
         if file_size == 0 && fstat_ok && (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
             return None;
-        }
-        // Protect imported memfds against peer `ftruncate` shrink (`SIGBUS` on access).
-        // Non-memfd descriptors (dma-buf / regular files) return -1/EINVAL from `F_GET_SEALS`.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
-            if seals >= 0 && (seals & libc::F_SEAL_SHRINK) == 0 {
-                let _ = unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) };
-                #[cfg(feature = "hardened")]
-                {
-                    let seals2 = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
-                    if seals2 >= 0 && (seals2 & libc::F_SEAL_SHRINK) == 0 {
-                        crate::stats::log_anomaly(
-                            "import_fd",
-                            &format!("rejecting unsealed memfd fd={fd} (missing F_SEAL_SHRINK)"),
-                        );
-                        return None;
-                    }
-                }
-            }
         }
         // Never request an mmap length exceeding an imported dma-buf's actual size
         // (dma-buf mmap fails with EINVAL if len > dmabuf->size, e.g. under 16KB page rounding).
@@ -363,6 +404,7 @@ impl DeviceMemoryState {
             tracked_budget_key: budget_key,
             imported: true,
             is_uncached_external: false,
+            range_registered: AtomicBool::new(true),
         })
     }
 
@@ -404,6 +446,7 @@ impl DeviceMemoryState {
             tracked_budget_key: budget_key,
             imported: true,
             is_uncached_external,
+            range_registered: AtomicBool::new(true),
         }
     }
 
@@ -411,7 +454,8 @@ impl DeviceMemoryState {
     pub fn udmabuf_available() -> bool {
         static AVAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *AVAIL.get_or_init(|| {
-            let fd = unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            let fd =
+                unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
             if fd >= 0 {
                 unsafe { libc::close(fd) };
                 true
@@ -434,7 +478,8 @@ impl DeviceMemoryState {
                 let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
                 return (dup >= 0).then_some(dup);
             }
-            let udev = unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            let udev =
+                unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
             if udev < 0 {
                 // Never silently return a raw memfd when a real dma-buf FD was requested.
                 return None;
@@ -445,7 +490,8 @@ impl DeviceMemoryState {
                 offset: 0,
                 size: self.size as u64,
             };
-            let dmabuf_fd = unsafe { libc::ioctl(udev, UDMABUF_CREATE_IOCTL as IoctlRequest, &req) };
+            let dmabuf_fd =
+                unsafe { libc::ioctl(udev, UDMABUF_CREATE_IOCTL as IoctlRequest, &req) };
             unsafe { libc::close(udev) };
             return (dmabuf_fd >= 0).then_some(dmabuf_fd);
         }
@@ -454,14 +500,26 @@ impl DeviceMemoryState {
     }
 }
 
+impl DeviceMemoryState {
+    /// Unregisters this allocation's address range from `vrooom-jit` at most once so explicit
+    /// pre-scrub unregistration followed by `Drop` never evicts an aliased live mapping.
+    #[inline]
+    pub fn unregister_range_once(&self) {
+        if !self.ptr.is_null()
+            && self.size > 0
+            && self.range_registered.swap(false, Ordering::AcqRel)
+        {
+            vrooom_jit::unregister_device_memory_range(self.ptr as u64, self.size as u64);
+        }
+    }
+}
+
 impl Drop for DeviceMemoryState {
     fn drop(&mut self) {
         if self.size > 0 {
             track_budget_free(self.tracked_budget_key, self.size as u64);
         }
-        if !self.ptr.is_null() && self.size > 0 {
-            vrooom_jit::unregister_device_memory_range(self.ptr as u64, self.size as u64);
-        }
+        self.unregister_range_once();
         #[cfg(target_os = "android")]
         if !self.ahb.is_null() {
             if self.ahb_locked {
@@ -877,7 +935,8 @@ impl DescriptorSetState {
                     {
                         return;
                     }
-                    ext.buffers.resize(new_len, DescriptorBufferBinding::default());
+                    ext.buffers
+                        .resize(new_len, DescriptorBufferBinding::default());
                     ext.buffer_avail_sizes.resize(new_len, 0);
                     ext.buffer_whole_size.resize(new_len, false);
                 }
@@ -916,7 +975,8 @@ impl DescriptorSetState {
                     if ext.images.try_reserve(add).is_err() {
                         return;
                     }
-                    ext.images.resize(slot + 1, DescriptorImageBinding::default());
+                    ext.images
+                        .resize(slot + 1, DescriptorImageBinding::default());
                 }
                 ext.images[slot] = *binding;
             }
@@ -972,8 +1032,7 @@ impl DescriptorSetState {
                 let add_samplers = (slot + 1).saturating_sub(ext.samplers.len());
                 let add_flags = (slot + 1).saturating_sub(ext.has_immutable_sampler.len());
                 if (add_samplers > 0 && ext.samplers.try_reserve(add_samplers).is_err())
-                    || (add_flags > 0
-                        && ext.has_immutable_sampler.try_reserve(add_flags).is_err())
+                    || (add_flags > 0 && ext.has_immutable_sampler.try_reserve(add_flags).is_err())
                 {
                     return;
                 }
@@ -1059,10 +1118,7 @@ impl DescriptorSetState {
         };
         if has_buf
             || d_idx < MAX_BINDINGS_PER_SET
-            || self
-                .ext
-                .as_ref()
-                .is_some_and(|e| d_idx < e.buffers.len())
+            || self.ext.as_ref().is_some_and(|e| d_idx < e.buffers.len())
         {
             self.write_buffer(d_idx, buf, avail, whole);
             if d_idx < MAX_BINDINGS_PER_SET {
@@ -1092,10 +1148,7 @@ impl DescriptorSetState {
         };
         if has_img
             || d_idx < MAX_BINDINGS_PER_SET
-            || self
-                .ext
-                .as_ref()
-                .is_some_and(|e| d_idx < e.images.len())
+            || self.ext.as_ref().is_some_and(|e| d_idx < e.images.len())
         {
             self.write_image(d_idx, img);
             if d_idx < MAX_BINDINGS_PER_SET {
@@ -1274,4 +1327,3 @@ pub struct PipelineState {
     pub graphics_library: Option<Arc<GraphicsPipelineLibraryPart>>,
     pub captured_binary: Mutex<Option<PipelineBinaryState>>,
 }
-

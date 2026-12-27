@@ -590,7 +590,11 @@ pub extern "C" fn vrooom_idot_accsat_64(
     }
 
     if acc_signed && (acc as i64) < 0 {
-        add_u192(&mut neg_hi, &mut neg_lo, (acc as i64).unsigned_abs() as u128);
+        add_u192(
+            &mut neg_hi,
+            &mut neg_lo,
+            (acc as i64).unsigned_abs() as u128,
+        );
     } else {
         add_u192(&mut pos_hi, &mut pos_lo, acc as u128);
     }
@@ -726,18 +730,12 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
         "vrooom_f32_to_f16_rtz",
         crate::texture::vrooom_f32_to_f16_rtz as *const u8,
     ),
-    (
-        "vrooom_gs_emit_vertex",
-        vrooom_gs_emit_vertex as *const u8,
-    ),
+    ("vrooom_gs_emit_vertex", vrooom_gs_emit_vertex as *const u8),
     (
         "vrooom_gs_end_primitive",
         vrooom_gs_end_primitive as *const u8,
     ),
-    (
-        "vrooom_idot_accsat_64",
-        vrooom_idot_accsat_64 as *const u8,
-    ),
+    ("vrooom_idot_accsat_64", vrooom_idot_accsat_64 as *const u8),
     (
         "vrooom_eval_wave_persp_varyings",
         vrooom_rast::eval_wave_persp_varyings as *const u8,
@@ -925,9 +923,8 @@ mod hardened_reg {
 }
 
 pub use hardened_reg::{
-    register_as_range, register_device_memory_range, unregister_as_range,
-    unregister_as_ranges_in, unregister_device_memory_range, validate_as_ptr,
-    validate_device_addr_range,
+    register_as_range, register_device_memory_range, unregister_as_range, unregister_as_ranges_in,
+    unregister_device_memory_range, validate_as_ptr, validate_device_addr_range,
 };
 
 /// Bytes one unit of `hardened` loop fuel pays for in [`vrooom_copy_memory_sized`]: one cache

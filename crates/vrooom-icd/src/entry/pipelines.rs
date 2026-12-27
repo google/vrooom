@@ -59,7 +59,8 @@ pub(crate) unsafe fn extract_compute_subgroup_size(
 ) -> Option<u32> {
     let mut req: Option<u32> = None;
     walk_pnext(stage.pNext, |node| {
-        if (*node).sType == sys::VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO
+        if (*node).sType
+            == sys::VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO
         {
             let r = &*(node as *const sys::VkPipelineShaderStageRequiredSubgroupSizeCreateInfo);
             req = Some(r.requiredSubgroupSize);
@@ -109,11 +110,13 @@ pub(crate) unsafe fn extract_stage_spirv_words(
             if !ci.pCode.is_null()
                 && ci.codeSize >= 4
                 && ci.codeSize <= 64 * 1024 * 1024
-                && (ci.codeSize % 4) == 0
+                && ci.codeSize.is_multiple_of(4)
             {
                 let n = ci.codeSize / 4;
-                if (ci.pCode as usize) % core::mem::align_of::<u32>() == 0 {
-                    inline_words = Some(core::slice::from_raw_parts(ci.pCode, n).to_vec());
+                if (ci.pCode as usize).is_multiple_of(core::mem::align_of::<u32>()) {
+                    if let Some(s) = checked_raw_slice(ci.pCode, n) {
+                        inline_words = Some(s.to_vec());
+                    }
                 } else {
                     let mut words = Vec::with_capacity(n);
                     let bytes = ci.pCode as *const u8;
@@ -412,8 +415,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
                 if (*node).sType
                     == sys::VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO
                 {
-                    let div =
-                        &*(node as *const sys::VkPipelineVertexInputDivisorStateCreateInfo);
+                    let div = &*(node as *const sys::VkPipelineVertexInputDivisorStateCreateInfo);
                     if !div.pVertexBindingDivisors.is_null() {
                         for k in 0..div.vertexBindingDivisorCount as usize {
                             let d = &*div.pVertexBindingDivisors.add(k);
@@ -644,8 +646,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
                 part.static_blend_constants = Some(cbs.blendConstants);
             }
             if cbs.attachmentCount > 0 && !cbs.pAttachments.is_null() {
-                part.color_blend_count =
-                    (cbs.attachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
+                part.color_blend_count = (cbs.attachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
                 for bi in 0..part.color_blend_count {
                     let att = &*cbs.pAttachments.add(bi);
                     part.blends[bi] = ColorBlendState {
@@ -1277,7 +1278,6 @@ pub(crate) unsafe fn fill_pipeline_creation_feedback(
     });
 }
 
-
 impl VrooomDriver {
     pub(crate) unsafe fn create_pipeline_cache(
         device: sys::VkDevice,
@@ -1306,10 +1306,9 @@ impl VrooomDriver {
                         && hdr.headerVersion == sys::VK_PIPELINE_CACHE_HEADER_VERSION_ONE
                         && hdr.vendorID == VROOOM_VENDOR_ID
                         && hdr.deviceID == VROOOM_DEVICE_ID
-                        && hdr.pipelineCacheUUID == *b"VROOOM-PIPE-0001"
+                        && hdr.pipelineCacheUUID == VROOOM_PIPELINE_CACHE_UUID
                     {
-                        let cnt =
-                            u64::from_le_bytes(bytes[hdr_sz..hdr_sz + 8].try_into().unwrap());
+                        let cnt = u64::from_le_bytes(bytes[hdr_sz..hdr_sz + 8].try_into().unwrap());
                         let max_cnt = ((bytes.len() - hdr_sz - 8) / 8) as u64;
                         let n = cnt.min(max_cnt) as usize;
                         let mut keys = cache.keys.lock().unpoisoned();
@@ -1327,8 +1326,7 @@ impl VrooomDriver {
         let Some((slot, gen)) = guard.insert(Arc::new(cache)) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
-        *p_pipeline_cache =
-            GenHandle::pack(HandleKind::PipelineCache, slot, gen).into_raw_handle();
+        *p_pipeline_cache = GenHandle::pack(HandleKind::PipelineCache, slot, gen).into_raw_handle();
         sys::VK_SUCCESS
     }
 
@@ -1364,7 +1362,7 @@ impl VrooomDriver {
             headerVersion: sys::VK_PIPELINE_CACHE_HEADER_VERSION_ONE,
             vendorID: VROOOM_VENDOR_ID,
             deviceID: VROOOM_DEVICE_ID,
-            pipelineCacheUUID: *b"VROOOM-PIPE-0001",
+            pipelineCacheUUID: VROOOM_PIPELINE_CACHE_UUID,
         };
         let hdr_sz = core::mem::size_of::<sys::VkPipelineCacheHeaderVersionOne>();
         let dev = &*(device as *const VrooomDevice);
@@ -1499,7 +1497,8 @@ impl VrooomDriver {
                     let bi = &*(node as *const sys::VkPipelineBinaryInfoKHR);
                     if !bi.pPipelineBinaries.is_null() {
                         for k in 0..bi.binaryCount as usize {
-                            bin_handles.push(GenHandle::from_raw_handle(*bi.pPipelineBinaries.add(k)));
+                            bin_handles
+                                .push(GenHandle::from_raw_handle(*bi.pPipelineBinaries.add(k)));
                         }
                     }
                 }
@@ -1738,7 +1737,8 @@ impl VrooomDriver {
                     let bi = &*(node as *const sys::VkPipelineBinaryInfoKHR);
                     if !bi.pPipelineBinaries.is_null() {
                         for k in 0..bi.binaryCount as usize {
-                            bin_handles.push(GenHandle::from_raw_handle(*bi.pPipelineBinaries.add(k)));
+                            bin_handles
+                                .push(GenHandle::from_raw_handle(*bi.pPipelineBinaries.add(k)));
                         }
                     }
                 }
@@ -2008,8 +2008,9 @@ impl VrooomDriver {
                 };
                 let sample_locations_enable =
                     part.sample_locations_enable || part.fs_sample_locations_enable;
-                let static_sample_locations =
-                    part.static_sample_locations.or(part.fs_static_sample_locations);
+                let static_sample_locations = part
+                    .static_sample_locations
+                    .or(part.fs_static_sample_locations);
                 let gfx_pipe = Arc::new(GraphicsPipelineState {
                     vs,
                     gs: part.gs.clone(),
@@ -2136,18 +2137,41 @@ impl VrooomDriver {
         let mut blobs: Vec<PipelineBinaryState> = Vec::new();
         if !ci.pKeysAndDataInfo.is_null() {
             let kd = &*ci.pKeysAndDataInfo;
-            if kd.binaryCount == 0 || kd.pPipelineBinaryKeys.is_null() || kd.pPipelineBinaryData.is_null() {
+            if kd.binaryCount == 0
+                || kd.pPipelineBinaryKeys.is_null()
+                || kd.pPipelineBinaryData.is_null()
+            {
                 out.pipelineBinaryCount = 0;
                 return sys::VK_SUCCESS;
             }
-            for k in 0..kd.binaryCount as usize {
+            const MAX_PIPE_BIN_COUNT: usize = 1024;
+            const MAX_PIPE_BIN_BYTES: usize = 64 * 1024 * 1024;
+            const MAX_PIPE_BIN_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+            let count = kd.binaryCount as usize;
+            if count > MAX_PIPE_BIN_COUNT {
+                return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            // Size-query mode: return count immediately without allocating/copying binary data.
+            if out.pPipelineBinaries.is_null() {
+                out.pipelineBinaryCount = count as u32;
+                return sys::VK_SUCCESS;
+            }
+            let to_create = count.min(out.pipelineBinaryCount as usize);
+            if blobs.try_reserve_exact(to_create).is_err() {
+                return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            let mut total_bytes = 0usize;
+            for k in 0..to_create {
                 let bk = &*kd.pPipelineBinaryKeys.add(k);
                 let bd = &*kd.pPipelineBinaryData.add(k);
                 let data = if !bd.pData.is_null() && bd.dataSize > 0 {
-                    const MAX_PIPE_BIN_BYTES: usize = 64 * 1024 * 1024;
                     if bd.dataSize > MAX_PIPE_BIN_BYTES {
                         return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
                     }
+                    total_bytes = match total_bytes.checked_add(bd.dataSize) {
+                        Some(t) if t <= MAX_PIPE_BIN_TOTAL_BYTES => t,
+                        _ => return sys::VK_ERROR_OUT_OF_HOST_MEMORY,
+                    };
                     let Some(s) = checked_raw_slice(bd.pData as *const u8, bd.dataSize) else {
                         return sys::VK_ERROR_INITIALIZATION_FAILED;
                     };
@@ -2162,6 +2186,21 @@ impl VrooomDriver {
                 };
                 blobs.push(PipelineBinaryState { key: bk.key, data });
             }
+            let mut pool = dev.pools.pipeline_binaries.lock().unpoisoned();
+            for (i, blob) in blobs.into_iter().enumerate() {
+                let Some((slot, gen)) = pool.insert(blob) else {
+                    out.pipelineBinaryCount = i as u32;
+                    return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                };
+                *out.pPipelineBinaries.add(i) =
+                    GenHandle::pack(HandleKind::PipelineBinaryKHR, slot, gen).into_raw_handle();
+            }
+            out.pipelineBinaryCount = to_create as u32;
+            return if to_create < count {
+                sys::VK_INCOMPLETE
+            } else {
+                sys::VK_SUCCESS
+            };
         } else if !ci.pipeline.is_null() {
             let ph = GenHandle::from_raw_handle(ci.pipeline);
             let pipes = dev.pools.pipelines.lock().unpoisoned();
@@ -2517,7 +2556,6 @@ impl VrooomDriver {
         *p_internal_representation_count = 1;
         result
     }
-
 }
 
 #[cfg(test)]

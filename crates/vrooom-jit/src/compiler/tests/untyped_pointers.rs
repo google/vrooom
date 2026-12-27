@@ -118,8 +118,10 @@ fn assemble(text: &str) -> Vec<u32> {
                 bytes.resize((bytes.len() / 4 + 1) * 4, 0);
                 operands.extend(
                     bytes
-                        .chunks_exact(4)
-                        .map(|c| u32::from_le_bytes(c.try_into().unwrap())),
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| u32::from_le_bytes(c)),
                 );
             } else if let Ok(number) = token.parse::<i64>() {
                 operands.push(number as u32);
@@ -328,8 +330,10 @@ fn bytes(words: &[u32]) -> Vec<u8> {
 
 fn words(bytes: &[u8]) -> Vec<u32> {
     bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
         .collect()
 }
 
@@ -425,8 +429,10 @@ fn load_reads_the_result_type() {
 fn every_type_from_every_storage_class() {
     let mut data = bytes(&INPUT);
     let push: Vec<u64> = data
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&c| u64::from_le_bytes(c))
         .collect();
     for (scalar, size) in [
         ("OpTypeInt 8 0", 1),
@@ -1272,8 +1278,10 @@ fn read_only_memory_cannot_be_written() {
         let mut data = bytes(&INPUT[..4]);
         let mut out = [0; 16];
         let push: Vec<u64> = data
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| u64::from_le_bytes(c))
             .collect();
         let before = push.clone();
         let shader = Shader {

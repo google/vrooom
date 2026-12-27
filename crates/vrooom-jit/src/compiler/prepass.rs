@@ -91,9 +91,7 @@ pub(super) fn spv_clif_scalar_vec_ty(spv: &SpirvModule, ty_id: u32) -> types::Ty
     match spv.types.get(&ty_id) {
         Some(SpirvType::Float { .. }) => types::F32X4,
         Some(SpirvType::Int { width: 64, .. }) => types::I64,
-        Some(SpirvType::Pointer { storage_class, .. })
-            if is_first_class_ptr_sc(*storage_class) =>
-        {
+        Some(SpirvType::Pointer { storage_class, .. }) if is_first_class_ptr_sc(*storage_class) => {
             types::I64
         }
         _ => types::I32X4,
@@ -529,7 +527,9 @@ pub(super) fn spirv_inst_input_ids(inst: &SpirvInst, out: &mut Vec<u32>) {
         if ops.len() > mask_idx {
             let mask = ops[mask_idx];
             let mut c = mask_idx + 1;
-            for bit in [0x0001u32, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040, 0x0080] {
+            for bit in [
+                0x0001u32, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040, 0x0080,
+            ] {
                 if (mask & bit) != 0 {
                     let cnt = if bit == 0x0004 { 2 } else { 1 };
                     for _ in 0..cnt {
@@ -615,7 +615,9 @@ pub(super) fn spirv_image_mask_operand_indices(
         return false;
     }
     let mut c = mask_idx + 1;
-    for bit in [0x0001u32, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040, 0x0080] {
+    for bit in [
+        0x0001u32, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040, 0x0080,
+    ] {
         if (mask & bit) != 0 {
             let cnt = if bit == 0x0004 { 2 } else { 1 };
             for _ in 0..cnt {
@@ -672,7 +674,10 @@ pub(super) fn spirv_inst_id_operand_indices(inst: &SpirvInst, out: &mut Vec<usiz
             out.push(3);
             return spirv_image_mask_operand_indices(ops, 4, out);
         }
-        Op::ImageGather | Op::ImageDrefGather | Op::ImageSparseGather | Op::ImageSparseDrefGather => {
+        Op::ImageGather
+        | Op::ImageDrefGather
+        | Op::ImageSparseGather
+        | Op::ImageSparseDrefGather => {
             if ops.len() < 5 {
                 return false;
             }
@@ -907,10 +912,19 @@ pub(super) fn try_fold_spirv_const(
             } else {
                 v as f32
             };
-            Some(intern_scalar_const(spv, intern, next_id, ty_id, f.to_bits() as u64))
+            Some(intern_scalar_const(
+                spv,
+                intern,
+                next_id,
+                ty_id,
+                f.to_bits() as u64,
+            ))
         }
         Op::SNegate => {
-            if !matches!(spv.types.get(&ty_id), Some(SpirvType::Int { width: 32, .. })) {
+            if !matches!(
+                spv.types.get(&ty_id),
+                Some(SpirvType::Int { width: 32, .. })
+            ) {
                 return None;
             }
             let (_, v) = spirv_const_u32(spv, *ops.get(2)?)?;
@@ -923,7 +937,10 @@ pub(super) fn try_fold_spirv_const(
             ))
         }
         Op::IAdd | Op::ISub | Op::IMul => {
-            if !matches!(spv.types.get(&ty_id), Some(SpirvType::Int { width: 32, .. })) {
+            if !matches!(
+                spv.types.get(&ty_id),
+                Some(SpirvType::Int { width: 32, .. })
+            ) {
                 return None;
             }
             let (_, a) = spirv_const_u32(spv, *ops.get(2)?)?;
@@ -1141,7 +1158,11 @@ pub(super) fn coalesce_straight_line_blocks(func: &mut SpirvFunction) {
                         blk.label_id == *t
                             && blk.instructions.iter().any(|i| {
                                 i.op == Op::Phi
-                                    && i.operands.iter().skip(3).step_by(2).any(|&lbl| lbl == a_lbl)
+                                    && i.operands
+                                        .iter()
+                                        .skip(3)
+                                        .step_by(2)
+                                        .any(|&lbl| lbl == a_lbl)
                             })
                     })
             });
@@ -1358,9 +1379,12 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                                     _ => None,
                                 };
                                 match (ca, cb) {
-                                    (Some(false), _) | (_, Some(false)) => {
-                                        Some(intern_bool_const(spv, &mut bool_ids, &mut next_id, false))
-                                    }
+                                    (Some(false), _) | (_, Some(false)) => Some(intern_bool_const(
+                                        spv,
+                                        &mut bool_ids,
+                                        &mut next_id,
+                                        false,
+                                    )),
                                     (Some(true), _) => Some(ops[3]),
                                     (_, Some(true)) => Some(ops[2]),
                                     _ => None,
@@ -1376,9 +1400,12 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                                     _ => None,
                                 };
                                 match (ca, cb) {
-                                    (Some(true), _) | (_, Some(true)) => {
-                                        Some(intern_bool_const(spv, &mut bool_ids, &mut next_id, true))
-                                    }
+                                    (Some(true), _) | (_, Some(true)) => Some(intern_bool_const(
+                                        spv,
+                                        &mut bool_ids,
+                                        &mut next_id,
+                                        true,
+                                    )),
                                     (Some(false), _) => Some(ops[3]),
                                     (_, Some(false)) => Some(ops[2]),
                                     _ => None,
@@ -1420,7 +1447,9 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                             {
                                 match (spirv_const_u32(spv, ops[2]), spirv_const_u32(spv, ops[3])) {
                                     (Some((_, a)), Some((_, b))) => eval_int_cmp_u32(inst.op, a, b)
-                                        .map(|r| intern_bool_const(spv, &mut bool_ids, &mut next_id, r)),
+                                        .map(|r| {
+                                            intern_bool_const(spv, &mut bool_ids, &mut next_id, r)
+                                        }),
                                     _ => None,
                                 }
                             }
@@ -1604,8 +1633,8 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                     let pair_count = (inst.operands.len().saturating_sub(2)) / 2;
                     if pair_count >= 1 {
                         let first_val = inst.operands[2];
-                        let all_same = (0..pair_count)
-                            .all(|k| inst.operands[2 + k * 2] == first_val);
+                        let all_same =
+                            (0..pair_count).all(|k| inst.operands[2 + k * 2] == first_val);
                         if all_same {
                             if let Some(rid) = inst.result_id {
                                 if !pinned_ids.contains(&rid) && first_val != rid {
@@ -1693,9 +1722,9 @@ pub(super) fn callee_can_inline_ir(
     }
     for &(param_ty, _) in &callee.params {
         match spv.types.get(&param_ty) {
-            Some(
-                SpirvType::Image { .. } | SpirvType::Sampler | SpirvType::SampledImage { .. },
-            ) => return false,
+            Some(SpirvType::Image { .. } | SpirvType::Sampler | SpirvType::SampledImage { .. }) => {
+                return false
+            }
             Some(SpirvType::Pointer {
                 storage_class: StorageClass::UniformConstant,
                 ..
@@ -1934,7 +1963,10 @@ pub(super) fn inline_single_exit_helpers(spv: &mut SpirvModule, entry_id: u32) {
                 } => BlockTerminator::Switch {
                     selector_id: id_map.get(selector_id).copied().unwrap_or(*selector_id),
                     default_block: label_map[default_block],
-                    targets: targets.iter().map(|&(lit, t)| (lit, label_map[&t])).collect(),
+                    targets: targets
+                        .iter()
+                        .map(|&(lit, t)| (lit, label_map[&t]))
+                        .collect(),
                 },
                 BlockTerminator::Return => BlockTerminator::Branch(after_lbl),
                 BlockTerminator::ReturnValue(v) => {
@@ -1960,9 +1992,7 @@ pub(super) fn inline_single_exit_helpers(spv: &mut SpirvModule, entry_id: u32) {
         };
         let insert_pos = blk_idx + 1;
         cloned_blocks.push(after_blk);
-        entry
-            .blocks
-            .splice(insert_pos..insert_pos, cloned_blocks);
+        entry.blocks.splice(insert_pos..insert_pos, cloned_blocks);
 
         if let (Some(rid), Some(rv)) = (call_rid, ret_val_mapped) {
             let mut remap = HashMap::new();
@@ -2084,7 +2114,8 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
             } else {
                 continue;
             };
-            if pred_label == continue_block || pred_label == hdr_label || pred_label == merge_block {
+            if pred_label == continue_block || pred_label == hdr_label || pred_label == merge_block
+            {
                 continue;
             }
             let Some(&pred_idx) = label_to_idx.get(&pred_label) else {
@@ -2104,7 +2135,9 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
                     || c_lbl == continue_block
                     || c_lbl == pred_label
                     || c_lbl == entry_label
-                    || preds.get(&c_lbl).map_or(true, |p| p.as_slice() != [hdr_label])
+                    || preds
+                        .get(&c_lbl)
+                        .is_none_or(|p| p.as_slice() != [hdr_label])
                 {
                     continue;
                 }
@@ -2134,20 +2167,32 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
             } else {
                 continue;
             };
-            if [hdr_label, cond_label, continue_block, merge_block, pred_label, entry_label]
-                .contains(&body_label)
+            if [
+                hdr_label,
+                cond_label,
+                continue_block,
+                merge_block,
+                pred_label,
+                entry_label,
+            ]
+            .contains(&body_label)
                 || [hdr_label, cond_label, merge_block, pred_label, entry_label]
                     .contains(&continue_block)
             {
                 continue;
             }
-            let (Some(&body_idx), Some(&cont_idx)) =
-                (label_to_idx.get(&body_label), label_to_idx.get(&continue_block))
-            else {
+            let (Some(&body_idx), Some(&cont_idx)) = (
+                label_to_idx.get(&body_label),
+                label_to_idx.get(&continue_block),
+            ) else {
                 continue;
             };
-            if preds.get(&body_label).map_or(true, |p| p.as_slice() != [cond_label])
-                || preds.get(&continue_block).map_or(true, |p| p.as_slice() != [body_label])
+            if preds
+                .get(&body_label)
+                .is_none_or(|p| p.as_slice() != [cond_label])
+                || preds
+                    .get(&continue_block)
+                    .is_none_or(|p| p.as_slice() != [body_label])
             {
                 continue;
             }
@@ -2168,7 +2213,9 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
             }
             let c_load = &cond_insts[0];
             let c_cmp = &cond_insts[1];
-            if c_load.op != Op::Load || c_load.operands.len() != 3 || c_cmp.result_id != Some(cond_id)
+            if c_load.op != Op::Load
+                || c_load.operands.len() != 3
+                || c_cmp.result_id != Some(cond_id)
             {
                 continue;
             }
@@ -2326,8 +2373,9 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
 
             // Verify no SSA definition inside the loop escapes to outside blocks, and check whether
             // `iv_var` can be read outside the loop.
-            let loop_labels: HashSet<u32> =
-                [hdr_label, cond_label, body_label, continue_block].into_iter().collect();
+            let loop_labels: HashSet<u32> = [hdr_label, cond_label, body_label, continue_block]
+                .into_iter()
+                .collect();
             let mut loop_defs: HashSet<u32> = HashSet::new();
             for &lbl in &loop_labels {
                 for inst in &func.blocks[label_to_idx[&lbl]].instructions {
@@ -2359,9 +2407,15 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
                         }
                     }
                     let uses_loop_def = if known_ids {
-                        id_slots.iter().any(|&s| loop_defs.contains(&inst.operands[s]))
+                        id_slots
+                            .iter()
+                            .any(|&s| loop_defs.contains(&inst.operands[s]))
                     } else if inst.op == Op::Phi {
-                        inst.operands.iter().skip(2).step_by(2).any(|op| loop_defs.contains(op))
+                        inst.operands
+                            .iter()
+                            .skip(2)
+                            .step_by(2)
+                            .any(|op| loop_defs.contains(op))
                     } else {
                         inst.operands.iter().any(|op| loop_defs.contains(op))
                     };
@@ -2372,7 +2426,9 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
                 }
                 match blk.terminator {
                     BlockTerminator::BranchConditional { cond_id: id, .. }
-                    | BlockTerminator::Switch { selector_id: id, .. }
+                    | BlockTerminator::Switch {
+                        selector_id: id, ..
+                    }
                     | BlockTerminator::ReturnValue(id)
                         if loop_defs.contains(&id) || id == iv_var =>
                     {
@@ -2397,7 +2453,8 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
                 let iv_const_id =
                     intern_scalar_const(spv, &mut const_intern, &mut next_id, iv_ty, iv_val as u64);
                 for inst in &body_insts {
-                    if inst.op == Op::Load && inst.operands.len() == 3 && inst.operands[2] == iv_var {
+                    if inst.op == Op::Load && inst.operands.len() == 3 && inst.operands[2] == iv_var
+                    {
                         if let Some(rid) = inst.result_id {
                             id_map.insert(rid, iv_const_id);
                         }
@@ -2466,7 +2523,11 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
     spv.functions.insert(func_id, func);
 }
 
-pub(super) fn callee_is_side_effect_free(spv: &SpirvModule, func_id: u32, visited: &mut HashSet<u32>) -> bool {
+pub(super) fn callee_is_side_effect_free(
+    spv: &SpirvModule,
+    func_id: u32,
+    visited: &mut HashSet<u32>,
+) -> bool {
     if !visited.insert(func_id) {
         return false;
     }
@@ -2499,7 +2560,11 @@ pub(super) fn callee_is_side_effect_free(spv: &SpirvModule, func_id: u32, visite
                     }
                 }
                 Op::Store | Op::CopyMemory => {
-                    if !inst.operands.first().is_some_and(|p| local_ptrs.contains(p)) {
+                    if !inst
+                        .operands
+                        .first()
+                        .is_some_and(|p| local_ptrs.contains(p))
+                    {
                         return false;
                     }
                 }
@@ -2559,9 +2624,10 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
             StorageClass::Input | StorageClass::UniformConstant | StorageClass::PushConstant => {
                 true
             }
-            StorageClass::Uniform => {
-                !spv.decorations.get(&gv.pointee_ty).is_some_and(|d| d.buffer_block)
-            }
+            StorageClass::Uniform => !spv
+                .decorations
+                .get(&gv.pointee_ty)
+                .is_some_and(|d| d.buffer_block),
             _ => false,
         };
         if is_ro_sc {
@@ -2595,12 +2661,12 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
 
     let operand_level =
         |id: u32, pure_level: &HashMap<u32, usize>, ro_ptrs: &HashSet<u32>| -> Option<usize> {
-        if spv.consts.contains_key(&id) || ro_ptrs.contains(&id) {
-            Some(0)
-        } else {
-            pure_level.get(&id).copied()
-        }
-    };
+            if spv.consts.contains_key(&id) || ro_ptrs.contains(&id) {
+                Some(0)
+            } else {
+                pure_level.get(&id).copied()
+            }
+        };
 
     for (idx, inst) in entry.instructions.iter().enumerate() {
         if let Some(rid) = inst.result_id {
@@ -2660,7 +2726,10 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
                     continue;
                 }
                 let is_out_or_priv = spv.global_vars.get(&ptr_id).is_some_and(|gv| {
-                    matches!(gv.storage_class, StorageClass::Output | StorageClass::Private)
+                    matches!(
+                        gv.storage_class,
+                        StorageClass::Output | StorageClass::Private
+                    )
                 });
                 if is_out_or_priv {
                     continue;
@@ -2675,10 +2744,9 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
                     }
                     if ro_ptrs.contains(&base) {
                         spirv_inst_input_ids(inst, &mut in_buf);
-                        if let Some(mx) = in_buf
-                            .iter()
-                            .try_fold(0usize, |acc, &id| Some(acc.max(operand_level(id, &pure_level, &ro_ptrs)?)))
-                        {
+                        if let Some(mx) = in_buf.iter().try_fold(0usize, |acc, &id| {
+                            Some(acc.max(operand_level(id, &pure_level, &ro_ptrs)?))
+                        }) {
                             if let Some(rid) = inst.result_id {
                                 ro_ptrs.insert(rid);
                                 pure_level.insert(rid, mx);
@@ -2791,10 +2859,9 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
                 continue;
             }
             spirv_inst_input_ids(inst, &mut in_buf);
-            let Some(coord_lvl) = in_buf
-                .iter()
-                .try_fold(0usize, |acc, &id| Some(acc.max(operand_level(id, &pure_level, &ro_ptrs)?)))
-            else {
+            let Some(coord_lvl) = in_buf.iter().try_fold(0usize, |acc, &id| {
+                Some(acc.max(operand_level(id, &pure_level, &ro_ptrs)?))
+            }) else {
                 continue;
             };
             let dim_kind: u8 = match dim {
@@ -2830,7 +2897,9 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
                             constituents
                                 .get(k)
                                 .and_then(|id| match spv.consts.get(id) {
-                                    Some(SpirvConst::Scalar { bits, .. }) => Some(*bits as i32 as i8),
+                                    Some(SpirvConst::Scalar { bits, .. }) => {
+                                        Some(*bits as i32 as i8)
+                                    }
                                     _ => None,
                                 })
                                 .unwrap_or(0)
@@ -2899,10 +2968,9 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
         if is_pure_wave_tex_op(spv, inst) {
             if let Some(rid) = inst.result_id {
                 spirv_inst_input_ids(inst, &mut in_buf);
-                if let Some(mx) = in_buf
-                    .iter()
-                    .try_fold(0usize, |acc, &id| Some(acc.max(operand_level(id, &pure_level, &ro_ptrs)?)))
-                {
+                if let Some(mx) = in_buf.iter().try_fold(0usize, |acc, &id| {
+                    Some(acc.max(operand_level(id, &pure_level, &ro_ptrs)?))
+                }) {
                     pure_level.insert(rid, mx);
                     dep_ids.insert(idx, in_buf.clone());
                 }
@@ -3051,7 +3119,9 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
     let mut main_conservative = false;
     for (bi, blk) in func.blocks.iter().enumerate() {
         for (ii, inst) in blk.instructions.iter().enumerate() {
-            if bi == 0 && (plan.skip_in_entry_block.contains(&ii) || sample_by_inst.contains_key(&ii)) {
+            if bi == 0
+                && (plan.skip_in_entry_block.contains(&ii) || sample_by_inst.contains_key(&ii))
+            {
                 continue;
             }
             if inst.op == Op::FunctionCall {
@@ -3331,11 +3401,15 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                                     info.has_mem_writes = true;
                                 }
                             }
-                            Op::FunctionCall => {
-                                if inst.operands.iter().skip(3).any(|op| buf_ptr_ids.contains(op)) {
-                                    info.needs_live_mask = true;
-                                    info.has_mem_writes = true;
-                                }
+                            Op::FunctionCall
+                                if inst
+                                    .operands
+                                    .iter()
+                                    .skip(3)
+                                    .any(|op| buf_ptr_ids.contains(op)) =>
+                            {
+                                info.needs_live_mask = true;
+                                info.has_mem_writes = true;
                             }
                             _ => {}
                         }
@@ -3379,8 +3453,7 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                             inst.op,
                             Op::AccessChain | Op::InBoundsAccessChain | Op::CopyObject
                         ) {
-                            if let (Some(rid), Some(&base)) =
-                                (inst.result_id, inst.operands.get(2))
+                            if let (Some(rid), Some(&base)) = (inst.result_id, inst.operands.get(2))
                             {
                                 if fs_input_ptrs.contains(&base) {
                                     if fs_input_ptrs.insert(rid) {
@@ -3414,18 +3487,17 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
         .find(|ep| ep.func_id == entry_func_id)
         .map(|ep| ep.interface_vars.as_slice());
     for gv in spv.global_vars.values() {
-        let in_iface = ep_iface.map_or(true, |iface| iface.is_empty() || iface.contains(&gv.id));
+        let in_iface = ep_iface.is_none_or(|iface| iface.is_empty() || iface.contains(&gv.id));
         if !in_iface {
             continue;
         }
-        if gv.storage_class == StorageClass::Output && gv.initializer.is_some() {
-            referenced_ids.insert(gv.id);
-        } else if gv.storage_class == StorageClass::Input
-            && matches!(
-                gv.decorations.builtin,
-                Some(BuiltIn::SampleId | BuiltIn::SamplePosition)
-            )
-            && ep_iface.is_some_and(|iface| iface.contains(&gv.id))
+        if (gv.storage_class == StorageClass::Output && gv.initializer.is_some())
+            || (gv.storage_class == StorageClass::Input
+                && matches!(
+                    gv.decorations.builtin,
+                    Some(BuiltIn::SampleId | BuiltIn::SamplePosition)
+                )
+                && ep_iface.is_some_and(|iface| iface.contains(&gv.id)))
         {
             referenced_ids.insert(gv.id);
         }
@@ -3576,7 +3648,10 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                         } else if inst
                             .operands
                             .iter()
-                            .skip(usize::from(inst.result_type.is_some()) + usize::from(inst.result_id.is_some()))
+                            .skip(
+                                usize::from(inst.result_type.is_some())
+                                    + usize::from(inst.result_id.is_some()),
+                            )
                             .any(|op| sample_id_vars.contains(op))
                         {
                             ok = false;
@@ -3701,4 +3776,3 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
     }
     info
 }
-

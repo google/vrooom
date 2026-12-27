@@ -111,7 +111,11 @@ fn interpolate_at_offset_spv(wrong_type_vec2: bool) -> Vec<u32> {
 
     add(&mut w, Op::Function, &[void, func, 0, fnty]);
     add(&mut w, Op::Label, &[lbl]);
-    let off = if wrong_type_vec2 { off_uvec2 } else { off_scalar };
+    let off = if wrong_type_vec2 {
+        off_uvec2
+    } else {
+        off_scalar
+    };
     add(
         &mut w,
         Op::ExtInst,
@@ -127,7 +131,9 @@ fn interpolate_at_offset_spv(wrong_type_vec2: bool) -> Vec<u32> {
     add(
         &mut w,
         Op::CompositeConstruct,
-        &[vec4ty, composite, interp_res, interp_res, interp_res, interp_res],
+        &[
+            vec4ty, composite, interp_res, interp_res, interp_res, interp_res,
+        ],
     );
     add(&mut w, Op::Store, &[out_var, composite]);
     add(&mut w, Op::Return, &[]);

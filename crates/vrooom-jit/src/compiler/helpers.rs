@@ -171,8 +171,12 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
     // (desc, img_sb) -> i32
     let mut image_query_samples_sig = Signature::new(cc);
     image_query_samples_sig.params.push(AbiParam::new(ptr_ty));
-    image_query_samples_sig.params.push(AbiParam::new(types::I32));
-    image_query_samples_sig.returns.push(AbiParam::new(types::I32));
+    image_query_samples_sig
+        .params
+        .push(AbiParam::new(types::I32));
+    image_query_samples_sig
+        .returns
+        .push(AbiParam::new(types::I32));
 
     // (desc, img_sb, samp_sb, u4, v4, out_xy4) -> void
     let mut query_lod_sig = Signature::new(cc);
@@ -291,7 +295,11 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         .declare_function("vrooom_image_gather_quad", Linkage::Import, &sample_2d_sig)
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
     let image_query_lod = module
-        .declare_function("vrooom_image_query_lod_quad", Linkage::Import, &query_lod_sig)
+        .declare_function(
+            "vrooom_image_query_lod_quad",
+            Linkage::Import,
+            &query_lod_sig,
+        )
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
     // Non-uniform waterfall helpers
     // (desc, img_sb4, samp_sb4, mask4, u4, v4, extra4, flags, out_rgba4) -> void
@@ -302,7 +310,11 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
     sample_2d_nu_sig.params.push(AbiParam::new(types::I32));
     sample_2d_nu_sig.params.push(AbiParam::new(ptr_ty));
     let sample_2d_nu = module
-        .declare_function("vrooom_sample_2d_quad_nu", Linkage::Import, &sample_2d_nu_sig)
+        .declare_function(
+            "vrooom_sample_2d_quad_nu",
+            Linkage::Import,
+            &sample_2d_nu_sig,
+        )
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
     let image_gather_nu = module
         .declare_function(
@@ -591,8 +603,7 @@ pub(super) fn import_math_helpers(
     let gs_emit_vertex = module.declare_func_in_func(ids.gs_emit_vertex, func);
     let gs_end_primitive = module.declare_func_in_func(ids.gs_end_primitive, func);
     let idot_accsat_64 = module.declare_func_in_func(ids.idot_accsat_64, func);
-    let eval_wave_persp_varyings =
-        module.declare_func_in_func(ids.eval_wave_persp_varyings, func);
+    let eval_wave_persp_varyings = module.declare_func_in_func(ids.eval_wave_persp_varyings, func);
     let rq_zero = module.declare_func_in_func(ids.rq_zero, func);
     let rq_init = module.declare_func_in_func(ids.rq_init, func);
     let rq_proceed = module.declare_func_in_func(ids.rq_proceed, func);
@@ -657,4 +668,3 @@ pub(super) fn import_math_helpers(
         sample_wave_sig,
     }
 }
-

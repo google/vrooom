@@ -24,11 +24,11 @@
 //! compiled shader retains `Arc<CompiledSamplerHelper>` for every fetch specialization it
 //! uses. When all shaders using a specialization are destroyed, its JIT code is freed.
 
-use vrooom_sched::PoisonExt;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
+use vrooom_sched::PoisonExt;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlagsData, Value};
@@ -124,6 +124,7 @@ pub struct SamplerCacheKey {
     pub layout_kind: u8,
     pub is_uncached_ro: bool,
     pub has_pixel_stride: bool,
+    pub border_swizzle_non_id: bool,
 }
 
 impl SamplerCacheKey {
@@ -139,10 +140,26 @@ impl SamplerCacheKey {
             is_stencil,
             view_type: img.view_type,
             swizzle: [
-                if img.swizzle[0] == 3 { 0 } else { img.swizzle[0] },
-                if img.swizzle[1] == 4 { 0 } else { img.swizzle[1] },
-                if img.swizzle[2] == 5 { 0 } else { img.swizzle[2] },
-                if img.swizzle[3] == 6 { 0 } else { img.swizzle[3] },
+                if img.swizzle[0] == 3 {
+                    0
+                } else {
+                    img.swizzle[0]
+                },
+                if img.swizzle[1] == 4 {
+                    0
+                } else {
+                    img.swizzle[1]
+                },
+                if img.swizzle[2] == 5 {
+                    0
+                } else {
+                    img.swizzle[2]
+                },
+                if img.swizzle[3] == 6 {
+                    0
+                } else {
+                    img.swizzle[3]
+                },
             ],
             mag_filter: samp.mag_filter,
             min_filter: samp.min_filter,
@@ -166,8 +183,14 @@ impl SamplerCacheKey {
             ycbcr_enable: samp.ycbcr_enable != 0,
             layout_kind: img.layout_kind,
             is_uncached_ro: (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) != 0
-                && SharedCachePool::is_tex_cache_enabled(),
+                && SharedCachePool::is_tex_cache_enabled()
+                && SharedCachePool::try_global().is_some(),
             has_pixel_stride: u32::from(img.plane_pixel_strides[0]) > img.bpp,
+            border_swizzle_non_id: samp.border_swizzle_enable != 0
+                && !(matches!(samp.border_swizzle[0], 0 | 3)
+                    && matches!(samp.border_swizzle[1], 0 | 4)
+                    && matches!(samp.border_swizzle[2], 0 | 5)
+                    && matches!(samp.border_swizzle[3], 0 | 6)),
         }
     }
 
@@ -202,6 +225,7 @@ impl SamplerCacheKey {
         h.update_u8(self.layout_kind);
         h.update_u8(u8::from(self.is_uncached_ro));
         h.update_u8(u8::from(self.has_pixel_stride));
+        h.update_u8(u8::from(self.border_swizzle_non_id));
         h.finalize()
     }
 }
@@ -396,7 +420,7 @@ fn can_jit_specialize_inline(key: &SamplerCacheKey) -> bool {
         || key.is_stencil
         || key.ycbcr_enable
         || key.layout_kind != 0
-        || (has_border && !matches!(key.border_color, 0 | 2 | 4))
+        || (has_border && (!matches!(key.border_color, 0 | 2 | 4) || key.border_swizzle_non_id))
         || key.is_dref
         || key.is_arrayed
         || key.has_offset
@@ -537,6 +561,9 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
 
     let has_border = key.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
         || key.address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    if has_border && key.border_swizzle_non_id {
+        return vrooom_sample_wave_fallback;
+    }
     let aniso_eff = effective_anisotropy(key);
     let single_mip_noop = lod_is_noop_single_mip(key);
 
@@ -583,9 +610,9 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
         if key.layout_kind == crate::runtime::IMG_LAYOUT_BC
             && crate::bc::is_bc_8bit_format(key.format)
         {
-            return crate::texture::select_wave_compressed_bc_8bit(
-                crate::bc::is_bc_srgb_format(key.format),
-            );
+            return crate::texture::select_wave_compressed_bc_8bit(crate::bc::is_bc_srgb_format(
+                key.format,
+            ));
         }
     }
 
@@ -666,10 +693,7 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
         }
         return crate::texture::select_wave_2d_mip_r8(is_alpha, mip_lin, addr_mode);
     }
-    if key.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
-        && key.dim_kind == 0
-        && key.view_type == 1
-    {
+    if key.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && key.dim_kind == 0 && key.view_type == 1 {
         if single_mip_noop {
             return crate::texture::select_wave_2d_single_a2b10g10r10(mag_lin, addr_mode);
         }
@@ -752,8 +776,7 @@ fn compile_specialized_sampler(
     let state_hash = key.state_hash();
     let wave_fn = select_fast_wave_sampler(&key);
     if sampler_profile_enabled() {
-        let is_fb =
-            (wave_fn as usize) == (vrooom_sample_wave_fallback as *const () as usize);
+        let is_fb = (wave_fn as usize) == (vrooom_sample_wave_fallback as *const () as usize);
         let log = SAMPLER_PROF_LOG.get_or_init(|| Mutex::new(Vec::new()));
         if let Ok(mut g) = log.lock() {
             if g.len() < 64 {
@@ -829,9 +852,7 @@ fn border_rgba(border: u32, fmt: u32) -> [f32; 4] {
         _ => 4,
     };
     let mut out = [0.0, 0.0, 0.0, 1.0];
-    for i in 0..n {
-        out[i] = raw[i];
-    }
+    out[..n].copy_from_slice(&raw[..n]);
     out
 }
 
@@ -907,19 +928,41 @@ fn build_cranelift_sampler_kernel(
                 | ((crate::hist::SamplePath::QuadJit as u64) << 3)
                 | ((key.dim_kind as u64 & 0xF) << 8)
                 | ((key.format as u64) << 12);
-            if key.mag_filter == 1 { k0 |= 1u64 << 44; }
-            if key.min_filter == 1 { k0 |= 1u64 << 45; }
-            if key.mipmap_mode == 1 { k0 |= 1u64 << 46; }
-            if key.has_mips { k0 |= 1u64 << 47; }
+            if key.mag_filter == 1 {
+                k0 |= 1u64 << 44;
+            }
+            if key.min_filter == 1 {
+                k0 |= 1u64 << 45;
+            }
+            if key.mipmap_mode == 1 {
+                k0 |= 1u64 << 46;
+            }
+            if key.has_mips {
+                k0 |= 1u64 << 47;
+            }
             k0 |= ((key.address_u as u64) & 0x7) << 48;
             k0 |= ((key.address_v as u64) & 0x7) << 51;
-            if key.is_explicit_lod { k0 |= 1u64 << 54; }
-            if key.is_dref { k0 |= 1u64 << 55; }
-            if key.anisotropy_enable { k0 |= 1u64 << 56; }
-            if key.is_uncached_ro { k0 |= 1u64 << 57; }
-            if key.has_bias { k0 |= 1u64 << 58; }
-            if key.has_offset { k0 |= 1u64 << 59; }
-            if key.has_grad { k0 |= 1u64 << 60; }
+            if key.is_explicit_lod {
+                k0 |= 1u64 << 54;
+            }
+            if key.is_dref {
+                k0 |= 1u64 << 55;
+            }
+            if key.anisotropy_enable {
+                k0 |= 1u64 << 56;
+            }
+            if key.is_uncached_ro {
+                k0 |= 1u64 << 57;
+            }
+            if key.has_bias {
+                k0 |= 1u64 << 58;
+            }
+            if key.has_offset {
+                k0 |= 1u64 << 59;
+            }
+            if key.has_grad {
+                k0 |= 1u64 << 60;
+            }
             k0 |= ((key.layout_kind as u64) & 0x3) << 61;
             let k1 = (key.unnormalized as u64)
                 | ((key.has_min_lod as u64) << 1)
@@ -949,9 +992,9 @@ fn build_cranelift_sampler_kernel(
         let set_ok = fb
             .ins()
             .icmp_imm_u(IntCC::UnsignedLessThan, iset, MAX_DESCRIPTOR_SETS as i64);
-        let bind_ok = fb
-            .ins()
-            .icmp_imm_u(IntCC::UnsignedLessThan, ibind, MAX_BINDINGS_PER_SET as i64);
+        let bind_ok =
+            fb.ins()
+                .icmp_imm_u(IntCC::UnsignedLessThan, ibind, MAX_BINDINGS_PER_SET as i64);
         let sb_ok = fb.ins().band(set_ok, bind_ok);
         let null_blk = fb.create_block();
         let lookup_blk = fb.create_block();
@@ -963,9 +1006,10 @@ fn build_cranelift_sampler_kernel(
         let idx = fb.ins().imul_imm_u(iset, MAX_BINDINGS_PER_SET as i64);
         let flat_idx = fb.ins().iadd(idx, ibind);
         let flat_idx64 = fb.ins().uextend(types::I64, flat_idx);
-        let img_entry_off = fb
-            .ins()
-            .imul_imm_u(flat_idx64, core::mem::size_of::<DescriptorImageBinding>() as i64);
+        let img_entry_off = fb.ins().imul_imm_u(
+            flat_idx64,
+            core::mem::size_of::<DescriptorImageBinding>() as i64,
+        );
         let images_base = fb
             .ins()
             .iadd_imm_u(desc_ptr, offset_of!(DescriptorTable, images) as i64);
@@ -1023,7 +1067,9 @@ fn build_cranelift_sampler_kernel(
             offset_of!(DescriptorImageBinding, layer_stride) as i32,
         );
 
-        let max_mip_i32 = fb.ins().iconst(types::I32, (crate::runtime::MAX_MIP_LEVELS - 1) as i64);
+        let max_mip_i32 = fb
+            .ins()
+            .iconst(types::I32, (crate::runtime::MAX_MIP_LEVELS - 1) as i64);
         let base_mip_clamped = fb.ins().umin(base_mip, max_mip_i32);
         let one_i32 = fb.ins().iconst(types::I32, 1);
         let mw_raw = fb.ins().ushr(width_u32, base_mip_clamped);
@@ -1035,16 +1081,18 @@ fn build_cranelift_sampler_kernel(
 
         let base_mip64 = fb.ins().uextend(types::I64, base_mip_clamped);
         let mip_off_off = fb.ins().ishl_imm_u(base_mip64, 3);
-        let mip_off_base = fb
-            .ins()
-            .iadd_imm_u(img_ptr, offset_of!(DescriptorImageBinding, mip_offsets) as i64);
+        let mip_off_base = fb.ins().iadd_imm_u(
+            img_ptr,
+            offset_of!(DescriptorImageBinding, mip_offsets) as i64,
+        );
         let mip_off_addr = fb.ins().iadd(mip_off_base, mip_off_off);
         let mip_offset = fb.ins().load(types::I64, flags, mip_off_addr, 0);
 
         let mip_str_off = fb.ins().ishl_imm_u(base_mip64, 2);
-        let mip_str_base = fb
-            .ins()
-            .iadd_imm_u(img_ptr, offset_of!(DescriptorImageBinding, mip_strides) as i64);
+        let mip_str_base = fb.ins().iadd_imm_u(
+            img_ptr,
+            offset_of!(DescriptorImageBinding, mip_strides) as i64,
+        );
         let mip_str_addr = fb.ins().iadd(mip_str_base, mip_str_off);
         let stride_u32 = fb.ins().load(types::I32, flags, mip_str_addr, 0);
         let stride_u64 = fb.ins().uextend(types::I64, stride_u32);
@@ -1076,11 +1124,19 @@ fn build_cranelift_sampler_kernel(
             fb.ins().imul_imm_u(mw_64, bpp)
         };
         let level_bytes = fb.ins().iadd(last_row_off, row_bytes);
-        let no_wrap_level = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, level_bytes, last_row_off);
+        let no_wrap_level =
+            fb.ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, level_bytes, last_row_off);
         let end_off = fb.ins().iadd(tot_off, level_bytes);
-        let no_wrap1 = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, tot_off, layer_off);
-        let no_wrap2 = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, end_off, tot_off);
-        let in_size = fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_off, img_size);
+        let no_wrap1 = fb
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, tot_off, layer_off);
+        let no_wrap2 = fb
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, end_off, tot_off);
+        let in_size = fb
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, end_off, img_size);
         let b_ok0 = fb.ins().band(no_wrap_layer, no_wrap_level);
         let b_ok1 = fb.ins().band(no_wrap1, no_wrap2);
         let b_ok2 = fb.ins().band(in_size, dims_ok);
@@ -1104,10 +1160,12 @@ fn build_cranelift_sampler_kernel(
         let oob_zero = fb.ins().f32const(0.0);
         let oob_alpha = fb.ins().f32const(if oob_has_alpha { 0.0 } else { 1.0 });
         for i in 0..12 {
-            fb.ins().store(MemFlagsData::new(), oob_zero, out_ptr, i * 4);
+            fb.ins()
+                .store(MemFlagsData::new(), oob_zero, out_ptr, i * 4);
         }
         for i in 12..16 {
-            fb.ins().store(MemFlagsData::new(), oob_alpha, out_ptr, i * 4);
+            fb.ins()
+                .store(MemFlagsData::new(), oob_alpha, out_ptr, i * 4);
         }
         fb.ins().return_(&[]);
 
@@ -1120,8 +1178,12 @@ fn build_cranelift_sampler_kernel(
 
         // Unroll all 4 lanes of the 2×2 quad with zero format/filter/wrap branches!
         for lane in 0..4i32 {
-            let u = fb.ins().load(types::F32, MemFlagsData::new(), u4_ptr, lane * 4);
-            let v = fb.ins().load(types::F32, MemFlagsData::new(), v4_ptr, lane * 4);
+            let u = fb
+                .ins()
+                .load(types::F32, MemFlagsData::new(), u4_ptr, lane * 4);
+            let v = fb
+                .ins()
+                .load(types::F32, MemFlagsData::new(), v4_ptr, lane * 4);
             let (fu, fv) = if key.unnormalized {
                 (u, v)
             } else {
@@ -1239,8 +1301,12 @@ fn build_cranelift_sampler_kernel(
             };
 
             for c in 0..4i32 {
-                fb.ins()
-                    .store(MemFlagsData::new(), rgba[c as usize], out_ptr, (c * 4 + lane) * 4);
+                fb.ins().store(
+                    MemFlagsData::new(),
+                    rgba[c as usize],
+                    out_ptr,
+                    (c * 4 + lane) * 4,
+                );
             }
         }
 
@@ -1249,10 +1315,12 @@ fn build_cranelift_sampler_kernel(
         fb.finalize(jit_module.target_config());
     }
 
-    jit_module.define_function(func_id, &mut ctx).map_err(|e| match e {
-        ModuleError::Allocation { err } => CompileError::OutOfMemory(err.to_string()),
-        other => CompileError::Cranelift(format!("sampler define_function failed: {other:?}")),
-    })?;
+    jit_module
+        .define_function(func_id, &mut ctx)
+        .map_err(|e| match e {
+            ModuleError::Allocation { err } => CompileError::OutOfMemory(err.to_string()),
+            other => CompileError::Cranelift(format!("sampler define_function failed: {other:?}")),
+        })?;
     jit_module.clear_context(&mut ctx);
     jit_module.finalize_definitions().map_err(|e| match e {
         ModuleError::Allocation { err } => CompileError::OutOfMemory(err.to_string()),
@@ -1549,14 +1617,14 @@ mod tests {
                 out.as_mut_ptr(),
             );
         }
-        assert!((out[0 * 4 + 0] - 0.5).abs() < 1e-4);
-        assert!((out[1 * 4 + 0] - 0.5).abs() < 1e-4);
-        assert!((out[2 * 4 + 0] - 0.5).abs() < 1e-4);
-        assert!((out[3 * 4 + 0] - 1.0).abs() < 1e-4);
+        assert!((out[0] - 0.5).abs() < 1e-4);
+        assert!((out[4] - 0.5).abs() < 1e-4);
+        assert!((out[8] - 0.5).abs() < 1e-4);
+        assert!((out[12] - 1.0).abs() < 1e-4);
         // Lane 1 at (0.25, 0.25) is texel (0,0) center -> pure Red (1, 0, 0, 1)!
-        assert!((out[0 * 4 + 1] - 1.0).abs() < 1e-4);
-        assert!((out[1 * 4 + 1] - 0.0).abs() < 1e-4);
-        assert!((out[2 * 4 + 1] - 0.0).abs() < 1e-4);
+        assert!((out[1] - 1.0).abs() < 1e-4);
+        assert!((out[5] - 0.0).abs() < 1e-4);
+        assert!((out[9] - 0.0).abs() < 1e-4);
 
         // Drop all shader references -> Weak cache auto-reclaims!
         drop(h1);
@@ -1662,7 +1730,10 @@ mod tests {
             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
         );
         let h = cache.get_or_compile_for_shader(key, &shader_refs);
-        assert!(h.is_jit_specialized, "expected Cranelift JIT kernel for R32F CLAMP_TO_BORDER");
+        assert!(
+            h.is_jit_specialized,
+            "expected Cranelift JIT kernel for R32F CLAMP_TO_BORDER"
+        );
         assert!(arena.stats().total_live_allocs >= 1);
 
         let u4 = [0.5f32, 0.25, 2.0, -1.0];
@@ -1680,9 +1751,21 @@ mod tests {
                 out.as_mut_ptr(),
             );
         }
-        assert!((out[0] - 2.5).abs() < 1e-4, "center avg should be 2.5, got {}", out[0]);
-        assert!((out[1] - 1.0).abs() < 1e-4, "(0,0) texel should be 1.0, got {}", out[1]);
-        assert!((out[2] - 0.0).abs() < 1e-4, "border clamp should be 0.0, got {}", out[2]);
+        assert!(
+            (out[0] - 2.5).abs() < 1e-4,
+            "center avg should be 2.5, got {}",
+            out[0]
+        );
+        assert!(
+            (out[1] - 1.0).abs() < 1e-4,
+            "(0,0) texel should be 1.0, got {}",
+            out[1]
+        );
+        assert!(
+            (out[2] - 0.0).abs() < 1e-4,
+            "border clamp should be 0.0, got {}",
+            out[2]
+        );
 
         // Drop all references -> JIT arena slab allocation count must drop cleanly to 0!
         drop(h);
@@ -1914,7 +1997,8 @@ mod tests {
                 assert_eq!(o[4 + lane], 0.0);
                 assert_eq!(o[8 + lane], 0.0);
                 assert_eq!(
-                    o[12 + lane], exp_alpha,
+                    o[12 + lane],
+                    exp_alpha,
                     "truncated backing fmt={fmt} lane={lane} alpha mismatch"
                 );
             }
@@ -1999,7 +2083,8 @@ mod tests {
                 border_color: 2, // FLOAT_OPAQUE_BLACK
                 ..Default::default()
             };
-            let key = SamplerCacheKey::from_bindings(&desc.images[0][0], &desc.samplers[0][0], &site);
+            let key =
+                SamplerCacheKey::from_bindings(&desc.images[0][0], &desc.samplers[0][0], &site);
             assert!(can_jit_specialize_inline(&key));
             let helper = cache.get_or_compile_for_shader(key, &shader_refs);
             assert!(
@@ -2047,6 +2132,341 @@ mod tests {
                         out_jit[i],
                         out_ref[i]
                     );
+                }
+            }
+        }
+        shader_refs.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn border_color_swizzle_jit_vs_scalar_and_gather_differential() {
+        const VK_FILTER_NEAREST: u32 = 0;
+        const VK_FORMAT_R8G8B8A8_UINT: u32 = 41;
+        const VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK: u32 = 2;
+        const VK_BORDER_COLOR_FLOAT_CUSTOM_EXT: u32 = 1_000_287_003;
+        const VK_BORDER_COLOR_INT_CUSTOM_EXT: u32 = 1_000_287_004;
+        const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 0x1;
+        const VK_IMAGE_ASPECT_STENCIL_BIT: u32 = 0x4;
+
+        let cache = SamplerHelperCache::new();
+        let shader_refs = Mutex::new(HashMap::new());
+        let site = SampleSiteDesc {
+            img_set: 0,
+            img_binding: 0,
+            samp_set: 0,
+            samp_binding: 0,
+            is_explicit_lod: false,
+            is_dref: false,
+            is_arrayed: false,
+            has_bias: false,
+            has_offset: false,
+            has_grad: false,
+            has_min_lod: false,
+            dim_kind: 0,
+        };
+
+        let mut tex_4b = [128u8; 4 * 4];
+        let mut tex_1b = [128u8; 4];
+        let oob_u = [-0.5f32, 1.5, -2.0, 2.5];
+        let oob_v = [-0.5f32, 1.5, 0.5, 0.5];
+        let zero4 = [0.0f32; 4];
+
+        // Cover RGBA8, BGRA8, R8, A8, D24S8-stencil, INT_CUSTOM, and FLOAT_CUSTOM with both
+        // non-identity sampler border swizzle (must bail from inline JIT/wave fast paths and match
+        // scalar + gather) and identity border swizzle.
+        #[allow(clippy::type_complexity)]
+        let cases: &[(u32, u32, u32, u32, [u32; 4], [u8; 4], bool, [u32; 4])] = &[
+            (
+                VK_FORMAT_R8G8B8A8_UNORM,
+                4,
+                VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+                [0; 4],
+                [6, 5, 4, 3], // A, B, G, R -> [1, 0, 0, 0]
+                true,
+                [
+                    1.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                ],
+            ),
+            (
+                VK_FORMAT_R8G8B8A8_UNORM,
+                4,
+                VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+                [0; 4],
+                [3, 4, 5, 6], // identity -> inline JIT & wave fast paths remain eligible
+                false,
+                [
+                    0.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                    1.0f32.to_bits(),
+                ],
+            ),
+            (
+                VK_FORMAT_B8G8R8A8_UNORM,
+                4,
+                VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+                [0; 4],
+                [4, 6, 2, 1], // G, A, ONE, ZERO -> [0, 1, 1, 0]
+                true,
+                [
+                    0.0f32.to_bits(),
+                    1.0f32.to_bits(),
+                    1.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                ],
+            ),
+            (
+                VK_FORMAT_R8_UNORM,
+                1,
+                VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+                [
+                    0.25f32.to_bits(),
+                    0.5f32.to_bits(),
+                    0.75f32.to_bits(),
+                    1.0f32.to_bits(),
+                ],
+                [6, 3, 2, 1], // A, R, ONE, ZERO -> [1.0, 0.25, 1.0, 0.0]
+                true,
+                [
+                    1.0f32.to_bits(),
+                    0.25f32.to_bits(),
+                    1.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                ],
+            ),
+            (
+                VK_FORMAT_A8_UNORM,
+                1,
+                VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+                [
+                    0.1f32.to_bits(),
+                    0.2f32.to_bits(),
+                    0.3f32.to_bits(),
+                    0.9f32.to_bits(),
+                ],
+                [6, 5, 4, 3], // A, B, G, R -> [0.9, 0.0, 0.0, 0.0]
+                true,
+                [
+                    0.9f32.to_bits(),
+                    0.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                ],
+            ),
+            (
+                VK_FORMAT_D24_UNORM_S8_UINT,
+                4,
+                VK_IMAGE_ASPECT_STENCIL_BIT,
+                VK_BORDER_COLOR_INT_CUSTOM_EXT,
+                [7, 13, 29, 41],
+                [3, 4, 5, 6], // identity -> [7, 0, 0, 1]
+                false,
+                [7, 0, 0, 1],
+            ),
+            (
+                VK_FORMAT_D24_UNORM_S8_UINT,
+                4,
+                VK_IMAGE_ASPECT_STENCIL_BIT,
+                VK_BORDER_COLOR_INT_CUSTOM_EXT,
+                [7, 13, 29, 41],
+                [6, 3, 2, 1], // A, R, ONE, ZERO -> [1, 7, 1, 0]
+                true,
+                [1, 7, 1, 0],
+            ),
+            (
+                VK_FORMAT_R8G8B8A8_UINT,
+                4,
+                VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_BORDER_COLOR_INT_CUSTOM_EXT,
+                [11, 22, 33, 44],
+                [6, 5, 4, 3], // A, B, G, R -> [44, 33, 22, 11]
+                true,
+                [44, 33, 22, 11],
+            ),
+            (
+                VK_FORMAT_R8G8B8A8_UNORM,
+                4,
+                VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+                [
+                    0.125f32.to_bits(),
+                    0.25f32.to_bits(),
+                    0.5f32.to_bits(),
+                    0.75f32.to_bits(),
+                ],
+                [5, 4, 3, 6], // B, G, R, A -> [0.5, 0.25, 0.125, 0.75]
+                true,
+                [
+                    0.5f32.to_bits(),
+                    0.25f32.to_bits(),
+                    0.125f32.to_bits(),
+                    0.75f32.to_bits(),
+                ],
+            ),
+        ];
+
+        for &(
+            fmt,
+            bpp,
+            aspect_mask,
+            border_color,
+            custom_border,
+            border_swizzle,
+            expect_non_id,
+            expected_bits,
+        ) in cases
+        {
+            let (ptr, size) = if bpp == 1 {
+                (tex_1b.as_mut_ptr(), tex_1b.len() as u64)
+            } else {
+                (tex_4b.as_mut_ptr(), tex_4b.len() as u64)
+            };
+            let mut desc = Box::new(DescriptorTable::default());
+            desc.images[0][0] = DescriptorImageBinding {
+                ptr,
+                size,
+                width: 2,
+                height: 2,
+                depth: 1,
+                format: fmt,
+                bpp,
+                aspect_mask,
+                mip_count: 1,
+                layer_count: 1,
+                view_type: 1,
+                mip_strides: {
+                    let mut s = [0u32; 16];
+                    s[0] = 2 * bpp;
+                    s
+                },
+                ..Default::default()
+            };
+            desc.samplers[0][0] = DescriptorSamplerBinding {
+                mag_filter: VK_FILTER_NEAREST,
+                min_filter: VK_FILTER_NEAREST,
+                address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+                address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+                border_color,
+                custom_border,
+                border_swizzle_enable: 1,
+                border_swizzle,
+                ..Default::default()
+            };
+
+            let key =
+                SamplerCacheKey::from_bindings(&desc.images[0][0], &desc.samplers[0][0], &site);
+            assert_eq!(key.border_swizzle_non_id, expect_non_id, "fmt={fmt}");
+            if expect_non_id {
+                assert!(
+                    !can_jit_specialize_inline(&key),
+                    "non-identity border_swizzle must bail from inline JIT (fmt={fmt})"
+                );
+            }
+            let helper = cache.get_or_compile_for_shader(key, &shader_refs);
+            if expect_non_id {
+                assert!(!helper.is_jit_specialized);
+            }
+
+            let mut out_helper = [0.0f32; 16];
+            let mut out_scalar = [0.0f32; 16];
+            unsafe {
+                (helper.entry_fn)(
+                    &*desc,
+                    0,
+                    0,
+                    oob_u.as_ptr(),
+                    oob_v.as_ptr(),
+                    zero4.as_ptr(),
+                    0,
+                    out_helper.as_mut_ptr(),
+                );
+                vrooom_tex::texture::vrooom_sample_2d_quad(
+                    &*desc,
+                    0,
+                    0,
+                    oob_u.as_ptr(),
+                    oob_v.as_ptr(),
+                    zero4.as_ptr(),
+                    0,
+                    out_scalar.as_mut_ptr(),
+                );
+            }
+            for i in 0..16 {
+                assert_eq!(
+                    out_helper[i].to_bits(),
+                    out_scalar[i].to_bits(),
+                    "helper vs scalar border_swizzle mismatch fmt={fmt} i={i}"
+                );
+            }
+
+            // Wave sampler must match scalar too.
+            let mut req = vrooom_tex::abi::TexWaveRequest {
+                img: &desc.images[0][0],
+                samp: &desc.samplers[0][0],
+                lane_count: 4,
+                flags: 0,
+                lod_offset: 0.0,
+                active_quad_mask: 0x1,
+                _pad0: 0,
+                _pad: [0; 8],
+                data: [[0.0; vrooom_tex::abi::MAX_WAVE_LANES]; 4],
+            };
+            req.data[0][..4].copy_from_slice(&oob_u);
+            req.data[1][..4].copy_from_slice(&oob_v);
+            unsafe { (helper.wave_fn)(&mut req) };
+
+            // Differential check against explicit ground-truth bits, `border_color_for_image`,
+            // wave sampler, and `vrooom_image_gather_quad`.
+            let expected = vrooom_tex::texture::border_color_for_image(
+                &desc.images[0][0],
+                &desc.samplers[0][0],
+            );
+            for ch in 0..4usize {
+                assert_eq!(
+                    expected[ch].to_bits(),
+                    expected_bits[ch],
+                    "border_color_for_image ground-truth mismatch fmt={fmt} ch={ch}"
+                );
+                for lane in 0..4usize {
+                    assert_eq!(
+                        out_scalar[ch * 4 + lane].to_bits(),
+                        expected_bits[ch],
+                        "sample border_swizzle mismatch fmt={fmt} ch={ch} lane={lane}"
+                    );
+                    assert_eq!(
+                        req.data[ch][lane].to_bits(),
+                        expected_bits[ch],
+                        "wave border_swizzle mismatch fmt={fmt} ch={ch} lane={lane}"
+                    );
+                }
+                let mut out_gather = [0.0f32; 16];
+                let comp_flags = (ch as u32) << 12;
+                vrooom_tex::texture::vrooom_image_gather_quad(
+                    &*desc,
+                    0,
+                    0,
+                    oob_u.as_ptr(),
+                    oob_v.as_ptr(),
+                    zero4.as_ptr(),
+                    comp_flags,
+                    out_gather.as_mut_ptr(),
+                );
+                for tap in 0..4usize {
+                    for lane in 0..4usize {
+                        assert_eq!(
+                            out_gather[tap * 4 + lane].to_bits(),
+                            expected_bits[ch],
+                            "gather border_swizzle mismatch fmt={fmt} ch={ch} tap={tap} lane={lane}"
+                        );
+                    }
                 }
             }
         }

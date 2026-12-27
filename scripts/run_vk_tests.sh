@@ -234,6 +234,10 @@ run_local_suite() {
         shader_output_layer_smoke
         msaa_smoke
         untyped_pointers_smoke
+        headless_swapchain_smoke
+        multi_queue_sync_smoke
+        dlclose_lifecycle_smoke
+        hardened_negative_smoke
     )
 
     echo "[setup] Compiling ${#tests[@]} local C E2E tests ..."
@@ -246,7 +250,7 @@ run_local_suite() {
     declare -A BUILD_OK
     local t
     for t in "${tests[@]}"; do
-        if cc -O2 -Wall -Wextra "${cc_inc[@]}" "$ROOT/tests/${t}.c" -lvulkan -lm -o "$bin_dir/$t" >"$WORKDIR/cc_${t}.log" 2>&1; then
+        if cc -O2 -Wall -Wextra "${cc_inc[@]}" "$ROOT/tests/${t}.c" -lvulkan -lm -ldl -lpthread -o "$bin_dir/$t" >"$WORKDIR/cc_${t}.log" 2>&1; then
             BUILD_OK["$t"]=1
         else
             BUILD_OK["$t"]=0
@@ -310,6 +314,14 @@ run_local_suite() {
                     cmd=("$bin_dir/msaa_smoke" "$spv_dir/msaa_quad.vert.spv" "$spv_dir/msaa_solid.frag.spv" "$spv_dir/msaa_sample_rate.frag.spv" "$spv_dir/msaa_fetch.frag.spv") ;;
                 untyped_pointers_smoke)
                     cmd=("$bin_dir/untyped_pointers_smoke") ;;
+                headless_swapchain_smoke)
+                    cmd=("$bin_dir/headless_swapchain_smoke") ;;
+                multi_queue_sync_smoke)
+                    cmd=("$bin_dir/multi_queue_sync_smoke") ;;
+                dlclose_lifecycle_smoke)
+                    cmd=("$bin_dir/dlclose_lifecycle_smoke") ;;
+                hardened_negative_smoke)
+                    cmd=("$bin_dir/hardened_negative_smoke" "$spv_dir/hardened_bda_fuel.comp.spv") ;;
             esac
 
             local logfile="$WORKDIR/${d}_${t}.log"

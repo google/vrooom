@@ -123,6 +123,7 @@ impl CpTokenSink<'_> {
                 &mut dst_state.populated_img_masks,
                 &mut dst_state.populated_samp_masks,
                 &mut dst_state.ext_desc_refs,
+                &mut dst_state.ext_dyn_buffers,
                 &mut dst_state.inline_ubo_refs,
             );
             dst_state.push_constants = self.state.push_constants;
@@ -147,29 +148,33 @@ impl CpTokenSink<'_> {
             dst_state.stencil_back = eff_stencil_back;
             let view_ord = self.state.current_view_ord;
             dst_state.view_index = self.state.current_view_index;
-            (dst_state.occlusion_query_counter, dst_state.occlusion_query_pool) =
-                if let Some((ref qp, qidx)) = self.state.active_occlusion_query {
-                    let qi = (qidx + view_ord) as usize;
-                    if qi < qp.values.len() {
-                        (&qp.values[qi] as *const AtomicU64, Some(Arc::clone(qp)))
-                    } else {
-                        (core::ptr::null(), None)
-                    }
+            (
+                dst_state.occlusion_query_counter,
+                dst_state.occlusion_query_pool,
+            ) = if let Some((ref qp, qidx)) = self.state.active_occlusion_query {
+                let qi = (qidx + view_ord) as usize;
+                if qi < qp.values.len() {
+                    (&qp.values[qi] as *const AtomicU64, Some(Arc::clone(qp)))
                 } else {
                     (core::ptr::null(), None)
-                };
-            (dst_state.fs_invocations_counter, dst_state.fs_invocations_pool) =
-                if let Some((ref qp, qidx)) = self.state.active_pipe_stats_query {
-                    match qp.stat_counter(
-                        qidx + view_ord,
-                        sys::VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT,
-                    ) {
-                        Some(c) => (c as *const AtomicU64, Some(Arc::clone(qp))),
-                        None => (core::ptr::null(), None),
-                    }
-                } else {
-                    (core::ptr::null(), None)
-                };
+                }
+            } else {
+                (core::ptr::null(), None)
+            };
+            (
+                dst_state.fs_invocations_counter,
+                dst_state.fs_invocations_pool,
+            ) = if let Some((ref qp, qidx)) = self.state.active_pipe_stats_query {
+                match qp.stat_counter(
+                    qidx + view_ord,
+                    sys::VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT,
+                ) {
+                    Some(c) => (c as *const AtomicU64, Some(Arc::clone(qp))),
+                    None => (core::ptr::null(), None),
+                }
+            } else {
+                (core::ptr::null(), None)
+            };
             dst_state.early_z_fn = if !dst_state.depth_target.ptr.is_null() {
                 Some(resolve_early_z_fn(
                     dst_state.depth_target.format,
@@ -195,12 +200,15 @@ impl CpTokenSink<'_> {
             dst_state.color_targets = [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
             if non_identity_locs {
                 let locs = eff_color_locs.unwrap();
-                dst_state.color_blends = [crate::graphics::ColorBlendState::default(); MAX_COLOR_ATTACHMENTS];
+                dst_state.color_blends =
+                    [crate::graphics::ColorBlendState::default(); MAX_COLOR_ATTACHMENTS];
                 dst_state.color_cache_plans = [ColorCachePlan::UNCACHED; MAX_COLOR_ATTACHMENTS];
                 let mut max_loc = 0usize;
                 for att_i in 0..rt_cnt {
                     let loc = locs[att_i];
-                    if loc != sys::VK_ATTACHMENT_UNUSED as u32 && (loc as usize) < MAX_COLOR_ATTACHMENTS {
+                    if loc != sys::VK_ATTACHMENT_UNUSED as u32
+                        && (loc as usize) < MAX_COLOR_ATTACHMENTS
+                    {
                         let dst_rt = loc as usize;
                         dst_state.color_targets[dst_rt] =
                             offset_attachment_layer(&self.state.active_colors[att_i], layer);
@@ -245,9 +253,7 @@ impl CpTokenSink<'_> {
             }
             let (mut eff_sample_locs, mut sample_locs_custom) =
                 self.resolve_draw_sample_locations(pipe);
-            if is_line_draw
-                && pipe.line_rasterization_mode == 2
-                && pipe.rasterization_samples == 4
+            if is_line_draw && pipe.line_rasterization_mode == 2 && pipe.rasterization_samples == 4
             {
                 eff_sample_locs = SampleLocations::from_f32(4, &[(0.5, 0.5); 4]);
                 sample_locs_custom = true;
@@ -271,8 +277,9 @@ impl CpTokenSink<'_> {
                 || !self.state.active_depth_resolve.ptr.is_null()
                 || !self.state.active_stencil_resolve.ptr.is_null()
                 || self.state.active_fb_layers > 1;
+            let (c0_aliased, ds_aliased) = self.packed_attachment_aliasing();
             dst_state.disable_packed_table =
-                self.state.active_fb_layers > 1 || non_identity_locs;
+                self.state.active_fb_layers > 1 || non_identity_locs || c0_aliased || ds_aliased;
             let mut any_tracked_rt = false;
             for rt in 0..dst_state.color_target_count.min(MAX_COLOR_ATTACHMENTS) {
                 let p = dst_state.color_targets[rt].ptr;
@@ -290,7 +297,13 @@ impl CpTokenSink<'_> {
                 && ((dst_state.stencil_front.write_mask & 0xFF) != 0
                     || (dst_state.stencil_back.write_mask & 0xFF) != 0);
             let mut track_s_dirty = false;
-            if stencil_may_write && self.shared.graphics_arena.stencil_dirty.has_tracked_ptr(ds_p) {
+            if stencil_may_write
+                && self
+                    .shared
+                    .graphics_arena
+                    .stencil_dirty
+                    .has_tracked_ptr(ds_p)
+            {
                 if self.state.active_fb_layers == 1 && self.state.active_view_mask == 0 {
                     track_s_dirty = true;
                 } else {
@@ -386,9 +399,21 @@ impl CpTokenSink<'_> {
         if stats_on {
             crate::stats::STATS.tris_in.fetch_add(1, Ordering::Relaxed);
         }
-        let oc0 = clip_outcode_opts(tv0.pos, eff_depth_clamp_enable, viewport.negative_one_to_one);
-        let oc1 = clip_outcode_opts(tv1.pos, eff_depth_clamp_enable, viewport.negative_one_to_one);
-        let oc2 = clip_outcode_opts(tv2.pos, eff_depth_clamp_enable, viewport.negative_one_to_one);
+        let oc0 = clip_outcode_opts(
+            tv0.pos,
+            eff_depth_clamp_enable,
+            viewport.negative_one_to_one,
+        );
+        let oc1 = clip_outcode_opts(
+            tv1.pos,
+            eff_depth_clamp_enable,
+            viewport.negative_one_to_one,
+        );
+        let oc2 = clip_outcode_opts(
+            tv2.pos,
+            eff_depth_clamp_enable,
+            viewport.negative_one_to_one,
+        );
         let trivially_out = (oc0 & oc1 & oc2) != 0
             || (0..cull_dist_count).any(|k| {
                 tv0.cull_dist[k] < 0.0 && tv1.cull_dist[k] < 0.0 && tv2.cull_dist[k] < 0.0
@@ -408,13 +433,7 @@ impl CpTokenSink<'_> {
             && eff_polygon_mode == sys::VK_POLYGON_MODE_FILL
         {
             if let Some(pre) = precheck_triangle(
-                tv0.pos,
-                tv1.pos,
-                tv2.pos,
-                viewport,
-                clip_rect,
-                cull_mode,
-                front_face,
+                tv0.pos, tv1.pos, tv2.pos, viewport, clip_rect, cull_mode, front_face,
             ) {
                 let tri_idx = self.alloc_tri_slot();
                 unsafe {
@@ -751,12 +770,13 @@ impl CpTokenSink<'_> {
                 );
             }
 
-            let xfb_or_query_active =
-                self.state.xfb_active || self.state.has_xfb_or_pgq_queries();
+            let xfb_or_query_active = self.state.xfb_active || self.state.has_xfb_or_pgq_queries();
             let skip_rast = eff_rasterizer_discard || active_vps.all_empty();
             let rast_stream = pipe.rasterization_stream as usize;
             if gs_ctx.out_len == 0
-                || (skip_rast && !xfb_or_query_active && self.state.active_pipe_stats_query.is_none())
+                || (skip_rast
+                    && !xfb_or_query_active
+                    && self.state.active_pipe_stats_query.is_none())
             {
                 continue;
             }
@@ -925,7 +945,8 @@ impl CpTokenSink<'_> {
                                             gs_stipple,
                                             flat_mask,
                                             nopersp_mask,
-                                        ) {
+                                        )
+                                    {
                                         gs_stipple = next_stip;
                                         self.submit_expanded_quad(
                                             &q,
@@ -1139,9 +1160,9 @@ impl CpTokenSink<'_> {
 
         let mut run_verts = core::mem::take(&mut self.state.vs_scratch.gs_run_verts);
         let mut out_verts = core::mem::take(&mut self.state.vs_scratch.gs_out_verts);
-        let clamped_max_verts = gs
-            .max_vertices
-            .min(vrooom_spirv::MAX_GEOMETRY_OUTPUT_VERTICES) as usize;
+        let clamped_max_verts =
+            gs.max_vertices
+                .min(vrooom_spirv::MAX_GEOMETRY_OUTPUT_VERTICES) as usize;
         let needed_out_cap = clamped_max_verts
             .saturating_mul(3)
             .saturating_add(16)
@@ -1907,8 +1928,9 @@ impl CpTokenSink<'_> {
                 && layout.buffer_stream[b] as usize == stream
                 && layout.buffer_strides[b] > 0
             {
-                self.state.xfb_cursors[b] = self.state.xfb_cursors[b]
-                    .saturating_add((vert_count as u64).saturating_mul(layout.buffer_strides[b] as u64));
+                self.state.xfb_cursors[b] = self.state.xfb_cursors[b].saturating_add(
+                    (vert_count as u64).saturating_mul(layout.buffer_strides[b] as u64),
+                );
             }
         }
         if let Some((ref qp, qidx)) = self.state.active_xfb_queries[stream] {
@@ -1986,7 +2008,14 @@ impl CpTokenSink<'_> {
                 _ => return,
             }
         };
-        self.execute_draw_indirect_ptr(indexed, buf_ptr, buf_size, offset, draw_count, stride as u64);
+        self.execute_draw_indirect_ptr(
+            indexed,
+            buf_ptr,
+            buf_size,
+            offset,
+            draw_count,
+            stride as u64,
+        );
     }
 
     pub(super) fn execute_draw_indirect_ptr(
@@ -2001,7 +2030,10 @@ impl CpTokenSink<'_> {
         let cmd_size: u64 = if indexed { 20 } else { 16 };
         let step = stride.max(cmd_size);
         for d in 0..draw_count {
-            let Some(off) = (d as u64).checked_mul(step).and_then(|s| offset.checked_add(s)) else {
+            let Some(off) = (d as u64)
+                .checked_mul(step)
+                .and_then(|s| offset.checked_add(s))
+            else {
                 break;
             };
             if off.checked_add(cmd_size).is_none_or(|end| end > buf_size) {
@@ -2051,13 +2083,25 @@ impl CpTokenSink<'_> {
         self.state.gpu_work_dirty = true;
         self.state.async_mem_write_dirty = true;
 
-        // If the fixed state ring wraps around, drain active workers before reusing slot 0.
-        if self.state.next_state_slot >= STATE_RING_CAP {
-            self.shared.scheduler.wait_all_idle();
-            self.state.next_state_slot = 0;
+        // Wrap cleanly around the compute state ring using per-slot completion tracking:
+        // only wait if this specific oldest slot still has active jobs, avoiding a full
+        // multi-core pipeline bubble every STATE_RING_CAP (256) dispatches.
+        let state_slot = self.state.next_state_slot % STATE_RING_CAP;
+        self.state.next_state_slot = state_slot + 1;
+        while unsafe { self.shared.arena.slot_in_flight(state_slot) } {
+            if let Some(j) = self.shared.scheduler.backend_shader.try_pop() {
+                self.shared
+                    .arena
+                    .execute_backend_job(self.shared.arena.cp_cu_id(), j.payload_index);
+                self.shared.scheduler.finish_inline_job();
+            } else {
+                self.shared.scheduler.wake_all();
+                core::hint::spin_loop();
+                if unsafe { self.shared.arena.slot_in_flight(state_slot) } {
+                    thread::yield_now();
+                }
+            }
         }
-        let state_slot = self.state.next_state_slot;
-        self.state.next_state_slot += 1;
 
         let wave_width = self.shared.wave_width.lanes() as u32;
         let local_size = shader.local_size;
@@ -2104,6 +2148,7 @@ impl CpTokenSink<'_> {
                 &mut dst_state.populated_img_masks,
                 &mut dst_state.populated_samp_masks,
                 &mut dst_state.ext_desc_refs,
+                &mut dst_state.ext_dyn_buffers,
                 &mut dst_state.inline_ubo_refs,
             );
             let comp_bm = dst_state.populated_buf_masks;
@@ -2200,6 +2245,12 @@ impl CpTokenSink<'_> {
                 && ((wg_invocations <= wave_width && !shader.needs_coroutine())
                     || self.shared.scheduler.in_flight_count() == 0)
             {
+                unsafe {
+                    self.shared
+                        .arena
+                        .slot_active_jobs(state_slot)
+                        .store(1, Ordering::Release);
+                }
                 self.shared
                     .arena
                     .execute_cu_workgroups(self.shared.arena.cp_cu_id(), state_slot);
@@ -2208,6 +2259,23 @@ impl CpTokenSink<'_> {
             // Dedicated CU workgroup-pull: enqueue at most `min(total_wgs, num_workers)` CU jobs.
             // Each worker pulls workgroups atomically from `state.next_wg` with O(1) queue pressure.
             let cu_jobs = (total_wgs as usize).min(num_workers).max(1);
+            let active_jobs = unsafe { self.shared.arena.slot_active_jobs(state_slot) };
+            active_jobs.store(cu_jobs as u32, Ordering::Release);
+            struct UnenqueuedGuard<'a> {
+                active: &'a AtomicU32,
+                remaining: u32,
+            }
+            impl Drop for UnenqueuedGuard<'_> {
+                fn drop(&mut self) {
+                    if self.remaining > 0 {
+                        self.active.fetch_sub(self.remaining, Ordering::AcqRel);
+                    }
+                }
+            }
+            let mut guard = UnenqueuedGuard {
+                active: active_jobs,
+                remaining: cu_jobs as u32,
+            };
             for _ in 0..cu_jobs {
                 let mut stage_job = StageJob {
                     epoch: self.state.epoch,
@@ -2217,14 +2285,18 @@ impl CpTokenSink<'_> {
                 };
                 loop {
                     match self.shared.scheduler.enqueue(stage_job) {
-                        Ok(()) => break,
+                        Ok(()) => {
+                            guard.remaining -= 1;
+                            break;
+                        }
                         Err(returned) => {
                             stage_job = returned;
                             self.shared.scheduler.wake_all();
                             if let Some(j) = self.shared.scheduler.backend_shader.try_pop() {
-                                self.shared
-                                    .arena
-                                    .execute_backend_job(self.shared.arena.cp_cu_id(), j.payload_index);
+                                self.shared.arena.execute_backend_job(
+                                    self.shared.arena.cp_cu_id(),
+                                    j.payload_index,
+                                );
                                 self.shared.scheduler.finish_inline_job();
                             } else {
                                 thread::yield_now();
@@ -2266,9 +2338,10 @@ impl CpTokenSink<'_> {
                                 break s;
                             }
                             if let Some(j) = self.shared.scheduler.backend_shader.try_pop() {
-                                self.shared
-                                    .arena
-                                    .execute_backend_job(self.shared.arena.cp_cu_id(), j.payload_index);
+                                self.shared.arena.execute_backend_job(
+                                    self.shared.arena.cp_cu_id(),
+                                    j.payload_index,
+                                );
                                 self.shared.scheduler.finish_inline_job();
                             } else {
                                 thread::yield_now();
@@ -2281,6 +2354,12 @@ impl CpTokenSink<'_> {
                             payload_index: slot,
                             count: 1,
                         };
+                        unsafe {
+                            self.shared
+                                .arena
+                                .slot_active_jobs(state_slot)
+                                .fetch_add(1, Ordering::Release);
+                        }
                         loop {
                             match self.shared.scheduler.enqueue(stage_job) {
                                 Ok(()) => break,
@@ -2297,7 +2376,7 @@ impl CpTokenSink<'_> {
                             self.shared.scheduler.wake_all();
                             pushed_since_wake = 0;
                         }
-                        base += wave_width;
+                        base = base.saturating_add(wave_width);
                     }
                 }
             }
@@ -2307,4 +2386,3 @@ impl CpTokenSink<'_> {
         }
     }
 }
-

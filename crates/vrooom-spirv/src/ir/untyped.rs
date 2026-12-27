@@ -202,10 +202,15 @@ impl Pass<'_> {
         let mut functions = core::mem::take(&mut self.module.functions);
         let mut ids: Vec<u32> = functions.keys().copied().collect();
         ids.sort_unstable();
+        let global_value_types = self.value_types.clone();
+        let global_known_pointees = self.known_pointees.clone();
+        let mut seen_ids: HashSet<u32> = global_value_types.keys().copied().collect();
         for id in ids {
             let Some(func) = functions.get_mut(&id) else {
                 continue;
             };
+            self.value_types = global_value_types.clone();
+            self.known_pointees = global_known_pointees.clone();
             for var in &func.local_vars {
                 if self.untyped_types.contains(&var.ptr_ty) {
                     return invalid(var.id, "storage class is not supported for variables");
@@ -221,8 +226,12 @@ impl Pass<'_> {
                         .iter()
                         .flat_map(|b| b.instructions.iter().filter_map(SpirvInst::result_pair)),
                 );
-            for (ty, id) in declared {
-                self.value_types.insert(id, ty);
+            for (ty, def_id) in declared {
+                if !seen_ids.insert(def_id) {
+                    return invalid(def_id, "duplicate result id");
+                }
+                self.value_types.insert(def_id, ty);
+                self.known_pointees.remove(&def_id);
             }
             for block in &mut func.blocks {
                 let mut out = Vec::with_capacity(block.instructions.len());
@@ -485,6 +494,9 @@ impl Pass<'_> {
             | Op::AtomicAnd
             | Op::AtomicOr
             | Op::AtomicXor
+            | Op::AtomicFAddEXT
+            | Op::AtomicFMinEXT
+            | Op::AtomicFMaxEXT
                 if is_untyped(self, 2) =>
             {
                 Some((2, inst.result_type))

@@ -316,14 +316,14 @@ pub fn clip_triangle_vulkan_with_interp(
 
     let plane_dist = |v: &ClipVertex, plane: usize| -> f32 {
         match plane {
-            0 => v.pos[0] + v.pos[3], // x >= -w
-            1 => v.pos[3] - v.pos[0], // x <=  w
-            2 => v.pos[1] + v.pos[3], // y >= -w
-            3 => v.pos[3] - v.pos[1], // y <=  w
-            4 if depth_clamp => v.pos[3] - 1e-6, // w > 0 when depth clamping
+            0 => v.pos[0] + v.pos[3],                        // x >= -w
+            1 => v.pos[3] - v.pos[0],                        // x <=  w
+            2 => v.pos[1] + v.pos[3],                        // y >= -w
+            3 => v.pos[3] - v.pos[1],                        // y <=  w
+            4 if depth_clamp => v.pos[3] - 1e-6,             // w > 0 when depth clamping
             4 if negative_one_to_one => v.pos[2] + v.pos[3], // z >= -w
-            4 => v.pos[2],            // z >=  0
-            5 if !depth_clamp => v.pos[3] - v.pos[2], // z <=  w
+            4 => v.pos[2],                                   // z >=  0
+            5 if !depth_clamp => v.pos[3] - v.pos[2],        // z <=  w
             p => v.clip_dist[p - base_planes],
         }
     };
@@ -452,7 +452,11 @@ pub fn expand_point_vulkan(
         return None;
     }
     let w = v.pos[3];
-    let z_min = if viewport.negative_one_to_one { -w } else { 0.0 };
+    let z_min = if viewport.negative_one_to_one {
+        -w
+    } else {
+        0.0
+    };
     if w <= 0.0
         || v.pos[0] < -w
         || v.pos[0] > w
@@ -490,12 +494,12 @@ pub fn expand_point_vulkan(
     let min_y = cy - half;
     let max_y = cy + half;
     let mut pt_vars = v.varyings;
-    for k in 0..clip_dist_count.min(MAX_CLIP_DISTANCES) {
-        pt_vars[CLIP_DIST_VARYING_BASE + k] = v.clip_dist[k];
-    }
-    for k in 0..cull_dist_count.min(MAX_CULL_DISTANCES) {
-        pt_vars[CULL_DIST_VARYING_BASE + k] = v.cull_dist[k];
-    }
+    let clip_n = clip_dist_count.min(MAX_CLIP_DISTANCES);
+    pt_vars[CLIP_DIST_VARYING_BASE..CLIP_DIST_VARYING_BASE + clip_n]
+        .copy_from_slice(&v.clip_dist[..clip_n]);
+    let cull_n = cull_dist_count.min(MAX_CULL_DISTANCES);
+    pt_vars[CULL_DIST_VARYING_BASE..CULL_DIST_VARYING_BASE + cull_n]
+        .copy_from_slice(&v.cull_dist[..cull_n]);
     Some(ExpandedQuadVerts {
         corners: [
             [min_x, min_y, cz, q],
