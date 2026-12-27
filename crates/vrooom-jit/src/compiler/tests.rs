@@ -7637,3 +7637,162 @@ fn jit_workgroup_many_small_vars_and_vec_alignment() {
             "Direct OpStore to non-Output StageBlock in Fragment shader must be rejected"
         );
     }
+
+fn carry_borrow_shader(width: u32, signed: bool, components: usize) -> Vec<u32> {
+    use vrooom_spirv::SpirvModuleView;
+
+    let prefix = if signed { "i" } else { "u" };
+    let ty = |bits| match (components, signed) {
+        (1, true) => format!("int{bits}_t"),
+        (1, false) => format!("uint{bits}_t"),
+        _ => format!("{prefix}{bits}vec2"),
+    };
+    let operand = ty(width);
+    let storage = match (width, components, signed) {
+        (64, _, _) => operand.clone(),
+        (_, 1, true) => "int".into(),
+        (_, 1, false) => "uint".into(),
+        _ => format!("{prefix}vec2"),
+    };
+    // Convert through float for narrow results. Integer widening would mask
+    // stray high bits before the SSBO can observe them.
+    let widen = match (width, components) {
+        (8 | 16, 1) => "float",
+        (8 | 16, _) => "vec2",
+        _ => "",
+    };
+    let builtin = width == 32 && !signed;
+    let compute = if builtin {
+        "Pair sum, diff;
+         sum.lo = uaddCarry(a, b, sum.flag);
+         diff.lo = usubBorrow(a, b, diff.flag);"
+    } else {
+        "Pair sum = Pair(a, b), diff = Pair(a, b);"
+    };
+    let src = format!(
+        r#"#version 460
+        #extension GL_EXT_shader_explicit_arithmetic_types_int{width} : require
+        struct Pair {{ {operand} lo, flag; }};
+        layout(local_size_x = 16) in;
+        layout(std430, binding = 0) buffer Data {{ {storage} data[]; }};
+        void main() {{
+            uint i = gl_LocalInvocationIndex * 6;
+            // OpNot after narrowing leaves dirty upper bits in the JIT's i32 lanes.
+            {operand} a = ~{operand}(data[i]), b = ~{operand}(data[i+1]);
+            {compute}
+            data[i+2] = {storage}({widen}(sum.lo));
+            data[i+3] = {storage}({widen}(sum.flag));
+            data[i+4] = {storage}({widen}(diff.lo));
+            data[i+5] = {storage}({widen}(diff.flag));
+        }}"#
+    );
+    let words = compile_glsl("comp", &src);
+    let ops = [Op::IAddCarry, Op::ISubBorrow];
+    let mut spv = words[..5].to_vec();
+    let mut next = ops.into_iter();
+    // GLSL only has uint/uvec overloads. Assemble both operations in place
+    // of the Pair constructors, preserving their result types, IDs and inputs.
+    for inst in SpirvModuleView::parse(&words).unwrap().instructions() {
+        let inst = inst.unwrap();
+        if !builtin && inst.op == Op::CompositeConstruct {
+            assert_eq!(inst.operands().len(), 4);
+            spv.extend(spv_inst(next.next().unwrap(), inst.operands()));
+        } else {
+            spv.extend_from_slice(inst.words);
+        }
+    }
+    let found: Vec<_> = SpirvModuleView::parse(&spv)
+        .unwrap()
+        .instructions()
+        .map(|i| i.unwrap().op)
+        .filter(|op| ops.contains(op))
+        .collect();
+    assert_eq!(found, ops, "{operand}");
+    spv
+}
+
+fn check_carry_borrow<T: Copy + PartialEq + std::fmt::Debug>(width: u32, pack: fn(u64) -> T) {
+    let max = u64::MAX >> (64 - width);
+    let cases = [
+        (max, 1),
+        (0, 1),
+        (max, max),
+        (0, 0),
+        (42, 17),
+        (1, max),
+        (max / 2, 1),
+        (max / 2 + 1, 0),
+    ];
+    // SPIR-V requires unsigned operands. Signed types additionally exercise
+    // defensive lowering of the same bit patterns with sign-extended lows.
+    for signed in [false, true] {
+        for components in [1, 2] {
+            let spv = carry_borrow_shader(width, signed, components);
+            let cs = compile_compute_shader(&spv, "main").unwrap();
+            let mut data = vec![pack(99); 16 * 6 * components];
+            let case = |lane: usize, c: usize| cases[(lane + c * 3) % cases.len()];
+            for (lane, row) in data.chunks_exact_mut(6 * components).enumerate() {
+                for c in 0..components {
+                    let (a, b) = case(lane, c);
+                    row[c] = pack(!a);
+                    row[components + c] = pack(!b);
+                }
+            }
+            let mut desc = Box::new(DescriptorTable::default());
+            desc.buffers[0][0] = DescriptorBufferBinding {
+                ptr: data.as_mut_ptr().cast(),
+                size: core::mem::size_of_val(data.as_slice()) as u64,
+            };
+            let mut ctx = ComputeWaveContext {
+                wave_width: 16,
+                exec_mask: 0xffff,
+                local_size: cs.local_size,
+                num_workgroups: [1; 3],
+                descriptors: &*desc,
+                ..unsafe { core::mem::zeroed() }
+            };
+            assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+
+            let low = |x: u64| {
+                let bits = x & max;
+                if signed && bits > max / 2 {
+                    bits | !max
+                } else {
+                    bits
+                }
+            };
+            for (lane, row) in data.chunks_exact(6 * components).enumerate() {
+                for c in 0..components {
+                    let (a, b) = case(lane, c);
+                    let expected = [
+                        low(a.wrapping_add(b)),
+                        u64::from(a > max - b),
+                        low(a.wrapping_sub(b)),
+                        u64::from(a < b),
+                    ];
+                    let actual = [2, 3, 4, 5].map(|i| row[i * components + c]);
+                    assert_eq!(
+                        actual, expected.map(pack),
+                        "{width} bits signed={signed} lane={lane} component={c}/{components} a={a} b={b}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn jit_carry_borrow_narrow() {
+    check_carry_borrow(8, |x| x as u32);
+    check_carry_borrow(16, |x| x as u32);
+}
+
+#[test]
+fn jit_carry_borrow_32() {
+    check_carry_borrow(32, |x| x as u32);
+}
+
+#[test]
+fn jit_carry_borrow_64() {
+    check_carry_borrow(64, |x| x);
+}

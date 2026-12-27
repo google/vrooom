@@ -2493,35 +2493,59 @@ impl<'a> WaveLowerer<'a> {
                         "OpIAddCarry/OpISubBorrow requires non-empty equal-length operands".into(),
                     ));
                 }
+                let (int_w, is_signed) = self
+                    .value_type_id(ops[2])
+                    .and_then(|t| self.int_scalar_info(t))
+                    .unwrap_or((32, false));
                 let mut res_v = Vec::with_capacity(a.len());
                 let mut cb_v = Vec::with_capacity(a.len());
-                for i in 0..a.len() {
-                    let mut r = self.zero_vec(types::I32X4);
-                    let mut cb = self.zero_vec(types::I32X4);
-                    for lane in 0..4u8 {
-                        let sa = self.fb.ins().extractlane(a[i], lane);
-                        let sb = self.fb.ins().extractlane(b[i], lane);
-                        if is_sub {
-                            let diff = self.fb.ins().isub(sa, sb);
-                            let lt = self.fb.ins().icmp(IntCC::UnsignedLessThan, sa, sb);
-                            let one = self.fb.ins().iconst(types::I32, 1);
-                            let zero = self.fb.ins().iconst(types::I32, 0);
-                            let brw = self.fb.ins().select(lt, one, zero);
-                            r = self.fb.ins().insertlane(r, diff, lane);
-                            cb = self.fb.ins().insertlane(cb, brw, lane);
+                if int_w == 64 || self.fb.func.dfg.value_type(a[0]) == types::I64 {
+                    for i in 0..a.len() {
+                        let (r, flag) = if is_sub {
+                            let diff = self.fb.ins().isub(a[i], b[i]);
+                            let lt = self.fb.ins().icmp(IntCC::UnsignedLessThan, a[i], b[i]);
+                            (diff, lt)
                         } else {
-                            let a64 = self.fb.ins().uextend(types::I64, sa);
-                            let b64 = self.fb.ins().uextend(types::I64, sb);
-                            let sum64 = self.fb.ins().iadd(a64, b64);
-                            let s32 = self.fb.ins().ireduce(types::I32, sum64);
-                            let c64 = self.fb.ins().ushr_imm_u(sum64, 32);
-                            let c32 = self.fb.ins().ireduce(types::I32, c64);
-                            r = self.fb.ins().insertlane(r, s32, lane);
-                            cb = self.fb.ins().insertlane(cb, c32, lane);
-                        }
+                            // The sum wrapped iff it is below either operand.
+                            let sum = self.fb.ins().iadd(a[i], b[i]);
+                            let lt = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, a[i]);
+                            (sum, lt)
+                        };
+                        res_v.push(r);
+                        cb_v.push(self.fb.ins().uextend(types::I64, flag));
                     }
-                    res_v.push(r);
-                    cb_v.push(cb);
+                } else {
+                    for i in 0..a.len() {
+                        // Carry and borrow are unsigned, whatever the operand type.
+                        let na = self.normalize_small_int_vec(a[i], int_w, false);
+                        let nb = self.normalize_small_int_vec(b[i], int_w, false);
+                        let mut r = self.zero_vec(types::I32X4);
+                        let mut cb = self.zero_vec(types::I32X4);
+                        for lane in 0..4u8 {
+                            let sa = self.fb.ins().extractlane(na, lane);
+                            let sb = self.fb.ins().extractlane(nb, lane);
+                            if is_sub {
+                                let diff = self.fb.ins().isub(sa, sb);
+                                let lt = self.fb.ins().icmp(IntCC::UnsignedLessThan, sa, sb);
+                                let one = self.fb.ins().iconst(types::I32, 1);
+                                let zero = self.fb.ins().iconst(types::I32, 0);
+                                let brw = self.fb.ins().select(lt, one, zero);
+                                r = self.fb.ins().insertlane(r, diff, lane);
+                                cb = self.fb.ins().insertlane(cb, brw, lane);
+                            } else {
+                                let a64 = self.fb.ins().uextend(types::I64, sa);
+                                let b64 = self.fb.ins().uextend(types::I64, sb);
+                                let sum64 = self.fb.ins().iadd(a64, b64);
+                                let s32 = self.fb.ins().ireduce(types::I32, sum64);
+                                let c64 = self.fb.ins().ushr_imm_u(sum64, int_w as i64);
+                                let c32 = self.fb.ins().ireduce(types::I32, c64);
+                                r = self.fb.ins().insertlane(r, s32, lane);
+                                cb = self.fb.ins().insertlane(cb, c32, lane);
+                            }
+                        }
+                        res_v.push(self.normalize_small_int_vec(r, int_w, is_signed));
+                        cb_v.push(cb);
+                    }
                 }
                 res_v.extend_from_slice(&cb_v);
                 self.define_ssa(rid, rt, SimdVal::Vector(res_v));

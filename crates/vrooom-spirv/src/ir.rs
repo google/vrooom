@@ -3200,30 +3200,10 @@ impl SpirvModule {
                                     return mismatch();
                                 }
                             }
-                            Op::IAddCarry | Op::ISubBorrow => {
-                                let (Some((ScalarKind::Int(wa), la)), Some((ScalarKind::Int(wb), lb))) =
-                                    (op_kind(2), op_kind(3))
-                                else {
-                                    return mismatch();
-                                };
-                                // JIT lowering uses 32-bit `I32X4` lanes for Carry/Borrow.
-                                if wa != 32 || wb != 32 || la != lb {
-                                    return mismatch();
-                                }
-                                let struct_ok = matches!(
-                                    self.types.get(&rt),
-                                    Some(SpirvType::Struct { member_tys, .. })
-                                        if member_tys.len() == 2
-                                            && scalar_kind(&self.types, member_tys[0])
-                                                == Some((ScalarKind::Int(32), la))
-                                            && scalar_kind(&self.types, member_tys[1])
-                                                == Some((ScalarKind::Int(32), la))
-                                );
-                                if !struct_ok {
-                                    return mismatch();
-                                }
-                            }
-                            Op::UMulExtended | Op::SMulExtended => {
+                            Op::IAddCarry
+                            | Op::ISubBorrow
+                            | Op::UMulExtended
+                            | Op::SMulExtended => {
                                 let (Some((ScalarKind::Int(wa), la)), Some((ScalarKind::Int(wb), lb))) =
                                     (op_kind(2), op_kind(3))
                                 else {
