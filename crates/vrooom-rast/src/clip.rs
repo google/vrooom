@@ -644,13 +644,14 @@ pub fn expand_point_vulkan(
 
 /// Point sprite for a vertex of an already clipped polygon. No clip or cull test is repeated:
 /// a created vertex lies on its plane only up to rounding, the primitive was culled as a whole,
-/// and `varyings` already carries the interpolated clip and cull distances.
+/// and `varyings` already carries the interpolated clip and cull distances. A non-finite
+/// position, as produced by a NaN clip distance, yields no sprite.
 pub fn expand_clipped_point_vulkan(
     v: &ClipVertex,
     viewport: &Viewport,
     depth_clamp: bool,
 ) -> Option<ExpandedQuadVerts> {
-    if v.pos[3] <= 0.0 || !v.point_size.is_finite() {
+    if !v.pos.iter().all(|c| c.is_finite()) || v.pos[3] <= 0.0 || !v.point_size.is_finite() {
         return None;
     }
     Some(point_quad(v, viewport, depth_clamp, v.varyings))
@@ -893,7 +894,8 @@ pub fn clip_and_expand_line_vulkan_with_interp(
 }
 
 /// Thick-line quad for an edge of an already clipped polygon, without repeating the clip or cull
-/// tests (see [`expand_clipped_point_vulkan`]).
+/// tests (see [`expand_clipped_point_vulkan`]). As in [`clip_and_expand_line_vulkan`], a
+/// non-finite end yields no quad: a NaN end would leave a wedge drawn from the other one.
 pub fn expand_clipped_line_vulkan(
     v0: &ClipVertex,
     v1: &ClipVertex,
@@ -902,6 +904,9 @@ pub fn expand_clipped_line_vulkan(
     line_mode: u32,
     stipple_base: f32,
 ) -> Option<(ExpandedQuadVerts, f32)> {
+    if !v0.pos.iter().chain(&v1.pos).all(|c| c.is_finite()) {
+        return None;
+    }
     line_quad(
         (v0.pos, v0.varyings),
         (v1.pos, v1.varyings),

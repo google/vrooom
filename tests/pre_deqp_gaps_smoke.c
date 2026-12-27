@@ -958,6 +958,35 @@ static int test_points_lines_polymode_and_restart(const Ctx* c) {
         }
     }
 
+    // A NaN ClipDistance puts NaN vertices into the clipped polygon. Edges ending on one are
+    // dropped, as for LINE_LIST, so only (48,48) -> (48,16) between the finite vertices remains.
+    // The clear is opaque red: anything rasterized from a NaN vertex shades NaN, stored as 0.
+    v[0] = (ClipCullVert){{0.5f, 0.5f, 0.5f, 1}, {0, 0, 1, 1}, {1, 1}};
+    v[1] = (ClipCullVert){{0.5f, -0.5f, 0.5f, 1}, {0, 0, 1, 1}, {1, 1}};
+    v[2] = (ClipCullVert){{-0.5f, 0, 0.5f, 1}, {0, 0, 1, 1}, {NAN, 1}};
+    att.clearValue.color = (VkClearColorValue){{1.0f, 0.0f, 0.0f, 1.0f}};
+    VK_CHECK(vkBeginCommandBuffer(cb, &bi));
+    vkCmdBeginRendering(cb, &ri);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_poly_line);
+    vkCmdBindVertexBuffers(cb, 0, 1, &vbo.buf, &zero);
+    vkCmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+    vkCmdSetLineWidth(cb, 2.0f);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRendering(cb);
+    VK_CHECK(vkEndCommandBuffer(cb));
+    submit_and_wait(c, cb);
+    readback_rgba8(c, &rt, px);
+    CHECK_EQ(px[(32 * W + 48) * 4 + 2], 255, "LINE NaN ClipDistance keeps the finite edge");
+    int stray = 0;
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < 46; ++x) {
+            const uint8_t* p = &px[(y * W + x) * 4];
+            stray += p[0] != 255 || p[1] != 0 || p[2] != 0 || p[3] != 255;
+        }
+    CHECK_EQ(stray, 0, "LINE NaN ClipDistance draws nothing else");
+    att.clearValue.color = (VkClearColorValue){{0.0f, 0.0f, 0.0f, 0.0f}};
+
     // A triangle with only an edge or a corner on the ClipDistance plane (x=32) and the rest
     // outside clips to a segment or a point, which has no area. Culling still follows the
     // winding of the unclipped triangle.

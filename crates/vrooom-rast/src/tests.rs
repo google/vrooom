@@ -1502,6 +1502,43 @@ mod tests {
         assert!(expand_clipped_line_vulkan(&a, &b, &vp, 1.0, 0, 0.0).is_some());
     }
 
+    /// A NaN `ClipDistance` makes the clipper emit NaN vertices on the edges it crosses. They
+    /// must yield no quad: a NaN end snaps to a far corner in `Fixed24_8`, which leaves a wedge
+    /// from the finite end of a line.
+    #[test]
+    fn clipped_expanders_reject_nan_vertices() {
+        let vp = Viewport::new(64, 64);
+        let pos = [
+            [0.5, 0.5, 0.5, 1.0],
+            [0.5, -0.5, 0.5, 1.0],
+            [-0.5, 0.0, 0.5, 1.0],
+        ];
+        let poly = outline_of(&clip_tri(pos, [1.0, 1.0, f32::NAN]), &vp);
+        let finite = |v: &ClipVertex| v.pos.iter().all(|c| c.is_finite());
+        assert_eq!(poly.len(), 4);
+        assert_eq!(poly.iter().filter(|v| finite(v)).count(), 2);
+        for (i, a) in poly.iter().enumerate() {
+            let point = expand_clipped_point_vulkan(a, &vp, false);
+            assert_eq!(point.is_some(), finite(a), "point {i}");
+            let b = &poly[(i + 1) % poly.len()];
+            for mode in 0..3 {
+                let line = expand_clipped_line_vulkan(a, b, &vp, 2.0, mode, 0.0);
+                assert_eq!(
+                    line.is_some(),
+                    finite(a) && finite(b),
+                    "edge {i} mode {mode}"
+                );
+            }
+        }
+        // Only `z` is NaN, as `depthClamp` can leave it: the rest of the vertex is usable.
+        let mut bad = poly[0];
+        bad.pos[2] = f32::NAN;
+        assert!(expand_clipped_point_vulkan(&bad, &vp, true).is_none());
+        for (a, b) in [(&bad, &poly[1]), (&poly[1], &bad)] {
+            assert!(expand_clipped_line_vulkan(a, b, &vp, 2.0, 0, 0.0).is_none());
+        }
+    }
+
     /// Triangle from clip-space positions and one user clip distance per vertex.
     fn clip_tri(pos: [[f32; 4]; 3], clip: [f32; 3]) -> [ClipVertex; 3] {
         let mut v = pos.map(|pos| ClipVertex {
