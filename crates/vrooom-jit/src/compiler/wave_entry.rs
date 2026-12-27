@@ -1895,7 +1895,7 @@ impl<'a> WaveLowerer<'a> {
                 vec![Vec::new(); n_bar];
             const MAX_SPILL_FRAME_BYTES: u32 = crate::compiler::MAX_CU_OVERFLOW_SPILL as u32;
             self.spill_next_off = self
-                .ray_query_spill_bytes
+                .ray_query_storage_bytes
                 .checked_add(15)
                 .map(|v| v & !15)
                 .ok_or_else(|| {

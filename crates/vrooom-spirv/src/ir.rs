@@ -1492,6 +1492,18 @@ impl SpirvModule {
         self.type_byte_size_memo(ty_id, 0, &mut size_memo, &mut align_memo, &mut trunc)
     }
 
+    // The JIT allocates nested ray-query arrays as a flat sequence of native records.
+    fn is_ray_query_storage(&self, mut ty: u32, depth: u32) -> bool {
+        for _ in depth..=64 {
+            match self.types.get(&ty) {
+                Some(SpirvType::RayQueryKHR) => return true,
+                Some(SpirvType::Array { elem_ty, .. }) => ty = *elem_ty,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn type_byte_size_memo(
         &self,
         ty_id: u32,
@@ -1537,11 +1549,18 @@ impl SpirvModule {
                 len_const_id,
                 stride,
             }) => {
-                let natural = self
-                    .type_byte_size_memo(*elem_ty, depth + 1, size_memo, align_memo, &mut sub);
-                // Never let an explicit ArrayStride shrink an element below its natural size
-                // in the budget arithmetic; the JIT sizes ray-query arrays from element count.
-                let elem_sz = if *stride != 0 { (*stride).max(natural) } else { natural };
+                // Scalar block layout may pack a struct more tightly than its rounded size.
+                let elem_sz = if *stride != 0 && !self.is_ray_query_storage(*elem_ty, depth + 1) {
+                    *stride
+                } else {
+                    (*stride).max(self.type_byte_size_memo(
+                        *elem_ty,
+                        depth + 1,
+                        size_memo,
+                        align_memo,
+                        &mut sub,
+                    ))
+                };
                 let len = match self.consts.get(len_const_id) {
                     Some(SpirvConst::Scalar { bits, .. }) => *bits as u32,
                     _ => 0,
@@ -6833,53 +6852,105 @@ mod tests {
         .is_err());
     }
     #[test]
+    fn scalar_layout_preserves_explicit_struct_array_stride() {
+        let mut words = base_header(8);
+        words.extend(mk_inst(
+            Op::Decorate,
+            &[6, Decoration::ArrayStride as u32, 12],
+        ));
+        words.extend(mk_inst(Op::TypeFloat, &[1, 32]));
+        words.extend(mk_inst(Op::TypeVector, &[2, 1, 3]));
+        words.extend(mk_inst(Op::TypeStruct, &[3, 2]));
+        words.extend(mk_inst(Op::TypeInt, &[4, 32, 0]));
+        words.extend(mk_inst(Op::Constant, &[4, 5, 2]));
+        words.extend(mk_inst(Op::TypeArray, &[6, 3, 5]));
+        let m = SpirvModule::from_words(&words).unwrap();
+        assert_eq!(m.type_byte_size(3), 16);
+        assert_eq!(m.type_byte_size(6), 24);
+    }
+
+    #[test]
     fn ray_query_khr_is_charged_in_private_and_local_budgets() {
         assert_eq!(RAY_QUERY_KHR_STORAGE_BYTES, 3520);
-        assert_eq!(RAY_QUERY_KHR_STORAGE_SCALARS * 4, RAY_QUERY_KHR_STORAGE_BYTES);
+        assert_eq!(
+            RAY_QUERY_KHR_STORAGE_SCALARS * 4,
+            RAY_QUERY_KHR_STORAGE_BYTES
+        );
         let build_private = |count: u32, stride: Option<u32>| -> Vec<u32> {
             let mut w = base_header(10);
             if let Some(st) = stride {
-                w.extend(mk_inst(Op::Decorate, &[4, Decoration::ArrayStride as u32, st]));
+                w.extend(mk_inst(
+                    Op::Decorate,
+                    &[4, Decoration::ArrayStride as u32, st],
+                ));
             }
             w.extend(mk_inst(Op::TypeRayQueryKHR, &[1]));
             w.extend(mk_inst(Op::TypeInt, &[2, 32, 0]));
             w.extend(mk_inst(Op::Constant, &[2, 3, count]));
             w.extend(mk_inst(Op::TypeArray, &[4, 1, 3]));
-            w.extend(mk_inst(Op::TypePointer, &[5, StorageClass::Private as u32, 4]));
+            w.extend(mk_inst(
+                Op::TypePointer,
+                &[5, StorageClass::Private as u32, 4],
+            ));
             w.extend(mk_inst(Op::Variable, &[5, 6, StorageClass::Private as u32]));
             w
         };
         for count in [1u32, 8, 148] {
             let m = SpirvModule::from_words(&build_private(count, None)).expect("parse rq private");
-            assert_eq!(m.validate_for_jit(), Ok(()), "rq[{count}] should fit local budgets");
+            assert_eq!(
+                m.validate_for_jit(),
+                Ok(()),
+                "rq[{count}] should fit local budgets"
+            );
         }
         let m_scalar = SpirvModule::from_words(&build_private(150, None)).expect("parse rq 150");
-        assert_eq!(m_scalar.validate_for_jit(), Err(SpirvValidationError::LocalMemoryTooLarge(132_000)));
+        assert_eq!(
+            m_scalar.validate_for_jit(),
+            Err(SpirvValidationError::LocalMemoryTooLarge(132_000))
+        );
         let m = SpirvModule::from_words(&build_private(18000, None)).expect("parse rq 18000");
-        assert_eq!(m.type_byte_size(4), 18000 * RAY_QUERY_KHR_STORAGE_BYTES as u32);
-        assert_eq!(m.validate_for_jit(), Err(SpirvValidationError::LocalMemoryTooLarge(63_360_000)));
-        let m_stride = SpirvModule::from_words(&build_private(18000, Some(8))).expect("parse rq stride");
-        assert_eq!(m_stride.validate_for_jit(), Err(SpirvValidationError::LocalMemoryTooLarge(63_360_000)));
+        assert_eq!(
+            m.type_byte_size(4),
+            18000 * RAY_QUERY_KHR_STORAGE_BYTES as u32
+        );
+        assert_eq!(
+            m.validate_for_jit(),
+            Err(SpirvValidationError::LocalMemoryTooLarge(63_360_000))
+        );
+        let m_stride =
+            SpirvModule::from_words(&build_private(18000, Some(8))).expect("parse rq stride");
+        assert_eq!(
+            m_stride.validate_for_jit(),
+            Err(SpirvValidationError::LocalMemoryTooLarge(63_360_000))
+        );
         let build_local = |count: u32| -> Vec<u32> {
             let mut w = base_header(16);
             w.extend(mk_inst(Op::TypeVoid, &[1]));
             w.extend(mk_inst(Op::TypeFunction, &[2, 1]));
-            w.extend(mk_inst(Op::Function, &[1, 3, 0, 2]));
             w.extend(mk_inst(Op::TypeRayQueryKHR, &[5]));
             w.extend(mk_inst(Op::TypeInt, &[6, 32, 0]));
             w.extend(mk_inst(Op::Constant, &[6, 7, count]));
             w.extend(mk_inst(Op::TypeArray, &[8, 5, 7]));
-            w.extend(mk_inst(Op::TypePointer, &[9, StorageClass::Function as u32, 8]));
-            w.extend(mk_inst(Op::Variable, &[9, 10, StorageClass::Function as u32]));
+            w.extend(mk_inst(
+                Op::TypePointer,
+                &[9, StorageClass::Function as u32, 8],
+            ));
+            w.extend(mk_inst(Op::Function, &[1, 3, 0, 2]));
             w.extend(mk_inst(Op::Label, &[4]));
+            w.extend(mk_inst(
+                Op::Variable,
+                &[9, 10, StorageClass::Function as u32],
+            ));
             w.extend(mk_inst(Op::Return, &[]));
             w.extend(mk_inst(Op::FunctionEnd, &[]));
             w
         };
         let m_local = SpirvModule::from_words(&build_local(18000)).expect("parse local rq 18000");
-        assert_eq!(m_local.validate_for_jit(), Err(SpirvValidationError::LocalMemoryTooLarge(63_360_000)));
+        assert_eq!(
+            m_local.validate_for_jit(),
+            Err(SpirvValidationError::LocalMemoryTooLarge(63_360_000))
+        );
         let m_local_small = SpirvModule::from_words(&build_local(2)).expect("parse local rq 2");
         assert_eq!(m_local_small.validate_for_jit(), Ok(()));
     }
-
 }

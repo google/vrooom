@@ -639,7 +639,7 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) local_var_tys: HashMap<u32, u32>,
     pub(super) local_ptr_bounds: HashMap<u32, (Vec<Variable>, Vec<Variable>)>,
     pub(super) ray_query_vars: HashMap<u32, (RayQueryStorage, usize, u32)>,
-    pub(super) ray_query_spill_bytes: u32,
+    pub(super) ray_query_storage_bytes: u32,
     pub(super) rq_scratch_slot: Option<StackSlot>,
     pub(super) strip_var_opt: Option<Variable>,
     pub(super) phi_vars: HashMap<u32, Vec<Variable>>,
@@ -845,6 +845,39 @@ pub(super) struct InlineImg2DHeader {
     pub(super) samples_i32: Value,
     pub(super) sample_stride_u64: Value,
     pub(super) common_ok_i8: Value,
+}
+
+// Stack slots and coroutine spills share the same per-shader limit, including inlined calls.
+fn reserve_ray_query_storage(used: &mut u32, count: usize) -> Result<(u32, u32), CompileError> {
+    const LIMIT: u32 = 1024 * 1024;
+    let overflow = || CompileError::OutOfMemory("rayQueryEXT storage exceeds shader limit".into());
+    let bytes = count
+        .max(1)
+        .checked_mul(crate::rt::RAY_QUERY_QUAD_BYTES)
+        .and_then(|size| u32::try_from(size).ok())
+        .ok_or_else(overflow)?;
+    let offset = used.checked_add(15).ok_or_else(overflow)? & !15;
+    *used = offset
+        .checked_add(bytes)
+        .filter(|&end| end <= LIMIT)
+        .ok_or_else(overflow)?;
+    Ok((offset, bytes))
+}
+
+#[test]
+fn ray_query_reservations_share_one_budget() {
+    let mut used = 0;
+    let capacity = 1024 * 1024 / crate::rt::RAY_QUERY_QUAD_BYTES;
+    let (_, first) = reserve_ray_query_storage(&mut used, 1).unwrap();
+    assert_eq!(
+        reserve_ray_query_storage(&mut used, capacity - 1)
+            .unwrap()
+            .0,
+        first
+    );
+    let full = used;
+    assert!(reserve_ray_query_storage(&mut used, 1).is_err());
+    assert_eq!(used, full);
 }
 
 impl<'a> WaveLowerer<'a> {
@@ -1106,7 +1139,7 @@ impl<'a> WaveLowerer<'a> {
             local_var_tys: HashMap::new(),
             local_ptr_bounds: HashMap::new(),
             ray_query_vars: HashMap::new(),
-            ray_query_spill_bytes: 0,
+            ray_query_storage_bytes: 0,
             rq_scratch_slot: None,
             strip_var_opt: None,
             phi_vars: HashMap::new(),
@@ -1494,32 +1527,8 @@ impl<'a> WaveLowerer<'a> {
         &mut self,
         count: usize,
     ) -> Result<RayQueryStorage, CompileError> {
-        // Each ray-query array element occupies 3,520 bytes of native stack/spill storage.
-        // Keep a single shader's ray-query storage below typical thread stack sizes even if
-        // module validation is skipped or extended: 1 MiB covers every array accepted by the
-        // 131,072-scalar validator budget (148 elements = 520,960 bytes).
-        const MAX_RQ_STORAGE_BYTES: usize = 1024 * 1024;
-        let total = count
-            .max(1)
-            .checked_mul(crate::rt::RAY_QUERY_QUAD_BYTES)
-            .filter(|&b| b <= MAX_RQ_STORAGE_BYTES)
-            .ok_or_else(|| {
-                CompileError::OutOfMemory(format!(
-                    "rayQueryEXT array storage ({count} elements) exceeds limit"
-                ))
-            })?;
-        let bytes = total as u32;
+        let (aligned, bytes) = reserve_ray_query_storage(&mut self.ray_query_storage_bytes, count)?;
         if self.has_barrier_coroutine {
-            let aligned = self
-                .ray_query_spill_bytes
-                .checked_add(15)
-                .map(|v| v & !15)
-                .ok_or_else(|| CompileError::OutOfMemory("rayQueryEXT spill overflow".into()))?;
-            let end = aligned
-                .checked_add(bytes)
-                .filter(|&b| (b as usize) <= MAX_RQ_STORAGE_BYTES)
-                .ok_or_else(|| CompileError::OutOfMemory("rayQueryEXT spill overflow".into()))?;
-            self.ray_query_spill_bytes = end;
             Ok(RayQueryStorage::Spill(aligned))
         } else {
             let slot = self.fb.create_sized_stack_slot(StackSlotData::new(
