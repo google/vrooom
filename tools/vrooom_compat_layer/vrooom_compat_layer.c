@@ -255,7 +255,6 @@ static void clamp_features_10(VkPhysicalDeviceFeatures* f) {
     f->sparseResidency16Samples = VK_FALSE;
     f->sparseResidencyAliased = VK_FALSE;
     f->variableMultisampleRate = VK_FALSE;
-    f->inheritedQueries = VK_FALSE;
 }
 
 static void clamp_features_pnext(void* pNext) {

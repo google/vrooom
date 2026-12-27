@@ -220,6 +220,7 @@ pub(crate) fn fill_physical_device_features(features: &mut sys::VkPhysicalDevice
     features.textureCompressionBC = sys::VK_TRUE;
     features.occlusionQueryPrecise = sys::VK_TRUE;
     features.pipelineStatisticsQuery = sys::VK_TRUE;
+    features.inheritedQueries = sys::VK_TRUE;
     features.fragmentStoresAndAtomics = sys::VK_TRUE;
     features.vertexPipelineStoresAndAtomics = sys::VK_TRUE;
     features.shaderImageGatherExtended = sys::VK_TRUE;
