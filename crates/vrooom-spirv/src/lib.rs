@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Spec-driven SPIR-V grammar tables and zero-allocation streaming binary decoder.
+//! Spec-driven SPIR-V grammar tables and streaming binary decoder with result ID tracking.
 
 use std::collections::HashSet;
 
@@ -269,7 +269,10 @@ mod tests {
             .instructions()
             .find_map(Result::err)
             .expect("duplicate type id must be rejected");
-        assert!(matches!(err, SpirvDecodeError::DuplicateResultId { id: 2, .. }), "got {err:?}");
+        assert!(
+            matches!(err, SpirvDecodeError::DuplicateResultId { id: 2, .. }),
+            "got {err:?}"
+        );
 
         let mut binary = vec![SPIRV_MAGIC, 0x0001_0600, 0, 16, 0];
         binary.extend(inst(Op::Capability, &[Capability::Shader as u32]));
@@ -282,6 +285,9 @@ mod tests {
             .instructions()
             .find_map(Result::err)
             .expect("duplicate value id must be rejected");
-        assert!(matches!(err, SpirvDecodeError::DuplicateResultId { id: 3, .. }), "got {err:?}");
+        assert!(
+            matches!(err, SpirvDecodeError::DuplicateResultId { id: 3, .. }),
+            "got {err:?}"
+        );
     }
 }
