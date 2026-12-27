@@ -3037,8 +3037,10 @@ impl<'a> WaveLowerer<'a> {
         let mut range = |ptr: &PtrVal| {
             if !matches!(
                 ptr,
-                PtrVal::Buffer { .. }
-                    | PtrVal::PushConstant { .. }
+                PtrVal::Buffer {
+                    is_desc_array: false,
+                    ..
+                } | PtrVal::PushConstant { .. }
                     | PtrVal::Workgroup { .. }
                     | PtrVal::RawAddr { is_image: false, .. }
             ) {

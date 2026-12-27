@@ -1222,6 +1222,17 @@ impl<'a> WaveLowerer<'a> {
             .unwrap_or(0);
 
         match &mut ptr {
+            // Descriptors have no stride to step by; only the indexes after Element select one.
+            PtrVal::Buffer {
+                is_desc_array: true,
+                ..
+            } => {
+                if self.const_u32(elem_idx_id) != Some(0) {
+                    return Err(CompileError::Unsupported(
+                        "OpPtrAccessChain cannot step over an array of descriptors".into(),
+                    ));
+                }
+            }
             PtrVal::RawAddr {
                 addrs,
                 bounds,

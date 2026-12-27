@@ -3697,10 +3697,11 @@ impl<'a> WaveLowerer<'a> {
                     pointee_ty: dst_pt,
                 }) = self.spv.types.get(&rt).cloned()
                 {
-                    if dst_sc != StorageClass::PhysicalStorageBuffer {
-                        // Pointer-to-pointer cast within the same logical storage class:
-                        // preserve pointer provenance, bounds, and `is_image`, and forbid
-                        // re-typing locals containing non-BDA logical pointers (V5-9).
+                    if dst_sc != StorageClass::PhysicalStorageBuffer || src_sc.is_some() {
+                        // Pointer-to-pointer cast within the same storage class: preserve pointer
+                        // provenance, bounds, `is_image`, `is_readonly` and the matrix layout, and
+                        // forbid re-typing locals containing non-BDA logical pointers (V5-9).
+                        // Only an integer cast to `PhysicalStorageBuffer` falls through.
                         self.verify_ptr_storage_class(rt, ops[2], "OpBitcast")?;
                         let p = self.resolve_ptr(ops[2])?;
                         if let PtrVal::Local {
@@ -3719,12 +3720,17 @@ impl<'a> WaveLowerer<'a> {
                                 )));
                             }
                         }
+                        // An array of descriptors is not memory that can be read as another type.
+                        if matches!(&p, PtrVal::Buffer { is_desc_array: true, pointee_ty, .. }
+                            if *pointee_ty != dst_pt)
+                        {
+                            return Err(CompileError::Unsupported(
+                                "OpBitcast cannot re-type an array of descriptors".into(),
+                            ));
+                        }
                         let cloned = self.clone_ptr_fresh(p).with_pointee_ty(dst_pt);
                         self.define_ptr(rid, rt, cloned);
                         return Ok(());
-                    } else if src_sc.is_some() {
-                        // Casting any pointer to `PhysicalStorageBuffer` requires matching BDA class.
-                        self.verify_ptr_storage_class(rt, ops[2], "OpBitcast")?;
                     }
                 } else if src_sc.is_some_and(|sc| sc != StorageClass::PhysicalStorageBuffer) {
                     return Err(CompileError::Unsupported(

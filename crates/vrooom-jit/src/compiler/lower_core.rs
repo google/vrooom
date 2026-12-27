@@ -3024,6 +3024,12 @@ impl<'a> WaveLowerer<'a> {
                 Ok((a, b))
             }
             PtrVal::Buffer {
+                is_desc_array: true,
+                ..
+            } => Err(CompileError::Unsupported(
+                "an array of descriptors has no address".into(),
+            )),
+            PtrVal::Buffer {
                 set,
                 binding,
                 dyn_binding,

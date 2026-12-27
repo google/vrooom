@@ -44,9 +44,14 @@ fn invalid<T>(id: u32, reason: &'static str) -> Result<T> {
 pub(super) fn lower_untyped_pointers(
     module: &mut SpirvModule,
     untyped_types: &HashSet<u32>,
+    max_seen_id: u32,
 ) -> Result<()> {
     if untyped_types.is_empty() {
         return Ok(());
+    }
+    // `validate_for_jit` rejects id 0 too, but only after this pass, which gives it a meaning.
+    if module.types.contains_key(&UNTYPED_POINTEE) {
+        return invalid(UNTYPED_POINTEE, "id 0 is not a valid type");
     }
     for &ty in untyped_types {
         match module.types.get(&ty) {
@@ -64,7 +69,8 @@ pub(super) fn lower_untyped_pointers(
             _ => return invalid(ty, "storage class is not supported for untyped pointers"),
         }
     }
-    let next_id = first_free_id(module);
+    // The bound in the header may be too low, but it covers the ids made for spec constants.
+    let next_id = module.header.bound.max(max_seen_id.saturating_add(1));
     let mut pass = Pass {
         module,
         untyped_types,
@@ -78,27 +84,6 @@ pub(super) fn lower_untyped_pointers(
     let bound = pass.next_id;
     module.header.bound = bound;
     Ok(())
-}
-
-/// The header's id bound, or more if the module uses ids past it.
-fn first_free_id(module: &SpirvModule) -> u32 {
-    let blocks = module.functions.values().flat_map(|f| &f.blocks);
-    let results = blocks.flat_map(|b| {
-        b.instructions
-            .iter()
-            .filter_map(|i| i.result_id)
-            .chain([b.label_id])
-    });
-    let functions = module.functions.values().flat_map(|f| {
-        let params = f.params.iter().map(|p| p.1);
-        params
-            .chain(f.local_vars.iter().map(|v| v.id))
-            .chain([f.id])
-    });
-    let globals = module.types.keys().chain(module.consts.keys());
-    let globals = globals.chain(module.global_vars.keys()).copied();
-    let last = globals.chain(functions).chain(results).max().unwrap_or(0);
-    module.header.bound.max(last.saturating_add(1))
 }
 
 fn bitcast_inst(ty: u32, id: u32, operand: u32) -> SpirvInst {
@@ -115,7 +100,8 @@ struct Pass<'a> {
     untyped_types: &'a HashSet<u32>,
     /// Declared type of every value.
     value_types: HashMap<u32, u32>,
-    /// What an untyped pointer is known to point to: variables and results of access chains.
+    /// What an untyped pointer is known to point to: variables, results of access chains, and
+    /// copies of both.
     known_pointees: HashMap<u32, u32>,
     /// Pointer types made by this pass: `(storage class, pointee, ArrayStride)` to id.
     pointer_types: HashMap<(u32, u32, Option<u32>), u32>,
@@ -269,17 +255,25 @@ impl Pass<'_> {
         }
     }
 
-    /// `ptr`, or a retyped copy of it, as a pointer to `pointee_ty`.
-    fn retype(&mut self, ptr: u32, pointee_ty: u32, out: &mut Vec<SpirvInst>) -> Result<u32> {
+    /// Storage class and known pointee of `ptr`, if it may be accessed as a `pointee_ty`.
+    fn check_retype(&self, ptr: u32, pointee_ty: u32) -> Result<(StorageClass, u32)> {
         let Some((sc, current)) = self.pointer_value(ptr) else {
             return invalid(ptr, "operand is not a pointer");
         };
+        // An array of blocks is an array of descriptors, not memory that has a layout.
+        if current != pointee_ty
+            && (self.is_block_array(current) || self.is_block_array(pointee_ty))
+        {
+            return invalid(ptr, "an array of blocks can only be accessed as that array");
+        }
+        Ok((sc, current))
+    }
+
+    /// `ptr`, or a retyped copy of it, as a pointer to `pointee_ty`.
+    fn retype(&mut self, ptr: u32, pointee_ty: u32, out: &mut Vec<SpirvInst>) -> Result<u32> {
+        let (sc, current) = self.check_retype(ptr, pointee_ty)?;
         if current == pointee_ty {
             return Ok(ptr);
-        }
-        // An array of blocks is an array of descriptors, not memory that has a layout.
-        if self.is_block_array(current) || self.is_block_array(pointee_ty) {
-            return invalid(ptr, "an array of blocks can only be accessed as that array");
         }
         let ty = self.typed_pointer(sc, pointee_ty, None)?;
         self.bitcast(ptr, ty, out)
@@ -294,10 +288,7 @@ impl Pass<'_> {
         stride: u32,
         out: &mut Vec<SpirvInst>,
     ) -> Result<u32> {
-        let ptr = self.retype(ptr, pointee_ty, out)?;
-        let Some((sc, _)) = self.pointer_value(ptr) else {
-            return invalid(ptr, "operand is not a pointer");
-        };
+        let (sc, _) = self.check_retype(ptr, pointee_ty)?;
         let ty = self.typed_pointer(sc, pointee_ty, Some(stride))?;
         self.bitcast(ptr, ty, out)
     }
@@ -441,7 +432,20 @@ impl Pass<'_> {
                 }
                 return Ok(inst);
             }
-            Op::PtrDiff if is_untyped(self, 2) || is_untyped(self, 3) => {
+            Op::CopyObject => {
+                // The copy points to the same thing, so what is known about it stays known.
+                let source = inst.operands.get(2);
+                let known = source.and_then(|id| self.known_pointees.get(id)).copied();
+                if let (Some(id), Some(pointee_ty)) = (inst.result_id, known) {
+                    self.known_pointees.insert(id, pointee_ty);
+                }
+                return Ok(inst);
+            }
+            Op::PtrDiff if is_untyped(self, 2) != is_untyped(self, 3) => {
+                let id = inst.result_id.unwrap_or(0);
+                return invalid(id, "OpPtrDiff on a typed and an untyped pointer");
+            }
+            Op::PtrDiff if is_untyped(self, 2) => {
                 let byte = self.byte_type()?;
                 for i in 2..inst.operands.len().min(4) {
                     inst.operands[i] = self.retype_strided(inst.operands[i], byte, 1, out)?;
@@ -492,6 +496,9 @@ impl Pass<'_> {
             let Some(ty) = ty.filter(|&ty| ty != UNTYPED_POINTEE) else {
                 return invalid(ptr, "the accessed type is unknown");
             };
+            if self.is_block_array(ty) {
+                return invalid(ptr, "an array of blocks cannot be loaded, stored or copied");
+            }
             inst.operands[operand] = self.retype(ptr, ty, out)?;
         }
         Ok(inst)

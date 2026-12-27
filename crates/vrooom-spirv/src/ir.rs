@@ -1386,7 +1386,7 @@ impl SpirvModule {
                 var.decorations = d.clone();
             }
         }
-        untyped::lower_untyped_pointers(&mut module, &untyped_ptr_types)?;
+        untyped::lower_untyped_pointers(&mut module, &untyped_ptr_types, max_seen_id)?;
 
         Ok(module)
     }

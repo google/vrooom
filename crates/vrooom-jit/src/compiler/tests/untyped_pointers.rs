@@ -298,6 +298,7 @@ fn run_compiled(
             size: data.len() as u64,
         };
     }
+    let mut spill = vec![0u128; cs.spill_frame_bytes.div_ceil(16)];
     let mut ctx = ComputeWaveContext {
         wave_width: 4,
         exec_mask: 0xf,
@@ -308,9 +309,17 @@ fn run_compiled(
         push_constants_size: core::mem::size_of_val(push) as u32,
         workgroup_mem: shared.as_mut_ptr(),
         workgroup_mem_size: shared.len() as u32,
+        spill_ptr: spill.as_mut_ptr().cast(),
+        spill_stride: cs.spill_frame_bytes as u32,
         ..unsafe { core::mem::zeroed() }
     };
-    unsafe { (cs.entry_fn)(&mut ctx) };
+    // A shader with barriers returns the phase to resume at, or 0 at the end.
+    loop {
+        ctx.resume_phase = unsafe { (cs.entry_fn)(&mut ctx) };
+        if ctx.resume_phase == 0 {
+            break;
+        }
+    }
 }
 
 fn bytes(words: &[u32]) -> Vec<u8> {
@@ -1021,6 +1030,23 @@ fn physical_storage_buffer_pointers() {
             [1; 4],
         ),
         (
+            "bitcast from an integer",
+            "%base = OpBitcast %phys %address
+             %a = OpUntypedAccessChainKHR %phys %uints %base %lane
+             %v = OpLoad %uint %a Aligned 4",
+            [0, 1, 2, 3],
+        ),
+        (
+            "bitcast from an integer vector to a typed pointer, and back",
+            "%halves = OpBitcast %uvec2 %address
+             %base = OpBitcast %phys_uvec2 %halves
+             %integer = OpBitcast %ulong %base
+             %a = OpBitcast %phys_uvec2 %integer
+             %w = OpLoad %uvec2 %a Aligned 4
+             %v = OpCompositeExtract %uint %w 1",
+            [1; 4],
+        ),
+        (
             "bitcast to untyped",
             "%base = OpConvertUToPtr %phys_uvec2 %address
              %b = OpBitcast %phys %base
@@ -1617,4 +1643,575 @@ fn selected_workgroup_pointers() {
     shader.run(&mut [&mut [], &mut out], &[], &mut shared);
     assert_eq!(words(&out), [2, 2, 8, 8]);
     assert_eq!(words(&shared[..32]), [8, 8, 1, 1, 2, 2, 8, 8]);
+}
+
+const PHYSICAL_MATRIX: Shader = Shader {
+    fragment: false,
+    decorations: "
+        OpDecorate %Push Block
+        OpMemberDecorate %Push 0 Offset 0
+        OpDecorate %Matrix Block
+        OpMemberDecorate %Matrix 0 Offset 0
+        OpMemberDecorate %Matrix 0 RowMajor
+        OpMemberDecorate %Matrix 0 MatrixStride 16",
+    declarations: "
+        %mat2 = OpTypeMatrix %vec2 2
+        %Matrix = OpTypeStruct %mat2
+        %Push = OpTypeStruct %ulong
+        %ptr_push = OpTypeUntypedPointerKHR PushConstant
+        %push = OpUntypedVariableKHR %ptr_push PushConstant %Push
+        %phys = OpTypeUntypedPointerKHR PhysicalStorageBuffer
+        %load_type = OpTypeFunction %mat2 %phys
+        %column_type = OpTypeFunction %vec2 %phys
+        %store_type = OpTypeFunction %void %phys %mat2",
+    locals: "",
+    body: "",
+    functions: "
+        %load = OpFunction %mat2 None %load_type
+        %load_arg = OpFunctionParameter %phys
+        %load_entry = OpLabel
+        %loaded = OpLoad %mat2 %load_arg Aligned 4
+        OpReturnValue %loaded
+        OpFunctionEnd
+        %column = OpFunction %vec2 None %column_type
+        %column_arg = OpFunctionParameter %phys
+        %column_entry = OpLabel
+        %column_ptr = OpUntypedAccessChainKHR %phys %mat2 %column_arg %u1
+        %column_value = OpLoad %vec2 %column_ptr Aligned 4
+        OpReturnValue %column_value
+        OpFunctionEnd
+        %store = OpFunction %void None %store_type
+        %store_arg = OpFunctionParameter %phys
+        %store_value = OpFunctionParameter %mat2
+        %store_entry = OpLabel
+        OpStore %store_arg %store_value Aligned 4
+        OpReturn
+        OpFunctionEnd",
+};
+
+/// `%m`: physical pointer to the row-major matrix at the address in the push constants.
+const PHYSICAL_MATRIX_POINTER: &str = "
+    %pa = OpUntypedAccessChainKHR %ptr_push %Push %push %u0
+    %address = OpLoad %ulong %pa
+    %base = OpConvertUToPtr %phys %address
+    %m = OpUntypedAccessChainKHR %phys %Matrix %base %u0\n";
+
+#[test]
+fn physical_row_major_matrix_loads_through_parameters_and_copies() {
+    let mut input = bytes(&INPUT);
+    let base = input.as_mut_ptr() as u64;
+    crate::runtime::register_device_memory_range(base, 64);
+    for (what, load) in [
+        (
+            "parameter",
+            "%w = OpFunctionCall %mat2 %load %m
+             %v = OpCompositeExtract %vec2 %w 1",
+        ),
+        (
+            "copy",
+            "%c = OpCopyObject %phys %m
+             %w = OpLoad %mat2 %c Aligned 4
+             %v = OpCompositeExtract %vec2 %w 1",
+        ),
+        (
+            "copy of a copy as parameter",
+            "%c = OpCopyObject %phys %m
+             %d = OpCopyObject %phys %c
+             %w = OpFunctionCall %mat2 %load %d
+             %v = OpCompositeExtract %vec2 %w 1",
+        ),
+        (
+            "column of a parameter",
+            "%v = OpFunctionCall %vec2 %column %m",
+        ),
+        (
+            "column of a copy",
+            "%c = OpCopyObject %phys %m
+             %a = OpUntypedAccessChainKHR %phys %mat2 %c %u1
+             %v = OpLoad %vec2 %a Aligned 4",
+        ),
+    ] {
+        let body = format!(
+            "{PHYSICAL_MATRIX_POINTER}{load}
+             %u = OpBitcast %uvec2 %v
+             OpStore %out %u"
+        );
+        let mut out = [0; 8];
+        Shader {
+            body: &body,
+            ..PHYSICAL_MATRIX
+        }
+        .run(&mut [&mut [], &mut out], &[base], &mut []);
+        assert_eq!(words(&out), [INPUT[1], INPUT[5]], "{what}");
+    }
+    crate::runtime::unregister_device_memory_range(base, 64);
+}
+
+#[test]
+fn physical_row_major_matrix_stores_through_parameters_and_copies() {
+    for (what, store) in [
+        ("parameter", "%x = OpFunctionCall %void %store %m %value"),
+        (
+            "copy",
+            "%c = OpCopyObject %phys %m
+             OpStore %c %value Aligned 4",
+        ),
+        (
+            "copy as parameter",
+            "%c = OpCopyObject %phys %m
+             %x = OpFunctionCall %void %store %c %value",
+        ),
+    ] {
+        // Columns (1, 2) and (3, 4).
+        let body = format!(
+            "{PHYSICAL_MATRIX_POINTER}
+             %f1 = OpConvertUToF %float %u1
+             %f2 = OpConvertUToF %float %u2
+             %f3 = OpConvertUToF %float %u3
+             %f4 = OpConvertUToF %float %u4
+             %c0 = OpCompositeConstruct %vec2 %f1 %f2
+             %c1 = OpCompositeConstruct %vec2 %f3 %f4
+             %value = OpCompositeConstruct %mat2 %c0 %c1
+             {store}"
+        );
+        let mut memory = bytes(&[9; 8]);
+        let base = memory.as_mut_ptr() as u64;
+        crate::runtime::register_device_memory_range(base, 32);
+        Shader {
+            body: &body,
+            ..PHYSICAL_MATRIX
+        }
+        .run(&mut [], &[base], &mut []);
+        crate::runtime::unregister_device_memory_range(base, 32);
+        let [f1, f2, f3, f4] = [1.0f32, 2.0, 3.0, 4.0].map(f32::to_bits);
+        assert_eq!(words(&memory), [f1, f3, 9, 9, f2, f4, 9, 9], "{what}");
+    }
+}
+
+/// Casts between physical pointers in a loop header, used in the body, after the loop and after a
+/// barrier. Lane `i` reads `i + 1` elements, so the lanes leave the loop one by one.
+#[test]
+fn physical_pointer_casts_in_loops_and_across_barriers() {
+    let body = format!(
+        "{PHYSICAL_MATRIX_POINTER}
+         %first = OpBitcast %phys_uint %base
+         OpBranch %header
+         %header = OpLabel
+         %i = OpPhi %uint %u0 %entry %next_i %continue
+         %sum = OpPhi %uint %u0 %entry %next_sum %continue
+         %cur = OpPhi %phys_uint %first %entry %next %continue
+         %pair = OpBitcast %phys_uvec2 %cur
+         %more = OpULessThanEqual %bool %i %lane
+         OpLoopMerge %merge %continue None
+         OpBranchConditional %more %loop %merge
+         %loop = OpLabel
+         %w = OpLoad %uvec2 %pair Aligned 4
+         %x = OpCompositeExtract %uint %w 1
+         %next_sum = OpIAdd %uint %sum %x
+         OpBranch %continue
+         %continue = OpLabel
+         %next_i = OpIAdd %uint %i %u1
+         %next = OpPtrAccessChain %phys_uint %cur %u1
+         OpBranch %header
+         %merge = OpLabel
+         OpControlBarrier %u2 %u2 %relaxed
+         %last = OpLoad %uvec2 %pair Aligned 4
+         %y = OpCompositeExtract %uint %last 0
+         %v = OpBitwiseXor %uint %sum %y
+         {OUT}
+         OpStore %p %v"
+    );
+    let declarations = format!(
+        "{}
+         %phys_uint = OpTypePointer PhysicalStorageBuffer %uint
+         %phys_uvec2 = OpTypePointer PhysicalStorageBuffer %uvec2",
+        PHYSICAL_MATRIX.declarations
+    );
+    let decorations = format!(
+        "{}\nOpDecorate %phys_uint ArrayStride 4",
+        PHYSICAL_MATRIX.decorations
+    );
+    let mut input = bytes(&INPUT);
+    let base = input.as_mut_ptr() as u64;
+    crate::runtime::register_device_memory_range(base, 64);
+    let mut out = [0; 16];
+    let cs = Shader {
+        body: &body,
+        declarations: &declarations,
+        decorations: &decorations,
+        ..PHYSICAL_MATRIX
+    }
+    .compile()
+    .unwrap();
+    assert!(cs.spill_frame_bytes > 0, "a barrier makes a coroutine");
+    run_compiled(&cs, &mut [&mut [], &mut out], &[base], &mut []);
+    crate::runtime::unregister_device_memory_range(base, 64);
+    let expected = [0, 1, 2, 3].map(|lane: usize| {
+        let sum = INPUT[1..lane + 2]
+            .iter()
+            .fold(0, |a: u32, &w| a.wrapping_add(w));
+        sum ^ INPUT[lane + 1]
+    });
+    assert_eq!(words(&out), expected);
+}
+
+/// Descriptor arrays `%typed_blocks` and `%blocks` at binding 2.
+const BLOCK_ARRAYS: Shader = Shader {
+    fragment: false,
+    decorations: "
+        OpDecorate %typed_blocks DescriptorSet 0
+        OpDecorate %typed_blocks Binding 2
+        OpDecorate %blocks DescriptorSet 0
+        OpDecorate %blocks Binding 2",
+    declarations: "
+        %Blocks = OpTypeArray %Uints %u4
+        %ptr_uint = OpTypePointer StorageBuffer %uint
+        %ptr_Blocks = OpTypePointer StorageBuffer %Blocks
+        %typed_blocks = OpVariable %ptr_Blocks StorageBuffer
+        %blocks = OpUntypedVariableKHR %ptr StorageBuffer %Blocks
+        %use_type = OpTypeFunction %void %ptr",
+    locals: "",
+    body: "",
+    functions: "",
+};
+
+#[test]
+fn copied_block_arrays_stay_descriptor_arrays() {
+    for (what, value) in [
+        (
+            "copy",
+            "%b = OpCopyObject %ptr %blocks
+             %a = OpUntypedAccessChainKHR %ptr %Blocks %b %lane %u0 %u1
+             %v = OpLoad %uint %a",
+        ),
+        (
+            "copy of a copy",
+            "%b = OpCopyObject %ptr %blocks
+             %c = OpCopyObject %ptr %b
+             %a = OpUntypedAccessChainKHR %ptr %Blocks %c %lane %u0 %u1
+             %v = OpLoad %uint %a",
+        ),
+        (
+            "pointer chain with Element 0",
+            "%b = OpCopyObject %ptr %blocks
+             %a = OpUntypedPtrAccessChainKHR %ptr %Blocks %b %u0 %lane %u0 %u1
+             %v = OpLoad %uint %a",
+        ),
+        (
+            "copy of a typed pointer",
+            "%b = OpCopyObject %ptr_Blocks %typed_blocks
+             %a = OpUntypedAccessChainKHR %ptr %Blocks %b %lane %u0 %u1
+             %v = OpLoad %uint %a",
+        ),
+    ] {
+        let body = with_out(&format!("{value}\nOpStore %p %v"));
+        let shader = Shader {
+            body: &body,
+            ..BLOCK_ARRAYS
+        };
+        // Block `i` holds `100 * i + j` at word `j`.
+        let mut blocks = [0, 100, 200, 300].map(|first| bytes(&[first, first + 1]));
+        let mut out = [0; 16];
+        let mut unused = [];
+        let mut buffers: Vec<&mut [u8]> = vec![&mut unused, &mut out];
+        buffers.extend(blocks.iter_mut().map(|b| &mut b[..]));
+        shader.run(&mut buffers, &[], &mut []);
+        assert_eq!(words(&out), [1, 101, 201, 301], "{what}");
+    }
+}
+
+#[test]
+fn copied_block_arrays_are_not_memory() {
+    for access in [
+        "%v = OpLoad %uint %b",
+        "%v = OpLoad %Blocks %b",
+        "OpStore %b %u1",
+        "%v = OpAtomicIAdd %uint %b %u1 %u0 %u1",
+        "%q = OpAccessChain %ptr_uint %typed_blocks %u0 %u0 %u0
+         OpCopyMemory %b %q",
+        "%n = OpUntypedArrayLengthKHR %uint %Uints %b 0",
+        "%a = OpUntypedAccessChainKHR %ptr %Uints %b %u0 %u0",
+        "%a = OpUntypedPtrAccessChainKHR %ptr %Uints %b %u0 %u0 %u0",
+    ] {
+        for copies in [
+            "%b = OpCopyObject %ptr %blocks",
+            "%c = OpCopyObject %ptr %blocks
+             %b = OpCopyObject %ptr %c",
+        ] {
+            let body = format!("{copies}\n{access}");
+            let reason = Shader {
+                body: &body,
+                ..BLOCK_ARRAYS
+            }
+            .rejected();
+            assert!(reason.contains("array of blocks"), "{body}: {reason}");
+        }
+    }
+    // The other way round: a block does not turn into an array of descriptors.
+    let reason = Shader {
+        body: "%b = OpCopyObject %ptr %in
+               %a = OpUntypedAccessChainKHR %ptr %Blocks %b %u1 %u0 %u0",
+        ..BLOCK_ARRAYS
+    }
+    .rejected();
+    assert!(reason.contains("array of blocks"), "{reason}");
+}
+
+/// The pass does not know what these pointers point to, so the JIT has to refuse.
+#[test]
+fn block_arrays_of_unknown_origin_are_not_memory() {
+    let select = "%low = OpULessThan %bool %lane %u2
+                  %s = OpSelect %ptr %low %blocks %blocks\n";
+    let call = "%x = OpFunctionCall %void %use %blocks";
+    let chain = "%a = OpUntypedAccessChainKHR %ptr";
+    let mut compiled = Vec::new();
+    for (what, body, callee) in [
+        (
+            "load from parameter",
+            call.to_string(),
+            "%v = OpLoad %uint %arg".to_string(),
+        ),
+        ("store to parameter", call.into(), "OpStore %arg %u1".into()),
+        (
+            "atomic on parameter",
+            call.into(),
+            "%v = OpAtomicIAdd %uint %arg %u1 %u0 %u1".into(),
+        ),
+        (
+            "parameter as one block",
+            call.into(),
+            format!("{chain} %Uints %arg %u0 %u0"),
+        ),
+        (
+            "sized copy from parameter",
+            call.into(),
+            "OpCopyMemorySized %out %arg %u4".into(),
+        ),
+        (
+            "step over an array of blocks",
+            "%a = OpUntypedPtrAccessChainKHR %ptr %Blocks %blocks %u1 %u0 %u0 %u0".into(),
+            String::new(),
+        ),
+        (
+            "load from select",
+            format!("{select}%v = OpLoad %uint %s"),
+            String::new(),
+        ),
+        (
+            "sized copy from select",
+            format!("{select}OpCopyMemorySized %out %s %u4"),
+            String::new(),
+        ),
+        (
+            "sized copy to select",
+            format!("{select}OpCopyMemorySized %s %in %u4"),
+            String::new(),
+        ),
+    ] {
+        let functions = format!(
+            "%use = OpFunction %void None %use_type
+             %arg = OpFunctionParameter %ptr
+             %use_entry = OpLabel
+             {callee}
+             OpReturn
+             OpFunctionEnd"
+        );
+        let shader = Shader {
+            body: &body,
+            functions: &functions,
+            ..BLOCK_ARRAYS
+        };
+        match shader.compile() {
+            Err(CompileError::Unsupported(_)) => {}
+            Err(e) => panic!("{what}: {e:?}"),
+            Ok(_) => compiled.push(what),
+        }
+    }
+    assert!(compiled.is_empty(), "compiled: {compiled:?}");
+}
+
+#[test]
+fn sized_copies_reject_block_arrays() {
+    for array in ["%blocks", "%typed_blocks", "%copy", "%typed_copy"] {
+        for copy in [
+            format!("OpCopyMemorySized %out {array} %u4"),
+            format!("OpCopyMemorySized {array} %in %u4"),
+        ] {
+            let body = format!(
+                "%copy = OpCopyObject %ptr %blocks
+                 %typed_copy = OpCopyObject %ptr_Blocks %typed_blocks
+                 {copy}"
+            );
+            let shader = Shader {
+                body: &body,
+                ..BLOCK_ARRAYS
+            };
+            match shader.compile() {
+                Err(CompileError::Unsupported(msg)) => {
+                    assert!(msg.contains("no byte-addressable backing"), "{copy}: {msg}")
+                }
+                Err(e) => panic!("{copy}: {e:?}"),
+                Ok(_) => panic!("{copy}: compiled"),
+            }
+        }
+    }
+    // One element of the array is a buffer like any other.
+    let mut second = bytes(&[7]);
+    let mut out = [0; 4];
+    Shader {
+        body: "%block = OpUntypedAccessChainKHR %ptr %Blocks %blocks %u1
+               OpCopyMemorySized %out %block %u4",
+        ..BLOCK_ARRAYS
+    }
+    .run(&mut [&mut [], &mut out, &mut [], &mut second], &[], &mut []);
+    assert_eq!(words(&out), [7]);
+}
+
+#[test]
+fn new_ids_do_not_collide_with_ids_outside_functions() {
+    // `%set` gets the highest id, and it is neither a type, a constant, a variable nor a result
+    // in a block.
+    let body = with_out(
+        "%f = OpConvertUToF %float %lane
+         OpStore %p %f",
+    );
+    let composite_insert = Op::CompositeInsert as u32;
+    // For this one the parser itself makes an id, which holds the changed column.
+    let insert = format!(
+        "%mat2 = OpTypeMatrix %vec2 2
+         %zero = OpConstantNull %mat2
+         %one = OpConstant %float 1065353216
+         %inserted = OpSpecConstantOp %mat2 {composite_insert} %one %zero 1 1"
+    );
+    for (declarations, parser_ids) in [("", 0), (&insert, 1)] {
+        let mut words = Shader {
+            declarations,
+            body: &body,
+            functions: "%set = OpExtInstImport \"GLSL.std.450\"",
+            ..Default::default()
+        }
+        .words();
+        let set = words[3] - 1;
+        for bound in [1, set, set + 1] {
+            words[3] = bound;
+            let module = SpirvModule::from_words(&words).unwrap();
+            assert_eq!(module.glsl_std_450_id, Some(set));
+            let past_set = module.consts.keys().filter(|&&id| id > set);
+            assert_eq!(past_set.count(), parser_ids);
+            let instructions = module
+                .functions
+                .values()
+                .flat_map(|f| &f.blocks)
+                .flat_map(|b| &b.instructions);
+            let results = instructions.filter_map(|i| i.result_id);
+            for id in results.chain(module.types.keys().copied()) {
+                assert_ne!(id, set, "bound {bound}");
+                assert!(!module.consts.contains_key(&id), "bound {bound}: %{id}");
+                assert!(id < module.header.bound, "bound {bound}: %{id}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pointer_difference_needs_two_untyped_pointers() {
+    for operands in ["%a %t", "%t %a"] {
+        let body = format!(
+            "%a = OpUntypedAccessChainKHR %ptr %Uints %in %u0 %u1
+             %t = OpAccessChain %ptr_uint %typed %u0 %u0
+             %d = OpPtrDiff %uint {operands}"
+        );
+        let reason = Shader {
+            decorations: "
+                OpDecorate %ptr_uint ArrayStride 4
+                OpDecorate %typed DescriptorSet 0
+                OpDecorate %typed Binding 0",
+            declarations: "
+                %ptr_uint = OpTypePointer StorageBuffer %uint
+                %ptr_Uints = OpTypePointer StorageBuffer %Uints
+                %typed = OpVariable %ptr_Uints StorageBuffer",
+            body: &body,
+            ..Default::default()
+        }
+        .rejected();
+        assert!(
+            reason.contains("typed and an untyped"),
+            "{operands}: {reason}"
+        );
+    }
+}
+
+/// Id 0 is invalid, and `SpirvType::Pointer` uses it for "no pointee".
+#[test]
+fn type_id_zero_is_not_a_pointee() {
+    let zero = "OpTypeInt 0 32 0";
+    for (what, declarations, body) in [
+        (
+            "variable without Data Type",
+            format!("{zero}\n%x = OpUntypedVariableKHR %ptr StorageBuffer"),
+            "",
+        ),
+        (
+            "Base Type",
+            zero.into(),
+            "%a = OpUntypedAccessChainKHR %ptr 0 %in",
+        ),
+        (
+            "Structure",
+            "OpTypeStruct 0 %uints".into(),
+            "%n = OpUntypedArrayLengthKHR %uint 0 %in 0",
+        ),
+    ] {
+        let words = Shader {
+            declarations: &declarations,
+            body,
+            ..Default::default()
+        }
+        .words();
+        assert!(
+            matches!(
+                SpirvModule::from_words(&words),
+                Err(SpirvDecodeError::InvalidUntypedPointer { .. })
+            ),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn one_cast_per_retyped_pointer() {
+    for (what, body, casts) in [
+        (
+            "pointer chain, other type",
+            "%a = OpUntypedPtrAccessChainKHR %ptr %uvec4 %in %u1",
+            1,
+        ),
+        (
+            "pointer chain, same type",
+            "%s = OpUntypedAccessChainKHR %ptr %Uints %in %u0 %u0
+             %a = OpUntypedPtrAccessChainKHR %ptr %uint %s %u1",
+            1,
+        ),
+        (
+            "difference",
+            "%a = OpUntypedAccessChainKHR %ptr %Uints %in %u0 %u0
+             %b = OpUntypedAccessChainKHR %ptr %Uints %in %u0 %u1
+             %d = OpPtrDiff %uint %b %a",
+            2,
+        ),
+    ] {
+        let words = Shader {
+            body,
+            ..Default::default()
+        }
+        .words();
+        let module = SpirvModule::from_words(&words).unwrap();
+        let instructions = module
+            .functions
+            .values()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions);
+        let got = instructions.filter(|i| i.op == Op::Bitcast).count();
+        assert_eq!(got, casts, "{what}");
+    }
 }
