@@ -44,10 +44,11 @@ use crate::runtime::{
 };
 use crate::shared_cache::SharedCachePool;
 use crate::texture::{
-    select_sample_2d_single_mip_fast, select_wave_cached_rgba8, vrooom_sample_2d_mip_rgba8_fast,
-    vrooom_sample_2d_single_mip_cached, vrooom_sample_wave_fallback, vrooom_sample_wave_kill,
-    SAMPLE_FLAG_ARRAYED, SAMPLE_FLAG_BIAS, SAMPLE_FLAG_CONST_OFFSET, SAMPLE_FLAG_DREF,
-    SAMPLE_FLAG_EXPLICIT_LOD,
+    select_sample_2d_single_mip_fast, select_wave_cached_rgba8, swizzle_source,
+    vrooom_sample_2d_mip_rgba8_fast, vrooom_sample_2d_mip_rgba8_swizzled,
+    vrooom_sample_2d_single_mip_cached, vrooom_sample_2d_single_mip_swizzled,
+    vrooom_sample_wave_fallback, vrooom_sample_wave_kill, SwizzleSource, SAMPLE_FLAG_ARRAYED,
+    SAMPLE_FLAG_BIAS, SAMPLE_FLAG_CONST_OFFSET, SAMPLE_FLAG_DREF, SAMPLE_FLAG_EXPLICIT_LOD,
 };
 
 // VkFormat numeric constants matching vulkan_core.h
@@ -409,6 +410,14 @@ fn lod_is_noop_single_mip(key: &SamplerCacheKey) -> bool {
     !key.has_mips && !effective_anisotropy(key) && key.mag_filter == key.min_filter
 }
 
+/// True when every component of the view swizzle is a core `VkComponentSwizzle` value.
+/// The quad samplers map components after filtering, which matches the per-texel mapping
+/// for color results only: callers must also reject `is_dref`.
+#[inline]
+fn quad_swizzle_supported(key: &SamplerCacheKey) -> bool {
+    key.swizzle.iter().all(|&s| s <= 6)
+}
+
 /// Returns true if `key` can be lowered to a pure straight-line Cranelift native kernel
 /// with zero Rust FFI fallback calls.
 fn can_jit_specialize_inline(key: &SamplerCacheKey) -> bool {
@@ -426,7 +435,7 @@ fn can_jit_specialize_inline(key: &SamplerCacheKey) -> bool {
         || key.has_offset
         || key.dim_kind != 0
         || key.view_type != 1
-        || key.swizzle != [0, 0, 0, 0]
+        || !quad_swizzle_supported(key)
     {
         return false;
     }
@@ -475,7 +484,7 @@ fn select_fast_simd_single_mip(key: &SamplerCacheKey) -> Option<SpecializedSampl
         || key.unnormalized
         || key.dim_kind != 0
         || key.view_type != 1
-        || key.swizzle != [0, 0, 0, 0]
+        || !quad_swizzle_supported(key)
         || key.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
         || key.address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
     {
@@ -489,6 +498,18 @@ fn select_fast_simd_single_mip(key: &SamplerCacheKey) -> Option<SpecializedSampl
         VK_FORMAT_B8G8R8A8_SRGB => (true, true),
         _ => return None,
     };
+    if key.swizzle != [0; 4] {
+        return Some(match (bgra, srgb, linear) {
+            (false, false, false) => vrooom_sample_2d_single_mip_swizzled::<false, false, false>,
+            (false, false, true) => vrooom_sample_2d_single_mip_swizzled::<false, false, true>,
+            (true, false, false) => vrooom_sample_2d_single_mip_swizzled::<true, false, false>,
+            (true, false, true) => vrooom_sample_2d_single_mip_swizzled::<true, false, true>,
+            (false, true, false) => vrooom_sample_2d_single_mip_swizzled::<false, true, false>,
+            (false, true, true) => vrooom_sample_2d_single_mip_swizzled::<false, true, true>,
+            (true, true, false) => vrooom_sample_2d_single_mip_swizzled::<true, true, false>,
+            (true, true, true) => vrooom_sample_2d_single_mip_swizzled::<true, true, true>,
+        });
+    }
     if key.is_uncached_ro {
         return Some(match (bgra, srgb, linear) {
             (false, false, false) => vrooom_sample_2d_single_mip_cached::<false, false, false>,
@@ -521,7 +542,7 @@ fn select_fast_simd_mip_rgba8(key: &SamplerCacheKey) -> Option<SpecializedSample
         || key.unnormalized
         || key.dim_kind != 0
         || key.view_type != 1
-        || key.swizzle != [0, 0, 0, 0]
+        || !quad_swizzle_supported(key)
         || key.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
         || key.address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
     {
@@ -534,6 +555,14 @@ fn select_fast_simd_mip_rgba8(key: &SamplerCacheKey) -> Option<SpecializedSample
         VK_FORMAT_B8G8R8A8_SRGB => (true, true),
         _ => return None,
     };
+    if key.swizzle != [0; 4] {
+        return Some(match (bgra, srgb) {
+            (false, false) => vrooom_sample_2d_mip_rgba8_swizzled::<false, false>,
+            (true, false) => vrooom_sample_2d_mip_rgba8_swizzled::<true, false>,
+            (false, true) => vrooom_sample_2d_mip_rgba8_swizzled::<false, true>,
+            (true, true) => vrooom_sample_2d_mip_rgba8_swizzled::<true, true>,
+        });
+    }
     Some(match (bgra, srgb) {
         (false, false) => vrooom_sample_2d_mip_rgba8_fast::<false, false>,
         (true, false) => vrooom_sample_2d_mip_rgba8_fast::<true, false>,
@@ -964,6 +993,9 @@ fn build_cranelift_sampler_kernel(
                 k0 |= 1u64 << 60;
             }
             k0 |= ((key.layout_kind as u64) & 0x3) << 61;
+            if key.swizzle != [0; 4] {
+                k0 |= 1u64 << 63;
+            }
             let k1 = (key.unnormalized as u64)
                 | ((key.has_min_lod as u64) << 1)
                 | ((key.is_stencil as u64) << 2)
@@ -1159,13 +1191,11 @@ fn build_cranelift_sampler_kernel(
         );
         let oob_zero = fb.ins().f32const(0.0);
         let oob_alpha = fb.ins().f32const(if oob_has_alpha { 0.0 } else { 1.0 });
-        for i in 0..12 {
+        let oob = [oob_zero, oob_zero, oob_zero, oob_alpha];
+        let oob = emit_swizzle(&mut fb, oob, key.swizzle);
+        for i in 0..16 {
             fb.ins()
-                .store(MemFlagsData::new(), oob_zero, out_ptr, i * 4);
-        }
-        for i in 12..16 {
-            fb.ins()
-                .store(MemFlagsData::new(), oob_alpha, out_ptr, i * 4);
+                .store(MemFlagsData::new(), oob[i as usize / 4], out_ptr, i * 4);
         }
         fb.ins().return_(&[]);
 
@@ -1300,6 +1330,7 @@ fn build_cranelift_sampler_kernel(
                 blended
             };
 
+            let rgba = emit_swizzle(&mut fb, rgba, key.swizzle);
             for c in 0..4i32 {
                 fb.ins().store(
                     MemFlagsData::new(),
@@ -1332,6 +1363,15 @@ fn build_cranelift_sampler_kernel(
     drop(jit_module);
     let entry_fn: SpecializedSampleFn = unsafe { core::mem::transmute(code_ptr) };
     Ok((lease, entry_fn))
+}
+
+/// Map a filtered color through the view swizzle. An identity swizzle emits no instructions.
+fn emit_swizzle(fb: &mut FunctionBuilder<'_>, rgba: [Value; 4], swizzle: [u8; 4]) -> [Value; 4] {
+    core::array::from_fn(|i| match swizzle_source(swizzle[i], i) {
+        SwizzleSource::Zero => fb.ins().f32const(0.0),
+        SwizzleSource::One => fb.ins().f32const(1.0),
+        SwizzleSource::Channel(c) => rgba[c],
+    })
 }
 
 /// Emit baked-in address wrapping returning `(wrapped_coord, is_in_bounds_i8)`.
@@ -2471,5 +2511,662 @@ mod tests {
             }
         }
         shader_refs.lock().unwrap().clear();
+    }
+
+    /// Mip chain of `size`×`size` texels, tightly packed, with distinct bytes per channel.
+    fn swizzle_texels(size: u32, bpp: u32, mips: u32) -> Vec<u8> {
+        let len: u32 = (0..mips).map(|m| (size >> m).max(1).pow(2) * bpp).sum();
+        (0..len)
+            .map(|i| (i * 37 + (i / bpp) * 11 + 5) as u8)
+            .collect()
+    }
+
+    fn swizzle_table(
+        texels: *mut u8,
+        len: usize,
+        (format, bpp): (u32, u32),
+        (size, mips): (u32, u32),
+        swizzle: [u8; 4],
+        samp: DescriptorSamplerBinding,
+    ) -> Box<DescriptorTable> {
+        let mut mip_offsets = [0u64; 16];
+        let mut mip_strides = [0u32; 16];
+        let mut off = 0u64;
+        for m in 0..mips as usize {
+            let dim = (size >> m).max(1);
+            mip_offsets[m] = off;
+            mip_strides[m] = dim * bpp;
+            off += u64::from(dim * dim * bpp);
+        }
+        let mut table = Box::new(DescriptorTable::default());
+        table.images[0][0] = DescriptorImageBinding {
+            ptr: texels,
+            size: len as u64,
+            width: size,
+            height: size,
+            format,
+            bpp,
+            mip_count: mips,
+            swizzle,
+            layer_stride: off,
+            mip_offsets,
+            mip_strides,
+            ..Default::default()
+        };
+        table.samplers[0][0] = samp;
+        table
+    }
+
+    fn swizzle_sampler(filter: u32, trilinear: bool, address: u32) -> DescriptorSamplerBinding {
+        DescriptorSamplerBinding {
+            mag_filter: filter,
+            min_filter: filter,
+            mipmap_mode: u32::from(trilinear),
+            address_u: address,
+            address_v: address,
+            max_lod: 16.0,
+            ..Default::default()
+        }
+    }
+
+    const SWIZZLE_SITE: SampleSiteDesc = SampleSiteDesc {
+        img_set: 0,
+        img_binding: 0,
+        samp_set: 0,
+        samp_binding: 0,
+        is_explicit_lod: false,
+        is_dref: false,
+        is_arrayed: false,
+        has_bias: false,
+        has_offset: false,
+        has_grad: false,
+        has_min_lod: false,
+        dim_kind: 0,
+    };
+
+    fn swizzle_call(
+        f: SpecializedSampleFn,
+        table: &DescriptorTable,
+        (u, v): ([f32; 4], [f32; 4]),
+        extra: [f32; 4],
+        flags: u32,
+    ) -> [f32; 16] {
+        let mut out = [f32::from_bits(0xDEAD_BEEF); 16];
+        unsafe {
+            f(
+                table,
+                0,
+                0,
+                u.as_ptr(),
+                v.as_ptr(),
+                extra.as_ptr(),
+                flags,
+                out.as_mut_ptr(),
+            );
+        }
+        out
+    }
+
+    /// 2×2 quad with exactly representable derivatives, so quad and per-lane LOD agree.
+    fn swizzle_quad(u: f32, v: f32, step: f32) -> ([f32; 4], [f32; 4]) {
+        ([u, u + step, u, u + step], [v, v, v + step, v + step])
+    }
+
+    /// Independent restatement of `VkComponentSwizzle` for one SoA quad result.
+    fn swizzle_expected(identity: &[f32; 16], swizzle: [u8; 4]) -> [f32; 16] {
+        core::array::from_fn(|i| match swizzle[i / 4] {
+            0 => identity[i],
+            1 => 0.0,
+            2 => 1.0,
+            s => identity[(s as usize - 3) * 4 + i % 4],
+        })
+    }
+
+    /// The specialized sampler must equal the permuted identity-view result bit for bit and
+    /// the generic scalar sampler within `tolerance` (constants bit for bit, NaN for NaN).
+    fn assert_swizzle_parity(
+        table: &mut DescriptorTable,
+        site: &SampleSiteDesc,
+        uv: ([f32; 4], [f32; 4]),
+        extra: [f32; 4],
+        flags: u32,
+    ) -> [f32; 16] {
+        let cache = SamplerHelperCache::new();
+        let refs = Mutex::new(HashMap::new());
+        let swizzle = table.images[0][0].swizzle;
+        // The SIMD quad kernel decodes sRGB with a polynomial that is within 3.5e-4 of the
+        // table the scalar sampler uses (see `simd_srgb_ch_accuracy_and_roundtrip`).
+        let srgb = matches!(table.images[0][0].format, 43 | 50 | 57);
+        let tolerance = if srgb { 3.51e-4 } else { 1e-6 };
+        let key = SamplerCacheKey::from_bindings(&table.images[0][0], &table.samplers[0][0], site);
+        let helper = cache.get_or_compile_for_shader(key, &refs);
+        assert!(
+            helper.is_fast_path,
+            "swizzle {swizzle:?} fell back: {key:?}"
+        );
+        let fast = swizzle_call(helper.entry_fn, table, uv, extra, flags);
+        let scalar = swizzle_call(fallback_specialized_sample, table, uv, extra, flags);
+
+        table.images[0][0].swizzle = [0; 4];
+        let key = SamplerCacheKey::from_bindings(&table.images[0][0], &table.samplers[0][0], site);
+        let helper = cache.get_or_compile_for_shader(key, &refs);
+        let identity = swizzle_call(helper.entry_fn, table, uv, extra, flags);
+        table.images[0][0].swizzle = swizzle;
+
+        let expected = swizzle_expected(&identity, swizzle);
+        for i in 0..16 {
+            let ctx = format!(
+                "swizzle {swizzle:?} component {} lane {} uv {uv:?}",
+                i / 4,
+                i % 4
+            );
+            assert_eq!(
+                fast[i].to_bits(),
+                expected[i].to_bits(),
+                "permuted identity: {ctx}"
+            );
+            if matches!(swizzle[i / 4], 1 | 2) {
+                assert_eq!(fast[i].to_bits(), scalar[i].to_bits(), "constant: {ctx}");
+            } else {
+                assert!(
+                    (fast[i].is_nan() && scalar[i].is_nan())
+                        || (fast[i] - scalar[i]).abs() <= tolerance,
+                    "scalar: {ctx}: {} vs {}",
+                    fast[i],
+                    scalar[i]
+                );
+            }
+        }
+        fast
+    }
+
+    /// Single-mip (nearest/bilinear) and mipmapped (nearest/trilinear) parity for `formats`.
+    fn swizzle_parity_sweep(formats: &[(u32, u32)], swizzles: &[[u8; 4]]) {
+        for &(format, bpp) in formats {
+            // Only the RGBA8 family has a mipmapped quad fast path.
+            let rgba8 = matches!(format, 37 | 43 | 44 | 50 | 51 | 57);
+            for &swizzle in swizzles {
+                for filter in [0, VK_FILTER_LINEAR] {
+                    for mips in if rgba8 { &[1u32, 4][..] } else { &[1u32][..] } {
+                        let mut texels = swizzle_texels(8, bpp, *mips);
+                        let samp = swizzle_sampler(filter, filter != 0, 0);
+                        let mut table = swizzle_table(
+                            texels.as_mut_ptr(),
+                            texels.len(),
+                            (format, bpp),
+                            (8, *mips),
+                            swizzle,
+                            samp,
+                        );
+                        for step in [0.0625, 0.1875, 0.25, 0.4375] {
+                            for (u, v) in [(0.15625, 0.34375), (-1.25, 2.6875)] {
+                                let uv = swizzle_quad(u, v, step);
+                                assert_swizzle_parity(&mut table, &SWIZZLE_SITE, uv, [0.0; 4], 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const SWIZZLE_RGBA8_FORMATS: [(u32, u32); 6] = [
+        (VK_FORMAT_R8G8B8A8_UNORM, 4),
+        (VK_FORMAT_B8G8R8A8_UNORM, 4),
+        (VK_FORMAT_A8B8G8R8_UNORM_PACK32, 4),
+        (VK_FORMAT_R8G8B8A8_SRGB, 4),
+        (VK_FORMAT_B8G8R8A8_SRGB, 4),
+        (VK_FORMAT_A8B8G8R8_SRGB_PACK32, 4),
+    ];
+
+    #[test]
+    fn quad_swizzle_identity_keeps_entrypoints() {
+        for swizzle in [[0; 4], [3, 4, 5, 6], [3, 0, 5, 0]] {
+            for linear in [false, true] {
+                let filter = u32::from(linear);
+                let mut texels = swizzle_texels(8, 4, 4);
+                let mut table = swizzle_table(
+                    texels.as_mut_ptr(),
+                    texels.len(),
+                    (VK_FORMAT_R8G8B8A8_UNORM, 4),
+                    (8, 1),
+                    swizzle,
+                    swizzle_sampler(filter, true, 0),
+                );
+                let key = |t: &DescriptorTable| {
+                    SamplerCacheKey::from_bindings(
+                        &t.images[0][0],
+                        &t.samplers[0][0],
+                        &SWIZZLE_SITE,
+                    )
+                };
+                assert_eq!(key(&table).swizzle, [0; 4]);
+                assert_eq!(
+                    select_fast_simd_single_mip(&key(&table)).map(|f| f as usize),
+                    Some(select_sample_2d_single_mip_fast(false, false, linear) as usize)
+                );
+                table.images[0][0].mip_count = 4;
+                assert_eq!(
+                    select_fast_simd_mip_rgba8(&key(&table)).map(|f| f as usize),
+                    Some(vrooom_sample_2d_mip_rgba8_fast::<false, false> as *const () as usize)
+                );
+            }
+        }
+        swizzle_parity_sweep(&SWIZZLE_RGBA8_FORMATS, &[[0; 4], [3, 4, 5, 6]]);
+    }
+
+    #[test]
+    fn quad_swizzle_constants_and_nan_texels() {
+        let swizzles = [[1, 2, 1, 2], [2, 1, 3, 1], [1, 0, 0, 2], [2, 2, 2, 2]];
+        swizzle_parity_sweep(&SWIZZLE_RGBA8_FORMATS, &swizzles);
+
+        for filter in [0, VK_FILTER_LINEAR] {
+            for swizzle in [[2, 1, 3, 4], [6, 5, 1, 2], [3, 3, 2, 1]] {
+                let mut texels = [0.25f32; 16];
+                texels[0] = f32::NAN;
+                texels[5] = f32::from_bits(0x7FA0_0001);
+                texels[10] = f32::INFINITY;
+                texels[15] = -0.0;
+                let mut table = swizzle_table(
+                    texels.as_mut_ptr().cast(),
+                    64,
+                    (VK_FORMAT_R32G32B32A32_SFLOAT, 16),
+                    (2, 1),
+                    swizzle,
+                    swizzle_sampler(filter, false, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE),
+                );
+                // Texel centers: bilinear weights are 0, so `Inf * 0` never enters the blend.
+                let uv = ([0.25, 0.75, 0.25, 0.75], [0.25, 0.25, 0.25, 0.25]);
+                assert_swizzle_parity(&mut table, &SWIZZLE_SITE, uv, [0.0; 4], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn quad_swizzle_duplicate_channel() {
+        let swizzles = [[3, 3, 3, 3], [4, 4, 4, 5], [6, 6, 6, 6], [5, 5, 3, 3]];
+        swizzle_parity_sweep(&SWIZZLE_RGBA8_FORMATS, &swizzles);
+        // Missing components read as (0, 0, 0, 1) before the mapping is applied.
+        let formats = [
+            (VK_FORMAT_R8_UNORM, 1),
+            (VK_FORMAT_R8G8_UNORM, 2),
+            (VK_FORMAT_D24_UNORM_S8_UINT, 4),
+        ];
+        let swizzles = [
+            [3, 3, 3, 3],
+            [4, 4, 4, 5],
+            [6, 5, 4, 3],
+            [3, 3, 3, 2],
+            [1, 1, 1, 3],
+        ];
+        swizzle_parity_sweep(&formats, &swizzles);
+    }
+
+    #[test]
+    fn quad_swizzle_bgra_swap() {
+        swizzle_parity_sweep(
+            &SWIZZLE_RGBA8_FORMATS,
+            &[[5, 4, 3, 6], [5, 0, 3, 0], [5, 4, 3, 2]],
+        );
+
+        // An RGBA8 view with R and B swapped reads the same bytes as an identity BGRA8 view.
+        let mut texels = swizzle_texels(8, 4, 1);
+        let samp = swizzle_sampler(VK_FILTER_LINEAR, false, 0);
+        let mut table = swizzle_table(
+            texels.as_mut_ptr(),
+            texels.len(),
+            (VK_FORMAT_R8G8B8A8_UNORM, 4),
+            (8, 1),
+            [5, 4, 3, 6],
+            samp,
+        );
+        let uv = swizzle_quad(0.15625, 0.34375, 0.0625);
+        let swapped = assert_swizzle_parity(&mut table, &SWIZZLE_SITE, uv, [0.0; 4], 0);
+        table.images[0][0].format = VK_FORMAT_B8G8R8A8_UNORM;
+        table.images[0][0].swizzle = [0; 4];
+        let bgra = assert_swizzle_parity(&mut table, &SWIZZLE_SITE, uv, [0.0; 4], 0);
+        assert_eq!(swapped.map(f32::to_bits), bgra.map(f32::to_bits));
+    }
+
+    #[test]
+    fn quad_swizzle_dref_and_unsupported_state_fall_back() {
+        let mut texels = swizzle_texels(8, 4, 4);
+        for mips in [1, 4] {
+            let table = swizzle_table(
+                texels.as_mut_ptr(),
+                texels.len(),
+                (VK_FORMAT_D32_SFLOAT, 4),
+                (8, mips),
+                [3, 3, 3, 2],
+                swizzle_sampler(VK_FILTER_LINEAR, true, 0),
+            );
+            let base = SamplerCacheKey::from_bindings(
+                &table.images[0][0],
+                &table.samplers[0][0],
+                &SWIZZLE_SITE,
+            );
+            let no_quad_path = |key: SamplerCacheKey, what: &str| {
+                for format in [VK_FORMAT_D32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM] {
+                    let key = SamplerCacheKey { format, ..key };
+                    assert!(select_fast_simd_single_mip(&key).is_none(), "{what}");
+                    assert!(select_fast_simd_mip_rgba8(&key).is_none(), "{what}");
+                    assert!(!can_jit_specialize_inline(&key), "{what}");
+                }
+            };
+            no_quad_path(
+                SamplerCacheKey {
+                    is_dref: true,
+                    ..base
+                },
+                "dref",
+            );
+            no_quad_path(
+                SamplerCacheKey {
+                    is_arrayed: true,
+                    ..base
+                },
+                "arrayed",
+            );
+            no_quad_path(
+                SamplerCacheKey {
+                    ycbcr_enable: true,
+                    ..base
+                },
+                "ycbcr",
+            );
+            no_quad_path(
+                SamplerCacheKey {
+                    has_offset: true,
+                    ..base
+                },
+                "offset",
+            );
+            no_quad_path(
+                SamplerCacheKey {
+                    is_stencil: true,
+                    ..base
+                },
+                "stencil",
+            );
+            no_quad_path(
+                SamplerCacheKey {
+                    has_pixel_stride: true,
+                    ..base
+                },
+                "pixel stride",
+            );
+            no_quad_path(
+                SamplerCacheKey {
+                    swizzle: [7, 0, 0, 0],
+                    ..base
+                },
+                "invalid swizzle",
+            );
+            assert!(select_fast_simd_mip_rgba8(&SamplerCacheKey {
+                format: VK_FORMAT_R8G8B8A8_UNORM,
+                has_grad: true,
+                ..base
+            })
+            .is_none());
+            assert_eq!(
+                select_fast_wave_sampler(&base) as usize,
+                vrooom_sample_wave_fallback as *const () as usize
+            );
+        }
+    }
+
+    #[test]
+    fn quad_swizzle_integer_constants() {
+        const VK_FORMAT_R8G8B8A8_UINT: u32 = 41;
+        let mut texels = [7u8, 8, 9, 10];
+        let table = swizzle_table(
+            texels.as_mut_ptr(),
+            4,
+            (VK_FORMAT_R8G8B8A8_UINT, 4),
+            (1, 1),
+            [2, 1, 3, 5],
+            swizzle_sampler(0, false, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE),
+        );
+        let cache = SamplerHelperCache::new();
+        let refs = Mutex::new(HashMap::new());
+        let key = SamplerCacheKey::from_bindings(
+            &table.images[0][0],
+            &table.samplers[0][0],
+            &SWIZZLE_SITE,
+        );
+        let helper = cache.get_or_compile_for_shader(key, &refs);
+        assert!(!helper.is_fast_path);
+        let uv = ([0.5; 4], [0.5; 4]);
+        let out = swizzle_call(helper.entry_fn, &table, uv, [0.0; 4], 0).map(f32::to_bits);
+        assert_eq!(out, [1, 1, 1, 1, 0, 0, 0, 0, 7, 7, 7, 7, 9, 9, 9, 9]);
+    }
+
+    #[test]
+    fn quad_swizzle_border() {
+        for (format, bpp) in [
+            (VK_FORMAT_R8G8B8A8_UNORM, 4),
+            (VK_FORMAT_B8G8R8A8_UNORM, 4),
+            (VK_FORMAT_R8_UNORM, 1),
+            (VK_FORMAT_R8G8_UNORM, 2),
+        ] {
+            let mut texels = swizzle_texels(8, bpp, 1);
+            for border_color in [0, 2, 4] {
+                for filter in [0, VK_FILTER_LINEAR] {
+                    for swizzle in [[6, 5, 4, 3], [2, 3, 1, 6], [3, 3, 3, 3], [5, 4, 3, 2]] {
+                        let mut samp =
+                            swizzle_sampler(filter, false, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
+                        samp.border_color = border_color;
+                        let mut table = swizzle_table(
+                            texels.as_mut_ptr(),
+                            texels.len(),
+                            (format, bpp),
+                            (8, 1),
+                            swizzle,
+                            samp,
+                        );
+                        // Fully inside, straddling the edge, and fully outside.
+                        for (u, v) in [(0.5, 0.5), (-0.03125, 0.96875), (-2.0, 3.0)] {
+                            let uv = swizzle_quad(u, v, 0.0625);
+                            assert_swizzle_parity(&mut table, &SWIZZLE_SITE, uv, [0.0; 4], 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quad_swizzle_cache_key_separates_views() {
+        for (format, bpp) in [(VK_FORMAT_R8G8B8A8_UNORM, 4), (VK_FORMAT_R8G8_UNORM, 2)] {
+            let mut texels = swizzle_texels(8, bpp, 1);
+            let cache = SamplerHelperCache::new();
+            let refs = Mutex::new(HashMap::new());
+            let uv = swizzle_quad(0.15625, 0.34375, 0.0625);
+            let mut seen: Vec<(Arc<CompiledSamplerHelper>, [u32; 16])> = Vec::new();
+            for swizzle in [[0; 4], [4, 3, 0, 0], [2, 3, 1, 4]] {
+                let table = swizzle_table(
+                    texels.as_mut_ptr(),
+                    texels.len(),
+                    (format, bpp),
+                    (8, 1),
+                    swizzle,
+                    swizzle_sampler(VK_FILTER_LINEAR, false, 0),
+                );
+                let key = SamplerCacheKey::from_bindings(
+                    &table.images[0][0],
+                    &table.samplers[0][0],
+                    &SWIZZLE_SITE,
+                );
+                let helper = cache.get_or_compile_for_shader(key, &refs);
+                let out = swizzle_call(helper.entry_fn, &table, uv, [0.0; 4], 0);
+                let scalar = swizzle_call(fallback_specialized_sample, &table, uv, [0.0; 4], 0);
+                for i in 0..16 {
+                    assert!(
+                        (out[i] - scalar[i]).abs() <= 1e-6,
+                        "format {format} {swizzle:?}"
+                    );
+                }
+                let out = out.map(f32::to_bits);
+                for (other, other_out) in &seen {
+                    assert!(!Arc::ptr_eq(&helper, other));
+                    assert_ne!(helper.state_hash, other.state_hash);
+                    assert_ne!(&out, other_out);
+                }
+                seen.push((helper, out));
+            }
+        }
+    }
+
+    #[test]
+    fn quad_swizzle_null_and_truncated_backing_apply_mapping_once() {
+        let mut texels = swizzle_texels(8, 4, 4);
+        let swizzle = [2, 3, 4, 1];
+        let uv = swizzle_quad(0.15625, 0.34375, 0.1875);
+        for (format, bpp) in [
+            (VK_FORMAT_R8G8B8A8_UNORM, 4),
+            (VK_FORMAT_B8G8R8A8_SRGB, 4),
+            (VK_FORMAT_R8_UNORM, 1),
+            (VK_FORMAT_R32G32B32A32_SFLOAT, 16),
+        ] {
+            for chroma_flags in [0, IMG_CHROMA_UNCACHED_RO] {
+                if chroma_flags != 0 && !matches!(format, 37 | 50) {
+                    continue;
+                }
+                let mut table = swizzle_table(
+                    texels.as_mut_ptr(),
+                    0,
+                    (format, bpp),
+                    (8, 1),
+                    swizzle,
+                    swizzle_sampler(VK_FILTER_LINEAR, true, 0),
+                );
+                table.images[0][0].chroma_flags = chroma_flags;
+                // The mapping sees zero texels: only ONE yields 1, and R stays 0 behind it.
+                let out = assert_swizzle_parity(&mut table, &SWIZZLE_SITE, uv, [0.0; 4], 0);
+                assert_eq!(out[..4], [1.0; 4]);
+                assert_eq!(out[4..], [0.0; 12]);
+
+                // A null descriptor is zero in every component, before any mapping.
+                let key = SamplerCacheKey::from_bindings(
+                    &table.images[0][0],
+                    &table.samplers[0][0],
+                    &SWIZZLE_SITE,
+                );
+                let cache = SamplerHelperCache::new();
+                let helper = cache.get_or_compile_for_shader(key, &Mutex::new(HashMap::new()));
+                table.images[0][0].ptr = core::ptr::null_mut();
+                let out = swizzle_call(helper.entry_fn, &table, uv, [0.0; 4], 0);
+                assert_eq!(out.map(f32::to_bits), [0; 16]);
+            }
+        }
+
+        // Trilinear between a valid mip 0 and a truncated mip 1, then a null mipmapped view.
+        for format in [VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB] {
+            let mut table = swizzle_table(
+                texels.as_mut_ptr(),
+                8 * 8 * 4,
+                (format, 4),
+                (8, 4),
+                swizzle,
+                swizzle_sampler(VK_FILTER_LINEAR, true, 0),
+            );
+            assert_swizzle_parity(&mut table, &SWIZZLE_SITE, uv, [0.0; 4], 0);
+            let key = SamplerCacheKey::from_bindings(
+                &table.images[0][0],
+                &table.samplers[0][0],
+                &SWIZZLE_SITE,
+            );
+            let sample = select_fast_simd_mip_rgba8(&key).expect("mipmapped quad path");
+            table.images[0][0].ptr = core::ptr::null_mut();
+            let out = swizzle_call(sample, &table, uv, [0.0; 4], 0);
+            assert_eq!(out.map(f32::to_bits), [0; 16]);
+        }
+    }
+
+    #[test]
+    fn quad_swizzle_uncached_tile_cache() {
+        // 256×256 spans four 128×128 cache tiles.
+        let mut texels = swizzle_texels(256, 4, 1);
+        SharedCachePool::invalidate_textures_if_init();
+        for format in [VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB] {
+            for filter in [0, VK_FILTER_LINEAR] {
+                for swizzle in [[5, 4, 3, 2], [2, 3, 1, 6], [4, 4, 4, 4]] {
+                    let mut table = swizzle_table(
+                        texels.as_mut_ptr(),
+                        texels.len(),
+                        (format, 4),
+                        (256, 1),
+                        swizzle,
+                        swizzle_sampler(filter, false, 0),
+                    );
+                    table.images[0][0].chroma_flags = IMG_CHROMA_UNCACHED_RO;
+                    let key = SamplerCacheKey::from_bindings(
+                        &table.images[0][0],
+                        &table.samplers[0][0],
+                        &SWIZZLE_SITE,
+                    );
+                    assert!(key.is_uncached_ro);
+                    // Inside one tile, straddling all four tiles, and wrapping around the edge.
+                    for origin in [32.5 / 256.0, 127.5 / 256.0, 255.5 / 256.0] {
+                        let uv = swizzle_quad(origin, origin, 1.0 / 256.0);
+                        assert_swizzle_parity(&mut table, &SWIZZLE_SITE, uv, [0.0; 4], 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quad_swizzle_lod_aniso_and_adversarial_coords() {
+        let swizzles = [[5, 4, 3, 2], [2, 3, 3, 1], [6, 6, 6, 6]];
+        for format in [VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB] {
+            for swizzle in swizzles {
+                // One leading byte leaves every texel misaligned.
+                let mut texels = vec![0u8];
+                texels.extend(swizzle_texels(8, 4, 4));
+                let len = texels.len() - 1;
+                let ptr = unsafe { texels.as_mut_ptr().add(1) };
+                let samp = swizzle_sampler(VK_FILTER_LINEAR, true, 0);
+                let mut table = swizzle_table(ptr, len, (format, 4), (8, 4), swizzle, samp);
+                let uv = swizzle_quad(0.15625, 0.34375, 0.0625);
+
+                let explicit = SampleSiteDesc {
+                    is_explicit_lod: true,
+                    ..SWIZZLE_SITE
+                };
+                for lods in [[0.0; 4], [1.25; 4], [-1.0, 0.5, 1.75, 9.0]] {
+                    let flags = SAMPLE_FLAG_EXPLICIT_LOD;
+                    assert_swizzle_parity(&mut table, &explicit, uv, lods, flags);
+                }
+                let bias = SampleSiteDesc {
+                    has_bias: true,
+                    ..SWIZZLE_SITE
+                };
+                for biases in [[1.5; 4], [0.0, 0.5, 1.75, -3.0]] {
+                    assert_swizzle_parity(&mut table, &bias, uv, biases, SAMPLE_FLAG_BIAS);
+                }
+                table.samplers[0][0].anisotropy_enable = 1;
+                table.samplers[0][0].max_anisotropy = 4.0;
+                let stretched = ([0.125, 0.625, 0.125, 0.625], [0.25, 0.25, 0.3125, 0.3125]);
+                assert_swizzle_parity(&mut table, &SWIZZLE_SITE, stretched, [0.0; 4], 0);
+                table.samplers[0][0].anisotropy_enable = 0;
+
+                // REPEAT has no meaningful texel for coordinates beyond the i32 range.
+                table.images[0][0].mip_count = 1;
+                table.samplers[0][0].address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                for u in [
+                    [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0],
+                    [
+                        f32::from_bits(0x7FA0_0001),
+                        1.0e30,
+                        1_073_741_824.0,
+                        -1_073_741_824.0,
+                    ],
+                ] {
+                    let uv = (u, [0.375; 4]);
+                    assert_swizzle_parity(&mut table, &SWIZZLE_SITE, uv, [0.0; 4], 0);
+                }
+            }
+        }
     }
 }

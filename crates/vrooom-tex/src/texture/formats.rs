@@ -223,6 +223,36 @@ pub(super) fn is_identity_swizzle(s: [u8; 4]) -> bool {
         && (s[3] == 0 || s[3] == 6)
 }
 
+/// Where one component of a sampled color comes from under a view's `VkComponentSwizzle`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SwizzleSource {
+    Zero,
+    One,
+    Channel(usize),
+}
+
+/// Resolve the `VkComponentSwizzle` of `component`. Shared by the scalar, SIMD quad, and
+/// JIT samplers so that all of them agree on the component mapping.
+#[inline(always)]
+pub const fn swizzle_source(swizzle: u8, component: usize) -> SwizzleSource {
+    match swizzle {
+        1 => SwizzleSource::Zero,
+        2 => SwizzleSource::One,
+        3..=6 => SwizzleSource::Channel(swizzle as usize - 3), // R, G, B, A
+        _ => SwizzleSource::Channel(component),                // IDENTITY
+    }
+}
+
+/// Apply a view swizzle to a filtered SoA quad (`[R4, G4, B4, A4]`) of a non-integer format.
+#[inline(always)]
+pub(super) fn apply_swizzle_soa(soa: &[[f32; 4]; 4], swiz: [u8; 4]) -> [[f32; 4]; 4] {
+    core::array::from_fn(|i| match swizzle_source(swiz[i], i) {
+        SwizzleSource::Zero => [0.0; 4],
+        SwizzleSource::One => [1.0; 4],
+        SwizzleSource::Channel(c) => soa[c],
+    })
+}
+
 #[inline]
 pub(super) fn apply_swizzle(c: [f32; 4], swiz: [u8; 4], int_fmt: bool) -> [f32; 4] {
     if is_identity_swizzle(swiz) {
@@ -232,15 +262,10 @@ pub(super) fn apply_swizzle(c: [f32; 4], swiz: [u8; 4], int_fmt: bool) -> [f32; 
     let one = if int_fmt { f32::from_bits(1) } else { 1.0 };
     let mut out = c;
     for i in 0..4 {
-        out[i] = match swiz[i] {
-            0 => c[i], // IDENTITY
-            1 => zero, // ZERO
-            2 => one,  // ONE
-            3 => c[0], // R
-            4 => c[1], // G
-            5 => c[2], // B
-            6 => c[3], // A
-            _ => c[i],
+        out[i] = match swizzle_source(swiz[i], i) {
+            SwizzleSource::Zero => zero,
+            SwizzleSource::One => one,
+            SwizzleSource::Channel(ch) => c[ch],
         };
     }
     out
@@ -322,6 +347,16 @@ const fn format_channel_count(fmt: u32) -> usize {
 /// RGBA (or A8) format returns alpha 0. The view swizzle still applies.
 #[inline]
 pub(super) fn robust_oob_texel(img: &DescriptorImageBinding, is_int: bool) -> [f32; 4] {
+    apply_swizzle(
+        robust_oob_texel_unswizzled(img, is_int),
+        img.swizzle,
+        is_int,
+    )
+}
+
+/// `robust_oob_texel` before the view swizzle, for samplers that map components after filtering.
+#[inline]
+pub(super) fn robust_oob_texel_unswizzled(img: &DescriptorImageBinding, is_int: bool) -> [f32; 4] {
     let has_alpha = img.format == VK_FORMAT_A8_UNORM || format_channel_count(img.format) == 4;
     let alpha = if has_alpha {
         0.0
@@ -330,7 +365,7 @@ pub(super) fn robust_oob_texel(img: &DescriptorImageBinding, is_int: bool) -> [f
     } else {
         1.0
     };
-    apply_swizzle([0.0, 0.0, 0.0, alpha], img.swizzle, is_int)
+    [0.0, 0.0, 0.0, alpha]
 }
 
 #[cold]

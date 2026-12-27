@@ -27,7 +27,8 @@ use super::scalar_ops::{kill_tex_enabled, lerp4, lookup_img_samp, sample_2d_quad
 use super::wave_simd::sample_quad_rgba8_soa_dispatch;
 use super::*;
 
-/// Quad-hoisted 2D/Cube-face level fetch returning SoA `[[f32; 4]; 4]` (`[R4, G4, B4, A4]`).
+/// Quad-hoisted 2D/Cube-face level fetch returning SoA `[[f32; 4]; 4]` (`[R4, G4, B4, A4]`)
+/// before the view swizzle.
 #[inline(always)]
 pub(super) unsafe fn sample_quad_rgba8_level_soa<const BGRA: bool, const SRGB: bool>(
     img: &DescriptorImageBinding,
@@ -55,7 +56,7 @@ pub(super) unsafe fn sample_quad_rgba8_level_soa<const BGRA: bool, const SRGB: b
         .saturating_mul(stride as u64)
         .saturating_add((mw as u64).saturating_mul(4));
     if mw <= 0 || mh <= 0 || (base_off as u64).saturating_add(min_bytes) > img.size {
-        let c = robust_oob_texel(img, false);
+        let c = robust_oob_texel_unswizzled(img, false);
         return [[c[0]; 4], [c[1]; 4], [c[2]; 4], [c[3]; 4]];
     }
     let base_ptr = img.ptr.add(base_off);
@@ -300,6 +301,68 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
     }
 }
 
+/// `vrooom_sample_2d_single_mip_fast` / `_cached` for views with a non-identity swizzle.
+///
+/// # Safety
+/// Same contract as `vrooom_sample_2d_single_mip_fast`.
+pub unsafe extern "C" fn vrooom_sample_2d_single_mip_swizzled<
+    const BGRA: bool,
+    const SRGB: bool,
+    const LINEAR: bool,
+>(
+    desc: *const DescriptorTable,
+    img_sb: u32,
+    samp_sb: u32,
+    u4: *const f32,
+    v4: *const f32,
+    _extra4: *const f32,
+    flags: u32,
+    out_rgba4: *mut f32,
+) {
+    let Some((img, samp)) = lookup_img_samp(desc, img_sb, samp_sb) else {
+        core::ptr::write_bytes(out_rgba4, 0, 16);
+        return;
+    };
+    crate::hist::record_quad_sample(crate::hist::SamplePath::QuadSimd, img, samp, flags);
+    let u = &*(u4 as *const [f32; 4]);
+    let v = &*(v4 as *const [f32; 4]);
+    let soa = sample_quad_rgba8_level_soa::<BGRA, SRGB>(img, samp, 0, 0, u, v, LINEAR);
+    store_soa_quad(out_rgba4, &apply_swizzle_soa(&soa, img.swizzle));
+}
+
+/// `vrooom_sample_2d_mip_rgba8_fast` for views with a non-identity swizzle.
+///
+/// # Safety
+/// Same contract as `vrooom_sample_2d_mip_rgba8_fast`.
+pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_swizzled<const BGRA: bool, const SRGB: bool>(
+    desc: *const DescriptorTable,
+    img_sb: u32,
+    samp_sb: u32,
+    u4: *const f32,
+    v4: *const f32,
+    extra4: *const f32,
+    flags: u32,
+    out_rgba4: *mut f32,
+) {
+    // A null descriptor is zero in every component, before any component mapping.
+    let Some((img, _)) = lookup_img_samp(desc, img_sb, samp_sb) else {
+        core::ptr::write_bytes(out_rgba4, 0, 16);
+        return;
+    };
+    let mut soa = [[0.0f32; 4]; 4];
+    vrooom_sample_2d_mip_rgba8_fast::<BGRA, SRGB>(
+        desc,
+        img_sb,
+        samp_sb,
+        u4,
+        v4,
+        extra4,
+        flags,
+        soa.as_mut_ptr() as *mut f32,
+    );
+    store_soa_quad(out_rgba4, &apply_swizzle_soa(&soa, img.swizzle));
+}
+
 #[inline(always)]
 pub(super) fn decode_rgba8_u32<const BGRA: bool, const SRGB: bool>(p: u32) -> [f32; 4] {
     const INV255: f32 = 1.0 / 255.0;
@@ -373,7 +436,8 @@ pub(super) unsafe fn fetch_u32_rolling_tile<'a>(
     }
 }
 
-/// Quad-coherent 64 KiB 2D-tile-cached RGBA8/BGRA8 sampler returning SoA `[[f32; 4]; 4]`.
+/// Quad-coherent 64 KiB 2D-tile-cached RGBA8/BGRA8 sampler returning SoA `[[f32; 4]; 4]`
+/// before the view swizzle.
 pub(super) unsafe fn sample_quad_rgba8_cached_soa<const BGRA: bool, const SRGB: bool>(
     img: &DescriptorImageBinding,
     samp: &DescriptorSamplerBinding,
@@ -399,7 +463,7 @@ pub(super) unsafe fn sample_quad_rgba8_cached_soa<const BGRA: bool, const SRGB: 
         || stride < (mw as usize) * 4
         || (base_off as u64).saturating_add(min_bytes as u64) > img.size
     {
-        let c = robust_oob_texel(img, false);
+        let c = robust_oob_texel_unswizzled(img, false);
         return [[c[0]; 4], [c[1]; 4], [c[2]; 4], [c[3]; 4]];
     }
     let base_ptr = img.ptr.add(base_off) as *const u8;
@@ -410,7 +474,7 @@ pub(super) unsafe fn sample_quad_rgba8_cached_soa<const BGRA: bool, const SRGB: 
     let mw_f = mw as f32;
     let mh_f = mh as f32;
     let Some(pool) = SharedCachePool::try_global() else {
-        let c = robust_oob_texel(img, false);
+        let c = robust_oob_texel_unswizzled(img, false);
         return [[c[0]; 4], [c[1]; 4], [c[2]; 4], [c[3]; 4]];
     };
     let mut out = [[0.0f32; 4]; 4];

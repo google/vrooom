@@ -43,12 +43,14 @@ pub use vrooom_vk::{
 
 pub use formats::{
     border_color_for_image, resolve_texel_read_fn, resolve_texel_read_fn_with_aspect,
-    resolve_texel_write_fn, vrooom_f16_to_f32, vrooom_f32_to_f16, vrooom_f32_to_f16_rtz,
+    resolve_texel_write_fn, swizzle_source, vrooom_f16_to_f32, vrooom_f32_to_f16,
+    vrooom_f32_to_f16_rtz, SwizzleSource,
 };
 pub use quad_fast::{
     select_wave_compressed_8bit, select_wave_compressed_bc_8bit, select_wave_rgba8_aniso,
-    vrooom_sample_2d_mip_rgba8_fast, vrooom_sample_2d_single_mip_cached,
-    vrooom_sample_2d_single_mip_fast, vrooom_sample_wave_astc_unorm,
+    vrooom_sample_2d_mip_rgba8_fast, vrooom_sample_2d_mip_rgba8_swizzled,
+    vrooom_sample_2d_single_mip_cached, vrooom_sample_2d_single_mip_fast,
+    vrooom_sample_2d_single_mip_swizzled, vrooom_sample_wave_astc_unorm,
     vrooom_sample_wave_compressed_8bit, vrooom_sample_wave_fallback, vrooom_sample_wave_kill,
     vrooom_sample_wave_rgba8_aniso,
 };
