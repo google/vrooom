@@ -315,9 +315,10 @@ static void clamp_features_pnext(void* pNext) {
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT: {
                 VkPhysicalDeviceExtendedDynamicState3FeaturesEXT* f =
                     (VkPhysicalDeviceExtendedDynamicState3FeaturesEXT*)s;
-                /* VROOOM wires only depthClampEnable + polygonMode. */
+                /* VROOOM wires only depthClampEnable, polygonMode and colorWriteMask. */
                 VkBool32 keep_clamp = f->extendedDynamicState3DepthClampEnable;
                 VkBool32 keep_poly = f->extendedDynamicState3PolygonMode;
+                VkBool32 keep_write_mask = f->extendedDynamicState3ColorWriteMask;
                 VkBool32* bits = (VkBool32*)((char*)f + offsetof(
                     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
                     extendedDynamicState3TessellationDomainOrigin));
@@ -330,6 +331,7 @@ static void clamp_features_pnext(void* pNext) {
                 for (size_t i = 0; i < nbits; i++) bits[i] = VK_FALSE;
                 f->extendedDynamicState3DepthClampEnable = keep_clamp;
                 f->extendedDynamicState3PolygonMode = keep_poly;
+                f->extendedDynamicState3ColorWriteMask = keep_write_mask;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT: {

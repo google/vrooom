@@ -666,6 +666,16 @@ pub struct CmdSetRenderingAttachmentLocationsPayload {
     pub locations: [u32; 8],
 }
 
+/// `vkCmdSetColorWriteMaskEXT`: `masks[..attachment_count]` apply from
+/// `first_attachment`; the recorder clamps the range to the array.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CmdSetColorWriteMaskPayload {
+    pub first_attachment: u32,
+    pub attachment_count: u32,
+    pub masks: [u8; 8],
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CmdPushDescriptorSetHeader {

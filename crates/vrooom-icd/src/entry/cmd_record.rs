@@ -1992,6 +1992,38 @@ impl VrooomDriver {
             .push_pod(CmdOpcode::SetPolygonModeEXT, 0, &polygon_mode);
     }
 
+    pub(crate) unsafe fn cmd_set_color_write_mask_ext(
+        command_buffer: sys::VkCommandBuffer,
+        first_attachment: u32,
+        attachment_count: u32,
+        p_color_write_masks: *const sys::VkColorComponentFlags,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let first = first_attachment as usize;
+        if first >= MAX_COLOR_ATTACHMENTS {
+            return;
+        }
+        let count = (attachment_count as usize).min(MAX_COLOR_ATTACHMENTS - first);
+        let Some(masks) = checked_raw_slice(p_color_write_masks, count) else {
+            return;
+        };
+        let mut payload = CmdSetColorWriteMaskPayload {
+            first_attachment,
+            attachment_count: count as u32,
+            masks: [0; MAX_COLOR_ATTACHMENTS],
+        };
+        // Only the four component bits have a meaning.
+        for (dst, &mask) in payload.masks.iter_mut().zip(masks) {
+            *dst = (mask & 0xF) as u8;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetColorWriteMaskEXT, 0, &payload);
+    }
+
     pub(crate) unsafe fn cmd_set_depth_bias_enable(
         command_buffer: sys::VkCommandBuffer,
         depth_bias_enable: sys::VkBool32,

@@ -293,7 +293,7 @@ run_local_suite() {
                 depth_bounds_smoke)
                     cmd=("$bin_dir/depth_bounds_smoke" "$spv_dir/tri.vert.spv" "$spv_dir/tri.frag.spv") ;;
                 eds3_smoke)
-                    cmd=("$bin_dir/eds3_smoke" "$spv_dir/tri.vert.spv" "$spv_dir/tri.frag.spv") ;;
+                    cmd=("$bin_dir/eds3_smoke" "$spv_dir/tri.vert.spv" "$spv_dir/tri.frag.spv" "$spv_dir/eds3_mrt.frag.spv" "$spv_dir/eds3_layer.geom.spv") ;;
                 texture_ssbo_smoke)
                     cmd=("$bin_dir/texture_ssbo_smoke" "$spv_dir/tex_storage.comp.spv" "$spv_dir/tex_quad.vert.spv" "$spv_dir/tex_quad.frag.spv") ;;
                 tex_buf_gaps_smoke)

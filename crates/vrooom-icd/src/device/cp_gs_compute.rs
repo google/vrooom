@@ -110,6 +110,8 @@ impl CpTokenSink<'_> {
             (pipe.line_stipple_factor, pipe.line_stipple_pattern)
         };
 
+        let eff_blends = self.effective_color_blends(pipe);
+
         unsafe {
             let dst_state = self.shared.graphics_arena.state_mut(slot);
             dst_state.pipeline = Some(Arc::clone(pipe));
@@ -212,7 +214,7 @@ impl CpTokenSink<'_> {
                         let dst_rt = loc as usize;
                         dst_state.color_targets[dst_rt] =
                             offset_attachment_layer(&self.state.active_colors[att_i], layer);
-                        dst_state.color_blends[dst_rt] = pipe.blends[att_i];
+                        dst_state.color_blends[dst_rt] = eff_blends[att_i];
                         max_loc = max_loc.max(dst_rt + 1);
                     }
                 }
@@ -228,7 +230,7 @@ impl CpTokenSink<'_> {
                 }
             } else {
                 dst_state.color_target_count = rt_cnt;
-                dst_state.color_blends = pipe.blends;
+                dst_state.color_blends = eff_blends;
                 dst_state.color_cache_plans = self.state.active_color_cache_plans;
                 for rt in 0..rt_cnt {
                     dst_state.color_targets[rt] =

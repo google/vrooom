@@ -178,6 +178,7 @@ fn dynamic_state_bits(state: sys::VkDynamicState) -> u64 {
         sys::VK_DYNAMIC_STATE_LINE_STIPPLE_ENABLE_EXT => DYN_LINE_STIPPLE_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT => DYN_DEPTH_CLAMP_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_POLYGON_MODE_EXT => DYN_POLYGON_MODE_EXT,
+        sys::VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT => DYN_COLOR_WRITE_MASK_EXT,
         sys::VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT => DYN_VIEWPORT | DYN_VIEWPORT_WITH_COUNT,
         sys::VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT => DYN_SCISSOR | DYN_SCISSOR_WITH_COUNT,
         _ => 0,
@@ -1237,7 +1238,9 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
             fnv1a_update(&mut h, &a.srcAlphaBlendFactor.to_le_bytes());
             fnv1a_update(&mut h, &a.dstAlphaBlendFactor.to_le_bytes());
             fnv1a_update(&mut h, &a.alphaBlendOp.to_le_bytes());
-            fnv1a_update(&mut h, &a.colorWriteMask.to_le_bytes());
+            if !dynamic(DYN_COLOR_WRITE_MASK_EXT) {
+                fnv1a_update(&mut h, &a.colorWriteMask.to_le_bytes());
+            }
         }
     }
     for &(s, b, d) in binding_remap {

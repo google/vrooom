@@ -452,6 +452,17 @@ pub(super) unsafe fn cp_cmd_set_polygon_mode_ext(
     cp_tail_next(sink, next_pc, budget)
 }
 
+pub(super) unsafe fn cp_cmd_set_color_write_mask_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let p = cp_read_pod::<CmdSetColorWriteMaskPayload>(pc);
+    sink.exec_set_color_write_mask_ext(p);
+    cp_tail_next(sink, next_pc, budget)
+}
+
 pub(super) unsafe fn cp_cmd_set_depth_bias_enable(
     sink: &mut CpTokenSink<'_>,
     pc: *const u8,
@@ -771,6 +782,8 @@ pub(super) const fn build_cp_dispatch_table() -> [CmdFnPtr; CmdOpcode::COUNT] {
     t[CmdOpcode::SetDepthClampEnableEXT as usize] =
         CmdFnPtr(cp_cmd_set_depth_clamp_enable_ext as *const ());
     t[CmdOpcode::SetPolygonModeEXT as usize] = CmdFnPtr(cp_cmd_set_polygon_mode_ext as *const ());
+    t[CmdOpcode::SetColorWriteMaskEXT as usize] =
+        CmdFnPtr(cp_cmd_set_color_write_mask_ext as *const ());
     t[CmdOpcode::SetPrimitiveRestartEnable as usize] =
         CmdFnPtr(cp_cmd_set_primitive_restart_enable as *const ());
     t[CmdOpcode::SetLogicOpEXT as usize] = CmdFnPtr(cp_cmd_set_logic_op as *const ());

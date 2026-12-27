@@ -1117,6 +1117,7 @@ impl CpTokenSink<'_> {
                     dst_state.rt_wave_fns = [None; MAX_COLOR_ATTACHMENTS];
                     dst_state.rt_tile_fns = [None; MAX_COLOR_ATTACHMENTS];
                     dst_state.depth_cache_disabled = self.state.active_depth_cache_disabled;
+                    let eff_blends = self.effective_color_blends(&pipe);
                     if non_identity_locs {
                         let locs = eff_color_locs.unwrap();
                         dst_state.color_targets =
@@ -1141,7 +1142,7 @@ impl CpTokenSink<'_> {
                                         view_idx,
                                     )
                                 };
-                                dst_state.color_blends[dst_rt] = pipe.blends[att_i];
+                                dst_state.color_blends[dst_rt] = eff_blends[att_i];
                                 max_loc = max_loc.max(dst_rt + 1);
                             }
                         }
@@ -1169,7 +1170,7 @@ impl CpTokenSink<'_> {
                                 );
                             }
                         }
-                        dst_state.color_blends = pipe.blends;
+                        dst_state.color_blends = eff_blends;
                         dst_state.color_target_count = self.state.active_color_count;
                         dst_state.color_cache_plans = self.state.active_color_cache_plans;
                         let rt_cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);

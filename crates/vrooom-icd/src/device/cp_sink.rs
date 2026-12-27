@@ -475,6 +475,8 @@ pub(super) struct CpState {
     pub(super) dynamic_rasterizer_discard_enable: Option<bool>,
     pub(super) dynamic_depth_clamp_enable: Option<bool>,
     pub(super) dynamic_polygon_mode: Option<sys::VkPolygonMode>,
+    /// Indexed by color attachment; `None` falls back to the pipeline value.
+    pub(super) dynamic_color_write_masks: [Option<u8>; MAX_COLOR_ATTACHMENTS],
     pub(super) dynamic_depth_bias_enable: Option<bool>,
     pub(super) dynamic_primitive_restart_enable: Option<bool>,
     pub(super) dynamic_logic_op: Option<sys::VkLogicOp>,
@@ -558,6 +560,10 @@ impl CpState {
         if self.dynamic_polygon_mode.take().is_some() {
             self.gfx_state_dirty = true;
         }
+        if self.dynamic_color_write_masks.iter().any(Option::is_some) {
+            self.dynamic_color_write_masks = [None; MAX_COLOR_ATTACHMENTS];
+            self.gfx_state_dirty = true;
+        }
         self.xfb_active = false;
         self.xfb_ptrs = [core::ptr::null_mut(); 4];
         self.xfb_sizes = [0; 4];
@@ -631,6 +637,24 @@ impl CpTokenSink<'_> {
             min,
             max,
         }
+    }
+
+    /// Pipeline blend state with the dynamic color write masks applied. Indexed
+    /// by color attachment, before any attachment location remapping.
+    #[inline]
+    pub(super) fn effective_color_blends(
+        &self,
+        pipe: &crate::graphics::GraphicsPipelineState,
+    ) -> [crate::graphics::ColorBlendState; MAX_COLOR_ATTACHMENTS] {
+        let mut blends = pipe.blends;
+        if (pipe.dynamic_state_mask & DYN_COLOR_WRITE_MASK_EXT) != 0 {
+            for (blend, mask) in blends.iter_mut().zip(self.state.dynamic_color_write_masks) {
+                if let Some(mask) = mask {
+                    blend.write_mask = u32::from(mask);
+                }
+            }
+        }
+        blends
     }
 
     #[inline(always)]
@@ -1076,6 +1100,19 @@ impl CpTokenSink<'_> {
         if self.state.dynamic_polygon_mode != nv {
             self.state.dynamic_polygon_mode = nv;
             self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_color_write_mask_ext(&mut self, p: CmdSetColorWriteMaskPayload) {
+        let first = (p.first_attachment as usize).min(MAX_COLOR_ATTACHMENTS);
+        let slots = &mut self.state.dynamic_color_write_masks[first..];
+        let count = p.attachment_count as usize;
+        for (slot, &mask) in slots.iter_mut().zip(&p.masks).take(count) {
+            if *slot != Some(mask) {
+                *slot = Some(mask);
+                self.state.gfx_state_dirty = true;
+            }
         }
     }
 
@@ -2076,6 +2113,11 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::SetPolygonModeEXT => {
                 if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
                     self.exec_set_polygon_mode_ext(raw);
+                }
+            }
+            CmdOpcode::SetColorWriteMaskEXT => {
+                if let Some(p) = unsafe { packet.read_pod::<CmdSetColorWriteMaskPayload>() } {
+                    self.exec_set_color_write_mask_ext(p);
                 }
             }
             CmdOpcode::SetPrimitiveRestartEnable => {

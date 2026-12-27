@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// VK_EXT_extended_dynamic_state3 subset: only depthClampEnable and
-// polygonMode are advertised and wired. Dynamic values must override the
+// VK_EXT_extended_dynamic_state3 subset: only depthClampEnable, polygonMode
+// and colorWriteMask are advertised and wired. Dynamic values must override the
 // static pipeline state on the next draw, and a fresh command buffer that
 // never sets them must fall back to the static state (no stale leak).
 #include <stddef.h>
@@ -321,9 +321,481 @@ static int draw_toggle_case(void) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// vkCmdSetColorWriteMaskEXT cases. Both attachments are cleared to
+// (51, 102, 153, 204) and the triangle is opaque white, so every channel shows
+// whether it was written.
+// ---------------------------------------------------------------------------
+#define WM_R VK_COLOR_COMPONENT_R_BIT
+#define WM_G VK_COLOR_COMPONENT_G_BIT
+#define WM_B VK_COLOR_COMPONENT_B_BIT
+#define WM_A VK_COLOR_COMPONENT_A_BIT
+#define WM_ALL (WM_R | WM_G | WM_B | WM_A)
+
+static const uint8_t WM_CLEAR[4] = {51, 102, 153, 204};
+static const uint8_t WM_WHITE[4] = {255, 255, 255, 255};
+static const uint8_t WM_ONLY_R[4] = {255, 102, 153, 204};
+static const uint8_t WM_ONLY_G[4] = {51, 255, 153, 204};
+
+static PFN_vkCmdSetColorWriteMaskEXT pfn_set_write_mask;
+static VkPipeline wm_one;       // 1 attachment, dynamic write mask
+static VkPipeline wm_one_fixed; // 1 attachment, static 0xF
+static VkPipeline wm_two;       // 2 attachments, dynamic write mask
+static VkPipeline wm_logic;     // logicOp COPY_INVERTED, dynamic write mask
+static VkPipeline wm_gs;        // geometry shader to layer 1, dynamic write mask
+static ImageAlloc wm_img[2];
+static ImageAlloc wm_layered;
+static VkImageView wm_layered_view;
+static BufAlloc wm_vb;
+static BufAlloc wm_readback;
+static BufAlloc wm_indirect;
+static VkCommandBuffer wm_secondary;
+
+static VkImageView wm_array_view(VkImage image) {
+    VkImageViewCreateInfo ivci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2},
+    };
+    VkImageView view = VK_NULL_HANDLE;
+    if (vkCreateImageView(dev, &ivci, NULL, &view) != VK_SUCCESS) {
+        fprintf(stderr, "FAIL: vkCreateImageView (layered)\n");
+        exit(1);
+    }
+    return view;
+}
+
+static void wm_create_layered(void) {
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = {W, H, 1},
+        .mipLevels = 1,
+        .arrayLayers = 2,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    VkMemoryRequirements req = {0};
+    if (vkCreateImage(dev, &ici, NULL, &wm_layered.image) != VK_SUCCESS) {
+        fprintf(stderr, "FAIL: vkCreateImage (layered)\n");
+        exit(1);
+    }
+    vkGetImageMemoryRequirements(dev, wm_layered.image, &req);
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size,
+        .memoryTypeIndex = 0,
+    };
+    if (vkAllocateMemory(dev, &mai, NULL, &wm_layered.mem) != VK_SUCCESS ||
+        vkBindImageMemory(dev, wm_layered.image, wm_layered.mem, 0) != VK_SUCCESS) {
+        fprintf(stderr, "FAIL: layered image memory\n");
+        exit(1);
+    }
+    wm_layered_view = wm_array_view(wm_layered.image);
+}
+
+static VkRenderingAttachmentInfo wm_attachment(VkImageView view) {
+    VkRenderingAttachmentInfo att = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = view,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue = {.color = {.float32 = {0.2f, 0.4f, 0.6f, 0.8f}}},
+    };
+    return att;
+}
+
+// colors == 0 selects the 2-layer attachment.
+static void wm_begin_rendering(uint32_t colors, VkRenderingFlags flags) {
+    VkRenderingAttachmentInfo atts[2] = {
+        wm_attachment(colors ? wm_img[0].view : wm_layered_view),
+        wm_attachment(wm_img[1].view),
+    };
+    VkRenderingInfo ri = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .flags = flags,
+        .renderArea = {{0, 0}, {W, H}},
+        .layerCount = colors ? 1 : 2,
+        .colorAttachmentCount = colors ? colors : 1,
+        .pColorAttachments = atts,
+    };
+    vkCmdBeginRendering(cb, &ri);
+}
+
+static int wm_begin_cb(void) {
+    VK_CHECK(vkResetCommandBuffer(cb, 0));
+    VK_CHECK(vkBeginCommandBuffer(
+        cb, &(VkCommandBufferBeginInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
+    return 0;
+}
+
+static void wm_bind(VkCommandBuffer target, VkPipeline pipe) {
+    VkViewport vp = {0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f};
+    VkRect2D sc = {{0, 0}, {W, H}};
+    VkDeviceSize off = 0;
+    float z = 0.5f;
+    vkCmdBindPipeline(target, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdSetViewport(target, 0, 1, &vp);
+    vkCmdSetScissor(target, 0, 1, &sc);
+    vkCmdBindVertexBuffers(target, 0, 1, &wm_vb.buf, &off);
+    vkCmdPushConstants(target, pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(float), &z);
+}
+
+static void wm_set_one(uint32_t first, VkColorComponentFlags mask) {
+    pfn_set_write_mask(cb, first, 1, &mask);
+}
+
+// Ends rendering, copies `colors` attachments (0: both layers) and submits.
+static int wm_submit(uint32_t colors) {
+    vkCmdEndRendering(cb);
+    for (uint32_t i = 0; i < (colors ? colors : 2); i++) {
+        VkBufferImageCopy region = {
+            .bufferOffset = (VkDeviceSize)i * W * H * 4,
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, colors ? 0 : i, 1},
+            .imageExtent = {W, H, 1},
+        };
+        vkCmdCopyImageToBuffer(cb, colors ? wm_img[i].image : wm_layered.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, wm_readback.buf, 1, &region);
+    }
+    VK_CHECK(vkEndCommandBuffer(cb));
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateFence(dev, &fci, NULL, &fence));
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cb,
+    };
+    VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
+    VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+    vkDestroyFence(dev, fence, NULL);
+    return 0;
+}
+
+// Checks the center pixel of attachment (or layer) `index`.
+static int wm_expect(const char* name, uint32_t index, const uint8_t want[4]) {
+    const uint8_t* got = (const uint8_t*)wm_readback.mapped + (size_t)index * W * H * 4 +
+                         ((size_t)(H / 2) * W + W / 2) * 4;
+    int ok = memcmp(got, want, 4) == 0;
+    printf("case %-34s target%u=(%u,%u,%u,%u)\n", name, index, got[0], got[1], got[2], got[3]);
+    if (!ok) {
+        fprintf(stderr, "FAIL: %s target%u got (%u,%u,%u,%u) want (%u,%u,%u,%u)\n", name, index,
+                got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3]);
+        return 1;
+    }
+    return 0;
+}
+
+static int wm_single(const char* name, VkColorComponentFlags mask, const uint8_t want[4]) {
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(1, 0);
+    wm_bind(cb, wm_one);
+    wm_set_one(0, mask);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    if (wm_submit(1)) return 1;
+    return wm_expect(name, 0, want);
+}
+
+// Two draws in one render pass: a missing dirty flag would reuse the first
+// draw's state slot.
+static int wm_toggle(void) {
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(1, 0);
+    wm_bind(cb, wm_one);
+    wm_set_one(0, 0);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    wm_set_one(0, WM_R);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    if (wm_submit(1)) return 1;
+    return wm_expect("writemask_toggle_same_rp", 0, WM_ONLY_R);
+}
+
+// A pipeline with static state must not pick up an earlier dynamic value.
+static int wm_static_after_dynamic(void) {
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(1, 0);
+    wm_bind(cb, wm_one);
+    wm_set_one(0, 0);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    wm_bind(cb, wm_one_fixed);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    if (wm_submit(1)) return 1;
+    return wm_expect("writemask_static_pipe_after_dynamic", 0, WM_WHITE);
+}
+
+static int wm_two_case(const char* name, const VkColorComponentFlags* masks,
+                       const uint8_t want0[4], const uint8_t want1[4]) {
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(2, 0);
+    wm_bind(cb, wm_two);
+    pfn_set_write_mask(cb, 0, 2, masks);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    if (wm_submit(2)) return 1;
+    return wm_expect(name, 0, want0) | wm_expect(name, 1, want1);
+}
+
+static int wm_partial_range(void) {
+    const VkColorComponentFlags all[2] = {WM_ALL, WM_ALL};
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(2, 0);
+    wm_bind(cb, wm_two);
+    pfn_set_write_mask(cb, 0, 2, all);
+    wm_set_one(1, 0);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    if (wm_submit(2)) return 1;
+    return wm_expect("writemask_partial_range", 0, WM_WHITE) |
+           wm_expect("writemask_partial_range", 1, WM_CLEAR);
+}
+
+// Out-of-range ranges are invalid usage; the driver must clamp or ignore them.
+static int wm_clamp(void) {
+    VkColorComponentFlags masks[12] = {WM_R, WM_G};
+    const VkColorComponentFlags zero[4] = {0};
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(2, 0);
+    wm_bind(cb, wm_two);
+    pfn_set_write_mask(cb, 0, 12, masks);
+    pfn_set_write_mask(cb, 8, 4, zero);
+    pfn_set_write_mask(cb, UINT32_MAX, 2, zero);
+    pfn_set_write_mask(cb, 1, 0, zero);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    if (wm_submit(2)) return 1;
+    return wm_expect("writemask_clamp", 0, WM_ONLY_R) | wm_expect("writemask_clamp", 1, WM_ONLY_G);
+}
+
+// Driver fallback only: drawing without setting the dynamic state is invalid
+// usage, so this runs on VROOOM alone. A mask set by the previous command
+// buffer must not survive into the next one.
+static int wm_unset_uses_static(void) {
+    if (wm_single("writemask_unset_prior", 0, WM_CLEAR)) return 1;
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(1, 0);
+    wm_bind(cb, wm_one);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    if (wm_submit(1)) return 1;
+    return wm_expect("writemask_unset_uses_static", 0, WM_WHITE);
+}
+
+static int wm_secondary_case(void) {
+    VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkCommandBufferInheritanceRenderingInfo inherit_rendering = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+        .colorAttachmentCount = 1,
+        .pColorAttachmentFormats = &fmt,
+        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+    };
+    VkCommandBufferInheritanceInfo inherit = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+        .pNext = &inherit_rendering,
+    };
+    VkCommandBufferBeginInfo begin = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
+        .pInheritanceInfo = &inherit,
+    };
+    const VkColorComponentFlags mask = WM_R;
+    VK_CHECK(vkBeginCommandBuffer(wm_secondary, &begin));
+    wm_bind(wm_secondary, wm_one);
+    pfn_set_write_mask(wm_secondary, 0, 1, &mask);
+    vkCmdDraw(wm_secondary, 3, 1, 0, 0);
+    VK_CHECK(vkEndCommandBuffer(wm_secondary));
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(1, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+    vkCmdExecuteCommands(cb, 1, &wm_secondary);
+    if (wm_submit(1)) return 1;
+    return wm_expect("writemask_paths_secondary", 0, WM_ONLY_R);
+}
+
+static int wm_indirect_case(void) {
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(1, 0);
+    wm_bind(cb, wm_one);
+    wm_set_one(0, WM_R);
+    vkCmdDrawIndirect(cb, wm_indirect.buf, 0, 1, sizeof(VkDrawIndirectCommand));
+    if (wm_submit(1)) return 1;
+    return wm_expect("writemask_paths_indirect", 0, WM_ONLY_R);
+}
+
+static int wm_gs_case(void) {
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(0, 0);
+    wm_bind(cb, wm_gs);
+    wm_set_one(0, WM_R);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    if (wm_submit(0)) return 1;
+    return wm_expect("writemask_paths_gs_layer", 0, WM_CLEAR) |
+           wm_expect("writemask_paths_gs_layer", 1, WM_ONLY_R);
+}
+
+static int wm_logic_case(void) {
+    // COPY_INVERTED of white is 0 in every channel the mask allows.
+    const uint8_t want[4] = {0, 102, 153, 204};
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(1, 0);
+    wm_bind(cb, wm_logic);
+    wm_set_one(0, WM_R);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    if (wm_submit(1)) return 1;
+    return wm_expect("writemask_logic_op", 0, want);
+}
+
+static VkShaderModule wm_module(const char* path) {
+    size_t sz = 0;
+    uint32_t* code = read_spv(path, &sz);
+    VkShaderModuleCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sz,
+        .pCode = code,
+    };
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(dev, &ci, NULL, &mod) != VK_SUCCESS) {
+        fprintf(stderr, "FAIL: vkCreateShaderModule %s\n", path);
+        exit(1);
+    }
+    free(code);
+    return mod;
+}
+
+// `base` is the pipeline create info of the depth/polygon cases.
+static int wm_run(const VkGraphicsPipelineCreateInfo* base, VkCommandPool pool,
+                  const char* mrt_path, const char* geom_path, int is_vrooom) {
+    VkShaderModule mrt = wm_module(mrt_path);
+    VkShaderModule geom = wm_module(geom_path);
+
+    VkPipelineColorBlendAttachmentState cba[2] = {{.colorWriteMask = WM_ALL},
+                                                  {.colorWriteMask = WM_ALL}};
+    VkPipelineColorBlendStateCreateInfo cbs = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .attachmentCount = 1,
+        .pAttachments = cba,
+    };
+    VkDynamicState states[3] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT};
+    VkPipelineDynamicStateCreateInfo dyn = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = 3,
+        .pDynamicStates = states,
+    };
+    VkFormat fmts[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM};
+    VkPipelineRenderingCreateInfo prci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = 1,
+        .pColorAttachmentFormats = fmts,
+    };
+    VkPipelineShaderStageCreateInfo stages[3] = {base->pStages[0], base->pStages[1]};
+    VkGraphicsPipelineCreateInfo ci = *base;
+    ci.pNext = &prci;
+    ci.pStages = stages;
+    ci.pDepthStencilState = NULL;
+    ci.pColorBlendState = &cbs;
+    ci.pDynamicState = &dyn;
+
+    VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &wm_one));
+    dyn.dynamicStateCount = 2;
+    VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &wm_one_fixed));
+    dyn.dynamicStateCount = 3;
+
+    cbs.logicOpEnable = VK_TRUE;
+    cbs.logicOp = VK_LOGIC_OP_COPY_INVERTED;
+    VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &wm_logic));
+    cbs.logicOpEnable = VK_FALSE;
+
+    stages[2] = stages[1];
+    stages[2].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+    stages[2].module = geom;
+    ci.stageCount = 3;
+    VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &wm_gs));
+    ci.stageCount = 2;
+
+    stages[1].module = mrt;
+    cbs.attachmentCount = 2;
+    prci.colorAttachmentCount = 2;
+    VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &wm_two));
+
+    for (int i = 0; i < 2; i++) {
+        wm_img[i] = create_image_2d(dev, VK_FORMAT_R8G8B8A8_UNORM,
+                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                    VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+    wm_create_layered();
+    wm_readback =
+        create_buf(dev, (VkDeviceSize)W * H * 4 * 2, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const Vertex white[3] = {
+        {0.0f, -0.8f, 1.0f, 1.0f, 1.0f},
+        {-0.8f, 0.8f, 1.0f, 1.0f, 1.0f},
+        {0.8f, 0.8f, 1.0f, 1.0f, 1.0f},
+    };
+    wm_vb = create_buf(dev, sizeof(white), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    memcpy(wm_vb.mapped, white, sizeof(white));
+    const VkDrawIndirectCommand draw = {3, 1, 0, 0};
+    wm_indirect = create_buf(dev, sizeof(draw), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+    memcpy(wm_indirect.mapped, &draw, sizeof(draw));
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+        .commandBufferCount = 1,
+    };
+    VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &wm_secondary));
+
+    const VkColorComponentFlags first_off[2] = {0, WM_ALL};
+    int rc = 0;
+    rc |= wm_single("writemask_zero", 0, WM_CLEAR);
+    rc |= wm_single("writemask_r_only", WM_R, WM_ONLY_R);
+    rc |= wm_single("writemask_high_bits_r", 0xFFFFFFF0u | WM_R, WM_ONLY_R);
+    rc |= wm_single("writemask_high_bits_none", 0xFFFFFFF0u, WM_CLEAR);
+    rc |= wm_single("writemask_full", WM_ALL, WM_WHITE);
+    rc |= wm_toggle();
+    rc |= wm_static_after_dynamic();
+    rc |= wm_two_case("writemask_per_attachment", first_off, WM_CLEAR, WM_WHITE);
+    rc |= wm_partial_range();
+    rc |= wm_secondary_case();
+    rc |= wm_indirect_case();
+    rc |= wm_gs_case();
+    rc |= wm_logic_case();
+    if (is_vrooom) {
+        rc |= wm_clamp();
+        rc |= wm_unset_uses_static();
+    }
+
+    vkDestroyPipeline(dev, wm_one, NULL);
+    vkDestroyPipeline(dev, wm_one_fixed, NULL);
+    vkDestroyPipeline(dev, wm_two, NULL);
+    vkDestroyPipeline(dev, wm_logic, NULL);
+    vkDestroyPipeline(dev, wm_gs, NULL);
+    vkDestroyShaderModule(dev, mrt, NULL);
+    vkDestroyShaderModule(dev, geom, NULL);
+    for (int i = 0; i < 2; i++) {
+        vkDestroyImageView(dev, wm_img[i].view, NULL);
+        vkDestroyImage(dev, wm_img[i].image, NULL);
+        vkFreeMemory(dev, wm_img[i].mem, NULL);
+    }
+    vkDestroyImageView(dev, wm_layered_view, NULL);
+    vkDestroyImage(dev, wm_layered.image, NULL);
+    vkFreeMemory(dev, wm_layered.mem, NULL);
+    BufAlloc* bufs[3] = {&wm_vb, &wm_readback, &wm_indirect};
+    for (int i = 0; i < 3; i++) {
+        vkUnmapMemory(dev, bufs[i]->mem);
+        vkDestroyBuffer(dev, bufs[i]->buf, NULL);
+        vkFreeMemory(dev, bufs[i]->mem, NULL);
+    }
+    return rc;
+}
+
 int main(int argc, char** argv) {
-    if (argc < 3) {
-        fprintf(stderr, "Usage: %s <tri.vert.spv> <tri.frag.spv>\n", argv[0]);
+    if (argc < 5) {
+        fprintf(stderr,
+                "Usage: %s <tri.vert.spv> <tri.frag.spv> <eds3_mrt.frag.spv> "
+                "<eds3_layer.geom.spv>\n",
+                argv[0]);
         return 1;
     }
     VkApplicationInfo app = {
@@ -341,7 +813,7 @@ int main(int argc, char** argv) {
     VkPhysicalDevice pd = VK_NULL_HANDLE;
     VK_CHECK(vkEnumeratePhysicalDevices(inst, &pd_count, &pd));
 
-    // Extension must be enumerated and exactly the two wired feature bits set.
+    // Extension must be enumerated and exactly the three wired feature bits set.
     uint32_t ext_count = 0;
     VK_CHECK(vkEnumerateDeviceExtensionProperties(pd, NULL, &ext_count, NULL));
     VkExtensionProperties* exts = calloc(ext_count, sizeof(*exts));
@@ -384,11 +856,14 @@ int main(int argc, char** argv) {
     vkGetPhysicalDeviceProperties(pd, &pd_props);
     int is_vrooom = strstr(pd_props.deviceName, "VROOOM") != NULL;
     if (eds3.extendedDynamicState3DepthClampEnable != VK_TRUE ||
-        eds3.extendedDynamicState3PolygonMode != VK_TRUE || (is_vrooom && ntrue != 2)) {
+        eds3.extendedDynamicState3PolygonMode != VK_TRUE ||
+        eds3.extendedDynamicState3ColorWriteMask != VK_TRUE || (is_vrooom && ntrue != 3)) {
         fprintf(stderr,
-                "FAIL: EDS3 features depthClamp=%u polygonMode=%u true_bits=%zu (want 1/1/2)\n",
+                "FAIL: feature EDS3 depthClamp=%u polygonMode=%u colorWriteMask=%u true_bits=%zu "
+                "(want 1/1/1/3)\n",
                 eds3.extendedDynamicState3DepthClampEnable,
-                eds3.extendedDynamicState3PolygonMode, ntrue);
+                eds3.extendedDynamicState3PolygonMode,
+                eds3.extendedDynamicState3ColorWriteMask, ntrue);
         return 1;
     }
 
@@ -428,10 +903,14 @@ int main(int argc, char** argv) {
         .pNext = &drf,
         .extendedDynamicState3DepthClampEnable = VK_TRUE,
         .extendedDynamicState3PolygonMode = VK_TRUE,
+        .extendedDynamicState3ColorWriteMask = VK_TRUE,
     };
     VkPhysicalDeviceFeatures enabled = {0};
     enabled.depthClamp = VK_TRUE;
     enabled.fillModeNonSolid = VK_TRUE;
+    enabled.geometryShader = VK_TRUE;
+    enabled.independentBlend = VK_TRUE;
+    enabled.logicOp = VK_TRUE;
     const char* dev_exts[] = {VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME};
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -448,7 +927,9 @@ int main(int argc, char** argv) {
         (PFN_vkCmdSetPolygonModeEXT)vkGetDeviceProcAddr(dev, "vkCmdSetPolygonModeEXT");
     pfn_set_depth_clamp =
         (PFN_vkCmdSetDepthClampEnableEXT)vkGetDeviceProcAddr(dev, "vkCmdSetDepthClampEnableEXT");
-    if (!pfn_set_polygon_mode || !pfn_set_depth_clamp) {
+    pfn_set_write_mask =
+        (PFN_vkCmdSetColorWriteMaskEXT)vkGetDeviceProcAddr(dev, "vkCmdSetColorWriteMaskEXT");
+    if (!pfn_set_polygon_mode || !pfn_set_depth_clamp || !pfn_set_write_mask) {
         fprintf(stderr, "FAIL: EDS3 entry points not resolved\n");
         return 1;
     }
@@ -630,6 +1111,8 @@ int main(int argc, char** argv) {
     rc |= draw_toggle_case();
     rc |= draw_case(-2, -1, 0.5f, "static_pipe_after_dynamic", 1, 1);
     rc |= draw_case(-2, -1, 1.5f, "static_pipe_noclamp", 0, 0);
+    gpci.pDynamicState = &dyn;
+    rc |= wm_run(&gpci, cmd_pool, argv[3], argv[4], is_vrooom);
     if (rc != 0) {
         return 1;
     }
@@ -653,6 +1136,6 @@ int main(int argc, char** argv) {
     vkFreeMemory(dev, readback.mem, NULL);
     vkDestroyDevice(dev, NULL);
     vkDestroyInstance(inst, NULL);
-    printf("PASS: EDS3 depthClampEnable + polygonMode dynamic state\n");
+    printf("PASS: EDS3 depthClampEnable + polygonMode + colorWriteMask dynamic state\n");
     return 0;
 }

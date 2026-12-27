@@ -620,6 +620,7 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             // Only the wired subset is advertised; every other EDS3 bit stays FALSE.
             f.extendedDynamicState3DepthClampEnable = sys::VK_TRUE;
             f.extendedDynamicState3PolygonMode = sys::VK_TRUE;
+            f.extendedDynamicState3ColorWriteMask = sys::VK_TRUE;
             feat_end!(
                 sys::VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
                 extendedDynamicState3ShadingRateImageEnable
