@@ -11330,3 +11330,293 @@ fn rejects_mismatched_opvariable_initializer_on_slot_and_vars_locals() {
         );
     }
 }
+
+mod shader_clock {
+    use super::*;
+
+    const INVOCATIONS: usize = 64;
+    const SLOTS: usize = 9;
+
+    #[test]
+    fn shader_clock_compute_reads_are_ordered_and_never_merged_or_hoisted() {
+        let spv = compile_glsl(
+            "comp",
+            r#"
+            #version 450
+            #extension GL_ARB_gpu_shader_int64 : require
+            #extension GL_ARB_shader_clock : require
+            #extension GL_EXT_shader_realtime_clock : require
+            layout(local_size_x = 64) in;
+            layout(set = 0, binding = 0, std430) readonly buffer Cfg { uint iterations; };
+            layout(set = 0, binding = 1, std430) buffer Wide { uint64_t v[]; };
+            layout(set = 0, binding = 2, std430) buffer Words { uvec2 w[]; };
+            void main() {
+                uint i = gl_LocalInvocationIndex;
+                uint64_t dev0 = clockRealtimeEXT();
+                uint64_t before = clockARB();
+                uvec2 sub_words = clock2x32ARB();
+                uvec2 dev_words = clockRealtime2x32EXT();
+                uint64_t first = 0ul;
+                uint64_t last = 0ul;
+                uint backwards = 0u;
+                for (uint k = 0u; k < iterations; ++k) {
+                    uint64_t now = clockARB();
+                    if (k == 0u) {
+                        first = now;
+                    } else if (now < last) {
+                        backwards += 1u;
+                    }
+                    last = now;
+                }
+                uvec2 sub_late = clock2x32ARB();
+                uvec2 dev_late = clockRealtime2x32EXT();
+                uint64_t after = clockARB();
+                uint64_t dev1 = clockRealtimeEXT();
+                uint64_t divergent = 0ul;
+                if ((i & 1u) == 0u) {
+                    divergent = clockARB();
+                }
+                v[i * 9u + 0u] = before;
+                v[i * 9u + 1u] = first;
+                v[i * 9u + 2u] = last;
+                v[i * 9u + 3u] = after;
+                v[i * 9u + 4u] = after - before;
+                v[i * 9u + 5u] = dev0;
+                v[i * 9u + 6u] = dev1;
+                v[i * 9u + 7u] = uint64_t(backwards);
+                v[i * 9u + 8u] = divergent;
+                w[i * 4u + 0u] = sub_words;
+                w[i * 4u + 1u] = dev_words;
+                w[i * 4u + 2u] = sub_late;
+                w[i * 4u + 3u] = dev_late;
+            }
+            "#,
+        );
+
+        // A clock read is not a pure value: nothing may speculate, batch or drop it.
+        let module = SpirvModule::from_words(&spv).unwrap();
+        let reads: Vec<_> = module
+            .functions
+            .values()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions)
+            .filter(|i| i.op == Op::ReadClockKHR)
+            .collect();
+        assert_eq!(reads.len(), 10);
+        assert!(reads.iter().all(|i| !is_pure_wave_tex_op(&module, i)));
+
+        let compiled = compile_compute_shader(&spv, "main").expect("JIT compile failed");
+        for wave_w in [4u32, 16, 64] {
+            let mut iterations = 4096u32;
+            let mut wide = vec![u64::MAX; INVOCATIONS * SLOTS];
+            let mut words = vec![[u32::MAX; 2]; INVOCATIONS * 4];
+            let mut desc = DescriptorTable::default();
+            desc.buffers[0][0] = DescriptorBufferBinding {
+                ptr: (&mut iterations as *mut u32).cast(),
+                size: 4,
+            };
+            desc.buffers[0][1] = DescriptorBufferBinding {
+                ptr: wide.as_mut_ptr().cast(),
+                size: core::mem::size_of_val(wide.as_slice()) as u64,
+            };
+            desc.buffers[0][2] = DescriptorBufferBinding {
+                ptr: words.as_mut_ptr().cast(),
+                size: core::mem::size_of_val(words.as_slice()) as u64,
+            };
+
+            for base in (0..INVOCATIONS as u32).step_by(wave_w as usize) {
+                let mut ctx = ComputeWaveContext {
+                    wave_width: wave_w,
+                    local_linear_base: base,
+                    exec_mask: u64::MAX >> (64 - wave_w),
+                    local_size: [64, 1, 1],
+                    num_workgroups: [1; 3],
+                    descriptors: &desc,
+                    ..unsafe { core::mem::zeroed() }
+                };
+                unsafe { (compiled.entry_fn)(&mut ctx) };
+            }
+
+            for (i, r) in wide.as_chunks::<SLOTS>().0.iter().enumerate() {
+                let [before, first, last, after, elapsed, dev0, dev1, backwards, divergent] = *r;
+                let what = format!("wave {wave_w}, invocation {i}: {r:?}");
+                assert!(before <= first && last <= after, "{what}");
+                // Strict: a merged or loop-hoisted read would repeat the same value.
+                assert!(first < last, "{what}");
+                assert!(before < after, "{what}");
+                assert_eq!(elapsed, after - before, "{what}");
+                assert_eq!(backwards, 0, "{what}");
+                assert!(dev0 < dev1, "{what}");
+                if i % 2 == 0 {
+                    assert!(after <= divergent, "{what}");
+                } else {
+                    assert_eq!(divergent, 0, "{what}");
+                }
+                // The uvec2 forms carry the low word in x and the high word in y.
+                let join = |w: [u32; 2]| (u64::from(w[1]) << 32) | u64::from(w[0]);
+                let [sub, dev, sub_late, dev_late] =
+                    core::array::from_fn(|k| join(words[i * 4 + k]));
+                assert!(before <= sub && sub <= first, "{what}, sub {sub}");
+                assert!(
+                    last <= sub_late && sub_late <= after,
+                    "{what}, sub {sub_late}"
+                );
+                assert!(sub < sub_late, "{what}, sub {sub} {sub_late}");
+                assert!(
+                    dev0 <= dev && dev < dev_late,
+                    "{what}, dev {dev} {dev_late}"
+                );
+                assert!(dev_late <= dev1, "{what}, dev {dev_late}");
+            }
+        }
+    }
+
+    #[test]
+    fn shader_clock_read_stays_with_a_lane_that_left_the_loop() {
+        // Raw SPIR-V: a loop-body read used after the merge without a phi, as optimizers emit.
+        // Lane `i` leaves after `4096 * i + 1` iterations and must keep its own last read.
+        let ext: Vec<u32> = b"SPV_KHR_shader_clock\0\0\0\0"
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        let code: &[(Op, &[u32])] = &[
+            (Op::Capability, &[1]),    // Shader
+            (Op::Capability, &[11]),   // Int64
+            (Op::Capability, &[5055]), // ShaderClockKHR
+            (Op::Extension, &ext),
+            (Op::MemoryModel, &[0, 1]),
+            (Op::EntryPoint, &[5, 20, 0x6e69616d, 0, 9, 13]),
+            (Op::ExecutionMode, &[20, 17, 4, 1, 1]),
+            (Op::Decorate, &[9, 11, 29]), // LocalInvocationIndex
+            (Op::Decorate, &[10, 6, 8]),
+            (Op::Decorate, &[11, 2]),
+            (Op::MemberDecorate, &[11, 0, 35, 0]),
+            (Op::Decorate, &[13, 34, 0]),
+            (Op::Decorate, &[13, 33, 0]),
+            (Op::TypeVoid, &[1]),
+            (Op::TypeFunction, &[2, 1]),
+            (Op::TypeInt, &[3, 32, 0]),
+            (Op::TypeInt, &[4, 64, 0]),
+            (Op::TypeBool, &[5]),
+            (Op::Constant, &[3, 6, 0]),
+            (Op::Constant, &[3, 7, 1]),
+            (Op::Constant, &[3, 15, 4096]),
+            (Op::Constant, &[3, 16, 3]), // Subgroup scope
+            (Op::TypePointer, &[8, 1, 3]),
+            (Op::Variable, &[8, 9, 1]),
+            (Op::TypeRuntimeArray, &[10, 4]),
+            (Op::TypeStruct, &[11, 10]),
+            (Op::TypePointer, &[12, 12, 11]),
+            (Op::Variable, &[12, 13, 12]),
+            (Op::TypePointer, &[14, 12, 4]),
+            (Op::Function, &[1, 20, 0, 2]),
+            (Op::Label, &[21]),
+            (Op::Load, &[3, 30, 9]),
+            (Op::IMul, &[3, 36, 30, 15]),
+            (Op::IAdd, &[3, 31, 36, 7]),
+            (Op::Branch, &[22]),
+            (Op::Label, &[22]),
+            (Op::Phi, &[3, 32, 6, 21, 34, 24]),
+            (Op::LoopMerge, &[25, 24, 0]),
+            (Op::Branch, &[23]),
+            (Op::Label, &[23]),
+            (Op::ReadClockKHR, &[4, 33, 16]),
+            (Op::Branch, &[24]),
+            (Op::Label, &[24]),
+            (Op::IAdd, &[3, 34, 32, 7]),
+            (Op::ULessThan, &[5, 35, 34, 31]),
+            (Op::BranchConditional, &[35, 22, 25]),
+            (Op::Label, &[25]),
+            (Op::AccessChain, &[14, 37, 13, 6, 30]),
+            (Op::Store, &[37, 33]),
+            (Op::Return, &[]),
+            (Op::FunctionEnd, &[]),
+        ];
+        let mut spv = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 40, 0];
+        for &(op, operands) in code {
+            spv.extend(spv_inst(op, operands));
+        }
+
+        let compiled = compile_compute_shader(&spv, "main").expect("JIT compile failed");
+        let mut out = [u64::MAX; 4];
+        let mut desc = DescriptorTable::default();
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr().cast(),
+            size: 32,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 0xf,
+            local_size: [4, 1, 1],
+            num_workgroups: [1; 3],
+            descriptors: &desc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (compiled.entry_fn)(&mut ctx) };
+        assert!(out.windows(2).all(|w| w[0] < w[1]), "{out:?}");
+    }
+
+    #[test]
+    fn shader_clock_runs_in_vertex_and_fragment_stages() {
+        let vs = compile_glsl(
+            "vert",
+            r#"
+            #version 450
+            #extension GL_ARB_gpu_shader_int64 : require
+            #extension GL_ARB_shader_clock : require
+            void main() {
+                uint64_t now = clockARB();
+                gl_Position = vec4(float(now > 0ul), 0.0, 0.0, 1.0);
+            }
+            "#,
+        );
+        compile_vertex_shader(&vs, "main").expect("VS JIT compile failed");
+
+        let fs = compile_glsl(
+            "frag",
+            r#"
+            #version 450
+            #extension GL_ARB_gpu_shader_int64 : require
+            #extension GL_ARB_shader_clock : require
+            layout(set = 0, binding = 0, std430) buffer Out { uint64_t v[]; };
+            layout(location = 0) out vec4 color;
+            void main() {
+                uint64_t t0 = clockARB();
+                uint64_t t1 = t0;
+                for (uint k = 0u; k < 4096u; ++k) {
+                    t1 = clockARB();
+                }
+                v[0] = t0;
+                v[1] = t1;
+                color = vec4(t1 > t0);
+            }
+            "#,
+        );
+        let fs = compile_fragment_shader(&fs, "main").expect("FS JIT compile failed");
+        let mut out = [u64::MAX; 2];
+        let mut desc = DescriptorTable::default();
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr().cast(),
+            size: 16,
+        };
+        let setup = TriangleSetup::default();
+        let mut color = [0.0; 256];
+        let mut depth = [0.0; 64];
+        // One covered lane and three helper lanes.
+        let mut ctx = FragmentWaveContext {
+            wave_width: 4,
+            exec_mask: 0xf,
+            live_mask: 0x1,
+            tri: &setup,
+            z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
+            out_color: color.as_mut_ptr(),
+            out_depth: depth.as_mut_ptr(),
+            descriptors: &desc,
+            ..Default::default()
+        };
+        unsafe { (fs.entry_fn)(&mut ctx) };
+        assert!(out[0] != u64::MAX && out[0] < out[1], "{out:?}");
+    }
+}

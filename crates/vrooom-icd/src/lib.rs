@@ -361,6 +361,7 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_GOOGLE_display_timing",
     "VK_KHR_shader_integer_dot_product",
     "VK_KHR_shader_expect_assume",
+    "VK_KHR_shader_clock",
     "VK_KHR_shader_float_controls2",
     "VK_KHR_shader_subgroup_rotate",
     "VK_KHR_shader_maximal_reconvergence",
@@ -1186,6 +1187,31 @@ mod tests {
         assert!(end.is_some());
         assert_eq!(feat.shaderOutputViewportIndex, sys::VK_TRUE);
         assert_eq!(feat.shaderOutputLayer, sys::VK_TRUE);
+    }
+
+    #[test]
+    fn shader_clock_extension_and_both_features_are_advertised() {
+        assert!(DEVICE_EXTENSIONS.contains(&"VK_KHR_shader_clock"));
+        let mut feat = sys::VkPhysicalDeviceShaderClockFeaturesKHR {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR,
+            ..Default::default()
+        };
+        let node = core::ptr::from_mut(&mut feat).cast();
+        assert!(unsafe { fill_feature_struct_node(node) }.is_some());
+        assert_eq!(feat.shaderSubgroupClock, sys::VK_TRUE);
+        assert_eq!(feat.shaderDeviceClock, sys::VK_TRUE);
+
+        // Device creation accepts the struct with both bits off or both bits on.
+        for enabled in [sys::VK_FALSE, sys::VK_TRUE] {
+            feat.shaderSubgroupClock = enabled;
+            feat.shaderDeviceClock = enabled;
+            let ci = sys::VkDeviceCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                pNext: core::ptr::from_ref(&feat).cast(),
+                ..unsafe { core::mem::zeroed() }
+            };
+            assert!(unsafe { validate_device_create_features(&ci) });
+        }
     }
 
     #[test]

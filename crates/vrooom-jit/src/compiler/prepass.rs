@@ -3928,7 +3928,7 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
 /// `loop_hdr_escaping_ids` tracks the exact subset of loop-header definitions
 /// read outside their enclosing loop (the only defs needing `pre_init_blk`
 /// zero-initialization and `in_loop_hdr_emit` lane-blending).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct FuncSsaPlan {
     pub(super) direct_ok_ids: HashSet<u32>,
     pub(super) loop_hdr_escaping_ids: HashSet<u32>,

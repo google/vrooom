@@ -112,6 +112,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_KHR_compute_shader_derivatives",
     "VK_KHR_shader_integer_dot_product",
     "VK_KHR_shader_expect_assume",
+    "VK_KHR_shader_clock",
     "VK_KHR_uniform_buffer_standard_layout",
     "VK_EXT_scalar_block_layout",
     "VK_EXT_host_query_reset",

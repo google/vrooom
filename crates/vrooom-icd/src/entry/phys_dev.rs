@@ -850,6 +850,12 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             f.shaderExpectAssume = sys::VK_TRUE;
             feat_end!(sys::VkPhysicalDeviceShaderExpectAssumeFeatures, shaderExpectAssume)
         }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceShaderClockFeaturesKHR>(node);
+            f.shaderSubgroupClock = sys::VK_TRUE;
+            f.shaderDeviceClock = sys::VK_TRUE;
+            feat_end!(sys::VkPhysicalDeviceShaderClockFeaturesKHR, shaderDeviceClock)
+        }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceShaderFloatControls2Features>(node);
             f.shaderFloatControls2 = sys::VK_TRUE;

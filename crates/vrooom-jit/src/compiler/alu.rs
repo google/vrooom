@@ -4312,6 +4312,36 @@ impl<'a> WaveLowerer<'a> {
                 self.define_ssa(rid, rt, a);
                 Ok(())
             }
+            Op::ReadClockKHR => {
+                let (rt, rid) = self.inst_result_pair(inst)?;
+                // Cranelift never merges or moves a call, so every SPIR-V read stays a distinct
+                // read at its own program point. The validator limits the scope operand to
+                // Subgroup or Device, and one host clock serves both.
+                let call = self.fb.ins().call(self.math.read_clock, &[]);
+                let now = self.fb.inst_results(call)[0];
+                let comps = if self.clif_scalar_vec_ty(rt) == types::I64 {
+                    vec![now; 4]
+                } else {
+                    // `uvec2` result: x holds the low word and y the high word.
+                    let lo = self.fb.ins().ireduce(types::I32, now);
+                    let hi = self.fb.ins().ushr_imm_u(now, 32);
+                    let hi = self.fb.ins().ireduce(types::I32, hi);
+                    vec![
+                        self.fb.ins().splat(types::I32X4, lo),
+                        self.fb.ins().splat(types::I32X4, hi),
+                    ]
+                };
+                // A loop runs this again for the lanes still inside, so only active lanes may
+                // take the new value: a lane that left keeps its own last read. `define_ssa`
+                // blends only the values its plan lists as escaping a loop, never direct ones.
+                let plan = std::sync::Arc::make_mut(&mut self.ssa_plan);
+                plan.direct_ok_ids.remove(&rid);
+                plan.loop_hdr_escaping_ids.insert(rid);
+                let outer = core::mem::replace(&mut self.in_loop_hdr_emit, true);
+                self.define_ssa(rid, rt, SimdVal::Vector(comps));
+                self.in_loop_hdr_emit = outer;
+                Ok(())
+            }
             Op::AssumeTrueKHR => Ok(()),
             Op::ExpectKHR => {
                 let (rt, rid) = self.inst_result_pair(inst)?;

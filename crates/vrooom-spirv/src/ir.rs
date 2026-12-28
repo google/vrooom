@@ -3742,6 +3742,21 @@ impl SpirvModule {
                                     return mismatch();
                                 }
                             }
+                            // VUID-StandaloneSpirv-OpReadClockKHR-04652: Subgroup or Device.
+                            Op::ReadClockKHR => {
+                                let scope = match ops.get(2).and_then(|id| self.consts.get(id)) {
+                                    Some(SpirvConst::Scalar { bits, .. }) => Some(*bits),
+                                    _ => None,
+                                };
+                                if !matches!(scope, Some(1 | 3))
+                                    || !matches!(
+                                        rt_kind,
+                                        Some((ScalarKind::Int(64), 1) | (ScalarKind::Int(32), 2))
+                                    )
+                                {
+                                    return mismatch();
+                                }
+                            }
                             Op::CopyObject => {
                                 if ops.get(2).and_then(|id| val_types.get(id)) != Some(&rt) {
                                     return mismatch();
@@ -5008,6 +5023,38 @@ mod tests {
 
     fn base_header(bound: u32) -> Vec<u32> {
         vec![crate::SPIRV_MAGIC, 0x0001_0600, 0, bound, 0]
+    }
+
+    #[test]
+    fn read_clock_requires_subgroup_or_device_scope_and_a_64_bit_result() {
+        let validate = |result_ty: u32, scope: u32| {
+            let mut w = base_header(16);
+            w.extend(mk_inst(Op::TypeVoid, &[1]));
+            w.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+            w.extend(mk_inst(Op::TypeInt, &[3, 32, 0]));
+            w.extend(mk_inst(Op::TypeInt, &[4, 64, 0]));
+            w.extend(mk_inst(Op::TypeVector, &[5, 3, 2]));
+            w.extend(mk_inst(Op::Constant, &[3, 6, scope]));
+            w.extend(mk_inst(Op::Function, &[1, 7, 0, 2]));
+            w.extend(mk_inst(Op::Label, &[8]));
+            w.extend(mk_inst(Op::ReadClockKHR, &[result_ty, 9, 6]));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            SpirvModule::from_words(&w).unwrap().validate_for_jit()
+        };
+        // Scope 1 is Device and 3 is Subgroup (VUID-StandaloneSpirv-OpReadClockKHR-04652).
+        for result_ty in [4, 5] {
+            for scope in [1, 3] {
+                assert!(validate(result_ty, scope).is_ok(), "{result_ty} {scope}");
+            }
+            for scope in [0, 2, 4] {
+                assert!(validate(result_ty, scope).is_err(), "{result_ty} {scope}");
+            }
+        }
+        assert!(
+            validate(3, 3).is_err(),
+            "a 32-bit scalar cannot hold the clock"
+        );
     }
 
     #[test]
