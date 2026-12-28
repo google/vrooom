@@ -545,6 +545,7 @@ static void clamp_properties_10(VkPhysicalDeviceProperties* p) {
     if (l->nonCoherentAtomSize < 64) l->nonCoherentAtomSize = 64;
 }
 
+#if defined(VK_VERSION_1_4) || defined(VK_EXT_host_image_copy)
 static int is_supported_host_image_copy_layout(VkImageLayout layout) {
     switch (layout) {
         case VK_IMAGE_LAYOUT_GENERAL:
@@ -574,12 +575,31 @@ static int is_supported_host_image_copy_layout(VkImageLayout layout) {
     }
 }
 
-static void filter_host_image_copy_layouts(uint32_t* pCount, VkImageLayout* pLayouts) {
-    if (!pCount) return;
-    if (!pLayouts) {
-        if (*pCount > 17) *pCount = 17;
-        return;
+static void filter_hic_layout_array(
+    const VkImageLayout* raw,
+    uint32_t raw_count,
+    uint32_t caller_cap,
+    uint32_t* pCallerCount,
+    VkImageLayout* pCallerLayouts) {
+    if (!pCallerCount) return;
+    uint32_t filtered = 0;
+    for (uint32_t i = 0; i < raw_count; ++i) {
+        if (is_supported_host_image_copy_layout(raw[i])) {
+            if (pCallerLayouts && filtered < caller_cap) {
+                pCallerLayouts[filtered] = raw[i];
+            }
+            filtered++;
+        }
     }
+    if (!pCallerLayouts) {
+        *pCallerCount = filtered;
+    } else {
+        *pCallerCount = (filtered < caller_cap) ? filtered : caller_cap;
+    }
+}
+
+static void filter_hic_layouts_inplace_fallback(uint32_t* pCount, VkImageLayout* pLayouts) {
+    if (!pCount || !pLayouts) return;
     uint32_t dst = 0;
     for (uint32_t i = 0; i < *pCount; ++i) {
         if (is_supported_host_image_copy_layout(pLayouts[i])) {
@@ -588,6 +608,146 @@ static void filter_host_image_copy_layouts(uint32_t* pCount, VkImageLayout* pLay
     }
     *pCount = dst;
 }
+
+typedef struct {
+    VkBaseOutStructure* node;
+    uint32_t src_cap;
+    uint32_t dst_cap;
+} HicSavedCaps;
+
+static void query_and_filter_hic_node(
+    PFN_vkGetPhysicalDeviceProperties2 fn,
+    VkPhysicalDevice physicalDevice,
+    VkBaseOutStructure* node,
+    uint32_t caller_src_cap,
+    uint32_t caller_dst_cap) {
+    uint32_t* pCallerSrcCount = NULL;
+    VkImageLayout* pCallerSrcLayouts = NULL;
+    uint32_t* pCallerDstCount = NULL;
+    VkImageLayout* pCallerDstLayouts = NULL;
+#ifdef VK_VERSION_1_4
+    if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES) {
+        VkPhysicalDeviceVulkan14Properties* p14 = (VkPhysicalDeviceVulkan14Properties*)node;
+        pCallerSrcCount = &p14->copySrcLayoutCount;
+        pCallerSrcLayouts = p14->pCopySrcLayouts;
+        pCallerDstCount = &p14->copyDstLayoutCount;
+        pCallerDstLayouts = p14->pCopyDstLayouts;
+    }
+#endif
+#ifdef VK_EXT_host_image_copy
+    if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES_EXT) {
+        VkPhysicalDeviceHostImageCopyPropertiesEXT* hic =
+            (VkPhysicalDeviceHostImageCopyPropertiesEXT*)node;
+        pCallerSrcCount = &hic->copySrcLayoutCount;
+        pCallerSrcLayouts = hic->pCopySrcLayouts;
+        pCallerDstCount = &hic->copyDstLayoutCount;
+        pCallerDstLayouts = hic->pCopyDstLayouts;
+    }
+#elif defined(VK_VERSION_1_4)
+    if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES) {
+        VkPhysicalDeviceHostImageCopyProperties* hic =
+            (VkPhysicalDeviceHostImageCopyProperties*)node;
+        pCallerSrcCount = &hic->copySrcLayoutCount;
+        pCallerSrcLayouts = hic->pCopySrcLayouts;
+        pCallerDstCount = &hic->copyDstLayoutCount;
+        pCallerDstLayouts = hic->pCopyDstLayouts;
+    }
+#endif
+    if (!pCallerSrcCount || !pCallerDstCount) return;
+
+    // Query the underlying driver's full raw layout list via a standalone struct so both the
+    // NULL-query count and the populated query observe all layouts without truncating valid
+    // VROOOM-supported layouts appearing after unsupported host layouts (Vulkan §12.7).
+    uint32_t raw_src_cap = 0;
+    uint32_t raw_dst_cap = 0;
+    VkImageLayout* raw_src = NULL;
+    VkImageLayout* raw_dst = NULL;
+
+#ifdef VK_VERSION_1_4
+    if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES) {
+        VkPhysicalDeviceVulkan14Properties q14;
+        memset(&q14, 0, sizeof(q14));
+        q14.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES;
+        VkPhysicalDeviceProperties2 q2;
+        memset(&q2, 0, sizeof(q2));
+        q2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        q2.pNext = &q14;
+        fn(physicalDevice, &q2);
+        raw_src_cap = q14.copySrcLayoutCount;
+        raw_dst_cap = q14.copyDstLayoutCount;
+        if (raw_src_cap > 0) {
+            raw_src = (VkImageLayout*)calloc((size_t)raw_src_cap, sizeof(VkImageLayout));
+        }
+        if (raw_dst_cap > 0) {
+            raw_dst = (VkImageLayout*)calloc((size_t)raw_dst_cap, sizeof(VkImageLayout));
+        }
+        if ((raw_src_cap > 0 && !raw_src) || (raw_dst_cap > 0 && !raw_dst)) {
+            free(raw_src);
+            free(raw_dst);
+            filter_hic_layouts_inplace_fallback(pCallerSrcCount, pCallerSrcLayouts);
+            filter_hic_layouts_inplace_fallback(pCallerDstCount, pCallerDstLayouts);
+            return;
+        }
+        q14.copySrcLayoutCount = raw_src_cap;
+        q14.pCopySrcLayouts = raw_src;
+        q14.copyDstLayoutCount = raw_dst_cap;
+        q14.pCopyDstLayouts = raw_dst;
+        fn(physicalDevice, &q2);
+        uint32_t got_src = (q14.copySrcLayoutCount < raw_src_cap) ? q14.copySrcLayoutCount : raw_src_cap;
+        uint32_t got_dst = (q14.copyDstLayoutCount < raw_dst_cap) ? q14.copyDstLayoutCount : raw_dst_cap;
+        filter_hic_layout_array(raw_src, got_src, caller_src_cap, pCallerSrcCount, pCallerSrcLayouts);
+        filter_hic_layout_array(raw_dst, got_dst, caller_dst_cap, pCallerDstCount, pCallerDstLayouts);
+        free(raw_src);
+        free(raw_dst);
+        return;
+    }
+#endif
+#if defined(VK_EXT_host_image_copy) || defined(VK_VERSION_1_4)
+    {
+#ifdef VK_EXT_host_image_copy
+        VkPhysicalDeviceHostImageCopyPropertiesEXT qhic;
+        memset(&qhic, 0, sizeof(qhic));
+        qhic.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES_EXT;
+#else
+        VkPhysicalDeviceHostImageCopyProperties qhic;
+        memset(&qhic, 0, sizeof(qhic));
+        qhic.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES;
+#endif
+        VkPhysicalDeviceProperties2 q2;
+        memset(&q2, 0, sizeof(q2));
+        q2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        q2.pNext = &qhic;
+        fn(physicalDevice, &q2);
+        raw_src_cap = qhic.copySrcLayoutCount;
+        raw_dst_cap = qhic.copyDstLayoutCount;
+        if (raw_src_cap > 0) {
+            raw_src = (VkImageLayout*)calloc((size_t)raw_src_cap, sizeof(VkImageLayout));
+        }
+        if (raw_dst_cap > 0) {
+            raw_dst = (VkImageLayout*)calloc((size_t)raw_dst_cap, sizeof(VkImageLayout));
+        }
+        if ((raw_src_cap > 0 && !raw_src) || (raw_dst_cap > 0 && !raw_dst)) {
+            free(raw_src);
+            free(raw_dst);
+            filter_hic_layouts_inplace_fallback(pCallerSrcCount, pCallerSrcLayouts);
+            filter_hic_layouts_inplace_fallback(pCallerDstCount, pCallerDstLayouts);
+            return;
+        }
+        qhic.copySrcLayoutCount = raw_src_cap;
+        qhic.pCopySrcLayouts = raw_src;
+        qhic.copyDstLayoutCount = raw_dst_cap;
+        qhic.pCopyDstLayouts = raw_dst;
+        fn(physicalDevice, &q2);
+        uint32_t got_src = (qhic.copySrcLayoutCount < raw_src_cap) ? qhic.copySrcLayoutCount : raw_src_cap;
+        uint32_t got_dst = (qhic.copyDstLayoutCount < raw_dst_cap) ? qhic.copyDstLayoutCount : raw_dst_cap;
+        filter_hic_layout_array(raw_src, got_src, caller_src_cap, pCallerSrcCount, pCallerSrcLayouts);
+        filter_hic_layout_array(raw_dst, got_dst, caller_dst_cap, pCallerDstCount, pCallerDstLayouts);
+        free(raw_src);
+        free(raw_dst);
+    }
+#endif
+}
+#endif
 
 static void clamp_properties_pnext(void* pNext) {
     VkBaseOutStructure* s = (VkBaseOutStructure*)pNext;
@@ -822,21 +982,6 @@ static void clamp_properties_pnext(void* pNext) {
             if (p14->maxCombinedImageSamplerDescriptorCount > 1) {
                 p14->maxCombinedImageSamplerDescriptorCount = 1;
             }
-            filter_host_image_copy_layouts(&p14->copySrcLayoutCount, p14->pCopySrcLayouts);
-            filter_host_image_copy_layouts(&p14->copyDstLayoutCount, p14->pCopyDstLayouts);
-#endif
-#ifdef VK_EXT_host_image_copy
-        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES_EXT) {
-            VkPhysicalDeviceHostImageCopyPropertiesEXT* hic =
-                (VkPhysicalDeviceHostImageCopyPropertiesEXT*)s;
-            filter_host_image_copy_layouts(&hic->copySrcLayoutCount, hic->pCopySrcLayouts);
-            filter_host_image_copy_layouts(&hic->copyDstLayoutCount, hic->pCopyDstLayouts);
-#elif defined(VK_VERSION_1_4)
-        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES) {
-            VkPhysicalDeviceHostImageCopyProperties* hic =
-                (VkPhysicalDeviceHostImageCopyProperties*)s;
-            filter_host_image_copy_layouts(&hic->copySrcLayoutCount, hic->pCopySrcLayouts);
-            filter_host_image_copy_layouts(&hic->copyDstLayoutCount, hic->pCopyDstLayouts);
 #endif
 #ifdef VK_KHR_maintenance5
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR) {
@@ -1233,32 +1378,78 @@ static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceProperties(
     clamp_properties_10(pProperties);
 }
 
+static void compat_get_physical_device_properties2_impl(
+    PFN_vkGetPhysicalDeviceProperties2 fn,
+    VkPhysicalDevice physicalDevice,
+    VkPhysicalDeviceProperties2* pProperties) {
+#if defined(VK_VERSION_1_4) || defined(VK_EXT_host_image_copy)
+    HicSavedCaps saved[8];
+    uint32_t saved_count = 0;
+    if (pProperties) {
+        VkBaseOutStructure* s = (VkBaseOutStructure*)pProperties->pNext;
+        while (s && saved_count < 8) {
+#ifdef VK_VERSION_1_4
+            if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES) {
+                VkPhysicalDeviceVulkan14Properties* p14 = (VkPhysicalDeviceVulkan14Properties*)s;
+                saved[saved_count].node = s;
+                saved[saved_count].src_cap = p14->copySrcLayoutCount;
+                saved[saved_count].dst_cap = p14->copyDstLayoutCount;
+                saved_count++;
+            }
+#endif
+#ifdef VK_EXT_host_image_copy
+            if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES_EXT) {
+                VkPhysicalDeviceHostImageCopyPropertiesEXT* hic =
+                    (VkPhysicalDeviceHostImageCopyPropertiesEXT*)s;
+                saved[saved_count].node = s;
+                saved[saved_count].src_cap = hic->copySrcLayoutCount;
+                saved[saved_count].dst_cap = hic->copyDstLayoutCount;
+                saved_count++;
+            }
+#elif defined(VK_VERSION_1_4)
+            if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES) {
+                VkPhysicalDeviceHostImageCopyProperties* hic =
+                    (VkPhysicalDeviceHostImageCopyProperties*)s;
+                saved[saved_count].node = s;
+                saved[saved_count].src_cap = hic->copySrcLayoutCount;
+                saved[saved_count].dst_cap = hic->copyDstLayoutCount;
+                saved_count++;
+            }
+#endif
+            s = s->pNext;
+        }
+    }
+#endif
+    fn(physicalDevice, pProperties);
+    if (pProperties) {
+        clamp_properties_10(&pProperties->properties);
+        clamp_properties_pnext(pProperties->pNext);
+#if defined(VK_VERSION_1_4) || defined(VK_EXT_host_image_copy)
+        for (uint32_t i = 0; i < saved_count; ++i) {
+            query_and_filter_hic_node(
+                fn, physicalDevice, saved[i].node, saved[i].src_cap, saved[i].dst_cap);
+        }
+#endif
+    }
+}
+
 static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceProperties2(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties) {
     InstanceData* id = find_instance(physicalDevice);
     if (!id || !id->GetPhysicalDeviceProperties2) return;
-    id->GetPhysicalDeviceProperties2(physicalDevice, pProperties);
-    if (pProperties) {
-        clamp_properties_10(&pProperties->properties);
-        clamp_properties_pnext(pProperties->pNext);
-    }
+    compat_get_physical_device_properties2_impl(
+        id->GetPhysicalDeviceProperties2, physicalDevice, pProperties);
 }
 
 static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceProperties2KHR(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties) {
     InstanceData* id = find_instance(physicalDevice);
     if (!id) return;
-    if (id->GetPhysicalDeviceProperties2KHR) {
-        id->GetPhysicalDeviceProperties2KHR(physicalDevice, pProperties);
-    } else if (id->GetPhysicalDeviceProperties2) {
-        id->GetPhysicalDeviceProperties2(physicalDevice, pProperties);
-    } else {
-        return;
-    }
-    if (pProperties) {
-        clamp_properties_10(&pProperties->properties);
-        clamp_properties_pnext(pProperties->pNext);
-    }
+    PFN_vkGetPhysicalDeviceProperties2 fn = id->GetPhysicalDeviceProperties2KHR
+        ? id->GetPhysicalDeviceProperties2KHR
+        : id->GetPhysicalDeviceProperties2;
+    if (!fn) return;
+    compat_get_physical_device_properties2_impl(fn, physicalDevice, pProperties);
 }
 
 static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceMultisamplePropertiesEXT(

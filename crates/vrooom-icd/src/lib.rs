@@ -64,6 +64,8 @@ pub mod fuzz_probes {
 
         let hdr_sz = core::mem::size_of::<CmdDrawMultiPayload>();
         if data.len() >= hdr_sz {
+            // SAFETY: `CmdDrawMultiPayload` is a plain-data `#[repr(C)]` struct of `u32` fields
+            // and `data.len() >= hdr_sz`, so an unaligned read of `hdr_sz` bytes is valid.
             let hdr =
                 unsafe { core::ptr::read_unaligned(data.as_ptr().cast::<CmdDrawMultiPayload>()) };
             let tail = &data[hdr_sz..];
@@ -132,6 +134,8 @@ pub mod fuzz_probes {
                 .cast(),
             supported: 0,
         };
+        // SAFETY: `get_descriptor_set_layout_support` ignores `_device`, and `&dsl_ci` / `&mut sup`
+        // (along with their `pNext` chains and backing arrays) are valid stack references.
         unsafe {
             crate::VrooomDriver::get_descriptor_set_layout_support(
                 core::ptr::null_mut(),
@@ -2966,8 +2970,10 @@ mod tests {
     #[cfg(not(target_os = "android"))]
     #[test]
     fn non_android_sync_fd_export_consumes_temp_fd_and_uses_efd_semaphore() {
-        // 1. Export SYNC_FD must consume `temp_fd` first instead of returning an unsignaled perm_fd.
+        // 1. Export SYNC_FD must consume `temp_fd` first AND restore the permanent payload
+        //    untouched (Vulkan §7.4.3 / §7.4.5).
         let sem = SemaphoreState::new_with_export(true);
+        sem.signal(); // permanent payload is signaled before temp import
         let imported = unsafe {
             libc::eventfd(
                 1,
@@ -2988,6 +2994,18 @@ mod tests {
         let n = unsafe { libc::read(exported, (&mut val as *mut u64).cast(), 8) };
         assert_eq!((n, val), (8, 1));
         unsafe { libc::close(exported) };
+        // Permanent payload must still be signaled after exporting the temporary SYNC_FD!
+        let perm_exported = sem
+            .export_fd(sys::VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT)
+            .expect("export SYNC_FD of restored permanent payload should succeed");
+        let mut pval: u64 = 0;
+        let pn = unsafe { libc::read(perm_exported, (&mut pval as *mut u64).cast(), 8) };
+        assert_eq!(
+            (pn, pval),
+            (8, 1),
+            "exporting temporary SYNC_FD must not wipe permanent signaled state"
+        );
+        unsafe { libc::close(perm_exported) };
 
         // 2. Lazy `perm_fd` created on export must use `EFD_SEMAPHORE` (one signal per read).
         let sem2 = SemaphoreState::new_with_export(false);

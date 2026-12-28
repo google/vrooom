@@ -1572,9 +1572,9 @@ impl<'a> WaveLowerer<'a> {
                         self.cf_boundary_labels.push(merge_block);
                         self.cf_boundary_labels.push(cur_label);
                         self.emit_region(continue_block, Some(cur_label), Some(inner_ctx), None)?;
-                        self.cf_boundary_labels.truncate(saved_blen);
                         self.pop_cf_arm();
                     }
+                    self.cf_boundary_labels.truncate(saved_blen);
                     self.pop_cf_arm();
                     self.cf_depth = saved_cf;
                     self.fb.ins().jump(clif_hdr, &[]);
@@ -2521,6 +2521,7 @@ impl<'a> WaveLowerer<'a> {
         let saved_callee_early_ret = self.callee_early_returned;
         let saved_in_hdr_call = core::mem::replace(&mut self.in_loop_hdr_emit, false);
         let saved_hdr_rec = core::mem::take(&mut self.hdr_var_recording);
+        let saved_outer_loop_pre_init = self.outer_loop_pre_init_vars.take();
         let saved_early_events = self.early_exit_events;
         self.call_depth += 1;
         let emit_res = if let Some(first_blk) = callee.blocks.first() {
@@ -2532,6 +2533,7 @@ impl<'a> WaveLowerer<'a> {
         self.pop_cf_arm();
         self.ssa_plan = saved_ssa_plan;
         self.cur_func_has_barriers = saved_cur_func_bar;
+        self.outer_loop_pre_init_vars = saved_outer_loop_pre_init;
         self.hdr_var_recording = saved_hdr_rec;
         self.in_loop_hdr_emit = saved_in_hdr_call;
         self.callee_early_returned = saved_callee_early_ret;

@@ -2408,7 +2408,7 @@ fn trilinear_wave_simd_truncated_paired_mip_matches_scalar() {
     // Trilinear sampling at LOD 0.5 must interpolate valid mip 0 with `robust_oob_texel` rather
     // than discarding mip 0 and filling the whole output with OOB.
     let mut mip0_data = [0u8; 8 * 8 * 4];
-    for px in mip0_data.chunks_exact_mut(4) {
+    for px in mip0_data.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[200, 100, 50, 240]);
     }
     let mut desc = Box::new(DescriptorTable::default());
@@ -2580,7 +2580,7 @@ fn compressed_2d_truncated_alpha_and_wave_block_cache_parity() {
     //    must match per-quad scalar sampling bit-for-bit.
     // 8x8 mip 0 (4 blocks = 32B) + 4x4 mip 1 (1 block = 8B) = 40 bytes.
     let mut bc_data = [0u8; 40];
-    for (idx, blk) in bc_data.chunks_exact_mut(8).enumerate() {
+    for (idx, blk) in bc_data.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         let c0: u16 = ((idx as u16 * 7 + 5) << 11) | ((idx as u16 * 11 + 3) << 5) | 0x1F;
         let c1: u16 = ((idx as u16 * 3 + 1) << 11) | 0x0010;
         blk[0..2].copy_from_slice(&c0.to_le_bytes());

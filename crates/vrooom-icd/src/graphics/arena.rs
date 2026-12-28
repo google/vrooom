@@ -1081,7 +1081,7 @@ impl GraphicsArena {
 
             if !bound {
                 cache.flush_color_matching_ptr(att.ptr);
-                if slot_idx == 0 {
+                if cmd.color_slot == 0 || slot_idx == 0 {
                     unsafe {
                         self.fast_clear
                             .color

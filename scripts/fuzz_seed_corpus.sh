@@ -13,14 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Seeds `fuzz/corpus/{fuzz_spirv_parse_validate,fuzz_jit_compile}` from in-tree
-# GLSL/SPIR-V test shaders and any extra shader directories passed as arguments.
+# Seeds `fuzz/corpus/{fuzz_spirv_parse_validate,fuzz_jit_compile,fuzz_binary_deserializers}`
+# from in-tree GLSL/SPIR-V test shaders, `examples/shadertoy/`, synthetic seeds, and any
+# extra shader directories passed as arguments.
 
 set -euo pipefail
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     echo "Usage: $(basename "$0") [extra_spv_dir ...]"
-    echo "Seeds fuzz/corpus/{fuzz_spirv_parse_validate,fuzz_jit_compile} from tests/shaders and optional extra directories."
+    echo "Seeds fuzz/corpus/{fuzz_spirv_parse_validate,fuzz_jit_compile,fuzz_binary_deserializers} from tests/shaders, examples/shadertoy, and optional extra directories."
     exit 0
 fi
 
@@ -153,7 +154,7 @@ fi
 printf 'VROOMBC4\x00\x00\x00\x00\x00\x00\x00\x00' > "${CORPUS_BIN}/seed_vroombc4.bin"
 printf 'VROOMBG7\x00\x00\x00\x00\x00\x00\x00\x00' > "${CORPUS_BIN}/seed_vroombg7.bin"
 
-# 2. Copy prebuilt .spv seeds from in-tree tests/ and any caller-supplied directories.
+# 3. Copy prebuilt .spv seeds from in-tree tests/ and any caller-supplied directories.
 for dir in "${ROOT}/tests/shaders" "$@"; do
     [[ -d "${dir}" ]] || continue
     while IFS= read -r -d '' spv; do

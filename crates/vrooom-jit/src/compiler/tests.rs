@@ -12812,4 +12812,125 @@ pub(super) mod shader_clock {
             "wrapping/negative RawAddr steps must poison to 0 while valid negative OpPtrAccessChain succeeds"
         );
     }
+
+    #[test]
+    fn barrier_outer_loop_calling_barrier_free_helper_with_loop_verifies_and_runs() {
+        // Outer loop executes OpControlBarrier (enabling barrier coroutine), then calls a
+        // barrier-free helper containing a loop whose header defines an escaping SSA value.
+        // `emit_function_call` must save/clear `outer_loop_pre_init_vars` so the helper's loop
+        // initializes its own escaping variable after the outer barrier rather than routing it
+        // to the outer loop's `pre_init_blk` (where `spill_candidates.truncate` would drop it).
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0500, 0, 120, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1])); // Logical GLSL450
+        w.extend(spv_inst(Op::EntryPoint, &[5, 40, 0x6e69_616d, 0, 20, 21]));
+        w.extend(spv_inst(Op::ExecutionMode, &[40, 17, 4, 1, 1]));
+        w.extend(spv_inst(Op::Decorate, &[10, 6, 4])); // ArrayStride 4
+        w.extend(spv_inst(Op::Decorate, &[11, 2])); // Block
+        w.extend(spv_inst(Op::MemberDecorate, &[11, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[20, 34, 0]));
+        w.extend(spv_inst(Op::Decorate, &[20, 33, 0]));
+        w.extend(spv_inst(
+            Op::Decorate,
+            &[21, 11, BuiltIn::LocalInvocationIndex as u32],
+        ));
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+        w.extend(spv_inst(Op::TypeBool, &[4]));
+        w.extend(spv_inst(Op::TypeFunction, &[5, 3, 3])); // fn(u32) -> u32
+        w.extend(spv_inst(Op::Constant, &[3, 6, 0]));
+        w.extend(spv_inst(Op::Constant, &[3, 7, 1]));
+        w.extend(spv_inst(Op::Constant, &[3, 8, 2])); // Workgroup scope / outer limit = 2
+        w.extend(spv_inst(Op::Constant, &[3, 9, 264])); // AcquireRelease | WorkgroupMemory
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[10, 3]));
+        w.extend(spv_inst(Op::TypeStruct, &[11, 10]));
+        w.extend(spv_inst(Op::TypePointer, &[12, 12, 11]));
+        w.extend(spv_inst(Op::TypePointer, &[13, 12, 3]));
+        w.extend(spv_inst(Op::TypePointer, &[14, 1, 3]));
+        w.extend(spv_inst(Op::Variable, &[12, 20, 12]));
+        w.extend(spv_inst(Op::Variable, &[14, 21, 1]));
+
+        // Helper %30(u32 %31) -> u32: barrier-free loop whose header defines escaping %35 = j + arg.
+        w.extend(spv_inst(Op::Function, &[3, 30, 0, 5]));
+        w.extend(spv_inst(Op::FunctionParameter, &[3, 31]));
+        w.extend(spv_inst(Op::Label, &[32]));
+        w.extend(spv_inst(Op::Branch, &[33]));
+        w.extend(spv_inst(Op::Label, &[33])); // inner header
+        w.extend(spv_inst(Op::Phi, &[3, 34, 6, 32, 38, 37]));
+        w.extend(spv_inst(Op::IAdd, &[3, 35, 34, 31])); // escaping header SSA value
+        w.extend(spv_inst(Op::ULessThan, &[4, 36, 34, 31]));
+        w.extend(spv_inst(Op::LoopMerge, &[39, 37, 0]));
+        w.extend(spv_inst(Op::BranchConditional, &[36, 37, 39]));
+        w.extend(spv_inst(Op::Label, &[37])); // inner continue
+        w.extend(spv_inst(Op::IAdd, &[3, 38, 34, 7]));
+        w.extend(spv_inst(Op::Branch, &[33]));
+        w.extend(spv_inst(Op::Label, &[39])); // inner merge
+        w.extend(spv_inst(Op::ReturnValue, &[35]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        // main %40: outer loop with OpControlBarrier followed by OpFunctionCall %30(lane + i).
+        w.extend(spv_inst(Op::Function, &[1, 40, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[41]));
+        w.extend(spv_inst(Op::Load, &[3, 42, 21]));
+        w.extend(spv_inst(Op::Branch, &[43]));
+        w.extend(spv_inst(Op::Label, &[43])); // outer header
+        w.extend(spv_inst(Op::Phi, &[3, 44, 6, 41, 50, 49]));
+        w.extend(spv_inst(Op::Phi, &[3, 45, 6, 41, 51, 49]));
+        w.extend(spv_inst(Op::ULessThan, &[4, 46, 44, 8]));
+        w.extend(spv_inst(Op::LoopMerge, &[52, 49, 0]));
+        w.extend(spv_inst(Op::BranchConditional, &[46, 47, 52]));
+        w.extend(spv_inst(Op::Label, &[47])); // outer body
+        w.extend(spv_inst(Op::ControlBarrier, &[8, 8, 9]));
+        w.extend(spv_inst(Op::IAdd, &[3, 48, 42, 44]));
+        w.extend(spv_inst(Op::FunctionCall, &[3, 53, 30, 48]));
+        w.extend(spv_inst(Op::Branch, &[49]));
+        w.extend(spv_inst(Op::Label, &[49])); // outer continue
+        w.extend(spv_inst(Op::IAdd, &[3, 50, 44, 7]));
+        w.extend(spv_inst(Op::IAdd, &[3, 51, 45, 53]));
+        w.extend(spv_inst(Op::Branch, &[43]));
+        w.extend(spv_inst(Op::Label, &[52])); // outer merge
+        w.extend(spv_inst(Op::AccessChain, &[13, 54, 20, 6, 42]));
+        w.extend(spv_inst(Op::Store, &[54, 45]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&w, "main")
+            .expect("outer barrier loop calling barrier-free loop helper must verify and compile");
+        assert!(cs.has_control_barrier && cs.spill_frame_bytes > 0);
+        let mut out = [0u32; 4];
+        let mut desc = DescriptorTable::default();
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr().cast(),
+            size: std::mem::size_of_val(&out) as u64,
+        };
+        let mut spill = vec![0u8; cs.spill_frame_bytes];
+        let mut lds = vec![0u8; 64];
+        let mut phase = 0u32;
+        for _ in 0..8 {
+            let mut ctx = ComputeWaveContext {
+                wave_width: 4,
+                exec_mask: 0xF,
+                local_size: [4, 1, 1],
+                num_workgroups: [1, 1, 1],
+                descriptors: &desc,
+                resume_phase: phase,
+                workgroup_mem: lds.as_mut_ptr(),
+                workgroup_mem_size: lds.len() as u32,
+                spill_stride: cs.spill_frame_bytes as u32,
+                spill_ptr: spill.as_mut_ptr(),
+                ..unsafe { core::mem::zeroed() }
+            };
+            phase = unsafe { (cs.entry_fn)(&mut ctx) };
+            if phase == 0 {
+                break;
+            }
+        }
+        assert_eq!(phase, 0);
+        assert_eq!(
+            out,
+            [2, 6, 10, 14],
+            "barrier-free helper loop must compute exact escaping header sum across outer barrier iterations"
+        );
+    }
 }

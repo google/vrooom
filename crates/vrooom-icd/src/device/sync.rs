@@ -1097,9 +1097,9 @@ impl SemaphoreState {
             #[cfg(not(target_os = "android"))]
             {
                 // If a temporary payload is active (e.g. from a prior SYNC_FD import), export
-                // and consume it first so the semaphore resets back to its permanent payload.
+                // and consume it first so the semaphore restores its untouched permanent payload
+                // (Vulkan §7.4.3 / §7.4.5).
                 if let Some(tfd) = g.temp_fd.take() {
-                    g.signaled = false;
                     if tfd >= 0 {
                         return Some(tfd);
                     }
