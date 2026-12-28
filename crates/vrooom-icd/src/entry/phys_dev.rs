@@ -1948,7 +1948,7 @@ impl VrooomDriver {
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT => {
                 let p = zero_out_struct::<sys::VkPhysicalDeviceMultiDrawPropertiesEXT>(node);
-                p.maxMultiDrawCount = 2048;
+                p.maxMultiDrawCount = vrooom_cmd::MAX_MULTI_DRAW_COUNT;
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES => {
                 let _ = zero_out_struct::<sys::VkPhysicalDeviceProtectedMemoryProperties>(node);

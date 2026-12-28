@@ -16,7 +16,7 @@
 //! and `impl TokenSink for CpTokenSink`.
 
 use super::*;
-use vrooom_cmd::{CmdDrawMultiPayload, CmdMultiDrawEntry};
+use vrooom_cmd::CmdDrawMultiPayload;
 
 // ============================================================================
 // Dispatchable Device / Queue / CommandBuffer & Per-Device CP Thread
@@ -2353,15 +2353,8 @@ impl TokenSink for CpTokenSink<'_> {
             }
             CmdOpcode::DrawMultiEXT | CmdOpcode::DrawMultiIndexedEXT => {
                 if let Some(p) = unsafe { packet.read_pod::<CmdDrawMultiPayload>() } {
-                    // The token length is padded to 8 bytes, so the count comes from the
-                    // payload, clamped to the bytes present.
-                    let (entries, _) = packet.payload
-                        [core::mem::size_of::<CmdDrawMultiPayload>()..]
-                        .as_chunks::<{ core::mem::size_of::<CmdMultiDrawEntry>() }>();
-                    let entries = entries.iter().take(p.draw_count as usize);
-                    for (draw_index, bytes) in (p.first_draw_index..).zip(entries) {
-                        let e =
-                            unsafe { bytes.as_ptr().cast::<CmdMultiDrawEntry>().read_unaligned() };
+                    let tail = &packet.payload[core::mem::size_of::<CmdDrawMultiPayload>()..];
+                    for (draw_index, e) in p.entries(tail) {
                         self.execute_draw(
                             opcode == CmdOpcode::DrawMultiIndexedEXT,
                             e.count,

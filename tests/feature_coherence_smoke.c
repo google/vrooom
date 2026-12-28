@@ -203,6 +203,41 @@ static int check_features(VkPhysicalDevice gpu) {
     return failures;
 }
 
+// The layer must lower a host's maxMultiDrawCount to VROOOM's and keep a smaller one.
+static int check_multi_draw_limit(VkPhysicalDevice gpu) {
+    VkPhysicalDeviceMultiDrawPropertiesEXT driver = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT,
+    };
+    VkPhysicalDeviceProperties2 query = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = &driver,
+    };
+    vkGetPhysicalDeviceProperties2(gpu, &query);
+
+    const uint32_t limit = driver.maxMultiDrawCount;
+    const uint32_t hosts[] = {UINT32_MAX, limit + 1, limit, limit - 1};
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); ++i) {
+        // Untyped storage: the layer walks the chain through VkBaseOutStructure.
+        const size_t at = offsetof(VkPhysicalDeviceMultiDrawPropertiesEXT, maxMultiDrawCount);
+        Scratch compat;
+        memset(&compat, 0, sizeof(compat));
+        compat.base.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT;
+        memcpy((char*)&compat + at, &hosts[i], sizeof(hosts[i]));
+        clamp_properties_pnext(&compat);
+
+        uint32_t got;
+        memcpy(&got, (const char*)&compat + at, sizeof(got));
+        const uint32_t want = hosts[i] < limit ? hosts[i] : limit;
+        if (got != want) {
+            fprintf(stderr, "FAIL: maxMultiDrawCount: host=%u compat=%u want=%u\n", hosts[i],
+                    got, want);
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 static int check_extensions(VkPhysicalDevice gpu) {
     uint32_t count = 0;
     if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, NULL) != VK_SUCCESS) return 1;
@@ -263,13 +298,14 @@ int main(void) {
         return 0;
     }
 
-    const int failures = check_features(gpu) + check_extensions(gpu);
+    const int failures =
+        check_features(gpu) + check_multi_draw_limit(gpu) + check_extensions(gpu);
     vkDestroyInstance(instance, NULL);
     if (failures) {
         fprintf(stderr, "FAIL: %d feature coherence mismatch(es)\n", failures);
         return 1;
     }
-    printf("PASS: compat layer matches driver features and extensions\n");
+    printf("PASS: compat layer matches driver features, multi-draw limit and extensions\n");
     return 0;
 }
 

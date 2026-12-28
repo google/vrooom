@@ -15,11 +15,22 @@
 //! Command pools, command buffers, and primary `vkCmd*` binary token recording.
 
 use crate::*;
-use vrooom_cmd::{CmdDrawMultiPayload, CmdMultiDrawEntry, MULTI_DRAW_TOKEN_MAX};
+use vrooom_cmd::{
+    CmdDrawMultiPayload, CmdMultiDrawEntry, MAX_MULTI_DRAW_COUNT, MULTI_DRAW_TOKEN_MAX,
+};
 
 // A bind token carries at most one set's dynamic offsets:
 // `CmdBindDescriptorSetsPayload::dynamic_offsets` is `[u32; 32]`.
 const _: () = assert!(MAX_DYNAMIC_BUFFERS_PER_SET <= 32);
+
+/// Bytes from the first info struct to the end of the last one, or `None` if no allocation can
+/// be that large.
+fn multi_draw_span(draw_count: u32, stride: u32, info_size: usize) -> Option<usize> {
+    (draw_count.saturating_sub(1) as usize)
+        .checked_mul(stride as usize)?
+        .checked_add(info_size)
+        .filter(|&span| span <= isize::MAX as usize)
+}
 
 impl VrooomDriver {
     // ------------------------------------------------------------------------
@@ -1299,7 +1310,8 @@ impl VrooomDriver {
     }
 
     /// Snapshot a `VK_EXT_multi_draw` array into tokens. `stride` is a byte stride over
-    /// possibly unaligned host memory that the caller may free once this returns.
+    /// possibly unaligned host memory that the caller may free once this returns. A
+    /// `draw_count` above the advertised limit is invalid usage and is cut to the limit.
     #[allow(clippy::too_many_arguments)]
     unsafe fn record_multi_draw(
         command_buffer: sys::VkCommandBuffer,
@@ -1311,35 +1323,52 @@ impl VrooomDriver {
         stride: u32,
         p_vertex_offset: *const i32,
     ) {
-        if command_buffer.is_null() || infos.is_null() || draw_count == 0 {
+        if command_buffer.is_null() || infos.is_null() || draw_count == 0 || instance_count == 0 {
+            return;
+        }
+        let draw_count = draw_count.min(MAX_MULTI_DRAW_COUNT);
+        // With `pVertexOffset` set the elements' own `vertexOffset` must not be read: the array
+        // may be packed without it.
+        let own_offsets = opcode == CmdOpcode::DrawMultiIndexedEXT && p_vertex_offset.is_null();
+        let info_size = if own_offsets {
+            core::mem::size_of::<sys::VkMultiDrawIndexedInfoEXT>()
+        } else {
+            core::mem::size_of::<sys::VkMultiDrawInfoEXT>()
+        };
+        if multi_draw_span(draw_count, stride, info_size).is_none() {
             return;
         }
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
-        let indexed = opcode == CmdOpcode::DrawMultiIndexedEXT;
-        let shared_offset = (!p_vertex_offset.is_null()).then(|| p_vertex_offset.read_unaligned());
+        let shared_offset = if p_vertex_offset.is_null() {
+            0
+        } else {
+            p_vertex_offset.read_unaligned()
+        };
         let mut entries = [const { core::mem::MaybeUninit::<CmdMultiDrawEntry>::uninit() };
             MULTI_DRAW_TOKEN_MAX as usize];
         let mut first_draw_index = 0;
         while first_draw_index < draw_count {
             let n = (draw_count - first_draw_index).min(MULTI_DRAW_TOKEN_MAX);
             for (i, entry) in entries[..n as usize].iter_mut().enumerate() {
+                // Within `multi_draw_span`, so neither the product nor the pointer overflows.
                 let src = infos.add((first_draw_index as usize + i) * stride as usize);
-                // Both info structs begin with the same `first`, `count` pair.
-                let head = src.cast::<sys::VkMultiDrawInfoEXT>().read_unaligned();
-                // With `pVertexOffset` set the element's own member must not be read:
-                // the array may be packed without it.
-                let vertex_offset = match shared_offset {
-                    _ if !indexed => 0,
-                    Some(offset) => offset,
-                    None => {
-                        let info = src.cast::<sys::VkMultiDrawIndexedInfoEXT>();
-                        info.read_unaligned().vertexOffset
+                entry.write(if own_offsets {
+                    let info = src
+                        .cast::<sys::VkMultiDrawIndexedInfoEXT>()
+                        .read_unaligned();
+                    CmdMultiDrawEntry {
+                        first: info.firstIndex,
+                        count: info.indexCount,
+                        vertex_offset: info.vertexOffset,
                     }
-                };
-                entry.write(CmdMultiDrawEntry {
-                    first: head.firstVertex,
-                    count: head.vertexCount,
-                    vertex_offset,
+                } else {
+                    // Both info structs begin with the same `first`, `count` pair.
+                    let info = src.cast::<sys::VkMultiDrawInfoEXT>().read_unaligned();
+                    CmdMultiDrawEntry {
+                        first: info.firstVertex,
+                        count: info.vertexCount,
+                        vertex_offset: shared_offset,
+                    }
                 });
             }
             let bytes = core::slice::from_raw_parts(
@@ -3212,3 +3241,7 @@ impl VrooomDriver {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "multi_draw_tests.rs"]
+mod multi_draw_tests;

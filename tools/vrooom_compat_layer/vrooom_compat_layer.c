@@ -832,6 +832,9 @@ static void clamp_properties_pnext(void* pNext) {
             VkPhysicalDeviceExtendedDynamicState3PropertiesEXT* p =
                 (VkPhysicalDeviceExtendedDynamicState3PropertiesEXT*)s;
             p->dynamicPrimitiveTopologyUnrestricted = VK_FALSE;
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT) {
+            VkPhysicalDeviceMultiDrawPropertiesEXT* md = (VkPhysicalDeviceMultiDrawPropertiesEXT*)s;
+            if (md->maxMultiDrawCount > 2048) md->maxMultiDrawCount = 2048;
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES) {
             VkPhysicalDeviceTexelBufferAlignmentProperties* tb =
                 (VkPhysicalDeviceTexelBufferAlignmentProperties*)s;
