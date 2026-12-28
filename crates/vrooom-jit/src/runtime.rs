@@ -641,7 +641,7 @@ pub extern "C" fn vrooom_idot_accsat_64(
 pub extern "C" fn vrooom_read_clock() -> u64 {
     static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let elapsed = ORIGIN.get_or_init(std::time::Instant::now).elapsed();
-    (1u64 << 32) + elapsed.as_nanos() as u64
+    (1u64 << 32).wrapping_add(elapsed.as_nanos() as u64)
 }
 
 pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[

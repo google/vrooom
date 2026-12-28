@@ -2683,7 +2683,8 @@ pub(super) fn callee_is_side_effect_free(
                 | Op::AtomicOr
                 | Op::AtomicXor
                 | Op::ControlBarrier
-                | Op::MemoryBarrier => return false,
+                | Op::MemoryBarrier
+                | Op::ReadClockKHR => return false,
                 Op::ExtInst => {
                     if ext_inst_out_ptr(spv, inst).is_some_and(|p| !local_ptrs.contains(&p)) {
                         return false;
@@ -2790,7 +2791,8 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
             | Op::AtomicOr
             | Op::AtomicXor
             | Op::ControlBarrier
-            | Op::MemoryBarrier => break,
+            | Op::MemoryBarrier
+            | Op::ReadClockKHR => break,
             Op::FunctionCall => {
                 let mut vis = HashSet::new();
                 let ok = inst

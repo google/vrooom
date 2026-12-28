@@ -11331,7 +11331,7 @@ fn rejects_mismatched_opvariable_initializer_on_slot_and_vars_locals() {
     }
 }
 
-mod shader_clock {
+pub(super) mod shader_clock {
     use super::*;
 
     const INVOCATIONS: usize = 64;
@@ -11471,24 +11471,35 @@ mod shader_clock {
         }
     }
 
-    #[test]
-    fn shader_clock_read_stays_with_a_lane_that_left_the_loop() {
-        // Raw SPIR-V: a loop-body read used after the merge without a phi, as optimizers emit.
-        // Lane `i` leaves after `4096 * i + 1` iterations and must keep its own last read.
+    std::thread_local! {
+        /// Block parameters of every function compiled on this thread, after optimization.
+        static BLOCK_PARAMS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    pub(in crate::compiler) fn record_block_params(func: &cranelift_codegen::ir::Function) {
+        let params = func.layout.blocks().map(|b| func.dfg.num_block_params(b));
+        BLOCK_PARAMS.set(BLOCK_PARAMS.get() + params.sum::<usize>());
+    }
+
+    /// `main` of a compute shader with a `uint64_t out[]` buffer; `body` follows its first block.
+    /// `%30` is the invocation index `i`, `%31` is `i + 1` and `%36` is `scale * i + 1`.
+    fn raw_compute(local_size: u32, scale: u32, body: &[(Op, &[u32])]) -> Vec<u32> {
         let ext: Vec<u32> = b"SPV_KHR_shader_clock\0\0\0\0"
             .as_chunks::<4>()
             .0
             .iter()
             .map(|&c| u32::from_le_bytes(c))
             .collect();
-        let code: &[(Op, &[u32])] = &[
+        let head: &[(Op, &[u32])] = &[
             (Op::Capability, &[1]),    // Shader
             (Op::Capability, &[11]),   // Int64
+            (Op::Capability, &[61]),   // GroupNonUniform
+            (Op::Capability, &[63]),   // GroupNonUniformArithmetic
             (Op::Capability, &[5055]), // ShaderClockKHR
             (Op::Extension, &ext),
             (Op::MemoryModel, &[0, 1]),
             (Op::EntryPoint, &[5, 20, 0x6e69616d, 0, 9, 13]),
-            (Op::ExecutionMode, &[20, 17, 4, 1, 1]),
+            (Op::ExecutionMode, &[20, 17, local_size, 1, 1]),
             (Op::Decorate, &[9, 11, 29]), // LocalInvocationIndex
             (Op::Decorate, &[10, 6, 8]),
             (Op::Decorate, &[11, 2]),
@@ -11502,7 +11513,7 @@ mod shader_clock {
             (Op::TypeBool, &[5]),
             (Op::Constant, &[3, 6, 0]),
             (Op::Constant, &[3, 7, 1]),
-            (Op::Constant, &[3, 15, 4096]),
+            (Op::Constant, &[3, 15, scale]),
             (Op::Constant, &[3, 16, 3]), // Subgroup scope
             (Op::TypePointer, &[8, 1, 3]),
             (Op::Variable, &[8, 9, 1]),
@@ -11511,69 +11522,499 @@ mod shader_clock {
             (Op::TypePointer, &[12, 12, 11]),
             (Op::Variable, &[12, 13, 12]),
             (Op::TypePointer, &[14, 12, 4]),
+            (Op::TypeFunction, &[46, 4]),
             (Op::Function, &[1, 20, 0, 2]),
             (Op::Label, &[21]),
             (Op::Load, &[3, 30, 9]),
-            (Op::IMul, &[3, 36, 30, 15]),
-            (Op::IAdd, &[3, 31, 36, 7]),
-            (Op::Branch, &[22]),
-            (Op::Label, &[22]),
-            (Op::Phi, &[3, 32, 6, 21, 34, 24]),
-            (Op::LoopMerge, &[25, 24, 0]),
-            (Op::Branch, &[23]),
-            (Op::Label, &[23]),
-            (Op::ReadClockKHR, &[4, 33, 16]),
-            (Op::Branch, &[24]),
-            (Op::Label, &[24]),
-            (Op::IAdd, &[3, 34, 32, 7]),
-            (Op::ULessThan, &[5, 35, 34, 31]),
-            (Op::BranchConditional, &[35, 22, 25]),
-            (Op::Label, &[25]),
-            (Op::AccessChain, &[14, 37, 13, 6, 30]),
-            (Op::Store, &[37, 33]),
-            (Op::Return, &[]),
-            (Op::FunctionEnd, &[]),
+            (Op::IAdd, &[3, 31, 30, 7]),
+            (Op::IMul, &[3, 35, 30, 15]),
+            (Op::IAdd, &[3, 36, 35, 7]),
         ];
-        let mut spv = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 40, 0];
-        for &(op, operands) in code {
+        let mut spv = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 60, 0];
+        for &(op, operands) in head.iter().chain(body) {
             spv.extend(spv_inst(op, operands));
         }
+        spv
+    }
 
-        let compiled = compile_compute_shader(&spv, "main").expect("JIT compile failed");
-        let mut out = [u64::MAX; 4];
+    /// Runs one workgroup as a single wave, stepping the coroutine until it finishes.
+    fn run_workgroup(cs: &CompiledComputeShader, lanes: u32, desc: &DescriptorTable) {
+        use crate::runtime::{SubgroupScratch, SG_PHASE_BIT};
+        let mut lds = [0u8; 256];
+        let mut spill = vec![0u8; lanes as usize * cs.spill_frame_bytes.max(16)];
+        let mut scratch = [
+            SubgroupScratch::new_zeroed_box(),
+            SubgroupScratch::new_zeroed_box(),
+        ];
+        let scratch = scratch
+            .each_mut()
+            .map(|s| s.as_mut() as *mut SubgroupScratch);
+        let (mut phase, mut flip) = (0, 0);
+        loop {
+            let mut ctx = ComputeWaveContext {
+                wave_width: lanes,
+                exec_mask: u64::MAX >> (64 - lanes),
+                local_size: [lanes, 1, 1],
+                num_workgroups: [1; 3],
+                descriptors: desc,
+                resume_phase: phase,
+                workgroup_mem: lds.as_mut_ptr(),
+                workgroup_mem_size: lds.len() as u32,
+                spill_stride: cs.spill_frame_bytes as u32,
+                spill_ptr: spill.as_mut_ptr(),
+                sg_scratch_write: scratch[flip],
+                sg_scratch_read: scratch[flip ^ 1],
+                ..unsafe { core::mem::zeroed() }
+            };
+            phase = unsafe { (cs.entry_fn)(&mut ctx) };
+            if phase == 0 {
+                return;
+            }
+            flip ^= usize::from(phase & SG_PHASE_BIT != 0);
+        }
+    }
+
+    /// Compiles `spv` for subgroups of `lanes`, runs one workgroup and returns `out[]`.
+    fn run_raw<const LANES: usize>(spv: &[u32]) -> [u64; LANES] {
+        let lanes = LANES as u32;
+        let cs =
+            compile_compute_shader_with_subgroup_size(spv, "main", &HashMap::new(), &[], lanes)
+                .expect("JIT compile failed");
+        assert_eq!(cs.needs_coroutine(), lanes > 4);
+        let mut out = [u64::MAX; LANES];
         let mut desc = DescriptorTable::default();
         desc.buffers[0][0] = DescriptorBufferBinding {
             ptr: out.as_mut_ptr().cast(),
-            size: 32,
+            size: core::mem::size_of_val(&out) as u64,
         };
-        let mut ctx = ComputeWaveContext {
-            wave_width: 4,
-            exec_mask: 0xf,
-            local_size: [4, 1, 1],
-            num_workgroups: [1; 3],
-            descriptors: &desc,
-            ..unsafe { core::mem::zeroed() }
-        };
-        unsafe { (compiled.entry_fn)(&mut ctx) };
+        run_workgroup(&cs, lanes, &desc);
+        out
+    }
+
+    #[test]
+    fn shader_clock_read_stays_with_a_lane_that_left_the_loop() {
+        // Raw SPIR-V: a loop-body read used after the merge without a phi, as optimizers emit.
+        // Lane `i` leaves after `4096 * i + 1` iterations and must keep its own last read.
+        let spv = raw_compute(
+            4,
+            4096,
+            &[
+                (Op::Branch, &[22]),
+                (Op::Label, &[22]),
+                (Op::Phi, &[3, 32, 6, 21, 34, 24]),
+                (Op::LoopMerge, &[25, 24, 0]),
+                (Op::Branch, &[23]),
+                (Op::Label, &[23]),
+                (Op::ReadClockKHR, &[4, 33, 16]),
+                (Op::Branch, &[24]),
+                (Op::Label, &[24]),
+                (Op::IAdd, &[3, 34, 32, 7]),
+                (Op::ULessThan, &[5, 38, 34, 36]),
+                (Op::BranchConditional, &[38, 22, 25]),
+                (Op::Label, &[25]),
+                (Op::AccessChain, &[14, 37, 13, 6, 30]),
+                (Op::Store, &[37, 33]),
+                (Op::Return, &[]),
+                (Op::FunctionEnd, &[]),
+            ],
+        );
+        let out = run_raw::<4>(&spv);
         assert!(out.windows(2).all(|w| w[0] < w[1]), "{out:?}");
     }
 
     #[test]
-    fn shader_clock_runs_in_vertex_and_fragment_stages() {
+    fn shader_clock_read_returned_by_a_helper_stays_with_a_lane_that_left_the_loop() {
+        // As above, with the read in a helper that has a single block or returns from two blocks.
+        // Not covered: a two-return helper called from the loop body. Whatever it computes, a lane
+        // that left the loop gets 0 from such a call, with or without a clock read.
+        let one_block: &[(Op, &[u32])] = &[
+            (Op::Function, &[4, 50, 0, 46]),
+            (Op::Label, &[51]),
+            (Op::ReadClockKHR, &[4, 57, 16]),
+            (Op::ReturnValue, &[57]),
+            (Op::FunctionEnd, &[]),
+        ];
+        let two_returns: &[(Op, &[u32])] = &[
+            (Op::Function, &[4, 50, 0, 46]),
+            (Op::Label, &[51]),
+            (Op::Load, &[3, 53, 9]),
+            (Op::IEqual, &[5, 54, 53, 7]),
+            (Op::SelectionMerge, &[56, 0]),
+            (Op::BranchConditional, &[54, 55, 56]),
+            (Op::Label, &[55]),
+            (Op::ReadClockKHR, &[4, 57, 16]),
+            (Op::ReturnValue, &[57]),
+            (Op::Label, &[56]),
+            (Op::ReadClockKHR, &[4, 58, 16]),
+            (Op::ReturnValue, &[58]),
+            (Op::FunctionEnd, &[]),
+        ];
+        for (what, helper, call_in_header) in [
+            ("one block, called in the body", one_block, false),
+            ("one block, called in the header", one_block, true),
+            ("two returns, called in the header", two_returns, true),
+        ] {
+            let call: &(Op, &[u32]) = &(Op::FunctionCall, &[4, 33, 50]);
+            let mut body: Vec<(Op, &[u32])> = vec![
+                (Op::Branch, &[22]),
+                (Op::Label, &[22]),
+                (Op::Phi, &[3, 32, 6, 21, 34, 24]),
+            ];
+            body.extend(call_in_header.then_some(*call));
+            body.extend_from_slice(&[
+                (Op::LoopMerge, &[25, 24, 0]),
+                (Op::Branch, &[23]),
+                (Op::Label, &[23]),
+            ]);
+            body.extend((!call_in_header).then_some(*call));
+            body.extend_from_slice(&[
+                (Op::Branch, &[24]),
+                (Op::Label, &[24]),
+                (Op::IAdd, &[3, 34, 32, 7]),
+                (Op::ULessThan, &[5, 38, 34, 36]),
+                (Op::BranchConditional, &[38, 22, 25]),
+                (Op::Label, &[25]),
+                (Op::AccessChain, &[14, 37, 13, 6, 30]),
+                (Op::Store, &[37, 33]),
+                (Op::Return, &[]),
+                (Op::FunctionEnd, &[]),
+            ]);
+            body.extend_from_slice(helper);
+            let out = run_raw::<4>(&raw_compute(4, 4096, &body));
+            assert!(
+                out[0] >= 1 << 32 && out.windows(2).all(|w| w[0] < w[1]),
+                "{what}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shader_clock_read_in_a_nested_loop_stays_with_a_lane_that_left_the_outer_loop() {
+        // Lane `i` leaves the outer loop after `i + 1` iterations. The other lanes then enter
+        // the inner loop again, which must not reset the read of a lane that is gone.
+        for read_in_header in [false, true] {
+            let read: &(Op, &[u32]) = &(Op::ReadClockKHR, &[4, 33, 16]);
+            let mut body: Vec<(Op, &[u32])> = vec![
+                (Op::Branch, &[22]),
+                (Op::Label, &[22]),
+                (Op::Phi, &[3, 32, 6, 21, 34, 24]),
+                (Op::LoopMerge, &[25, 24, 0]),
+                (Op::Branch, &[23]),
+                (Op::Label, &[23]),
+                (Op::Phi, &[3, 40, 6, 22, 41, 28]),
+            ];
+            body.extend(read_in_header.then_some(*read));
+            body.extend_from_slice(&[
+                (Op::LoopMerge, &[29, 28, 0]),
+                (Op::Branch, &[27]),
+                (Op::Label, &[27]),
+            ]);
+            body.extend((!read_in_header).then_some(*read));
+            body.extend_from_slice(&[
+                (Op::Branch, &[28]),
+                (Op::Label, &[28]),
+                (Op::IAdd, &[3, 41, 40, 7]),
+                (Op::ULessThan, &[5, 42, 41, 15]),
+                (Op::BranchConditional, &[42, 23, 29]),
+                (Op::Label, &[29]),
+                (Op::Branch, &[24]),
+                (Op::Label, &[24]),
+                (Op::IAdd, &[3, 34, 32, 7]),
+                (Op::ULessThan, &[5, 38, 34, 31]),
+                (Op::BranchConditional, &[38, 22, 25]),
+                (Op::Label, &[25]),
+                (Op::AccessChain, &[14, 37, 13, 6, 30]),
+                (Op::Store, &[37, 33]),
+                (Op::Return, &[]),
+                (Op::FunctionEnd, &[]),
+            ]);
+            let out = run_raw::<4>(&raw_compute(4, 4096, &body));
+            assert!(
+                out[0] >= 1 << 32 && out.windows(2).all(|w| w[0] < w[1]),
+                "read_in_header {read_in_header}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shader_clock_read_survives_wide_subgroup_yields_after_its_lane_left_the_loop() {
+        // Subgroup size 16: the reduction makes all four strips yield in every iteration, so the
+        // reads of lanes that already left are spilled and restored until the last lane is done.
+        let spv = raw_compute(
+            16,
+            64,
+            &[
+                (Op::Branch, &[22]),
+                (Op::Label, &[22]),
+                (Op::Phi, &[3, 32, 6, 21, 34, 24]),
+                (Op::LoopMerge, &[25, 24, 0]),
+                (Op::Branch, &[23]),
+                (Op::Label, &[23]),
+                (Op::ReadClockKHR, &[4, 33, 16]),
+                (Op::GroupNonUniformIAdd, &[3, 39, 16, 0, 7]),
+                (Op::Branch, &[24]),
+                (Op::Label, &[24]),
+                (Op::IAdd, &[3, 34, 32, 7]),
+                (Op::ULessThan, &[5, 38, 34, 36]),
+                (Op::BranchConditional, &[38, 22, 25]),
+                (Op::Label, &[25]),
+                (Op::AccessChain, &[14, 37, 13, 6, 30]),
+                (Op::Store, &[37, 33]),
+                (Op::Return, &[]),
+                (Op::FunctionEnd, &[]),
+            ],
+        );
+        let out = run_raw::<16>(&spv);
+        assert!(out.windows(2).all(|w| w[0] < w[1]), "{out:?}");
+    }
+
+    /// `clock2x32ARB` words: low in x, high in y.
+    fn join(w: [u32; 2]) -> u64 {
+        (u64::from(w[1]) << 32) | u64::from(w[0])
+    }
+
+    #[test]
+    fn shader_clock_two_word_form_works_without_int64_across_barriers_and_subgroup_sizes() {
+        let spv = compile_glsl(
+            "comp",
+            r#"
+            #version 450
+            #extension GL_ARB_shader_clock : require
+            #extension GL_EXT_shader_realtime_clock : require
+            #extension GL_KHR_shader_subgroup_arithmetic : require
+            layout(local_size_x = 64) in;
+            layout(set = 0, binding = 0, std430) buffer Words { uvec2 w[]; };
+            void main() {
+                uint i = gl_LocalInvocationIndex * 4u;
+                uvec2 first = clock2x32ARB();
+                barrier();
+                uvec2 second = clockRealtime2x32EXT();
+                uvec2 last = second;
+                for (uint k = 0u; k < 8u; ++k) {
+                    if (subgroupAdd(1u) > 0u) {
+                        last = clock2x32ARB();
+                    }
+                    barrier();
+                }
+                w[i + 0u] = first;
+                w[i + 1u] = second;
+                w[i + 2u] = last;
+                w[i + 3u] = clock2x32ARB();
+            }
+            "#,
+        );
+        let module = SpirvModule::from_words(&spv).unwrap();
+        assert!(
+            !module
+                .types
+                .values()
+                .any(|t| matches!(t, SpirvType::Int { width: 64, .. })),
+            "the shader must not need Int64"
+        );
+        for subgroup_size in [4, 16, 64] {
+            let cs = compile_compute_shader_with_subgroup_size(
+                &spv,
+                "main",
+                &HashMap::new(),
+                &[],
+                subgroup_size,
+            )
+            .expect("JIT compile failed");
+            assert!(cs.has_control_barrier);
+            assert_eq!(cs.has_cross_strip_subgroup_ops, subgroup_size > 4);
+            let mut words = [[[0u32; 2]; 4]; 64];
+            let mut desc = DescriptorTable::default();
+            desc.buffers[0][0] = DescriptorBufferBinding {
+                ptr: words.as_mut_ptr().cast(),
+                size: core::mem::size_of_val(&words) as u64,
+            };
+            run_workgroup(&cs, 64, &desc);
+
+            let reads = words.map(|r| r.map(join));
+            let what = format!("subgroup size {subgroup_size}: {reads:?}");
+            assert!(
+                reads
+                    .iter()
+                    .all(|r| r[0] >= 1 << 32 && r.is_sorted() && r[1] < r[3]),
+                "{what}"
+            );
+            // The first barrier() orders every first read before every second read.
+            let max_first = reads.iter().map(|r| r[0]).max();
+            let min_second = reads.iter().map(|r| r[1]).min();
+            assert!(max_first <= min_second, "{what}");
+        }
+    }
+
+    #[test]
+    fn shader_clock_read_ends_the_fragment_wave_texture_batch() {
+        for (what, read) in [
+            ("direct", "clock2x32ARB()"),
+            ("helper", "now()"),
+            ("nested helper", "outer_now()"),
+        ] {
+            let spv = compile_glsl(
+                "frag",
+                &r#"
+                #version 450
+                #extension GL_ARB_shader_clock : require
+                layout(set = 0, binding = 0) uniform sampler2D tex;
+                layout(location = 0) in vec2 uv;
+                layout(location = 0) out vec4 color;
+                layout(location = 1) out uvec4 times;
+                uvec2 now() { return clock2x32ARB(); }
+                uvec2 outer_now() { return now(); }
+                void main() {
+                    vec4 before = texture(tex, uv);
+                    uvec2 t0 = READ;
+                    vec4 timed = texture(tex, uv * 2.0);
+                    uvec2 t1 = READ;
+                    color = before + timed;
+                    times = uvec4(t0, t1);
+                }
+                "#
+                .replace("READ", read),
+            );
+            let module = SpirvModule::from_words(&spv).unwrap();
+            let main = &module.functions[&module.entry_points[0].func_id];
+            let plan = plan_wave_tex_batches(&module, main);
+            assert_eq!(
+                plan.samples.len(),
+                1,
+                "{what}: only the sample before the first read may run ahead of the strips"
+            );
+            compile_fragment_shader(&spv, "main").expect("FS JIT compile failed");
+        }
+    }
+
+    #[test]
+    fn shader_clock_read_outside_a_loop_adds_no_block_parameters() {
+        // A read whose old value is blended in outside a loop is live around the strip loop, so
+        // it would add block parameters to it. A constant in its place never does.
+        let block_params = |ty: &str, read: &str| {
+            let spv = compile_glsl(
+                "comp",
+                &r#"
+                #version 450
+                #extension GL_ARB_gpu_shader_int64 : require
+                #extension GL_ARB_shader_clock : require
+                layout(local_size_x = 64) in;
+                layout(set = 0, binding = 0, std430) buffer Out { READ_TYPE v[]; };
+                READ_TYPE helper() { return READ; }
+                void main() {
+                    uint i = gl_LocalInvocationIndex * 3u;
+                    v[i] = READ;
+                    if ((i & 1u) == 0u) {
+                        v[i + 1u] = READ;
+                    }
+                    v[i + 2u] = helper();
+                }
+                "#
+                .replace("READ_TYPE", ty)
+                .replace("READ", read),
+            );
+            BLOCK_PARAMS.set(0);
+            compile_compute_shader(&spv, "main").expect("JIT compile failed");
+            BLOCK_PARAMS.get()
+        };
+        for (ty, read, constant) in [
+            ("uint64_t", "clockARB()", "7ul"),
+            ("uvec2", "clock2x32ARB()", "uvec2(7u)"),
+        ] {
+            let expected = block_params(ty, constant);
+            assert!(expected > 0);
+            assert_eq!(block_params(ty, read), expected, "{read}");
+        }
+    }
+
+    #[test]
+    fn shader_clock_runs_in_the_vertex_stage() {
         let vs = compile_glsl(
             "vert",
             r#"
             #version 450
             #extension GL_ARB_gpu_shader_int64 : require
             #extension GL_ARB_shader_clock : require
+            layout(set = 0, binding = 0, std430) buffer Out { uint64_t v[]; };
             void main() {
-                uint64_t now = clockARB();
-                gl_Position = vec4(float(now > 0ul), 0.0, 0.0, 1.0);
+                uint64_t t0 = clockARB();
+                uint64_t t1 = t0;
+                for (int k = 0; k < 4096 * (gl_VertexIndex + 1); ++k) {
+                    t1 = clockARB();
+                }
+                v[gl_VertexIndex * 2] = t0;
+                v[gl_VertexIndex * 2 + 1] = t1;
+                gl_Position = vec4(float(t1 > t0), 0.0, 0.0, 1.0);
             }
             "#,
         );
-        compile_vertex_shader(&vs, "main").expect("VS JIT compile failed");
+        let vs = compile_vertex_shader(&vs, "main").expect("VS JIT compile failed");
+        // Three vertices in a four-lane wave: the last lane must not write.
+        let mut out = [[u64::MAX; 2]; 4];
+        let mut desc = DescriptorTable::default();
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr().cast(),
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        let indices: [i32; 64] = core::array::from_fn(|i| i as i32);
+        let in_attrs = [0.0f32; MAX_VARYING_SCALARS * 64];
+        let mut out_pos = [0.0f32; 4 * 64];
+        let mut out_attrs = [0.0f32; MAX_VARYING_SCALARS * 64];
+        let mut ctx = VertexWaveContext {
+            wave_width: 4,
+            exec_mask: 0b0111,
+            vertex_indices: indices.as_ptr(),
+            in_attrs: in_attrs.as_ptr(),
+            out_pos: out_pos.as_mut_ptr(),
+            out_attrs: out_attrs.as_mut_ptr(),
+            descriptors: &desc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (vs.entry_fn)(&mut ctx) };
+        assert_eq!(out[3], [u64::MAX; 2]);
+        assert!(out[..3].iter().all(|r| r[0] < r[1]), "{out:?}");
+        assert!(out[..3].windows(2).all(|w| w[0][1] < w[1][1]), "{out:?}");
+        assert_eq!(out_pos[..3], [1.0; 3]);
+    }
 
+    #[test]
+    fn shader_clock_runs_in_the_geometry_stage() {
+        let gs = compile_glsl(
+            "geom",
+            r#"
+            #version 450
+            #extension GL_ARB_shader_clock : require
+            layout(points) in;
+            layout(points, max_vertices = 2) out;
+            layout(location = 0) flat out uvec2 time;
+            void main() {
+                for (int i = 0; i < 2; ++i) {
+                    gl_Position = gl_in[0].gl_Position;
+                    time = clock2x32ARB();
+                    EmitVertex();
+                }
+            }
+            "#,
+        );
+        let gs = compile_geometry_shader(&gs, "main").expect("GS JIT compile failed");
+        let in_vertex = GsInVertex::default();
+        let mut out = [crate::runtime::GsOutVertex::default(); 4];
+        let mut ctx = GeometryWaveContext {
+            in_verts: &in_vertex,
+            in_vert_count: 1,
+            max_vertices: gs.max_vertices,
+            out_varying_count: 2,
+            out_buf: out.as_mut_ptr(),
+            out_cap: out.len() as u32,
+            ..Default::default()
+        };
+        unsafe { (gs.entry_fn)(&mut ctx) };
+        assert_eq!(ctx.emitted_verts, 2);
+        let times = [0, 1].map(|v| join([out[v].attrs[0].to_bits(), out[v].attrs[1].to_bits()]));
+        assert!(1 << 32 <= times[0] && times[0] <= times[1], "{times:?}");
+    }
+
+    #[test]
+    fn shader_clock_runs_in_the_fragment_stage() {
         let fs = compile_glsl(
             "frag",
             r#"

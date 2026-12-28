@@ -1402,6 +1402,8 @@ fn define_optimized_function(
             t0.elapsed().as_secs_f64() * 1000.0
         );
     }
+    #[cfg(test)]
+    tests::shader_clock::record_block_params(&ctx.func);
     if dump_clif_enabled() {
         eprintln!("=== VROOOM CLIF: {label} ===\n{}", ctx.func.display());
     }

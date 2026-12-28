@@ -1201,6 +1201,13 @@ impl<'a> WaveLowerer<'a> {
                     }),
                     term,
                 ) => {
+                    // Only the outermost loop declares them: an inner loop is entered again on
+                    // every outer iteration, and would reset the reads of lanes that already left.
+                    let clock_reads = if loop_ctx.is_none() {
+                        self.declare_loop_clock_reads(cur_label, merge_block)
+                    } else {
+                        Vec::new()
+                    };
                     let bar_start = self.barriers.len();
                     let sync_loop = self.has_cross_strip_subgroup_ops
                         && self.region_has_subgroup_sync(&[cur_label], &[merge_block]);
@@ -1327,7 +1334,7 @@ impl<'a> WaveLowerer<'a> {
                         hdr_err?;
                         self.fb.ins().jump(clif_hdr_term, &[]);
                         self.fb.switch_to_block(pre_init_blk);
-                        for (var, vty) in hdr_new_vars {
+                        for (var, vty) in hdr_new_vars.into_iter().chain(clock_reads) {
                             let zv = self.zero_vec(vty);
                             self.fb.def_var(var, zv);
                             self.record_var_def(var);
@@ -2701,6 +2708,50 @@ impl<'a> WaveLowerer<'a> {
             self.fb.ins().icmp_imm_u(IntCC::NotEqual, bit0, 0),
             self.fb.ins().icmp_imm_u(IntCC::NotEqual, bit1, 0),
         )
+    }
+
+    /// Declares the result Variables of every `OpReadClockKHR` in the loop from `header` to
+    /// `merge` and marks those reads for lane blending. Returns the Variables, so that the
+    /// caller can zero-initialize them before the loop is entered.
+    fn declare_loop_clock_reads(
+        &mut self,
+        header: u32,
+        merge: u32,
+    ) -> Vec<(Variable, types::Type)> {
+        let mut visited: HashSet<u32> = HashSet::from([merge]);
+        let mut stack = vec![header];
+        let mut targets = Vec::new();
+        let mut reads = Vec::new();
+        while let Some(lbl) = stack.pop() {
+            if !visited.insert(lbl) {
+                continue;
+            }
+            let Some(&blk) = self.blocks_by_label.get(&lbl) else {
+                continue;
+            };
+            for inst in &blk.instructions {
+                let (Op::ReadClockKHR, Some(ty), Some(id)) =
+                    (inst.op, inst.result_type, inst.result_id)
+                else {
+                    continue;
+                };
+                let vars: Vec<_> = self
+                    .type_component_types(ty)
+                    .into_iter()
+                    .map(|vty| (self.declare_tracked_var_opt(vty), vty))
+                    .collect();
+                let binding = SsaBinding::VarVec(vars.iter().map(|v| v.0).collect());
+                self.ssa_vars.insert(id, binding);
+                // `define_ssa` lane-blends only the values its plan lists as escaping a loop.
+                std::sync::Arc::make_mut(&mut self.ssa_plan)
+                    .loop_hdr_escaping_ids
+                    .insert(id);
+                reads.extend(vars);
+            }
+            spirv_terminator_targets(&blk.terminator, &mut targets);
+            stack.append(&mut targets);
+        }
+        reads
     }
 
     /// Returns `true` if any basic block reachable from `start_labels` without crossing
