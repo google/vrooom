@@ -7771,7 +7771,8 @@ mod copy_memory_sized {
             let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 200, 0];
             // Shader, Int64, Int8, Int16, GroupNonUniform, VariablePointers{StorageBuffer},
             // PhysicalStorageBufferAddresses, UntypedPointersKHR (permits OpCopyMemorySized).
-            for cap in [1, 11, 39, 22, 61, 4441, 4442, 5347, 4473] {
+            // DemoteToHelperInvocation (5379).
+            for cap in [1, 11, 39, 22, 61, 4441, 4442, 5347, 4473, 5379] {
                 w.extend(op(Op::Capability, &[cap]));
             }
             if self.model == Some(3) {
@@ -7786,6 +7787,9 @@ mod copy_memory_sized {
                 .map(|&c| u32::from_le_bytes(c))
                 .collect();
             w.extend(op(Op::Extension, &ext));
+            // %199 = OpExtInstImport "GLSL.std.450"
+            let glsl = [199, 0x4c53_4c47, 0x6474_732e, 0x3035_342e, 0];
+            w.extend(op(Op::ExtInstImport, &glsl));
             w.extend(op(Op::MemoryModel, &[5348, 1])); // PhysicalStorageBuffer64 GLSL450
             let (model, builtin) = if self.fragment {
                 (4, BuiltIn::SubgroupLocalInvocationId)
@@ -9001,6 +9005,232 @@ mod copy_memory_sized {
             }
         }
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// A fragment shader around `GLSL.std.450` `Modf` (35) and `Frexp` (51), the extended
+    /// instructions that write through a pointer operand. `%116` = 2.5, `%115` is a float
+    /// SSBO over binding 1, `%118`/`%120` are function locals, `%21` is `&target[lane * 4]`.
+    fn pointer_out_shader(body: Vec<Vec<u32>>) -> Shader {
+        Shader {
+            fragment: true,
+            decorations: vec![
+                op(Op::Decorate, &[111, 6, 4]),
+                op(Op::Decorate, &[112, 2]),
+                op(Op::MemberDecorate, &[112, 0, 35, 0]),
+                op(Op::Decorate, &[115, 34, 0]),
+                op(Op::Decorate, &[115, 33, 1]),
+            ],
+            declarations: vec![
+                op(Op::TypeFloat, &[110, 32]),
+                op(Op::TypeArray, &[111, 110, 8]),
+                op(Op::TypeStruct, &[112, 111]),
+                op(Op::TypePointer, &[113, 12, 112]),
+                op(Op::Variable, &[113, 115, 12]),
+                op(Op::TypePointer, &[114, 12, 110]),
+                op(Op::Constant, &[110, 116, 2.5f32.to_bits()]),
+                op(Op::TypePointer, &[117, 7, 110]),
+                op(Op::TypePointer, &[119, 7, 114]),
+            ],
+            locals: vec![
+                op(Op::Variable, &[117, 118, 7]),
+                op(Op::Variable, &[119, 120, 7]),
+            ],
+            body,
+            ..Default::default()
+        }
+    }
+
+    fn frexp(ptr: u32) -> Vec<u32> {
+        op(Op::ExtInst, &[110, 150, 199, 51, 116, ptr])
+    }
+
+    fn modf(ptr: u32) -> Vec<u32> {
+        op(Op::ExtInst, &[110, 151, 199, 35, 116, ptr])
+    }
+
+    /// `%121` = `&floats[lane]`.
+    fn float_element() -> Vec<u32> {
+        op(Op::AccessChain, &[114, 121, 115, 5, 19])
+    }
+
+    #[test]
+    fn fragment_modf_frexp_pointer_writes_skip_helper_lanes() {
+        // One live lane and three helpers, then the same with lane 0 demoted before the write.
+        let demote_lane_0 = [
+            op(Op::IEqual, &[42, 131, 18, 5]),
+            op(Op::SelectionMerge, &[130, 0]),
+            op(Op::BranchConditional, &[131, 132, 130]),
+            op(Op::Label, &[132]),
+            op(Op::DemoteToHelperInvocation, &[]),
+            op(Op::Branch, &[130]),
+            op(Op::Label, &[130]),
+        ];
+        let exp = 2i32.to_le_bytes();
+        let whole = 2.0f32.to_le_bytes();
+        let mut wrong = Vec::new();
+        for (what, body, live_mask, written, bytes) in [
+            ("Frexp", vec![frexp(21)], 0b0001, 0, exp),
+            ("Modf", vec![float_element(), modf(121)], 0b0001, 0, whole),
+            (
+                "Modf, loaded pointer",
+                vec![
+                    float_element(),
+                    op(Op::Store, &[120, 121]),
+                    op(Op::Load, &[114, 122, 120]),
+                    modf(122),
+                ],
+                0b0001,
+                0,
+                whole,
+            ),
+            (
+                "Frexp after demote",
+                [&demote_lane_0[..], &[frexp(21)]].concat(),
+                0b0101,
+                // Lane 2: the float view is `floats[lane]`, `%21` is `target[lane * 4]`.
+                32,
+                exp,
+            ),
+        ] {
+            let shader = pointer_out_shader(body);
+            let fs = compile_fragment_shader(&shader.words(), "main").unwrap();
+            let mut src = [42; 64];
+            let mut dst = [99; 64];
+            let desc = buffers(&mut src, &mut dst, &mut []);
+            let setup = TriangleSetup::default();
+            let mut color = [0.0; 256];
+            let mut depth = [0.0; 64];
+            let mut ctx = FragmentWaveContext {
+                wave_width: 4,
+                exec_mask: 0xf,
+                live_mask,
+                tri: &setup,
+                z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
+                out_color: color.as_mut_ptr(),
+                out_depth: depth.as_mut_ptr(),
+                descriptors: &*desc,
+                ..Default::default()
+            };
+            unsafe { (fs.entry_fn)(&mut ctx) };
+            let mut expected = [99; 64];
+            expected[written..written + 4].copy_from_slice(&bytes);
+            // `has_mem_writes` is what turns early depth tests off.
+            if !fs.has_mem_writes || dst != expected {
+                wrong.push((what, fs.has_mem_writes, dst));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn modf_frexp_into_buffers_are_memory_writes_in_vertex_and_geometry() {
+        for model in [0, 3] {
+            let shader = Shader {
+                fragment: false,
+                model: Some(model),
+                ..pointer_out_shader(vec![frexp(21)])
+            };
+            let words = shader.words();
+            let has_mem_writes = if model == 0 {
+                compile_vertex_shader(&words, "main")
+                    .unwrap()
+                    .has_mem_writes
+            } else {
+                compile_geometry_shader(&words, "main")
+                    .unwrap()
+                    .has_mem_writes
+            };
+            assert!(has_mem_writes, "execution model {model}");
+        }
+        // Writing a function local is not a memory write.
+        let local = pointer_out_shader(vec![modf(118)]);
+        let fs = compile_fragment_shader(&local.words(), "main").unwrap();
+        assert!(!fs.has_mem_writes);
+    }
+
+    #[test]
+    fn callee_writing_a_buffer_through_modf_is_not_side_effect_free() {
+        for (what, body, locals, expected) in [
+            (
+                "buffer",
+                vec![op(Op::AccessChain, &[114, 163, 115, 5, 5]), modf(163)],
+                vec![],
+                false,
+            ),
+            (
+                "function local",
+                vec![modf(162)],
+                vec![op(Op::Variable, &[117, 162, 7])],
+                true,
+            ),
+        ] {
+            let mut shader = pointer_out_shader(vec![op(Op::FunctionCall, &[1, 161, 160])]);
+            shader.functions = [
+                vec![op(Op::Function, &[1, 160, 0, 2]), op(Op::Label, &[164])],
+                locals,
+                body,
+                vec![op(Op::Return, &[]), op(Op::FunctionEnd, &[])],
+            ]
+            .concat();
+            let spv = SpirvModule::from_words(&shader.words()).unwrap();
+            let free = callee_is_side_effect_free(&spv, 160, &mut Default::default());
+            assert_eq!(free, expected, "{what}");
+        }
+    }
+
+    #[test]
+    fn modf_into_a_local_ends_wave_texture_coordinate_forwarding() {
+        // %179 = %176; modf overwrites %179; sample at the value loaded from %179.
+        let sample_count = |overwrite: bool| {
+            let mut shader = pointer_out_shader(vec![op(Op::Store, &[179, 176])]);
+            shader.decorations.extend([
+                op(Op::Decorate, &[173, 34, 0]),
+                op(Op::Decorate, &[173, 33, 3]),
+            ]);
+            shader.declarations.extend([
+                op(Op::TypeImage, &[170, 110, 1, 0, 0, 0, 1, 0]),
+                op(Op::TypeSampledImage, &[171, 170]),
+                op(Op::TypePointer, &[172, 0, 171]),
+                op(Op::Variable, &[172, 173, 0]),
+                op(Op::TypeVector, &[174, 110, 2]),
+                op(Op::ConstantComposite, &[174, 176, 116, 116]),
+                op(Op::TypeVector, &[177, 110, 4]),
+                op(Op::TypePointer, &[178, 7, 174]),
+            ]);
+            shader.locals.push(op(Op::Variable, &[178, 179, 7]));
+            if overwrite {
+                shader
+                    .body
+                    .push(op(Op::ExtInst, &[174, 180, 199, 35, 176, 179]));
+            }
+            shader.body.extend([
+                op(Op::Load, &[174, 181, 179]),
+                op(Op::Load, &[171, 182, 173]),
+                op(Op::ImageSampleImplicitLod, &[177, 183, 182, 181]),
+            ]);
+            let spv = SpirvModule::from_words(&shader.words()).unwrap();
+            plan_wave_tex_batches(&spv, &spv.functions[&40])
+                .samples
+                .len()
+        };
+        assert_eq!(sample_count(false), 1, "control");
+        assert_eq!(sample_count(true), 0, "stale coordinate forwarded");
+    }
+
+    #[test]
+    fn fragment_atomic_add_counts_live_lanes_only() {
+        // All four lanes address one counter; only lane 0 is not a helper.
+        let shader = Shader {
+            fragment: true,
+            body: vec![
+                op(Op::AccessChain, &[12, 150, 14, 5, 5]),
+                op(Op::AtomicIAdd, &[3, 151, 150, 25, 5, 25]),
+            ],
+            ..Default::default()
+        };
+        let mut expected = [99; 64];
+        expected[0] = 100;
+        assert_eq!(run_fragment(&shader, 0b0001, &mut []), expected);
     }
 
     /// Run `copy(BDA dst, BDA src, %size_id)`; `dst` may instead be the binding 1 descriptor.

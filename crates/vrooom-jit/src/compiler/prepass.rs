@@ -2523,6 +2523,18 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
     spv.functions.insert(func_id, func);
 }
 
+/// Pointer written by `GLSL.std.450` `Modf` / `Frexp`, the extended instructions that store
+/// their second result to memory.
+fn ext_inst_out_ptr(spv: &SpirvModule, inst: &SpirvInst) -> Option<u32> {
+    if inst.op != Op::ExtInst || inst.operands.get(2).copied() != spv.glsl_std_450_id {
+        return None;
+    }
+    match GlslStd450Op::from_u32(*inst.operands.get(3)?)? {
+        GlslStd450Op::Modf | GlslStd450Op::Frexp => inst.operands.get(5).copied(),
+        _ => None,
+    }
+}
+
 pub(super) fn callee_is_side_effect_free(
     spv: &SpirvModule,
     func_id: u32,
@@ -2593,6 +2605,11 @@ pub(super) fn callee_is_side_effect_free(
                 | Op::AtomicXor
                 | Op::ControlBarrier
                 | Op::MemoryBarrier => return false,
+                Op::ExtInst => {
+                    if ext_inst_out_ptr(spv, inst).is_some_and(|p| !local_ptrs.contains(&p)) {
+                        return false;
+                    }
+                }
                 Op::FunctionCall => {
                     let Some(&cid) = inst.operands.get(2) else {
                         return false;
@@ -2708,6 +2725,17 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
                     func_var_val.remove(&arg);
                 }
                 continue;
+            }
+            Op::ExtInst => {
+                if let Some(ptr_id) = ext_inst_out_ptr(spv, inst) {
+                    // Nothing to forward from this write, and only a function local can be
+                    // scanned past.
+                    if !func_vars.contains(&ptr_id) {
+                        break;
+                    }
+                    func_var_val.remove(&ptr_id);
+                    continue;
+                }
             }
             Op::Store => {
                 let Some(&ptr_id) = inst.operands.first() else {
@@ -3413,6 +3441,13 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                                     info.needs_live_mask = true;
                                     info.has_mem_writes = true;
                                 }
+                            }
+                            Op::ExtInst
+                                if ext_inst_out_ptr(spv, inst)
+                                    .is_some_and(|p| buf_ptr_ids.contains(&p)) =>
+                            {
+                                info.needs_live_mask = true;
+                                info.has_mem_writes = true;
                             }
                             Op::FunctionCall
                                 if inst
