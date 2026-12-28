@@ -27,9 +27,9 @@ use crate::graphics::{
 /// Global key encoding target architecture and serialization format version so cached
 /// binaries never silently mismatch across ISA/ABI/format upgrades.
 pub const GLOBAL_PIPELINE_BINARY_KEY: [u8; 32] = if cfg!(target_arch = "aarch64") {
-    *b"VROOOM-PIPEBIN-AARCH64-CL136-V07"
+    *b"VROOOM-PIPEBIN-AARCH64-CL136-V08"
 } else {
-    *b"VROOOM-PIPEBIN-X86_64--CL136-V07"
+    *b"VROOOM-PIPEBIN-X86_64--CL136-V08"
 };
 const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC4";
 const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG7";

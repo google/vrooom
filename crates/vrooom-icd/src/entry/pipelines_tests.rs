@@ -363,6 +363,8 @@ impl Desc {
         self.color_write.pColorWriteEnables = self.color_write_enables.as_ptr();
         if self.chain_ext {
             self.cb.pNext = (&self.color_write as *const VkPipelineColorWriteCreateInfoEXT).cast();
+        } else {
+            self.cb.pNext = core::ptr::null();
         }
         self.dyn_ci.dynamicStateCount = self.dyn_states.len() as u32;
         self.dyn_ci.pDynamicStates = opt_ptr(&self.dyn_states);
@@ -2145,4 +2147,52 @@ fn pipeline_from_binary_is_keyed_by_the_binary() {
 #[test]
 fn pipeline_from_binary_does_not_follow_the_create_info() {
     create_from_binary(with_dangling_state);
+}
+
+#[test]
+fn previous_pipeline_revision_is_not_reused() {
+    let dev = device();
+
+    let mut key = VkPipelineBinaryKeyKHR::default();
+    let result =
+        unsafe { VrooomDriver::get_pipeline_key_khr(raw_device(dev), core::ptr::null(), &mut key) };
+    assert_eq!(result, VK_SUCCESS);
+    assert!(!key.key.ends_with(b"-V07"), "global key still at V07");
+
+    // Keys imported from a cache blob holding one key, written under `uuid`.
+    let imported = |uuid: [u8; 16]| {
+        let header = [32, 1, VROOOM_VENDOR_ID, VROOOM_DEVICE_ID];
+        let mut blob: Vec<u8> = header.iter().flat_map(|w: &u32| w.to_le_bytes()).collect();
+        blob.extend_from_slice(&uuid);
+        blob.extend([1u64, 42].iter().flat_map(|w| w.to_le_bytes()));
+        let ci = VkPipelineCacheCreateInfo {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+            initialDataSize: blob.len(),
+            pInitialData: blob.as_ptr().cast(),
+            ..Default::default()
+        };
+        let mut cache = core::ptr::null_mut();
+        let mut size = 0;
+        unsafe {
+            let device = raw_device(dev);
+            let null = core::ptr::null();
+            let result = VrooomDriver::create_pipeline_cache(device, &ci, null, &mut cache);
+            assert_eq!(result, VK_SUCCESS);
+            let data = core::ptr::null_mut();
+            VrooomDriver::get_pipeline_cache_data(device, cache, &mut size, data);
+            VrooomDriver::destroy_pipeline_cache(device, cache, null);
+        }
+        (size - 32 - 8) / 8
+    };
+    let mut previous = VROOOM_PIPELINE_CACHE_UUID;
+    previous[13..].copy_from_slice(b"B07");
+    assert_eq!(imported(VROOOM_PIPELINE_CACHE_UUID), 1);
+    assert_eq!(imported(previous), 0, "B07 cache data was accepted");
+}
+
+#[test]
+fn color_write_disable_bits_stops_at_the_attachment_limit() {
+    let mut enables = [VK_TRUE; MAX_COLOR_ATTACHMENTS + 1];
+    enables[MAX_COLOR_ATTACHMENTS] = VK_FALSE;
+    assert_eq!(color_write_disable_bits(&enables), 0);
 }
