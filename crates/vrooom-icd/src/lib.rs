@@ -86,12 +86,13 @@ use graphics::{
     DYN_DEPTH_BIAS_ENABLE, DYN_DEPTH_BOUNDS, DYN_DEPTH_BOUNDS_TEST_ENABLE,
     DYN_DEPTH_CLAMP_ENABLE_EXT, DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE,
     DYN_DEPTH_WRITE_ENABLE, DYN_FRONT_FACE, DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT,
-    DYN_LINE_WIDTH, DYN_LOGIC_OP_EXT, DYN_PATCH_CONTROL_POINTS_EXT, DYN_POLYGON_MODE_EXT,
-    DYN_PRIMITIVE_RESTART_ENABLE, DYN_PRIMITIVE_TOPOLOGY, DYN_RASTERIZER_DISCARD_ENABLE,
-    DYN_SAMPLE_LOCATIONS_EXT, DYN_SAMPLE_MASK_EXT, DYN_SCISSOR, DYN_SCISSOR_WITH_COUNT,
-    DYN_STENCIL_COMPARE_MASK, DYN_STENCIL_OP, DYN_STENCIL_REFERENCE, DYN_STENCIL_TEST_ENABLE,
-    DYN_STENCIL_WRITE_MASK, DYN_VERTEX_INPUT_BINDING_STRIDE, DYN_VERTEX_INPUT_EXT, DYN_VIEWPORT,
-    DYN_VIEWPORT_WITH_COUNT, MAX_COLOR_ATTACHMENTS, MAX_VIEWPORTS,
+    DYN_LINE_WIDTH, DYN_LOGIC_OP_ENABLE_EXT, DYN_LOGIC_OP_EXT, DYN_PATCH_CONTROL_POINTS_EXT,
+    DYN_POLYGON_MODE_EXT, DYN_PRIMITIVE_RESTART_ENABLE, DYN_PRIMITIVE_TOPOLOGY,
+    DYN_RASTERIZER_DISCARD_ENABLE, DYN_SAMPLE_LOCATIONS_EXT, DYN_SAMPLE_MASK_EXT, DYN_SCISSOR,
+    DYN_SCISSOR_WITH_COUNT, DYN_STENCIL_COMPARE_MASK, DYN_STENCIL_OP, DYN_STENCIL_REFERENCE,
+    DYN_STENCIL_TEST_ENABLE, DYN_STENCIL_WRITE_MASK, DYN_VERTEX_INPUT_BINDING_STRIDE,
+    DYN_VERTEX_INPUT_EXT, DYN_VIEWPORT, DYN_VIEWPORT_WITH_COUNT, MAX_COLOR_ATTACHMENTS,
+    MAX_VIEWPORTS,
 };
 use vrooom_cmd::{
     ClearAttachmentEntry, CmdAsJobPayload, CmdBeginRenderPassPayload, CmdBeginRenderingPayload,
@@ -876,6 +877,7 @@ vrooom_vk::delegate_vulkan_driver!(VrooomDriver {
     cmd_set_depth_bounds,
     cmd_set_depth_bounds_test_enable,
     cmd_set_logic_op_ext,
+    cmd_set_logic_op_enable_ext,
     cmd_set_patch_control_points_ext,
     cmd_set_vertex_input_ext,
     cmd_bind_vertex_buffers2,
@@ -1192,6 +1194,18 @@ mod tests {
         assert!(end.is_some());
         assert_eq!(feat.shaderOutputViewportIndex, sys::VK_TRUE);
         assert_eq!(feat.shaderOutputLayer, sys::VK_TRUE);
+    }
+
+    #[test]
+    fn dynamic_logic_op_enable_feature_is_advertised() {
+        assert!(DEVICE_EXTENSIONS.contains(&"VK_EXT_extended_dynamic_state3"));
+        let mut feat = sys::VkPhysicalDeviceExtendedDynamicState3FeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
+            ..Default::default()
+        };
+        let node = core::ptr::from_mut(&mut feat).cast();
+        assert!(unsafe { fill_feature_struct_node(node) }.is_some());
+        assert_eq!(feat.extendedDynamicState3LogicOpEnable, sys::VK_TRUE);
     }
 
     #[test]

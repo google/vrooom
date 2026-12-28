@@ -137,6 +137,7 @@ impl CpTokenSink<'_> {
             dst_state.line_stipple_enable = eff_stipple_enable;
             dst_state.line_stipple_factor = eff_stipple_factor.max(1);
             dst_state.line_stipple_pattern = eff_stipple_pattern;
+            dst_state.logic_op_enable = self.effective_logic_op_enable(pipe);
             dst_state.logic_op = if (pipe.dynamic_state_mask & DYN_LOGIC_OP_EXT) != 0 {
                 self.state.dynamic_logic_op.unwrap_or(pipe.logic_op)
             } else {
@@ -225,7 +226,7 @@ impl CpTokenSink<'_> {
                         dst_state.rt_wave_fns[rt] = Some(resolve_rt_wave_fn(
                             dst_state.color_targets[rt].format,
                             &dst_state.color_blends[rt],
-                            pipe.logic_op_enable,
+                            dst_state.logic_op_enable,
                         ));
                     }
                 }
@@ -240,7 +241,7 @@ impl CpTokenSink<'_> {
                         dst_state.rt_wave_fns[rt] = Some(resolve_rt_wave_fn(
                             dst_state.color_targets[rt].format,
                             &dst_state.color_blends[rt],
-                            pipe.logic_op_enable,
+                            dst_state.logic_op_enable,
                         ));
                         if dst_state.color_cache_plans[rt].is_cached()
                             && !dst_state.color_cache_plans[rt].is_msaa
@@ -248,7 +249,7 @@ impl CpTokenSink<'_> {
                             dst_state.rt_tile_fns[rt] = resolve_rt_tile_fn(
                                 dst_state.color_targets[rt].format,
                                 &dst_state.color_blends[rt],
-                                pipe.logic_op_enable,
+                                dst_state.logic_op_enable,
                             );
                         }
                     }

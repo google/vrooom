@@ -108,14 +108,13 @@ unsafe fn clamp_frag_depth_lanes(tri: &TriangleSetup, mask: u64, out_depth_ptr: 
 #[inline(always)]
 fn is_noop_alpha_over_rt(
     state: &GraphicsDrawState,
-    pipe: &GraphicsPipelineState,
     rt: usize,
     surviving_mask: u64,
     rt_soa: &[f32; 256],
 ) -> bool {
     let blend = &state.color_blends[rt];
     blend.enable
-        && !pipe.logic_op_enable
+        && !state.logic_op_enable
         && !state.alpha_to_one_enable
         && blend.dst_color == sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
         && matches!(
@@ -125,7 +124,7 @@ fn is_noop_alpha_over_rt(
         && is_noop_alpha_over_wave(
             state.color_targets[rt].format,
             blend,
-            pipe.logic_op_enable,
+            state.logic_op_enable,
             surviving_mask,
             rt_soa,
             state.alpha_to_one_enable,
@@ -166,7 +165,6 @@ struct FragWaveEnv<'a> {
     use_depth_cache: bool,
     depth_interior: bool,
     state: &'a GraphicsDrawState,
-    pipe: &'a GraphicsPipelineState,
     tri: &'a TriangleSetup,
     tile_px_x: i32,
     tile_px_y: i32,
@@ -531,7 +529,6 @@ impl GraphicsArena {
         allow_overwrite_all: bool,
     ) {
         let state = env.state;
-        let pipe = env.pipe;
         let t_rop = if env.stats_on {
             Some(std::time::Instant::now())
         } else {
@@ -545,7 +542,7 @@ impl GraphicsArena {
             }
             let rt_soa: &[f32; 256] =
                 unsafe { &*(env.out_color_ptr.add(rt * 256) as *const [f32; 256]) };
-            if is_noop_alpha_over_rt(state, pipe, rt, surviving_mask, rt_soa) {
+            if is_noop_alpha_over_rt(state, rt, surviving_mask, rt_soa) {
                 continue;
             }
             if state.track_subpass_dirty {
@@ -566,7 +563,7 @@ impl GraphicsArena {
                     let rmode = crate::rop::classify_rop_mode(
                         att.format,
                         &state.color_blends[rt],
-                        pipe.logic_op_enable,
+                        state.logic_op_enable,
                     );
                     vrooom_jit::hist::record_fb_op(
                         vrooom_jit::hist::FbOpKind::RopColor,
@@ -586,7 +583,7 @@ impl GraphicsArena {
                     && interior
                     && env.quad_base == 0
                     && surviving_mask == u64::MAX
-                    && is_opaque_full_blend(&state.color_blends[rt], pipe.logic_op_enable)
+                    && is_opaque_full_blend(&state.color_blends[rt], state.logic_op_enable)
                     && all_sample_cov_full(sample_cov);
                 let modified = unsafe {
                     if plan.bpp == 1 {
@@ -614,7 +611,7 @@ impl GraphicsArena {
                             src1_ptr,
                             &state.color_blends[rt],
                             state.blend_constants,
-                            pipe.logic_op_enable,
+                            state.logic_op_enable,
                             state.logic_op,
                             state.alpha_to_one_enable,
                         )
@@ -644,7 +641,7 @@ impl GraphicsArena {
                             src1_ptr,
                             &state.color_blends[rt],
                             state.blend_constants,
-                            pipe.logic_op_enable,
+                            state.logic_op_enable,
                             state.logic_op,
                             state.alpha_to_one_enable,
                         )
@@ -660,7 +657,7 @@ impl GraphicsArena {
                     let rmode = crate::rop::classify_rop_mode(
                         att.format,
                         &state.color_blends[rt],
-                        pipe.logic_op_enable,
+                        state.logic_op_enable,
                     );
                     vrooom_jit::hist::record_fb_op(
                         vrooom_jit::hist::FbOpKind::RopColor,
@@ -686,7 +683,7 @@ impl GraphicsArena {
                         src1_ptr,
                         &state.color_blends[rt],
                         state.blend_constants,
-                        pipe.logic_op_enable,
+                        state.logic_op_enable,
                         state.logic_op,
                         state.alpha_to_one_enable,
                     );
@@ -809,7 +806,6 @@ impl GraphicsArena {
             use_depth_cache,
             depth_interior,
             state,
-            pipe,
             tri,
             tile_px_x,
             tile_px_y,
@@ -1487,7 +1483,7 @@ impl GraphicsArena {
                 let base = rt * 256;
                 let rt_soa: &[f32; 256] =
                     unsafe { &*(out_color_ptr.add(base) as *const [f32; 256]) };
-                if is_noop_alpha_over_rt(state, pipe, rt, surviving_mask, rt_soa) {
+                if is_noop_alpha_over_rt(state, rt, surviving_mask, rt_soa) {
                     continue;
                 }
                 if state.track_subpass_dirty {
@@ -1509,7 +1505,7 @@ impl GraphicsArena {
                             let rmode = crate::rop::classify_rop_mode(
                                 att.format,
                                 &state.color_blends[rt],
-                                pipe.logic_op_enable,
+                                state.logic_op_enable,
                             );
                             let path = if is_cached_color_32_format(att.format) && rmode != 5 {
                                 vrooom_jit::hist::FbPath::TileCacheFast
@@ -1533,7 +1529,7 @@ impl GraphicsArena {
                         let overwrite_all = interior
                             && quad_base == 0
                             && surviving_mask == u64::MAX
-                            && is_opaque_full_blend(&state.color_blends[rt], pipe.logic_op_enable);
+                            && is_opaque_full_blend(&state.color_blends[rt], state.logic_op_enable);
                         unsafe {
                             let c_tile_ptr = cache.get_color_tile_ptr_mut(
                                 plan.slot as usize,
@@ -1570,7 +1566,7 @@ impl GraphicsArena {
                         let rmode = crate::rop::classify_rop_mode(
                             att.format,
                             &state.color_blends[rt],
-                            pipe.logic_op_enable,
+                            state.logic_op_enable,
                         );
                         let path = if rmode != 5 {
                             vrooom_jit::hist::FbPath::DirectFbFast
@@ -1758,7 +1754,6 @@ impl GraphicsArena {
             use_depth_cache,
             depth_interior,
             state,
-            pipe,
             tri,
             tile_px_x,
             tile_px_y,

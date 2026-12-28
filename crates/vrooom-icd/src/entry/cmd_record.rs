@@ -2315,6 +2315,19 @@ impl VrooomDriver {
         let _ = cb.tokens.push_pod(CmdOpcode::SetLogicOpEXT, 0, &raw);
     }
 
+    pub(crate) unsafe fn cmd_set_logic_op_enable_ext(
+        command_buffer: sys::VkCommandBuffer,
+        logic_op_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetLogicOpEnableEXT, 0, &logic_op_enable);
+    }
+
     pub(crate) unsafe fn cmd_set_patch_control_points_ext(
         command_buffer: sys::VkCommandBuffer,
         patch_control_points: u32,

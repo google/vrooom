@@ -964,6 +964,7 @@ pub const DYN_SAMPLE_MASK_EXT: u64 = 1 << 33;
 pub const DYN_ALPHA_TO_COVERAGE_ENABLE_EXT: u64 = 1 << 34;
 pub const DYN_ALPHA_TO_ONE_ENABLE_EXT: u64 = 1 << 35;
 pub const DYN_COLOR_WRITE_ENABLE_EXT: u64 = 1 << 36;
+pub const DYN_LOGIC_OP_ENABLE_EXT: u64 = 1 << 37;
 
 #[derive(Clone)]
 pub struct RawStageDesc {
@@ -1327,6 +1328,8 @@ pub struct GraphicsDrawState {
     pub line_stipple_enable: bool,
     pub line_stipple_factor: u32,
     pub line_stipple_pattern: u16,
+    /// Effective enable (static or dynamic); tile workers must not read the pipeline value.
+    pub logic_op_enable: bool,
     pub logic_op: sys::VkLogicOp,
     pub depth_test_enable: bool,
     pub depth_write_enable: bool,
@@ -1407,6 +1410,7 @@ impl Default for GraphicsDrawState {
             line_stipple_enable: false,
             line_stipple_factor: 1,
             line_stipple_pattern: 0xFFFF,
+            logic_op_enable: false,
             logic_op: sys::VK_LOGIC_OP_COPY,
             depth_test_enable: false,
             depth_write_enable: false,

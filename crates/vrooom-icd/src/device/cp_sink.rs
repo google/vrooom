@@ -486,6 +486,7 @@ pub(super) struct CpState {
     pub(super) dynamic_depth_bias_enable: Option<bool>,
     pub(super) dynamic_primitive_restart_enable: Option<bool>,
     pub(super) dynamic_logic_op: Option<sys::VkLogicOp>,
+    pub(super) dynamic_logic_op_enable: Option<bool>,
     pub(super) dynamic_depth_bounds_test_enable: Option<bool>,
     pub(super) dynamic_depth_bounds: Option<(f32, f32)>,
     pub(super) dynamic_sample_locations: Option<SampleLocations>,
@@ -583,6 +584,9 @@ impl CpState {
             self.dynamic_color_write_disable = 0;
             self.gfx_state_dirty = true;
         }
+        if self.dynamic_logic_op_enable.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
         self.xfb_active = false;
         self.xfb_ptrs = [core::ptr::null_mut(); 4];
         self.xfb_sizes = [0; 4];
@@ -655,6 +659,18 @@ impl CpTokenSink<'_> {
                 && format_has_depth(self.state.active_depth.format),
             min,
             max,
+        }
+    }
+
+    /// Resolve static/dynamic `logicOpEnable` for the current graphics pipeline.
+    #[inline]
+    pub(super) fn effective_logic_op_enable(&self, pipe: &GraphicsPipelineState) -> bool {
+        if (pipe.dynamic_state_mask & DYN_LOGIC_OP_ENABLE_EXT) != 0 {
+            self.state
+                .dynamic_logic_op_enable
+                .unwrap_or(pipe.logic_op_enable)
+        } else {
+            pipe.logic_op_enable
         }
     }
 
@@ -1205,6 +1221,15 @@ impl CpTokenSink<'_> {
         let new = (old & !covered) | (p.disable_mask as u8 & covered);
         if old != new {
             self.state.dynamic_color_write_disable = new;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_logic_op_enable_ext(&mut self, raw: u32) {
+        let nv = Some(raw != 0);
+        if self.state.dynamic_logic_op_enable != nv {
+            self.state.dynamic_logic_op_enable = nv;
             self.state.gfx_state_dirty = true;
         }
     }
@@ -2231,6 +2256,11 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::SetColorWriteEnableEXT => {
                 if let Some(p) = unsafe { packet.read_pod::<CmdSetColorWriteEnablePayload>() } {
                     self.exec_set_color_write_enable_ext(p);
+                }
+            }
+            CmdOpcode::SetLogicOpEnableEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.exec_set_logic_op_enable_ext(raw);
                 }
             }
             CmdOpcode::SetPrimitiveRestartEnable => {

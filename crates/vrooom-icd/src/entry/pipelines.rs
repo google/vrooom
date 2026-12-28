@@ -187,6 +187,7 @@ fn dynamic_state_bits(state: sys::VkDynamicState) -> u64 {
         sys::VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE => DYN_DEPTH_BOUNDS_TEST_ENABLE,
         sys::VK_DYNAMIC_STATE_DEPTH_BOUNDS => DYN_DEPTH_BOUNDS,
         sys::VK_DYNAMIC_STATE_LOGIC_OP_EXT => DYN_LOGIC_OP_EXT,
+        sys::VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT => DYN_LOGIC_OP_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT => DYN_PATCH_CONTROL_POINTS_EXT,
         sys::VK_DYNAMIC_STATE_VERTEX_INPUT_EXT => DYN_VERTEX_INPUT_EXT,
         sys::VK_DYNAMIC_STATE_LINE_STIPPLE => DYN_LINE_STIPPLE,
@@ -1251,8 +1252,10 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
     }
     if fragment_output && !discard && uses_color && !ci.pColorBlendState.is_null() {
         let cb = &*ci.pColorBlendState;
-        fnv1a_update(&mut h, &cb.logicOpEnable.to_le_bytes());
-        if !dynamic(DYN_LOGIC_OP_EXT) && cb.logicOpEnable != 0 {
+        if !dynamic(DYN_LOGIC_OP_ENABLE_EXT) {
+            fnv1a_update(&mut h, &cb.logicOpEnable.to_le_bytes());
+        }
+        if !dynamic(DYN_LOGIC_OP_EXT) && may_enable(cb.logicOpEnable, DYN_LOGIC_OP_ENABLE_EXT) {
             fnv1a_update(&mut h, &cb.logicOp.to_le_bytes());
         }
         if !dynamic(DYN_BLEND_CONSTANTS) {

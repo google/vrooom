@@ -856,6 +856,19 @@ fn pipeline_key_ignores_values_of_disabled_features() {
     );
 }
 
+/// A statically disabled logic op can be enabled at draw time, so `logicOp` stays in the key.
+#[test]
+fn pipeline_key_keeps_logic_op_behind_dynamic_enable() {
+    assert_splits(
+        device(),
+        |d| {
+            d.cb.logicOpEnable = VK_FALSE;
+            d.dyn_states.push(VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT);
+        },
+        &[("logicOp", |d| d.cb.logicOp = VK_LOGIC_OP_XOR)],
+    );
+}
+
 /// When an enable is dynamic, the static values can still become live at draw time.
 #[test]
 fn pipeline_key_keeps_values_behind_dynamic_enables() {
@@ -1047,6 +1060,11 @@ const DYNAMIC_STATE_VALUES: &[(VkDynamicState, &str, Edit)] = &[
         VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT,
         "COLOR_WRITE_ENABLE_EXT",
         |d| d.color_write_enables[0] = VK_FALSE,
+    ),
+    (
+        VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT,
+        "LOGIC_OP_ENABLE_EXT",
+        |d| d.cb.logicOpEnable = VK_FALSE,
     ),
 ];
 
@@ -2018,7 +2036,8 @@ fn pipeline_key_ignores_dynamic_state_order() {
                 d.dyn_states.push(VK_DYNAMIC_STATE_VIEWPORT)
             }),
             ("untracked state", |d| {
-                d.dyn_states.push(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT)
+                d.dyn_states
+                    .push(VK_DYNAMIC_STATE_CONSERVATIVE_RASTERIZATION_MODE_EXT)
             }),
         ],
     );

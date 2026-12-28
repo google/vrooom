@@ -1065,6 +1065,7 @@ impl CpTokenSink<'_> {
                     dst_state.line_stipple_enable = eff_stipple_enable;
                     dst_state.line_stipple_factor = eff_stipple_factor.max(1);
                     dst_state.line_stipple_pattern = eff_stipple_pattern;
+                    dst_state.logic_op_enable = self.effective_logic_op_enable(&pipe);
                     dst_state.logic_op = eff_logic_op;
                     dst_state.depth_test_enable = eff_depth_test && self.state.active_depth_enabled;
                     dst_state.depth_write_enable =
@@ -1160,7 +1161,7 @@ impl CpTokenSink<'_> {
                                 dst_state.rt_wave_fns[rt] = Some(resolve_rt_wave_fn(
                                     dst_state.color_targets[rt].format,
                                     &dst_state.color_blends[rt],
-                                    pipe.logic_op_enable,
+                                    dst_state.logic_op_enable,
                                 ));
                             }
                         }
@@ -1187,7 +1188,7 @@ impl CpTokenSink<'_> {
                                 dst_state.rt_wave_fns[rt] = Some(resolve_rt_wave_fn(
                                     self.state.active_colors[rt].format,
                                     &dst_state.color_blends[rt],
-                                    pipe.logic_op_enable,
+                                    dst_state.logic_op_enable,
                                 ));
                                 if dst_state.color_cache_plans[rt].is_cached()
                                     && !dst_state.color_cache_plans[rt].is_msaa
@@ -1195,7 +1196,7 @@ impl CpTokenSink<'_> {
                                     dst_state.rt_tile_fns[rt] = resolve_rt_tile_fn(
                                         self.state.active_colors[rt].format,
                                         &dst_state.color_blends[rt],
-                                        pipe.logic_op_enable,
+                                        dst_state.logic_op_enable,
                                     );
                                 }
                             }
