@@ -1819,6 +1819,7 @@ impl DeviceScheduler {
                                     job.stage, payload
                                 );
                             }
+                            sched.completed_jobs.fetch_add(1, Ordering::Release);
                             if sched.in_flight_jobs.fetch_sub(1, Ordering::SeqCst) == 1
                                 && sched.drain_waiters.load(Ordering::SeqCst) > 0
                             {
@@ -1865,6 +1866,7 @@ impl DeviceScheduler {
                                     .as_ref()
                                     .is_some_and(|t| (t.has_ready_tiles_relaxed)())
                                 || sched.backend_shader.approx_len() > 0
+                                || sched.tile_raster.approx_len() > 0
                                 || sched.geometry.approx_len() > 0
                                 || sched.transfer.approx_len() > 0
                             {
@@ -2464,5 +2466,33 @@ mod tests {
         g.for_each_live_ref(|v| seen.push(v.clone()));
         seen.sort();
         assert_eq!(seen, vec!["delta", "gamma", "recycled_ok"]);
+    }
+
+    #[test]
+    fn worker_completed_jobs_and_tile_raster_wakeup_are_tracked() {
+        let sched = DeviceScheduler::new(SchedulerConfig {
+            worker_threads: 2,
+            ..Default::default()
+        });
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_c = Arc::clone(&ran);
+        let pool = sched.spawn_workers(Arc::new(move |_wid, _job| {
+            ran_c.fetch_add(1, Ordering::Relaxed);
+        }));
+        for i in 0..8u32 {
+            assert!(sched
+                .enqueue(StageJob {
+                    stage: PipelineStage::TileRaster,
+                    epoch: 0,
+                    payload_index: i,
+                    count: 1,
+                })
+                .is_ok());
+        }
+        sched.wake_all();
+        sched.wait_all_idle();
+        assert_eq!(ran.load(Ordering::Relaxed), 8);
+        assert_eq!(sched.completed_jobs.load(Ordering::Acquire), 8);
+        drop(pool);
     }
 }

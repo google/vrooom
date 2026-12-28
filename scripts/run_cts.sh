@@ -347,10 +347,24 @@ def run_batch(args):
         if timed_out:
             counts["Timeout"] += 1
             fails.append((unfinished, "Timeout", f"batch>{batch_timeout}s"))
-        elif rc < 0 or (rc != 0 and remaining):
+            if unfinished in remaining:
+                remaining[unfinished] -= 1
+                if remaining[unfinished] == 0:
+                    del remaining[unfinished]
+            for tc in remaining.elements():
+                counts["Incomplete"] += 1
+                fails.append((tc, "Incomplete", "skipped after batch timeout"))
+        elif rc < 0 or (rc != 0 and (remaining or not fails)):
             counts["Crash"] += 1
             reason = f"rc={rc}" if remaining else f"rc={rc} after all results"
             fails.append((unfinished, "Crash", reason))
+            if unfinished in remaining:
+                remaining[unfinished] -= 1
+                if remaining[unfinished] == 0:
+                    del remaining[unfinished]
+            for tc in remaining.elements():
+                counts["Incomplete"] += 1
+                fails.append((tc, "Incomplete", "skipped after batch crash"))
         else:
             for tc in remaining.elements():
                 counts["Incomplete"] += 1

@@ -55,6 +55,92 @@ pub mod fuzz_probes {
     pub fn probe_perfetto_ipc(data: &[u8]) {
         crate::perfetto::fuzz_probe_ipc_bytes(data);
     }
+
+    /// Exercise `CmdDrawMultiPayload` entry decoding and `VK_EXT_inline_uniform_block`
+    /// descriptor-set layout support queries on arbitrary fuzz bytes.
+    pub fn probe_draw_multi_and_inline_ubo(data: &[u8]) {
+        use vrooom_cmd::CmdDrawMultiPayload;
+        use vrooom_vk::sys;
+
+        let hdr_sz = core::mem::size_of::<CmdDrawMultiPayload>();
+        if data.len() >= hdr_sz {
+            let hdr =
+                unsafe { core::ptr::read_unaligned(data.as_ptr().cast::<CmdDrawMultiPayload>()) };
+            let tail = &data[hdr_sz..];
+            let mut count = 0usize;
+            for (draw_idx, entry) in hdr.entries(tail) {
+                core::hint::black_box((draw_idx, entry));
+                count += 1;
+            }
+            debug_assert!(count <= hdr.draw_count as usize);
+        }
+
+        // Build up to 8 descriptor-set layout bindings (including INLINE_UNIFORM_BLOCK and
+        // variable descriptor count flags) and query `get_descriptor_set_layout_support`.
+        const DESC_TYPES: [sys::VkDescriptorType; 8] = [
+            sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK,
+            sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+            sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+            sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+        ];
+        let n = (data.len() / 6).min(8);
+        let mut bindings = [sys::VkDescriptorSetLayoutBinding::default(); 8];
+        let mut flags = [0u32; 8];
+        for i in 0..n {
+            let b = &data[i * 6..i * 6 + 6];
+            let dtype = DESC_TYPES[(b[0] as usize) % DESC_TYPES.len()];
+            let dcount = u32::from_le_bytes([b[1], b[2], b[3], b[4]]);
+            bindings[i] = sys::VkDescriptorSetLayoutBinding {
+                binding: i as u32,
+                descriptorType: dtype,
+                descriptorCount: dcount,
+                stageFlags: sys::VK_SHADER_STAGE_ALL,
+                pImmutableSamplers: core::ptr::null(),
+            };
+            if (b[5] & 1) != 0 {
+                flags[i] |= sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+            }
+            if (b[5] & 2) != 0 {
+                flags[i] |= sys::VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+            }
+        }
+        let bf_ci = sys::VkDescriptorSetLayoutBindingFlagsCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+            pNext: core::ptr::null(),
+            bindingCount: n as u32,
+            pBindingFlags: flags.as_ptr(),
+        };
+        let dsl_ci = sys::VkDescriptorSetLayoutCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            pNext: (&bf_ci as *const sys::VkDescriptorSetLayoutBindingFlagsCreateInfo).cast(),
+            flags: 0,
+            bindingCount: n as u32,
+            pBindings: bindings.as_ptr(),
+        };
+        let mut var_sup = sys::VkDescriptorSetVariableDescriptorCountLayoutSupport {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT,
+            pNext: core::ptr::null_mut(),
+            maxVariableDescriptorCount: 0,
+        };
+        let mut sup = sys::VkDescriptorSetLayoutSupport {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+            pNext: (&mut var_sup as *mut sys::VkDescriptorSetVariableDescriptorCountLayoutSupport)
+                .cast(),
+            supported: 0,
+        };
+        unsafe {
+            crate::VrooomDriver::get_descriptor_set_layout_support(
+                core::ptr::null_mut(),
+                &dsl_ci,
+                &mut sup,
+            );
+        }
+        core::hint::black_box((sup.supported, var_sup.maxVariableDescriptorCount));
+    }
 }
 
 use core::ffi::{c_char, c_void, CStr};
@@ -2947,10 +3033,8 @@ mod tests {
             "disabled instance extension proc must return None"
         );
         assert!(
-            unsafe {
-                vk_icdGetInstanceProcAddr(inst, c"vkGetPhysicalDeviceFeatures2KHR".as_ptr())
-            }
-            .is_none(),
+            unsafe { vk_icdGetInstanceProcAddr(inst, c"vkGetPhysicalDeviceFeatures2KHR".as_ptr()) }
+                .is_none(),
             "disabled KHR instance extension alias must return None"
         );
         assert!(

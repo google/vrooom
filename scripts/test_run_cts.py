@@ -115,6 +115,58 @@ class CtsBatchTests(unittest.TestCase):
         self.assertIn(f"[DeviceLost] {CASE_TWO}", log)
         self.assertNotIn("[Crash]", log)
 
+    def test_positive_exit_after_all_passes_flags_teardown_crash(self):
+        status, log, summary = self.run_cases(FIRST_PASS + SECOND_PASS, returncode=1)
+        self.assertEqual(status, 1)
+        self.assertIn("[Crash]", log)
+        self.assertIn("rc=1 after all results", log)
+        totals = self.summary_row(summary, "TOTAL")
+        self.assertEqual((totals["Pass"], totals["Crash"]), ("2", "1"))
+
+    def test_mid_batch_crash_and_timeout_account_for_remaining_cases(self):
+        case_three = "dEQP-VK.api.smoke.three"
+        with tempfile.TemporaryDirectory() as directory:
+            caselist = Path(directory) / "cases.txt"
+            caselist.write_text(f"{CASE_ONE}\n{CASE_TWO}\n{case_three}\n", encoding="utf-8")
+            fail_log = Path(directory) / "failures.txt"
+            argv = [
+                "run_cts.sh", "deqp-vk", directory, "icd.json", "vrooom",
+                "1", "", str(caselist), "", "1", "1", "150", "60", "", str(fail_log),
+            ]
+            # 1. Crash on CASE_TWO -> CASE_THREE recorded as Incomplete.
+            crash_res = subprocess.CompletedProcess(["deqp-vk"], -11, FIRST_PASS + SECOND_START, "")
+            summary = io.StringIO()
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(subprocess, "run", return_value=crash_res),
+                contextlib.redirect_stdout(summary),
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    exec(self.runner, {})
+            self.assertEqual(cm.exception.code, 1)
+            log = fail_log.read_text(encoding="utf-8")
+            self.assertIn(f"[Crash] {CASE_TWO}", log)
+            self.assertIn(f"[Incomplete] {case_three}  skipped after batch crash", log)
+            totals = self.summary_row(summary.getvalue(), "TOTAL")
+            self.assertEqual((totals["Pass"], totals["Fail"], totals["Crash"]), ("1", "1", "1"))
+
+            # 2. Timeout on CASE_TWO -> CASE_THREE recorded as Incomplete.
+            to_exc = subprocess.TimeoutExpired(["deqp-vk"], 60, output=FIRST_PASS + SECOND_START)
+            summary2 = io.StringIO()
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(subprocess, "run", side_effect=to_exc),
+                contextlib.redirect_stdout(summary2),
+            ):
+                with self.assertRaises(SystemExit) as cm2:
+                    exec(self.runner, {})
+            self.assertEqual(cm2.exception.code, 1)
+            log2 = fail_log.read_text(encoding="utf-8")
+            self.assertIn(f"[Timeout] {CASE_TWO}", log2)
+            self.assertIn(f"[Incomplete] {case_three}  skipped after batch timeout", log2)
+            totals2 = self.summary_row(summary2.getvalue(), "TOTAL")
+            self.assertEqual((totals2["Pass"], totals2["Fail"], totals2["T/O"]), ("1", "1", "1"))
+
 
 if __name__ == "__main__":
     unittest.main()

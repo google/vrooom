@@ -148,7 +148,7 @@ fi
 
 # 1. Build tests/shadertoy_bench.c
 BENCH_BIN="$WORKDIR/shadertoy_bench"
-cc -O2 -Wall -Wextra -Werror "$ROOT/tests/shadertoy_bench.c" -o "$BENCH_BIN" -lvulkan -lm
+cc -O2 -Wall -Wextra -Werror -I"$ROOT/third_party/Vulkan-Headers/include" "$ROOT/tests/shadertoy_bench.c" -o "$BENCH_BIN" -lvulkan -lm
 
 # Optional: build Tier-1 Rust microbench binary once
 JIT_BIN=""
@@ -555,10 +555,13 @@ else:
 any_fail = False
 for row in rows:
     for d in drivers:
-        if row["drv"].get(d) is None:
+        res = row["drv"].get(d)
+        if res is None or res.get("timeout"):
             any_fail = True
-    if jit_bin and row["jit"] is None:
-        any_fail = True
+    if jit_bin:
+        jres = row["jit"]
+        if jres is None or jres.get("timeout"):
+            any_fail = True
 if any_fail:
     sys.exit(1)
 PYEOF

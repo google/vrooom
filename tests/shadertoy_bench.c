@@ -224,7 +224,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!vert_path || !frag_path || width == 0 || height == 0 || frames == 0) {
+    if (!vert_path || !frag_path || width == 0 || height == 0 || frames == 0 ||
+        frames == UINT32_MAX) {
         usage();
         return 2;
     }
@@ -561,10 +562,10 @@ int main(int argc, char** argv) {
     // us report both pipeline-creation time AND first-draw JIT compilation time!
     double first_frame_ms = 0.0;
     double steady_total_ms = 0.0;
-    uint32_t total_runs = frames + 1; // index 0 = warmup, 1..=frames = timed
+    uint64_t total_runs = (uint64_t)frames + 1u; // index 0 = warmup, 1..=frames = timed
 
-    for (uint32_t f_idx = 0; f_idx < total_runs; f_idx++) {
-        uint32_t sim_frame = (f_idx == 0) ? 0 : (f_idx - 1);
+    for (uint64_t f_idx = 0; f_idx < total_runs; f_idx++) {
+        uint32_t sim_frame = (f_idx == 0) ? 0u : (uint32_t)(f_idx - 1u);
         ShadertoyPushConstants pc = {
             .iResolution = {(float)width, (float)height, 1.0f},
             .iTime = time_start + (float)sim_frame * dt,
@@ -574,7 +575,6 @@ int main(int argc, char** argv) {
             ._pad1 = 0.0f,
             .iMouse = {0.0f, 0.0f, 0.0f, 0.0f},
         };
-        int do_readback = (f_idx + 1 == total_runs);
 
         VK_CHECK(vkResetCommandBuffer(cb, 0));
         VkCommandBufferBeginInfo bi = {
@@ -619,38 +619,6 @@ int main(int argc, char** argv) {
                            sizeof(pc), &pc);
         vkCmdDraw(cb, 3, 1, 0, 0);
         vkCmdEndRendering(cb);
-
-        if (do_readback) {
-            VkImageMemoryBarrier to_src = {
-                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-                .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = color_img,
-                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-            };
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_src);
-
-            VkBufferImageCopy bic = {
-                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                .imageExtent = {width, height, 1},
-            };
-            vkCmdCopyImageToBuffer(cb, color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_buf,
-                                   1, &bic);
-
-            VkMemoryBarrier to_host = {
-                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-            };
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
-                                 1, &to_host, 0, NULL, 0, NULL);
-        }
-
         VK_CHECK(vkEndCommandBuffer(cb));
 
         VkSubmitInfo si = {
@@ -669,6 +637,49 @@ int main(int argc, char** argv) {
             steady_total_ms += f_ms;
         }
     }
+
+    // Read back the final rendered frame outside steady-state timing so copy overhead does not
+    // skew per-frame FPS numbers.
+    VK_CHECK(vkResetCommandBuffer(cb, 0));
+    VkCommandBufferBeginInfo rb_bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    VK_CHECK(vkBeginCommandBuffer(cb, &rb_bi));
+    VkImageMemoryBarrier to_src = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = color_img,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+    };
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_src);
+    VkBufferImageCopy bic = {
+        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .imageExtent = {width, height, 1},
+    };
+    vkCmdCopyImageToBuffer(cb, color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_buf, 1,
+                           &bic);
+    VkMemoryBarrier to_host = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+    };
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                         &to_host, 0, NULL, 0, NULL);
+    VK_CHECK(vkEndCommandBuffer(cb));
+    VkSubmitInfo rb_si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cb,
+    };
+    VK_CHECK(vkQueueSubmit(queue, 1, &rb_si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(queue));
 
     uint64_t rss_end_kib = 0;
     uint64_t peak_rss_kib = 0;
@@ -690,7 +701,7 @@ int main(int argc, char** argv) {
            "fnv1a=0x%016llx\n",
            label, pd_props.deviceName, width, height, frames, compile_wall_ms, compile_fb_ms,
            first_frame_ms, steady_fps, ms_per_frame, (unsigned long long)rss_before_kib,
-           (unsigned long long)hwm_after_compile_kib, (unsigned long long)peak_rss_kib,
+           (unsigned long long)rss_after_compile_kib, (unsigned long long)peak_rss_kib,
            (unsigned long long)hash);
 
     vkUnmapMemory(dev, readback_mem);
