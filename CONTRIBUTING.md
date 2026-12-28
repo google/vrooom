@@ -48,3 +48,9 @@ cargo build --workspace --release
 VROOOM_VERIFY_IR=1 cargo test --workspace --release
 ./scripts/run_vk_tests.sh --driver vrooom --suite local
 ```
+
+### Finding where to make a change
+
+[docs/CONTRIBUTING_MAP.md](docs/CONTRIBUTING_MAP.md) maps common tasks to their files and tests,
+lists the steps to wire a feature or extension, and has a checklist to go through before opening a
+pull request.
