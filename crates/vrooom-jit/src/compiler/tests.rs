@@ -1010,10 +1010,24 @@ mod atomic_float32 {
     }
 
     #[test]
-    fn rejects_image_add_and_float2_min_max() {
+    fn rejects_image_float_atomics_and_float2_min_max() {
+        const SEM: &str = "gl_ScopeDevice, gl_StorageSemanticsImage, gl_SemanticsRelaxed";
+        for (ty, at) in [("image2D", "ivec2(0)"), ("imageBuffer", "0")] {
+            for op in [
+                format!("imageAtomicAdd(img, {at}, 1.0)"),
+                format!("imageAtomicExchange(img, {at}, 1.0)"),
+                format!("imageAtomicLoad(img, {at}, {SEM})"),
+                format!("imageAtomicStore(img, {at}, 1.0, {SEM})"),
+            ] {
+                let src =
+                    format!("layout(binding=0, r32f) uniform {ty} img; void main() {{ {op}; }}");
+                assert!(
+                    matches!(compute(&src), Err(CompileError::Unsupported(_))),
+                    "{src}"
+                );
+            }
+        }
         for src in [
-            "layout(binding=0, r32f) uniform image2D img;
-             void main() { imageAtomicAdd(img, ivec2(0), 1.0); }",
             "#extension GL_EXT_shader_atomic_float2 : require
              layout(binding=0) buffer B { float x; }; void main() { atomicMin(x, 1.0); }",
             "#extension GL_EXT_shader_atomic_float2 : require

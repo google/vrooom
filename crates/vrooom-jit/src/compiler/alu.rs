@@ -5004,7 +5004,7 @@ impl<'a> WaveLowerer<'a> {
                 self.emit_atomic(inst, ATOMIC_OP_COMPARE_EXCHANGE, true)
             }
             Op::AtomicIAdd | Op::AtomicIIncrement => self.emit_atomic(inst, ATOMIC_OP_IADD, true),
-            Op::AtomicFAddEXT => self.emit_atomic(inst, crate::texture::ATOMIC_OP_FADD, true),
+            Op::AtomicFAddEXT => self.emit_atomic(inst, ATOMIC_OP_FADD, true),
             Op::AtomicISub | Op::AtomicIDecrement => self.emit_atomic(inst, ATOMIC_OP_ISUB, true),
             Op::AtomicSMin => self.emit_atomic(inst, ATOMIC_OP_SMIN, true),
             Op::AtomicUMin => self.emit_atomic(inst, ATOMIC_OP_UMIN, true),

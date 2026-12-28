@@ -67,11 +67,9 @@ impl<'a> WaveLowerer<'a> {
                     "floating-point atomics require a 32-bit scalar".into(),
                 ));
             }
-            if inst.op == Op::AtomicFAddEXT
-                && matches!(ptr_val, PtrVal::RawAddr { is_image: true, .. })
-            {
+            if matches!(ptr_val, PtrVal::RawAddr { is_image: true, .. }) {
                 return Err(CompileError::Unsupported(
-                    "OpAtomicFAddEXT on image texel pointers is unsupported".into(),
+                    "floating-point atomics on image texel pointers are unsupported".into(),
                 ));
             }
         }
