@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// VK_EXT_extended_dynamic_state3 subset: only depthClampEnable, polygonMode
-// and colorWriteMask are advertised and wired. Dynamic values must override the
+// VK_EXT_extended_dynamic_state3 subset: depthClampEnable, polygonMode,
+// colorWriteMask, sampleMask, alphaToCoverageEnable and alphaToOneEnable are
+// advertised and wired. Dynamic values must override the
 // static pipeline state on the next draw, and a fresh command buffer that
 // never sets them must fall back to the static state (no stale leak).
 #include <stddef.h>
@@ -65,6 +66,8 @@ typedef struct {
     VkImageView view;
 } ImageAlloc;
 
+static VkSampleCountFlagBits img_samples = VK_SAMPLE_COUNT_1_BIT;
+
 static ImageAlloc create_image_2d(VkDevice dev, VkFormat fmt, VkImageUsageFlags usage,
                                   VkImageAspectFlags aspect) {
     ImageAlloc out = {0};
@@ -75,7 +78,7 @@ static ImageAlloc create_image_2d(VkDevice dev, VkFormat fmt, VkImageUsageFlags 
         .extent = {W, H, 1},
         .mipLevels = 1,
         .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .samples = img_samples,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = usage,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
@@ -665,9 +668,244 @@ static VkShaderModule wm_module(const char* path) {
     return mod;
 }
 
+// ---------------------------------------------------------------------------
+// vkCmdSetSampleMaskEXT, AlphaToCoverageEnableEXT and AlphaToOneEnableEXT.
+// Red triangle with alpha 0.5 (or 0.0 / 0.75) over a transparent black clear,
+// so the resolved center pixel shows both the covered samples and the alpha.
+// ---------------------------------------------------------------------------
+static PFN_vkCmdSetSampleMaskEXT pfn_set_sample_mask;
+static PFN_vkCmdSetAlphaToCoverageEnableEXT pfn_set_a2c;
+static PFN_vkCmdSetAlphaToOneEnableEXT pfn_set_a2o;
+static ImageAlloc ms_color, ms_resolve;
+static BufAlloc ms_vb;
+static uint32_t ms_layer; // 1: draw to and read back layer 1 of wm_layered
+
+// On VROOOM, dynamic pipelines pass a dangling pSampleMask, which must be ignored.
+static int ms_dangling_mask;
+
+static VkPipeline ms_pipeline(const VkGraphicsPipelineCreateInfo* base, VkSampleCountFlagBits samples,
+                              int dynamic, VkBool32 a2c, VkBool32 a2o, VkSampleMask mask,
+                              const VkPipelineShaderStageCreateInfo* stages, uint32_t stage_count) {
+    VkPipelineMultisampleStateCreateInfo ms = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = samples,
+        .pSampleMask = dynamic && ms_dangling_mask ? (const VkSampleMask*)(uintptr_t)4 : &mask,
+        .alphaToCoverageEnable = a2c,
+        .alphaToOneEnable = a2o,
+    };
+    VkDynamicState states[5] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                VK_DYNAMIC_STATE_SAMPLE_MASK_EXT,
+                                VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT,
+                                VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT};
+    VkPipelineDynamicStateCreateInfo dyn = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = dynamic ? 5 : 2,
+        .pDynamicStates = states,
+    };
+    VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineRenderingCreateInfo prci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = 1,
+        .pColorAttachmentFormats = &fmt,
+    };
+    VkGraphicsPipelineCreateInfo ci = *base;
+    ci.pNext = &prci;
+    ci.stageCount = stage_count;
+    ci.pStages = stages;
+    ci.pMultisampleState = &ms;
+    ci.pDepthStencilState = NULL;
+    ci.pDynamicState = &dyn;
+    VkPipeline out = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &out) != VK_SUCCESS) {
+        fprintf(stderr, "FAIL: multisample pipeline\n");
+        exit(1);
+    }
+    return out;
+}
+
+static void ms_bind(VkPipeline pipe) {
+    VkDeviceSize off = 0;
+    wm_bind(cb, pipe);
+    vkCmdBindVertexBuffers(cb, 0, 1, &ms_vb.buf, &off);
+}
+
+static void ms_begin(VkSampleCountFlagBits samples, VkPipeline pipe) {
+    VkRenderingAttachmentInfo att = wm_attachment(ms_resolve.view);
+    memset(&att.clearValue, 0, sizeof(att.clearValue));
+    if (samples != VK_SAMPLE_COUNT_1_BIT) {
+        att.imageView = ms_color.view;
+        att.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+        att.resolveImageView = ms_resolve.view;
+        att.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    }
+    if (ms_layer) {
+        att.imageView = wm_layered_view;
+    }
+    VkRenderingInfo ri = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, {W, H}},
+        .layerCount = ms_layer + 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &att,
+    };
+    if (wm_begin_cb()) exit(1);
+    vkCmdBeginRendering(cb, &ri);
+    ms_bind(pipe);
+}
+
+static void ms_set(VkSampleMask mask, VkBool32 a2c, VkBool32 a2o) {
+    pfn_set_sample_mask(cb, VK_SAMPLE_COUNT_4_BIT, &mask);
+    pfn_set_a2c(cb, a2c);
+    pfn_set_a2o(cb, a2o);
+}
+
+// first_vertex selects the alpha: 0 = 0.5, 3 = 0.0, 6 = 0.75.
+static void ms_draw(uint32_t first_vertex) { vkCmdDraw(cb, 3, 1, first_vertex, 0); }
+
+static int ms_end(const char* name, int red, int alpha) {
+    vkCmdEndRendering(cb);
+    VkBufferImageCopy region = {
+        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, ms_layer, 1},
+        .imageExtent = {W, H, 1},
+    };
+    vkCmdCopyImageToBuffer(cb, ms_layer ? wm_layered.image : ms_resolve.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           wm_readback.buf, 1, &region);
+    VK_CHECK(vkEndCommandBuffer(cb));
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cb,
+    };
+    VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(queue));
+    const uint8_t* p = (const uint8_t*)wm_readback.mapped + ((size_t)(H / 2) * W + W / 2) * 4;
+    printf("case %-34s center=(%u,%u,%u,%u)\n", name, p[0], p[1], p[2], p[3]);
+    if (abs(p[0] - red) > 1 || p[1] != 0 || p[2] != 0 || abs(p[3] - alpha) > 1) {
+        fprintf(stderr, "FAIL: %s want (%d,0,0,%d)\n", name, red, alpha);
+        return 1;
+    }
+    return 0;
+}
+
+static int ms_run(const VkGraphicsPipelineCreateInfo* base, const char* frag_path,
+                  const char* geom_path, int is_vrooom) {
+    VkShaderModule frag = wm_module(frag_path);
+    VkShaderModule geom = wm_module(geom_path);
+    VkPipelineShaderStageCreateInfo stages[3] = {base->pStages[0], base->pStages[1],
+                                                 base->pStages[1]};
+    stages[1].module = frag;
+    stages[2].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+    stages[2].module = geom;
+    ms_dangling_mask = is_vrooom;
+
+    const VkSampleCountFlagBits x1 = VK_SAMPLE_COUNT_1_BIT, x4 = VK_SAMPLE_COUNT_4_BIT;
+    VkPipeline dyn = ms_pipeline(base, x4, 1, 0, 0, 0, stages, 2);
+    VkPipeline dyn_on = ms_pipeline(base, x4, 1, 1, 1, 0, stages, 2);
+    VkPipeline dyn_1x = ms_pipeline(base, x1, 1, 0, 0, 0, stages, 2);
+    VkPipeline dyn_gs = ms_pipeline(base, x1, 1, 0, 0, 0, stages, 3);
+    VkPipeline fixed = ms_pipeline(base, x4, 0, 1, 0, 0xF, stages, 2);
+
+    ms_resolve = create_image_2d(dev, VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                 VK_IMAGE_ASPECT_COLOR_BIT);
+    img_samples = x4;
+    ms_color = create_image_2d(dev, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                               VK_IMAGE_ASPECT_COLOR_BIT);
+    img_samples = x1;
+    Vertex verts[9];
+    const float alphas[3] = {0.5f, 0.0f, 0.75f};
+    for (int i = 0; i < 9; i++) {
+        const float a = alphas[i / 3];
+        verts[i] = (Vertex){i % 3 == 0 ? 0.0f : (i % 3 == 1 ? -0.8f : 0.8f),
+                            i % 3 == 0 ? -0.8f : 0.8f, 0.0f, 0.0f, a};
+    }
+    ms_vb = create_buf(dev, sizeof(verts), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    memcpy(ms_vb.mapped, verts, sizeof(verts));
+
+    int rc = 0;
+#define MS_CASE(name, samples, pipe, mask, a2c, a2o, vertex, red, alpha) \
+    ms_begin(samples, pipe);                                             \
+    ms_set(mask, a2c, a2o);                                              \
+    ms_draw(vertex);                                                     \
+    rc |= ms_end(name, red, alpha)
+    MS_CASE("a2c_dynamic_on", x4, dyn, 0xF, 1, 0, 0, 128, 64);
+    MS_CASE("a2c_dynamic_off_over_static_on", x4, dyn_on, 0xF, 0, 0, 0, 255, 128);
+    MS_CASE("a2o_dynamic_on", x4, dyn, 0xF, 0, 1, 0, 255, 255);
+    MS_CASE("a2o_dynamic_off_over_static_on", x4, dyn_on, 0xF, 0, 0, 0, 255, 128);
+    MS_CASE("a2c_then_a2o", x4, dyn, 0xF, 1, 1, 0, 128, 128);
+    MS_CASE("sample_mask_zero", x4, dyn, 0, 0, 0, 0, 0, 0);
+    MS_CASE("sample_mask_two_bits", x4, dyn, 0x5, 0, 0, 0, 128, 64);
+    MS_CASE("sample_mask_high_bits_only", x4, dyn, 0xFFFFFFF0u, 0, 0, 0, 0, 0);
+    MS_CASE("a2c_1x_alpha_zero", x1, dyn_1x, 0xF, 1, 0, 3, 0, 0);
+    MS_CASE("a2c_1x_alpha_three_quarters", x1, dyn_1x, 0xF, 1, 0, 6, 255, 191);
+    MS_CASE("a2o_1x", x1, dyn_1x, 0xF, 0, 1, 0, 255, 255);
+    MS_CASE("sample_mask_1x_zero", x1, dyn_1x, 0, 0, 0, 0, 0, 0);
+    // Layer 1 gets its own draw state.
+    ms_layer = 1;
+    MS_CASE("layer1_a2o", x1, dyn_gs, 0xF, 0, 1, 0, 255, 255);
+    MS_CASE("layer1_a2c_alpha_zero", x1, dyn_gs, 0xF, 1, 0, 3, 0, 0);
+    MS_CASE("layer1_sample_mask_zero", x1, dyn_gs, 0, 0, 0, 0, 0, 0);
+    ms_layer = 0;
+#undef MS_CASE
+
+    // Only the named state changes between the two draws.
+    ms_begin(x4, dyn);
+    ms_set(0xF, 1, 0);
+    ms_draw(0);
+    pfn_set_a2c(cb, VK_FALSE);
+    ms_draw(0);
+    rc |= ms_end("toggle_a2c_between_draws", 255, 128);
+    ms_begin(x4, dyn);
+    ms_set(0xF, 0, 1);
+    ms_draw(0);
+    pfn_set_a2o(cb, VK_FALSE);
+    ms_draw(0);
+    rc |= ms_end("toggle_a2o_between_draws", 255, 128);
+    ms_begin(x4, dyn);
+    ms_set(0, 0, 0);
+    ms_draw(0);
+    const VkSampleMask all = 0xF;
+    pfn_set_sample_mask(cb, x4, &all);
+    ms_draw(0);
+    rc |= ms_end("toggle_mask_between_draws", 255, 128);
+
+    // A static pipeline keeps its own values after dynamic ones were set.
+    ms_begin(x4, dyn);
+    ms_set(0, 0, 1);
+    ms_bind(fixed);
+    ms_draw(0);
+    rc |= ms_end("static_pipe_after_dynamic", 128, 64);
+    if (is_vrooom) {
+        // Invalid usage, kept as a robustness check: nothing set in this command
+        // buffer falls back to the pipeline values.
+        ms_begin(x4, dyn_on);
+        ms_draw(0);
+        rc |= ms_end("unset_uses_pipeline_values", 128, 128);
+    }
+
+    VkPipeline pipes[5] = {dyn, dyn_on, dyn_1x, dyn_gs, fixed};
+    for (int i = 0; i < 5; i++) {
+        vkDestroyPipeline(dev, pipes[i], NULL);
+    }
+    vkDestroyShaderModule(dev, frag, NULL);
+    vkDestroyShaderModule(dev, geom, NULL);
+    ImageAlloc* imgs[2] = {&ms_color, &ms_resolve};
+    for (int i = 0; i < 2; i++) {
+        vkDestroyImageView(dev, imgs[i]->view, NULL);
+        vkDestroyImage(dev, imgs[i]->image, NULL);
+        vkFreeMemory(dev, imgs[i]->mem, NULL);
+    }
+    vkUnmapMemory(dev, ms_vb.mem);
+    vkDestroyBuffer(dev, ms_vb.buf, NULL);
+    vkFreeMemory(dev, ms_vb.mem, NULL);
+    return rc;
+}
+
 // `base` is the pipeline create info of the depth/polygon cases.
 static int wm_run(const VkGraphicsPipelineCreateInfo* base, VkCommandPool pool,
-                  const char* mrt_path, const char* geom_path, int is_vrooom) {
+                  const char* mrt_path, const char* geom_path, const char* alpha_path,
+                  int is_vrooom) {
     VkShaderModule mrt = wm_module(mrt_path);
     VkShaderModule geom = wm_module(geom_path);
 
@@ -767,6 +1005,7 @@ static int wm_run(const VkGraphicsPipelineCreateInfo* base, VkCommandPool pool,
         rc |= wm_clamp();
         rc |= wm_unset_uses_static();
     }
+    rc |= ms_run(base, alpha_path, geom_path, is_vrooom);
 
     vkDestroyPipeline(dev, wm_one, NULL);
     vkDestroyPipeline(dev, wm_one_fixed, NULL);
@@ -910,10 +1149,11 @@ static int draw_clipped_cases(void) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 7) {
+    if (argc < 8) {
         fprintf(stderr,
                 "Usage: %s <tri.vert.spv> <tri.frag.spv> <eds3_mrt.frag.spv> "
-                "<eds3_layer.geom.spv> <clip_cull.vert.spv> <color.frag.spv>\n",
+                "<eds3_layer.geom.spv> <clip_cull.vert.spv> <color.frag.spv> "
+                "<eds3_alpha.frag.spv>\n",
                 argv[0]);
         return 1;
     }
@@ -932,7 +1172,7 @@ int main(int argc, char** argv) {
     VkPhysicalDevice pd = VK_NULL_HANDLE;
     VK_CHECK(vkEnumeratePhysicalDevices(inst, &pd_count, &pd));
 
-    // Extension must be enumerated and exactly the three wired feature bits set.
+    // Extension must be enumerated and exactly the six wired feature bits set.
     uint32_t ext_count = 0;
     VK_CHECK(vkEnumerateDeviceExtensionProperties(pd, NULL, &ext_count, NULL));
     VkExtensionProperties* exts = calloc(ext_count, sizeof(*exts));
@@ -976,10 +1216,13 @@ int main(int argc, char** argv) {
     int is_vrooom = strstr(pd_props.deviceName, "VROOOM") != NULL;
     if (eds3.extendedDynamicState3DepthClampEnable != VK_TRUE ||
         eds3.extendedDynamicState3PolygonMode != VK_TRUE ||
-        eds3.extendedDynamicState3ColorWriteMask != VK_TRUE || (is_vrooom && ntrue != 3)) {
+        eds3.extendedDynamicState3ColorWriteMask != VK_TRUE ||
+        eds3.extendedDynamicState3SampleMask != VK_TRUE ||
+        eds3.extendedDynamicState3AlphaToCoverageEnable != VK_TRUE ||
+        eds3.extendedDynamicState3AlphaToOneEnable != VK_TRUE || (is_vrooom && ntrue != 6)) {
         fprintf(stderr,
                 "FAIL: feature EDS3 depthClamp=%u polygonMode=%u colorWriteMask=%u true_bits=%zu "
-                "(want 1/1/1/3)\n",
+                "(want 6 bits)\n",
                 eds3.extendedDynamicState3DepthClampEnable,
                 eds3.extendedDynamicState3PolygonMode,
                 eds3.extendedDynamicState3ColorWriteMask, ntrue);
@@ -1023,6 +1266,9 @@ int main(int argc, char** argv) {
         .extendedDynamicState3DepthClampEnable = VK_TRUE,
         .extendedDynamicState3PolygonMode = VK_TRUE,
         .extendedDynamicState3ColorWriteMask = VK_TRUE,
+        .extendedDynamicState3SampleMask = VK_TRUE,
+        .extendedDynamicState3AlphaToCoverageEnable = VK_TRUE,
+        .extendedDynamicState3AlphaToOneEnable = VK_TRUE,
     };
     VkPhysicalDeviceFeatures enabled = {0};
     enabled.depthClamp = VK_TRUE;
@@ -1033,6 +1279,7 @@ int main(int argc, char** argv) {
     enabled.wideLines = VK_TRUE;
     enabled.shaderClipDistance = VK_TRUE;
     enabled.shaderCullDistance = VK_TRUE;
+    enabled.alphaToOne = VK_TRUE;
     const char* dev_exts[] = {VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME};
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -1051,7 +1298,14 @@ int main(int argc, char** argv) {
         (PFN_vkCmdSetDepthClampEnableEXT)vkGetDeviceProcAddr(dev, "vkCmdSetDepthClampEnableEXT");
     pfn_set_write_mask =
         (PFN_vkCmdSetColorWriteMaskEXT)vkGetDeviceProcAddr(dev, "vkCmdSetColorWriteMaskEXT");
-    if (!pfn_set_polygon_mode || !pfn_set_depth_clamp || !pfn_set_write_mask) {
+    pfn_set_sample_mask =
+        (PFN_vkCmdSetSampleMaskEXT)vkGetDeviceProcAddr(dev, "vkCmdSetSampleMaskEXT");
+    pfn_set_a2c = (PFN_vkCmdSetAlphaToCoverageEnableEXT)vkGetDeviceProcAddr(
+        dev, "vkCmdSetAlphaToCoverageEnableEXT");
+    pfn_set_a2o = (PFN_vkCmdSetAlphaToOneEnableEXT)vkGetDeviceProcAddr(
+        dev, "vkCmdSetAlphaToOneEnableEXT");
+    if (!pfn_set_polygon_mode || !pfn_set_depth_clamp || !pfn_set_write_mask ||
+        !pfn_set_sample_mask || !pfn_set_a2c || !pfn_set_a2o) {
         fprintf(stderr, "FAIL: EDS3 entry points not resolved\n");
         return 1;
     }
@@ -1269,7 +1523,7 @@ int main(int argc, char** argv) {
     rc |= draw_case(-2, -1, 0.5f, "static_pipe_after_dynamic", 1, 1);
     rc |= draw_case(-2, -1, 1.5f, "static_pipe_noclamp", 0, 0);
     gpci.pDynamicState = &dyn;
-    rc |= wm_run(&gpci, cmd_pool, argv[3], argv[4], is_vrooom);
+    rc |= wm_run(&gpci, cmd_pool, argv[3], argv[4], argv[7], is_vrooom);
     if (rc != 0) {
         return 1;
     }
@@ -1299,6 +1553,6 @@ int main(int argc, char** argv) {
     vkFreeMemory(dev, readback.mem, NULL);
     vkDestroyDevice(dev, NULL);
     vkDestroyInstance(inst, NULL);
-    printf("PASS: EDS3 depthClampEnable + polygonMode + colorWriteMask dynamic state\n");
+    printf("PASS: EDS3 depthClamp, polygonMode, colorWriteMask, sampleMask, alphaToCoverage, alphaToOne\n");
     return 0;
 }

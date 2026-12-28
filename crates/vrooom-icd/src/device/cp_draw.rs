@@ -1118,6 +1118,7 @@ impl CpTokenSink<'_> {
                     dst_state.rt_tile_fns = [None; MAX_COLOR_ATTACHMENTS];
                     dst_state.depth_cache_disabled = self.state.active_depth_cache_disabled;
                     let eff_blends = self.effective_color_blends(&pipe);
+                    let eff_multisample = self.effective_multisample(&pipe);
                     if non_identity_locs {
                         let locs = eff_color_locs.unwrap();
                         dst_state.color_targets =
@@ -1213,9 +1214,11 @@ impl CpTokenSink<'_> {
                     dst_state.sample_locations_custom = sample_locs_custom;
                     dst_state.sample_shading_enable = pipe.sample_shading_enable;
                     dst_state.min_sample_shading = pipe.min_sample_shading;
-                    dst_state.sample_mask = pipe.sample_mask;
-                    dst_state.alpha_to_coverage_enable = pipe.alpha_to_coverage_enable;
-                    dst_state.alpha_to_one_enable = pipe.alpha_to_one_enable;
+                    (
+                        dst_state.sample_mask,
+                        dst_state.alpha_to_coverage_enable,
+                        dst_state.alpha_to_one_enable,
+                    ) = eff_multisample;
                     dst_state.color0_replicate_packed =
                         !self.state.active_color0_discard_on_end || self.state.active_fb_layers > 1;
                     dst_state.depth_replicate_packed = !self.state.active_depth_discard_on_end

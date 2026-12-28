@@ -621,6 +621,9 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             f.extendedDynamicState3DepthClampEnable = sys::VK_TRUE;
             f.extendedDynamicState3PolygonMode = sys::VK_TRUE;
             f.extendedDynamicState3ColorWriteMask = sys::VK_TRUE;
+            f.extendedDynamicState3SampleMask = sys::VK_TRUE;
+            f.extendedDynamicState3AlphaToCoverageEnable = sys::VK_TRUE;
+            f.extendedDynamicState3AlphaToOneEnable = sys::VK_TRUE;
             feat_end!(
                 sys::VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
                 extendedDynamicState3ShadingRateImageEnable

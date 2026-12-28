@@ -179,6 +179,9 @@ fn dynamic_state_bits(state: sys::VkDynamicState) -> u64 {
         sys::VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT => DYN_DEPTH_CLAMP_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_POLYGON_MODE_EXT => DYN_POLYGON_MODE_EXT,
         sys::VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT => DYN_COLOR_WRITE_MASK_EXT,
+        sys::VK_DYNAMIC_STATE_SAMPLE_MASK_EXT => DYN_SAMPLE_MASK_EXT,
+        sys::VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT => DYN_ALPHA_TO_COVERAGE_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT => DYN_ALPHA_TO_ONE_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT => DYN_VIEWPORT | DYN_VIEWPORT_WITH_COUNT,
         sys::VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT => DYN_SCISSOR | DYN_SCISSOR_WITH_COUNT,
         _ => 0,
@@ -550,13 +553,18 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         }
     }
 
-    let parse_multisample = |ms: &sys::VkPipelineMultisampleStateCreateInfo, dyn_sl: bool| {
+    let parse_multisample = |ms: &sys::VkPipelineMultisampleStateCreateInfo, dynamic: u64| {
+        let dyn_sl = (dynamic & DYN_SAMPLE_LOCATIONS_EXT) != 0;
         let rsamp = if ms.rasterizationSamples >= sys::VK_SAMPLE_COUNT_4_BIT {
             4u32
         } else {
             1u32
         };
-        let smask = static_sample_mask(ms);
+        let smask = if (dynamic & DYN_SAMPLE_MASK_EXT) != 0 {
+            u32::MAX
+        } else {
+            static_sample_mask(ms)
+        };
         let mut sl_enable = false;
         let mut sl_static = None;
         walk_pnext(ms.pNext, |node| {
@@ -591,7 +599,6 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
             sl_static,
         )
     };
-    let dyn_sl = (part.dynamic_state_mask & DYN_SAMPLE_LOCATIONS_EXT) != 0;
     let rast_discard_static = part.rasterizer_discard_enable
         && (part.dynamic_state_mask & DYN_RASTERIZER_DISCARD_ENABLE) == 0;
 
@@ -617,7 +624,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         }
         if !rast_discard_static && !ci.pMultisampleState.is_null() {
             let (rsamp, ss_en, min_ss, smask, _, _, sl_en, sl_st) =
-                parse_multisample(&*ci.pMultisampleState, dyn_sl);
+                parse_multisample(&*ci.pMultisampleState, part.dynamic_state_mask);
             part.has_fs_multisample = true;
             part.fs_rasterization_samples = rsamp;
             part.fs_sample_shading_enable = ss_en;
@@ -665,7 +672,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         }
         if !rast_discard_static && !ci.pMultisampleState.is_null() {
             let (rsamp, ss_en, min_ss, smask, a2c, a2o, sl_en, sl_st) =
-                parse_multisample(&*ci.pMultisampleState, dyn_sl);
+                parse_multisample(&*ci.pMultisampleState, part.dynamic_state_mask);
             part.rasterization_samples = rsamp;
             part.sample_shading_enable = ss_en;
             part.min_sample_shading = min_ss;
@@ -1138,9 +1145,15 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
             -1.0
         };
         fnv1a_update(&mut h, &min_shading.to_le_bytes());
-        fnv1a_update(&mut h, &static_sample_mask(ms).to_le_bytes());
-        fnv1a_update(&mut h, &ms.alphaToCoverageEnable.to_le_bytes());
-        fnv1a_update(&mut h, &ms.alphaToOneEnable.to_le_bytes());
+        if !dynamic(DYN_SAMPLE_MASK_EXT) {
+            fnv1a_update(&mut h, &static_sample_mask(ms).to_le_bytes());
+        }
+        if !dynamic(DYN_ALPHA_TO_COVERAGE_ENABLE_EXT) {
+            fnv1a_update(&mut h, &ms.alphaToCoverageEnable.to_le_bytes());
+        }
+        if !dynamic(DYN_ALPHA_TO_ONE_ENABLE_EXT) {
+            fnv1a_update(&mut h, &ms.alphaToOneEnable.to_le_bytes());
+        }
         let mut locations: Option<&sys::VkPipelineSampleLocationsStateCreateInfoEXT> = None;
         walk_pnext(ms.pNext, |node| {
             if (*node).sType

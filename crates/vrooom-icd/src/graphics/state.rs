@@ -960,6 +960,9 @@ pub const DYN_SCISSOR_WITH_COUNT: u64 = 1 << 29;
 pub const DYN_DEPTH_CLAMP_ENABLE_EXT: u64 = 1 << 30;
 pub const DYN_POLYGON_MODE_EXT: u64 = 1 << 31;
 pub const DYN_COLOR_WRITE_MASK_EXT: u64 = 1 << 32;
+pub const DYN_SAMPLE_MASK_EXT: u64 = 1 << 33;
+pub const DYN_ALPHA_TO_COVERAGE_ENABLE_EXT: u64 = 1 << 34;
+pub const DYN_ALPHA_TO_ONE_ENABLE_EXT: u64 = 1 << 35;
 
 #[derive(Clone)]
 pub struct RawStageDesc {

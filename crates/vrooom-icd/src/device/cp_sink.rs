@@ -477,6 +477,9 @@ pub(super) struct CpState {
     pub(super) dynamic_polygon_mode: Option<sys::VkPolygonMode>,
     /// Indexed by color attachment; `None` falls back to the pipeline value.
     pub(super) dynamic_color_write_masks: [Option<u8>; MAX_COLOR_ATTACHMENTS],
+    pub(super) dynamic_sample_mask: Option<u32>,
+    pub(super) dynamic_alpha_to_coverage_enable: Option<bool>,
+    pub(super) dynamic_alpha_to_one_enable: Option<bool>,
     pub(super) dynamic_depth_bias_enable: Option<bool>,
     pub(super) dynamic_primitive_restart_enable: Option<bool>,
     pub(super) dynamic_logic_op: Option<sys::VkLogicOp>,
@@ -562,6 +565,15 @@ impl CpState {
         }
         if self.dynamic_color_write_masks.iter().any(Option::is_some) {
             self.dynamic_color_write_masks = [None; MAX_COLOR_ATTACHMENTS];
+            self.gfx_state_dirty = true;
+        }
+        if self.dynamic_sample_mask.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
+        if self.dynamic_alpha_to_coverage_enable.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
+        if self.dynamic_alpha_to_one_enable.take().is_some() {
             self.gfx_state_dirty = true;
         }
         self.xfb_active = false;
@@ -655,6 +667,31 @@ impl CpTokenSink<'_> {
             }
         }
         blends
+    }
+
+    /// Sample mask, alpha-to-coverage and alpha-to-one of the next draw: the
+    /// pipeline values with the dynamic ones applied.
+    #[inline]
+    pub(super) fn effective_multisample(
+        &self,
+        pipe: &crate::graphics::GraphicsPipelineState,
+    ) -> (u32, bool, bool) {
+        let dynamic = |bit| (pipe.dynamic_state_mask & bit) != 0;
+        let state = &self.state;
+        let mask = state
+            .dynamic_sample_mask
+            .filter(|_| dynamic(DYN_SAMPLE_MASK_EXT));
+        let a2c = state
+            .dynamic_alpha_to_coverage_enable
+            .filter(|_| dynamic(DYN_ALPHA_TO_COVERAGE_ENABLE_EXT));
+        let a2o = state
+            .dynamic_alpha_to_one_enable
+            .filter(|_| dynamic(DYN_ALPHA_TO_ONE_ENABLE_EXT));
+        (
+            mask.unwrap_or(pipe.sample_mask),
+            a2c.unwrap_or(pipe.alpha_to_coverage_enable),
+            a2o.unwrap_or(pipe.alpha_to_one_enable),
+        )
     }
 
     #[inline(always)]
@@ -1113,6 +1150,32 @@ impl CpTokenSink<'_> {
                 *slot = Some(mask);
                 self.state.gfx_state_dirty = true;
             }
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_sample_mask_ext(&mut self, mask: u32) {
+        if self.state.dynamic_sample_mask != Some(mask) {
+            self.state.dynamic_sample_mask = Some(mask);
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_alpha_to_coverage_enable_ext(&mut self, raw: u32) {
+        let nv = Some(raw != 0);
+        if self.state.dynamic_alpha_to_coverage_enable != nv {
+            self.state.dynamic_alpha_to_coverage_enable = nv;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_alpha_to_one_enable_ext(&mut self, raw: u32) {
+        let nv = Some(raw != 0);
+        if self.state.dynamic_alpha_to_one_enable != nv {
+            self.state.dynamic_alpha_to_one_enable = nv;
+            self.state.gfx_state_dirty = true;
         }
     }
 
@@ -2113,6 +2176,21 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::SetPolygonModeEXT => {
                 if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
                     self.exec_set_polygon_mode_ext(raw);
+                }
+            }
+            CmdOpcode::SetSampleMaskEXT => {
+                if let Some(mask) = unsafe { packet.read_pod::<u32>() } {
+                    self.exec_set_sample_mask_ext(mask);
+                }
+            }
+            CmdOpcode::SetAlphaToCoverageEnableEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.exec_set_alpha_to_coverage_enable_ext(raw);
+                }
+            }
+            CmdOpcode::SetAlphaToOneEnableEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.exec_set_alpha_to_one_enable_ext(raw);
                 }
             }
             CmdOpcode::SetColorWriteMaskEXT => {

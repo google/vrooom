@@ -452,6 +452,39 @@ pub(super) unsafe fn cp_cmd_set_polygon_mode_ext(
     cp_tail_next(sink, next_pc, budget)
 }
 
+pub(super) unsafe fn cp_cmd_set_sample_mask_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.exec_set_sample_mask_ext(raw);
+    cp_tail_next(sink, next_pc, budget)
+}
+
+pub(super) unsafe fn cp_cmd_set_alpha_to_coverage_enable_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.exec_set_alpha_to_coverage_enable_ext(raw);
+    cp_tail_next(sink, next_pc, budget)
+}
+
+pub(super) unsafe fn cp_cmd_set_alpha_to_one_enable_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.exec_set_alpha_to_one_enable_ext(raw);
+    cp_tail_next(sink, next_pc, budget)
+}
+
 pub(super) unsafe fn cp_cmd_set_color_write_mask_ext(
     sink: &mut CpTokenSink<'_>,
     pc: *const u8,
@@ -782,6 +815,11 @@ pub(super) const fn build_cp_dispatch_table() -> [CmdFnPtr; CmdOpcode::COUNT] {
     t[CmdOpcode::SetDepthClampEnableEXT as usize] =
         CmdFnPtr(cp_cmd_set_depth_clamp_enable_ext as *const ());
     t[CmdOpcode::SetPolygonModeEXT as usize] = CmdFnPtr(cp_cmd_set_polygon_mode_ext as *const ());
+    t[CmdOpcode::SetSampleMaskEXT as usize] = CmdFnPtr(cp_cmd_set_sample_mask_ext as *const ());
+    t[CmdOpcode::SetAlphaToCoverageEnableEXT as usize] =
+        CmdFnPtr(cp_cmd_set_alpha_to_coverage_enable_ext as *const ());
+    t[CmdOpcode::SetAlphaToOneEnableEXT as usize] =
+        CmdFnPtr(cp_cmd_set_alpha_to_one_enable_ext as *const ());
     t[CmdOpcode::SetColorWriteMaskEXT as usize] =
         CmdFnPtr(cp_cmd_set_color_write_mask_ext as *const ());
     t[CmdOpcode::SetPrimitiveRestartEnable as usize] =

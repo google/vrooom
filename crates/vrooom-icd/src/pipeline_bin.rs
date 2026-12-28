@@ -653,7 +653,7 @@ mod tests {
     fn dynamic_state_mask_bit_meanings_and_high_bits_round_trip() {
         use crate::graphics::*;
         // Snapshot: widening the mask must not renumber any existing state.
-        let bits: [u64; 33] = [
+        let bits: [u64; 36] = [
             DYN_VIEWPORT,
             DYN_SCISSOR,
             DYN_LINE_WIDTH,
@@ -687,6 +687,9 @@ mod tests {
             DYN_DEPTH_CLAMP_ENABLE_EXT,
             DYN_POLYGON_MODE_EXT,
             DYN_COLOR_WRITE_MASK_EXT,
+            DYN_SAMPLE_MASK_EXT,
+            DYN_ALPHA_TO_COVERAGE_ENABLE_EXT,
+            DYN_ALPHA_TO_ONE_ENABLE_EXT,
         ];
         for (i, bit) in bits.iter().enumerate() {
             assert_eq!(*bit, 1u64 << i, "bit {i} renumbered");

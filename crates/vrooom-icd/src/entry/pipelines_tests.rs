@@ -1015,6 +1015,19 @@ const DYNAMIC_STATE_VALUES: &[(VkDynamicState, &str, Edit)] = &[
         "COLOR_WRITE_MASK_EXT",
         |d| d.blends[0].colorWriteMask = 0x7,
     ),
+    (VK_DYNAMIC_STATE_SAMPLE_MASK_EXT, "SAMPLE_MASK_EXT", |d| {
+        d.sample_mask = Some(0x5)
+    }),
+    (
+        VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT,
+        "ALPHA_TO_COVERAGE_ENABLE_EXT",
+        |d| d.ms.alphaToCoverageEnable = VK_TRUE,
+    ),
+    (
+        VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT,
+        "ALPHA_TO_ONE_ENABLE_EXT",
+        |d| d.ms.alphaToOneEnable = VK_TRUE,
+    ),
 ];
 
 #[test]

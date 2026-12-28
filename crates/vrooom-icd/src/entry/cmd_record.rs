@@ -1992,6 +1992,54 @@ impl VrooomDriver {
             .push_pod(CmdOpcode::SetPolygonModeEXT, 0, &polygon_mode);
     }
 
+    pub(crate) unsafe fn cmd_set_sample_mask_ext(
+        command_buffer: sys::VkCommandBuffer,
+        _samples: sys::VkSampleCountFlagBits,
+        p_sample_mask: *const sys::VkSampleMask,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        // At most 4 samples, so one word. maintenance10 allows NULL for all ones.
+        let mask = if p_sample_mask.is_null() {
+            u32::MAX
+        } else if let Some(&[word]) = checked_raw_slice(p_sample_mask, 1) {
+            word
+        } else {
+            return;
+        };
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(CmdOpcode::SetSampleMaskEXT, 0, &mask);
+    }
+
+    pub(crate) unsafe fn cmd_set_alpha_to_coverage_enable_ext(
+        command_buffer: sys::VkCommandBuffer,
+        alpha_to_coverage_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetAlphaToCoverageEnableEXT,
+            0,
+            &alpha_to_coverage_enable,
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_alpha_to_one_enable_ext(
+        command_buffer: sys::VkCommandBuffer,
+        alpha_to_one_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetAlphaToOneEnableEXT, 0, &alpha_to_one_enable);
+    }
+
     pub(crate) unsafe fn cmd_set_color_write_mask_ext(
         command_buffer: sys::VkCommandBuffer,
         first_attachment: u32,
