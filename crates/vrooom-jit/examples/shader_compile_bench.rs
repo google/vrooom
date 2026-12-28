@@ -49,10 +49,12 @@ struct ShadertoyPushConstants {
 
 fn read_ru_maxrss_kib() -> u64 {
     let mut ru = core::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `ru.as_mut_ptr()` points to valid writable storage for `libc::rusage`.
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) };
     if rc != 0 {
         return 0;
     }
+    // SAFETY: `libc::getrusage` returned 0, fully initializing `ru`.
     let ru = unsafe { ru.assume_init() };
     #[cfg(target_os = "macos")]
     {
@@ -339,6 +341,8 @@ fn main() {
                 flags: FS_FLAG_SKIP_DEPTH,
                 ..FragmentWaveContext::default()
             };
+            // SAFETY: `ctx` pointers (`tri`, `z_lut`, `out_color`, `out_depth`, `descriptors`,
+            // `push_constants`) are valid and properly aligned for the entire JIT call.
             unsafe {
                 entry(&mut ctx);
             }
@@ -366,6 +370,8 @@ fn main() {
                 flags: FS_FLAG_SKIP_DEPTH,
                 ..FragmentWaveContext::default()
             };
+            // SAFETY: `ctx` pointers (`tri`, `z_lut`, `out_color`, `out_depth`, `descriptors`,
+            // `push_constants`) are valid and properly aligned for the entire JIT call.
             unsafe {
                 entry(&mut ctx);
             }

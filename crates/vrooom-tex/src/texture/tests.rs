@@ -1345,7 +1345,7 @@ fn v5_12_unsupported_1_and_3_byte_formats_do_not_oob_read_or_write() {
     unsafe { wfn3(b3.as_mut_ptr(), [1.0, 0.5, 0.25, 1.0]) };
     assert_eq!(b3, [0x11, 0x22, 0x33]);
 
-    // PR34-3: P010 plane-compatible R10X6_UNORM_PACK16 / R10X6G10X6_UNORM_2PACK16 roundtrip.
+    // P010 plane-compatible R10X6_UNORM_PACK16 / R10X6G10X6_UNORM_2PACK16 roundtrip.
     let mut r10 = [0u8; 2];
     let w_r10 = resolve_texel_write_fn(1000156007);
     let r_r10 = resolve_texel_read_fn(1000156007);

@@ -865,6 +865,7 @@ mod imp {
             let mut g = MARKER_FD.write().unwrap_or_else(|e| e.into_inner());
             let fd = core::mem::replace(&mut *g, -1);
             if fd >= 0 {
+                // SAFETY: `fd` was exclusively swapped out of `MARKER_FD` under its write lock.
                 unsafe {
                     libc::close(fd);
                 }
@@ -876,6 +877,7 @@ mod imp {
             if !is_active() {
                 return;
             }
+            // SAFETY: `libc::getpid()` is thread-safe and has no preconditions.
             let pid = unsafe { libc::getpid() };
             let mut line = [0u8; 128];
             let mut w = &mut line[..];
@@ -892,6 +894,7 @@ mod imp {
             let written = 128 - w.len();
             let g = MARKER_FD.read().unwrap_or_else(|e| e.into_inner());
             if *g >= 0 {
+                // SAFETY: `*g` is kept open by the `MARKER_FD` read lock and `line[..written]` is valid.
                 unsafe {
                     let _ = libc::write(*g, line.as_ptr() as *const libc::c_void, written);
                 }
@@ -903,6 +906,7 @@ mod imp {
             if !is_active() {
                 return;
             }
+            // SAFETY: `libc::getpid()` is thread-safe and has no preconditions.
             let pid = unsafe { libc::getpid() };
             let mut line = [0u8; 32];
             let mut w = &mut line[..];
@@ -911,6 +915,7 @@ mod imp {
                 let written = 32 - w.len();
                 let g = MARKER_FD.read().unwrap_or_else(|e| e.into_inner());
                 if *g >= 0 {
+                    // SAFETY: `*g` is kept open by the `MARKER_FD` read lock and `line[..written]` is valid.
                     unsafe {
                         let _ = libc::write(*g, line.as_ptr() as *const libc::c_void, written);
                     }
@@ -2070,6 +2075,8 @@ mod imp {
                     WRITER_ALIVE.store(false, Ordering::Release);
                     let fd = q.wake_w.swap(-1, Ordering::AcqRel);
                     if fd >= 0 {
+                        // SAFETY: `fd` was atomically taken from `wake_w` under the queue mutex
+                        // after stopping the writer thread, so no concurrent thread can use it.
                         unsafe {
                             libc::close(fd);
                         }

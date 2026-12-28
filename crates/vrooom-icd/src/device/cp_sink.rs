@@ -2209,26 +2209,31 @@ impl TokenSink for CpTokenSink<'_> {
                 }
             }
             CmdOpcode::SetSampleMaskEXT => {
+                // SAFETY: `SetSampleMaskEXT` records a POD `u32` mask payload.
                 if let Some(mask) = unsafe { packet.read_pod::<u32>() } {
                     self.exec_set_sample_mask_ext(mask);
                 }
             }
             CmdOpcode::SetAlphaToCoverageEnableEXT => {
+                // SAFETY: `SetAlphaToCoverageEnableEXT` records a POD `u32` boolean payload.
                 if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
                     self.exec_set_alpha_to_coverage_enable_ext(raw);
                 }
             }
             CmdOpcode::SetAlphaToOneEnableEXT => {
+                // SAFETY: `SetAlphaToOneEnableEXT` records a POD `u32` boolean payload.
                 if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
                     self.exec_set_alpha_to_one_enable_ext(raw);
                 }
             }
             CmdOpcode::SetColorWriteMaskEXT => {
+                // SAFETY: `SetColorWriteMaskEXT` records a POD `CmdSetColorWriteMaskPayload`.
                 if let Some(p) = unsafe { packet.read_pod::<CmdSetColorWriteMaskPayload>() } {
                     self.exec_set_color_write_mask_ext(p);
                 }
             }
             CmdOpcode::SetColorWriteEnableEXT => {
+                // SAFETY: `SetColorWriteEnableEXT` records a POD `CmdSetColorWriteEnablePayload`.
                 if let Some(p) = unsafe { packet.read_pod::<CmdSetColorWriteEnablePayload>() } {
                     self.exec_set_color_write_enable_ext(p);
                 }
@@ -2386,6 +2391,8 @@ impl TokenSink for CpTokenSink<'_> {
                 }
             }
             CmdOpcode::DrawMultiEXT | CmdOpcode::DrawMultiIndexedEXT => {
+                // SAFETY: `DrawMulti{,Indexed}EXT` records a POD `CmdDrawMultiPayload` header
+                // followed by packed `CmdMultiDrawEntry` items validated by `p.entries(tail)`.
                 if let Some(p) = unsafe { packet.read_pod::<CmdDrawMultiPayload>() } {
                     let tail = &packet.payload[core::mem::size_of::<CmdDrawMultiPayload>()..];
                     for (draw_index, e) in p.entries(tail) {

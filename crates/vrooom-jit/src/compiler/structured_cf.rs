@@ -1281,7 +1281,7 @@ impl<'a> WaveLowerer<'a> {
                     let alive = self.fb.use_var(self.alive_mask_var);
                     let cur_loop_mask = self.fb.ins().band(la, alive);
                     if let Some(hmv) = hdr_mask_var {
-                        // V5-2: `continue_block` can branch to `merge_block` or `OpReturn`
+                        // `continue_block` can branch to `merge_block` or `OpReturn`
                         // (e.g. `do { ... } while (cond)`), so `cur_loop_mask` may become 0
                         // on the back-edge; sync across the subgroup to avoid a phantom
                         // extra body iteration with `exec_mask == 0`.
@@ -1522,7 +1522,7 @@ impl<'a> WaveLowerer<'a> {
                         let f_next = self.fb.ins().iadd_imm_s(f_cur, -1);
                         self.fb.def_var(self.loop_fuel_var, f_next);
                         if let Some(cav) = cont_alive_var {
-                            // V5-1: Synchronize `(any(cont_alive) && !any(f_next <= 0))` across
+                            // Synchronize `(any(cont_alive) && !any(f_next <= 0))` across
                             // all strips in lockstep so per-strip fuel differences from earlier
                             // divergent loops can never split strips across a `sync_loop` exit.
                             self.fb.def_var(cav, cont_alive);

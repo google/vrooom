@@ -2275,7 +2275,7 @@ impl<'a> WaveLowerer<'a> {
                         .value_type_id(ops[4])
                         .and_then(|t| self.int_scalar_info(t))
                         .unwrap_or((32, true));
-                    // V5-5: Do not truncate 64-bit Offset/Count constants via `const_u32`.
+                    // Do not truncate 64-bit Offset/Count constants via `const_u32`.
                     if ow <= 32 && cw <= 32 {
                         if let (Some(o_raw), Some(c_raw)) =
                             (self.const_u32(ops[3]), self.const_u32(ops[4]))
@@ -2658,7 +2658,7 @@ impl<'a> WaveLowerer<'a> {
             Op::PtrAccessChain | Op::InBoundsPtrAccessChain => self.emit_ptr_access_chain(inst),
             Op::ConvertUToPtr => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
-                // V5-9 / SPIR-V §3.32.11: OpConvertUToPtr is only valid for PhysicalStorageBuffer.
+                // SPIR-V §3.32.11: OpConvertUToPtr is only valid for PhysicalStorageBuffer.
                 let pointee_ty = match self.spv.types.get(&rt) {
                     Some(SpirvType::Pointer {
                         storage_class: StorageClass::PhysicalStorageBuffer,
@@ -3572,7 +3572,7 @@ impl<'a> WaveLowerer<'a> {
                             ) {
                                 let c = cond[0];
                                 let blended_addrs = self.masked_select_slice(c, &at, &af);
-                                // V5-9: Only keep static bounds when BOTH arms are bounded; for
+                                // Only keep static bounds when BOTH arms are bounded; for
                                 // non-PhysicalStorageBuffer pointers fail closed if either arm
                                 // lacks bounds so provenance can never be stripped to unbounded.
                                 let bounds_vals = if let (
@@ -3888,7 +3888,7 @@ impl<'a> WaveLowerer<'a> {
                     if dst_sc != StorageClass::PhysicalStorageBuffer || src_sc.is_some() {
                         // Pointer-to-pointer cast within the same storage class: preserve pointer
                         // provenance, bounds, `is_image`, `is_readonly` and the matrix layout, and
-                        // forbid re-typing locals containing non-BDA logical pointers (V5-9).
+                        // forbid re-typing locals containing non-BDA logical pointers.
                         // Only an integer cast to `PhysicalStorageBuffer` falls through.
                         self.verify_ptr_storage_class(rt, ops[2], "OpBitcast")?;
                         let p = self.resolve_ptr(ops[2])?;
@@ -4356,7 +4356,7 @@ impl<'a> WaveLowerer<'a> {
                 let pb = self.resolve_ptr(ops[3])?;
                 #[cfg(feature = "hardened")]
                 {
-                    // PR34-5: Prevent cross-allocation host-VA probing via OpPtrEqual / OpPtrNotEqual
+                    // Prevent cross-allocation host-VA probing via OpPtrEqual / OpPtrNotEqual
                     // while still supporting valid VariablePointers (RawAddr vs Buffer/Workgroup/dyn_binding).
                     let is_eq = inst.op == Op::PtrEqual;
                     if let (PtrVal::Local { storage: sa, .. }, PtrVal::Local { storage: sb, .. }) =

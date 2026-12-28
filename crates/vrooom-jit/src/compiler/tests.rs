@@ -4204,7 +4204,7 @@ fn v4_pointer_provenance_and_bounds_hardening() {
         "OpAccessChain with non-pointer result type must be rejected"
     );
 
-    // 8. V5-9a: OpLoad of u64, BDA ptr, or Struct-of-wg-ptr from Function *(Workgroup *u32)
+    // 8. OpLoad of u64, BDA ptr, or Struct-of-wg-ptr from Function *(Workgroup *u32)
     // must all be rejected (no raw host-VA leak or bounds stripping).
     let w_ld_u64_from_wg_local = build_cs(
         &[],
@@ -4216,7 +4216,7 @@ fn v4_pointer_provenance_and_bounds_hardening() {
     );
     assert!(
         compile_compute_shader(&w_ld_u64_from_wg_local, "main").is_err(),
-        "V5-9: OpLoad %u64 from Function *(Workgroup *u32) must be rejected"
+        "OpLoad %u64 from Function *(Workgroup *u32) must be rejected"
     );
 
     let w_ld_bda_from_wg_local = build_cs(
@@ -4229,7 +4229,7 @@ fn v4_pointer_provenance_and_bounds_hardening() {
     );
     assert!(
         compile_compute_shader(&w_ld_bda_from_wg_local, "main").is_err(),
-        "V5-9: OpLoad %BDA from Function *(Workgroup *u32) must be rejected"
+        "OpLoad %BDA from Function *(Workgroup *u32) must be rejected"
     );
 
     let w_ld_struct_from_wg_local = build_cs(
@@ -4242,20 +4242,20 @@ fn v4_pointer_provenance_and_bounds_hardening() {
     );
     assert!(
         compile_compute_shader(&w_ld_struct_from_wg_local, "main").is_err(),
-        "V5-9: OpLoad %Struct_of_wg_ptr from Function *(Workgroup *u32) must be rejected"
+        "OpLoad %Struct_of_wg_ptr from Function *(Workgroup *u32) must be rejected"
     );
 
-    // 9. V5-9b: OpConvertUToPtr targeting non-BDA StorageClass::Workgroup must be rejected.
+    // 9. OpConvertUToPtr targeting non-BDA StorageClass::Workgroup must be rejected.
     let w_utop_wg = build_cs(
         &[spv_inst(Op::Constant, &[4, 25, 0, 0])],
         &[spv_inst(Op::ConvertUToPtr, &[7, 30, 25])],
     );
     assert!(
         compile_compute_shader(&w_utop_wg, "main").is_err(),
-        "V5-9: OpConvertUToPtr to Workgroup pointer must be rejected"
+        "OpConvertUToPtr to Workgroup pointer must be rejected"
     );
 
-    // 10. V5-9c: OpCopyMemory & OpBitcast type-punning on Function *(Workgroup *u32) must fail.
+    // 10. OpCopyMemory & OpBitcast type-punning on Function *(Workgroup *u32) must fail.
     let w_copymem = build_cs(
         &[spv_inst(Op::TypePointer, &[24, 7, 4])], // Function *u64
         &[
@@ -4267,7 +4267,7 @@ fn v4_pointer_provenance_and_bounds_hardening() {
     );
     assert!(
         compile_compute_shader(&w_copymem, "main").is_err(),
-        "V5-9: OpCopyMemory from pointer local into u64 local must be rejected"
+        "OpCopyMemory from pointer local into u64 local must be rejected"
     );
 
     let w_bitcast_local = build_cs(
@@ -4281,7 +4281,7 @@ fn v4_pointer_provenance_and_bounds_hardening() {
     );
     assert!(
         compile_compute_shader(&w_bitcast_local, "main").is_err(),
-        "V5-9: OpBitcast re-typing pointer local to Function *u64 must be rejected"
+        "OpBitcast re-typing pointer local to Function *u64 must be rejected"
     );
 }
 
@@ -4370,7 +4370,7 @@ fn simd_tanh_and_const_bitfield_extract_accuracy() {
         -0.124,
         0.125,
         -0.125,
-        f32::from_bits(0x3e00_02cb), // V5-6: previously 9 ULP at 0.125010654
+        f32::from_bits(0x3e00_02cb), // previously 9 ULP at 0.125010654
         -f32::from_bits(0x3e00_02cb),
         0.3499,
         0.3501,
@@ -4521,7 +4521,7 @@ fn simd_tanh_and_const_bitfield_extract_accuracy() {
         assert_eq!(bf_out[b + 7], (s << 12) >> 20);
     }
 
-    // Test 3 (V5-5): 64-bit constant Offset = 0x1_0000_0004u64 in OpBitFieldUExtract
+    // Test 3: 64-bit constant Offset = 0x1_0000_0004u64 in OpBitFieldUExtract
     // must NOT be truncated to 4 (o >= 32 -> result 0).
     let mut w64 = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 64, 0];
     w64.extend(spv_inst(Op::Capability, &[1])); // Shader
@@ -4589,17 +4589,17 @@ fn simd_tanh_and_const_bitfield_extract_accuracy() {
     unsafe { (cs_bf64.entry_fn)(&mut ctx64) };
     assert_eq!(
         out64[0], 0,
-        "V5-5: 64-bit offset 0x1_0000_0004 must not truncate to 4"
+        "64-bit offset 0x1_0000_0004 must not truncate to 4"
     );
     assert_eq!(
         out64[1], 0,
-        "V5-5: 64-bit SExtract offset 0x1_0000_0004 must return 0"
+        "64-bit SExtract offset 0x1_0000_0004 must return 0"
     );
 }
 
 #[test]
 fn v5_8_coroutine_saved_phase_sentinel_blocks_stale_spill_deserialization() {
-    // V5-8 regression: a divergent OpControlBarrier must tag each yielding strip with
+    // Regression: a divergent OpControlBarrier must tag each yielding strip with
     // saved_phase == phase_id and skip restore_blk on non-yielding strips even if cu.spill
     // starts filled with stale attacker bytes from a prior dispatch.
     let glsl = r#"
@@ -4730,7 +4730,7 @@ fn v5_1_v5_2_v5_11_variable_subgroup_do_while_fuel_and_depth16() {
         assert_eq!(phase, 0, "shader must terminate cleanly");
     };
 
-    // 1. V5-2: do-while loop with cross-strip subgroup ops & workgroup barrier must run
+    // 1. do-while loop with cross-strip subgroup ops & workgroup barrier must run
     // the exact number of iterations (no phantom extra iteration with exec_mask == 0).
     let glsl_dw = r#"
             #version 460
@@ -4764,18 +4764,15 @@ fn v5_1_v5_2_v5_11_variable_subgroup_do_while_fuel_and_depth16() {
     let mut out_dw = [0u32; 32];
     run_sg16(&cs_dw, &mut out_dw);
     for lid in 0..16usize {
-        assert_eq!(
-            out_dw[lid], 48,
-            "V5-2: 3 iterations * 16 lanes = 48 (lane {lid})"
-        );
+        assert_eq!(out_dw[lid], 48, "3 iterations * 16 lanes = 48 (lane {lid})");
         assert_eq!(
             out_dw[16 + lid],
             1,
-            "V5-2: do-while(false) must run once (lane {lid})"
+            "do-while(false) must run once (lane {lid})"
         );
     }
 
-    // 2. V5-1 (hardened): earlier divergent loop burns extra fuel on strip 0 before a
+    // 2. Hardened fuel sync: earlier divergent loop burns extra fuel on strip 0 before a
     // sync_loop -> all 4 strips must still exit sync_loop in lockstep.
     #[cfg(feature = "hardened")]
     {
@@ -4810,11 +4807,11 @@ fn v5_1_v5_2_v5_11_variable_subgroup_do_while_fuel_and_depth16() {
         run_sg16(&cs_fuel, &mut out_fuel);
         for lid in 0..16usize {
             let exp = if lid < 4 { 50 + 32 } else { 32 };
-            assert_eq!(out_fuel[lid], exp, "V5-1 fuel sync lane {lid}");
+            assert_eq!(out_fuel[lid], exp, "hardened fuel sync lane {lid}");
         }
     }
 
-    // 3. V5-11: 16-deep helper call chain (main -> f1 -> ... -> f16) with wide subgroup op
+    // 3. 16-deep helper call chain (main -> f1 -> ... -> f16) with wide subgroup op
     // and OpControlBarrier inside f16 must compile without ICE and compute exact sum = 120.
     let mut w16 = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 200, 0];
     w16.extend(spv_inst(Op::Capability, &[1])); // Shader
@@ -4877,13 +4874,13 @@ fn v5_1_v5_2_v5_11_variable_subgroup_do_while_fuel_and_depth16() {
     w16.extend(spv_inst(Op::FunctionEnd, &[]));
 
     let cs_d16 = compile_compute_shader_with_subgroup_size(&w16, "main", &HashMap::new(), &[], 16)
-        .expect("V5-11: depth-16 helper with wide subgroup op & barrier must compile");
+        .expect("depth-16 helper with wide subgroup op & barrier must compile");
     assert!(cs_d16.has_cross_strip_subgroup_ops);
     assert!(cs_d16.has_control_barrier);
     let mut out_d16 = [0u32; 16];
     run_sg16(&cs_d16, &mut out_d16);
     for lid in 0..16usize {
-        assert_eq!(out_d16[lid], 120, "V5-11: sum(0..16) == 120 (lane {lid})");
+        assert_eq!(out_d16[lid], 120, "sum(0..16) == 120 (lane {lid})");
     }
 }
 
@@ -5033,7 +5030,7 @@ fn f16_rtz_products_and_rem_mod_fract_mix_smoothstep() {
 
 #[test]
 fn v5_4_float_controls_rte_f16_fma() {
-    // V5-4 regression: RoundingModeRTE 16 (without SignedZeroInfNanPreserve) must enable
+    // Regression: RoundingModeRTE 16 (without SignedZeroInfNanPreserve) must enable
     // uses_float_controls and round intermediate FP16 FMA/add results to FP16.
     let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 80, 0];
     w.extend(spv_inst(Op::Capability, &[1])); // Shader
@@ -5113,7 +5110,7 @@ fn v5_4_float_controls_rte_f16_fma() {
     unsafe { (cs.entry_fn)(&mut ctx) };
     assert_eq!(
         out[0], 0.0,
-        "V5-4: RoundingModeRTE 16 must round intermediate f16 FMA (1.0 + 2^-12 -> 1.0)"
+        "RoundingModeRTE 16 must round intermediate f16 FMA (1.0 + 2^-12 -> 1.0)"
     );
 }
 
@@ -5381,7 +5378,7 @@ fn robustness2_null_descriptor_access() {
 
 #[test]
 fn pr34_1_strip_local_wide_subgroup_ballot_ops_without_cross_strip_sync() {
-    // PR34-1 regression: a sg_size=64 compute shader using ONLY strip-local ballot ops
+    // Regression: a sg_size=64 compute shader using ONLY strip-local ballot ops
     // (InverseBallot, BallotBitCount, BallotFindLSB, BallotFindMSB) has
     // has_cross_strip_subgroup_ops == false, yet must still use wide 64-bit ballot words
     // and subgroup_local_id_v (lanes 32..63)!
@@ -5453,7 +5450,7 @@ fn pr34_1_strip_local_wide_subgroup_ballot_ops_without_cross_strip_sync() {
 
 #[test]
 fn pr34_4_pr34_5_local_oob_const_index_and_hardened_ptr_equal() {
-    // PR34-4: OOB constant array index inside a Function local struct containing a Workgroup
+    // OOB constant array index inside a Function local struct containing a Workgroup
     // pointer must be rejected at compile time (cannot alias adjacent pointer slots).
     let mut w_oob = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 64, 0];
     w_oob.extend(spv_inst(Op::Capability, &[1])); // Shader
@@ -5484,10 +5481,10 @@ fn pr34_4_pr34_5_local_oob_const_index_and_hardened_ptr_equal() {
     w_oob.extend(spv_inst(Op::FunctionEnd, &[]));
     assert!(
         compile_compute_shader(&w_oob, "main").is_err(),
-        "PR34-4: OOB constant local array index must be rejected"
+        "OOB constant local array index must be rejected"
     );
 
-    // PR34-5: OpPtrEqual / OpPtrNotEqual must return true when comparing a bounded
+    // OpPtrEqual / OpPtrNotEqual must return true when comparing a bounded
     // VariablePointers RawAddr (via OpSelect) against a direct Buffer pointer into the
     // same buffer, and under --features hardened must return false across two distinct
     // buffer allocations even if PtrAccessChain lands on the other buffer's address!
@@ -5575,12 +5572,12 @@ fn pr34_4_pr34_5_local_oob_const_index_and_hardened_ptr_equal() {
     unsafe { (cs_peq.entry_fn)(&mut ctx) };
     assert_eq!(
         backing[0], 1,
-        "PR34-5: RawAddr(&A[0]) == Buffer(&A[0]) must be true"
+        "RawAddr(&A[0]) == Buffer(&A[0]) must be true"
     );
     #[cfg(feature = "hardened")]
     assert_eq!(
         backing[1], 0,
-        "PR34-5 hardened: cross-allocation PtrEqual must be false even at matching VA"
+        "hardened: cross-allocation PtrEqual must be false even at matching VA"
     );
 }
 

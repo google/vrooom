@@ -236,7 +236,7 @@ impl<'a> WaveLowerer<'a> {
         let ops = &inst.operands;
         let sg = self.subgroup_size;
         // Strip-local wide-subgroup ballot ops use `subgroup_local_id_v` and 64-bit ballot words
-        // whenever `sg > 4`, even when the shader has no yielding cross-strip ops (`PR34-1`).
+        // whenever `sg > 4`, even when the shader has no yielding cross-strip ops.
         let wide_sg = self.stage == CompileStage::Compute && sg > 4;
         let wide = wide_sg && self.has_cross_strip_subgroup_ops;
         let g_mask_u64: u64 = if sg >= 64 { u64::MAX } else { (1u64 << sg) - 1 };

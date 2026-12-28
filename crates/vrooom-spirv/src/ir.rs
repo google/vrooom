@@ -1657,7 +1657,7 @@ impl SpirvModule {
                     .saturating_mul(len)
             }
             // Count empty `OpTypeStruct {}` as weight 1 so exponential binary diamonds
-            // or huge arrays of empty structs cannot bypass `validate_for_jit()` (V5-10).
+            // or huge arrays of empty structs cannot bypass `validate_for_jit()`.
             Some(SpirvType::Struct { member_tys, .. }) => member_tys
                 .iter()
                 .fold(0u64, |acc, &m| {
@@ -2988,7 +2988,7 @@ impl SpirvModule {
                 StorageClass::StorageBuffer
                 | StorageClass::Uniform
                 | StorageClass::PushConstant => {
-                    // PR34-8: Unwrap outer descriptor array (bindless StorageBuffer/Uniform array)
+                    // Unwrap outer descriptor array (bindless StorageBuffer/Uniform array)
                     // so large fixed-size descriptor arrays (e.g. up to 500_000 runtime-array blocks)
                     // check the inner block scalar count instead of multiplying by descriptor count.
                     let block_ty = if matches!(
@@ -5816,7 +5816,7 @@ mod tests {
 
     #[test]
     fn v5_empty_struct_diamond_and_composite_dos_rejected() {
-        // V5-10a: 40-level binary diamond over an empty OpTypeStruct {} in a Private global
+        // 40-level binary diamond over an empty OpTypeStruct {} in a Private global
         // must be rejected cleanly by validate_for_jit() without exponential hang.
         let mut w_dia = base_header(60);
         w_dia.extend(mk_inst(Op::TypeStruct, &[1])); // empty struct {}
@@ -5837,7 +5837,7 @@ mod tests {
             Err(SpirvValidationError::LocalMemoryTooLarge(_))
         ));
 
-        // V5-10b: OpTypeArray %EmptyStruct 1_000_000_000 in Private must be rejected.
+        // OpTypeArray %EmptyStruct 1_000_000_000 in Private must be rejected.
         let mut w_arr = base_header(20);
         w_arr.extend(mk_inst(Op::TypeStruct, &[1]));
         w_arr.extend(mk_inst(Op::TypeInt, &[2, 32, 0]));
@@ -5854,7 +5854,7 @@ mod tests {
             Err(SpirvValidationError::LocalMemoryTooLarge(_))
         ));
 
-        // V5-10c: SpirvConst::Composite 32-level binary diamond must be rejected.
+        // SpirvConst::Composite 32-level binary diamond must be rejected.
         let mut w_cmp = base_header(120);
         w_cmp.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
         w_cmp.extend(mk_inst(Op::Constant, &[1, 2, 7]));
@@ -5874,7 +5874,7 @@ mod tests {
             Err(SpirvValidationError::LocalMemoryTooLarge(_))
         ));
 
-        // V5-10d: Huge Input global and huge OpPhi result type must be rejected.
+        // Huge Input global and huge OpPhi result type must be rejected.
         let mut w_io = base_header(20);
         w_io.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
         w_io.extend(mk_inst(Op::Constant, &[1, 2, 500_000]));
@@ -5929,7 +5929,7 @@ mod tests {
             Err(SpirvValidationError::InvalidScalarWidth(1, 128))
         );
 
-        // V5-4: ExecutionMode::RoundingModeRTE and DenormPreserve set uses_float_controls.
+        // ExecutionMode::RoundingModeRTE and DenormPreserve set uses_float_controls.
         for &mode in &[
             crate::ExecutionMode::RoundingModeRTE as u32,
             crate::ExecutionMode::DenormPreserve as u32,
@@ -5944,7 +5944,7 @@ mod tests {
             );
         }
 
-        // PR34-8: Large fixed-size StorageBuffer descriptor array (> MAX_BUFFER_SCALARS) of
+        // Large fixed-size StorageBuffer descriptor array (> MAX_BUFFER_SCALARS) of
         // runtime-array blocks must unwrap the outer descriptor array and pass validate_for_jit().
         let mut w_desc = base_header(20);
         w_desc.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));

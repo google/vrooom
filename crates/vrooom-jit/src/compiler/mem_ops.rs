@@ -210,7 +210,7 @@ impl<'a> WaveLowerer<'a> {
                 pointee_ty,
                 ptr_bounds,
             } => {
-                // V5-9: Reject raw/aggregate/BDA reads overlapping any non-BDA logical pointer
+                // Reject raw/aggregate/BDA reads overlapping any non-BDA logical pointer
                 // local so host VAs can never be leaked or re-tagged via OpLoad.
                 if self.type_contains_non_bda_ptr(pointee_ty)
                     || self.type_contains_non_bda_ptr(res_ty)
@@ -3373,7 +3373,7 @@ impl<'a> WaveLowerer<'a> {
                 pointee_ty,
                 ptr_bounds,
             } => {
-                // V5-9 / PR34-4: Reject raw/aggregate stores into non-BDA logical pointer locals
+                // Reject raw/aggregate stores into non-BDA logical pointer locals
                 // and verify stored component types match pointee_ty when ptr_bounds is present.
                 if self.type_contains_non_bda_ptr(pointee_ty)
                     || (ptr_bounds.is_some() && pointee_ty == 0)

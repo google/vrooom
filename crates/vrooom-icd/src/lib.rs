@@ -1470,7 +1470,7 @@ mod tests {
             sys::VK_SUCCESS
         );
 
-        // V5-12: Same-format PLANE_0_BIT view on a 2-plane YCbCr image must be rejected
+        // Same-format PLANE_0_BIT view on a 2-plane YCbCr image must be rejected
         // (even though view.format == img.format), whereas R8_UNORM on PLANE_0_BIT succeeds.
         {
             let mut ici: sys::VkImageCreateInfo = unsafe { core::mem::zeroed() };
@@ -1510,7 +1510,7 @@ mod tests {
                     VrooomDriver::create_image_view(dev, &vci, core::ptr::null(), &mut bad_view)
                 },
                 sys::VK_SUCCESS,
-                "V5-12: same-format PLANE_0_BIT YCbCr view must be rejected"
+                "same-format PLANE_0_BIT YCbCr view must be rejected"
             );
 
             vci.format = sys::VK_FORMAT_R8_UNORM;
@@ -1527,7 +1527,7 @@ mod tests {
             }
         }
 
-        // V5-14: reset_query_pool / set_event / reset_event / reset_command_pool must NOT erase
+        // reset_query_pool / set_event / reset_event / reset_command_pool must NOT erase
         // VK_EXT_debug_utils object names on live handles.
         {
             let set_name = |obj_type: sys::VkObjectType, handle: u64, label: &[u8]| {
@@ -1633,7 +1633,7 @@ mod tests {
             unsafe { VrooomDriver::destroy_command_pool(dev, cp, core::ptr::null()) };
         }
 
-        // V5-7: Host TLAS build with null pData.hostAddress and primitiveCount > 0 must not
+        // Host TLAS build with null pData.hostAddress and primitiveCount > 0 must not
         // write NonNull::dangling() (0x8) into g.data and SIGSEGV.
         {
             let mut bci: sys::VkBufferCreateInfo = unsafe { core::mem::zeroed() };
@@ -1717,7 +1717,7 @@ mod tests {
                 sys::VK_SUCCESS
             );
 
-            // V5-18: allocate_memory rejects out-of-range memoryTypeIndex and oversized allocation.
+            // allocate_memory rejects out-of-range memoryTypeIndex and oversized allocation.
             let mut bad_mai: sys::VkMemoryAllocateInfo = unsafe { core::mem::zeroed() };
             bad_mai.sType = sys::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
             bad_mai.allocationSize = 4096;
@@ -1774,7 +1774,7 @@ mod tests {
         );
         let dev_ref = unsafe { &*(dev as *const VrooomDevice) };
 
-        // V5-23: DRM modifier tiling reports sampleCounts == 1_BIT only (never 4x MSAA).
+        // DRM modifier tiling reports sampleCounts == 1_BIT only (never 4x MSAA).
         let mut ifp: sys::VkImageFormatProperties = unsafe { core::mem::zeroed() };
         assert_eq!(
             unsafe {
@@ -1792,7 +1792,7 @@ mod tests {
         );
         assert_eq!(ifp.sampleCounts, sys::VK_SAMPLE_COUNT_1_BIT);
 
-        // V5-20a: Tightly packed non-64B-aligned explicit layout (30x20 NV12 -> rowPitch=30,
+        // Tightly packed non-64B-aligned explicit layout (30x20 NV12 -> rowPitch=30,
         // plane0=0..600, plane1=600..900) must preserve verbatim strides and NOT inflate alloc_size.
         let tight_layouts = [
             sys::VkSubresourceLayout {
@@ -1838,7 +1838,7 @@ mod tests {
             sys::VK_SUCCESS
         );
 
-        // V5-19: Querying MEMORY_PLANE_{0,1}_BIT_EXT returns distinct exact layouts.
+        // Querying MEMORY_PLANE_{0,1}_BIT_EXT returns distinct exact layouts.
         let mut sr0 = sys::VkImageSubresource {
             aspectMask: sys::VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
             mipLevel: 0,
@@ -1896,7 +1896,7 @@ mod tests {
             sys::VK_SUCCESS
         );
 
-        // V5-23: get_image_drm_format_modifier_properties_ext validates handle.
+        // get_image_drm_format_modifier_properties_ext validates handle.
         let mut mod_props: sys::VkImageDrmFormatModifierPropertiesEXT =
             unsafe { core::mem::zeroed() };
         assert_eq!(
@@ -1925,7 +1925,7 @@ mod tests {
             VrooomDriver::free_memory(dev, tight_mem, core::ptr::null());
         }
 
-        // V5-20b: Mismatched plane count or too-small rowPitch must fail with
+        // Mismatched plane count or too-small rowPitch must fail with
         // VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT.
         drm_ci.drmFormatModifierPlaneCount = 1;
         ici.pNext = &drm_ci as *const _ as *const c_void;
@@ -1958,7 +1958,7 @@ mod tests {
             sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT
         );
 
-        // V5-20c: Multi-layer single-plane explicit layout does not double-count offset on layer 1.
+        // Multi-layer single-plane explicit layout does not double-count offset on layer 1.
         {
             let mut single_ci: sys::VkImageCreateInfo = unsafe { core::mem::zeroed() };
             single_ci.imageType = sys::VK_IMAGE_TYPE_2D;
@@ -1993,7 +1993,7 @@ mod tests {
             assert_eq!(simg.alloc_size, 640);
         }
 
-        // V5-19 + V5-20d + V5-22 + V5-23: Disjoint 2-plane DRM image with explicit non-zero
+        // Disjoint 2-plane DRM image with explicit non-zero
         // plane 1 offset, MEMORY_PLANE_{0,1}_BIT_EXT memreqs/layout/bind, size validation,
         // plane_mems tracking, and deferred whole-view caching until all planes are bound.
         let disj_layouts = [
@@ -2090,7 +2090,7 @@ mod tests {
             sys::VK_SUCCESS
         );
 
-        // V5-23: Whole-image view created while plane 1 is still unbound must NOT cache yet.
+        // Whole-image view created while plane 1 is still unbound must NOT cache yet.
         let mut vci: sys::VkImageViewCreateInfo = unsafe { core::mem::zeroed() };
         vci.sType = sys::VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         vci.image = disj_img;
@@ -2119,7 +2119,7 @@ mod tests {
                     .unwrap()
                     .cached_desc_binding
                     .is_none(),
-                "V5-23: whole multi-plane view must not cache when plane 1 is unbound"
+                "whole multi-plane view must not cache when plane 1 is unbound"
             );
         }
         unsafe { VrooomDriver::destroy_image_view(dev, partial_view, core::ptr::null()) };
@@ -2176,7 +2176,7 @@ mod tests {
             );
         }
 
-        // PR34-6: planeAspect on a non-disjoint image must fail, while PLANE_0 on a 1-plane
+        // planeAspect on a non-disjoint image must fail, while PLANE_0 on a 1-plane
         // disjoint alias image succeeds and PLANE_1 fails.
         {
             let mut plain_ci: sys::VkImageCreateInfo = unsafe { core::mem::zeroed() };
@@ -2249,7 +2249,7 @@ mod tests {
             unsafe { VrooomDriver::destroy_image(dev, disj_1p_img, core::ptr::null()) };
         }
 
-        // PR34-6: Non-matching depthPitch on 3D image and overflow in explicit layout must fail.
+        // Non-matching depthPitch on 3D image and overflow in explicit layout must fail.
         {
             let mut img3d_ci: sys::VkImageCreateInfo = unsafe { core::mem::zeroed() };
             img3d_ci.imageType = sys::VK_IMAGE_TYPE_3D;
@@ -2405,7 +2405,7 @@ mod tests {
                     .unwrap()
                     .cached_desc_binding
                     .is_some(),
-                "V5-23: whole multi-plane view must cache once all planes are bound"
+                "whole multi-plane view must cache once all planes are bound"
             );
         }
 
