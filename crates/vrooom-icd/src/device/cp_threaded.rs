@@ -533,7 +533,7 @@ pub(super) unsafe fn cp_cmd_set_color_blend_equation_ext(
     budget: u32,
 ) -> *const u8 {
     let next_pc = cp_next_pc(pc);
-    sink.exec_set_color_blend_equation_ext(cp_read_pod(pc));
+    sink.exec_set_color_blend_equation_ext(cp_ref_pod(pc));
     cp_tail_next(sink, next_pc, budget)
 }
 

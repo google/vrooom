@@ -2053,7 +2053,9 @@ fn pipeline_ignores_attachments_when_all_blend_state_is_dynamic() {
     d.blends.clear();
     d.cb.attachmentCount = 1;
     d.cb.pAttachments = dangling();
-    d.key(dev);
+    let one = d.key(dev);
+    d.cb.attachmentCount = 2;
+    assert_eq!(d.key(dev), one, "the unread attachmentCount splits the key");
     d.with_ci(|ci| unsafe { assert!(extract_graphics_part_uncompiled(dev, ci, false).is_ok()) });
 }
 

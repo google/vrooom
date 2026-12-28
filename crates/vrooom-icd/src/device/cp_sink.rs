@@ -1301,7 +1301,7 @@ impl CpTokenSink<'_> {
     #[inline]
     pub(super) fn exec_set_color_blend_equation_ext(
         &mut self,
-        p: CmdSetColorBlendPayload<[u32; 6]>,
+        p: &CmdSetColorBlendPayload<[u32; 6]>,
     ) {
         let values = &p.values[..(p.attachment_count as usize).min(MAX_COLOR_ATTACHMENTS)];
         let slots = &mut self.state.dynamic_color_blend_equations;
@@ -2351,7 +2351,7 @@ impl TokenSink for CpTokenSink<'_> {
             }
             CmdOpcode::SetColorBlendEquationEXT => {
                 if let Some(p) = unsafe { packet.read_pod() } {
-                    self.exec_set_color_blend_equation_ext(p);
+                    self.exec_set_color_blend_equation_ext(&p);
                 }
             }
             CmdOpcode::SetPrimitiveRestartEnable => {

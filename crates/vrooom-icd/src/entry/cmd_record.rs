@@ -2320,6 +2320,9 @@ impl VrooomDriver {
             return;
         }
         let count = (attachment_count as usize).min(MAX_COLOR_ATTACHMENTS - first);
+        if count == 0 {
+            return;
+        }
         let Some(values) = checked_raw_slice(p_values, count) else {
             return;
         };

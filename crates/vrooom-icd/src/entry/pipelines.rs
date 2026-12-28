@@ -1275,15 +1275,19 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
                 fnv1a_update(&mut h, &c.to_le_bytes());
             }
         }
-        // Extraction reads at most MAX_COLOR_ATTACHMENTS attachments.
-        let count = (cb.attachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
+        // Extraction reads at most MAX_COLOR_ATTACHMENTS attachments, and neither the count nor
+        // the array when all per-attachment state is dynamic.
+        let ignored = (effective_dyn & DYN_BLEND_ATTACHMENT_STATE) == DYN_BLEND_ATTACHMENT_STATE;
+        let count = if ignored {
+            0
+        } else {
+            (cb.attachmentCount as usize).min(MAX_COLOR_ATTACHMENTS)
+        };
         fnv1a_update(&mut h, &(count as u32).to_le_bytes());
         if !dynamic(DYN_COLOR_WRITE_ENABLE_EXT) {
             fnv1a_update(&mut h, &[static_color_write_disable(cb)]);
         }
-        let ignored = (effective_dyn & DYN_BLEND_ATTACHMENT_STATE) == DYN_BLEND_ATTACHMENT_STATE;
-        let read = if ignored { 0 } else { count };
-        for a in checked_raw_slice(cb.pAttachments, read).unwrap_or_default() {
+        for a in checked_raw_slice(cb.pAttachments, count).unwrap_or_default() {
             if !dynamic(DYN_COLOR_BLEND_ENABLE_EXT) {
                 fnv1a_update(&mut h, &a.blendEnable.to_le_bytes());
             }

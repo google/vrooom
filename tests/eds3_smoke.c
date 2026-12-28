@@ -1520,10 +1520,10 @@ static const uint32_t BL_DUAL_SPV[] = {
 static PFN_vkCmdSetColorBlendEnableEXT pfn_set_blend_enable;
 static PFN_vkCmdSetColorBlendEquationEXT pfn_set_blend_equation;
 static PFN_vkCmdSetRenderingAttachmentLocationsKHR pfn_set_locations;
-static VkPipeline bl_one, bl_two, bl_gs, bl_dual, bl_remap;
+static VkPipeline bl_one, bl_off, bl_two, bl_gs, bl_dual, bl_remap; // bl_off: static enable off
 static const uint32_t BL_SWAPPED[2] = {1, 0};
-static const VkRenderingAttachmentLocationInfo BL_LOCATIONS = {
-    .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO,
+static const VkRenderingAttachmentLocationInfoKHR BL_LOCATIONS = {
+    .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
     .colorAttachmentCount = 2,
     .pColorAttachmentLocations = BL_SWAPPED,
 };
@@ -1550,7 +1550,7 @@ static int bl_end(uint32_t colors, const char* name, const uint8_t* want0, const
     return wm_expect(name, 0, want0) | (want1 ? wm_expect(name, 1, want1) : 0);
 }
 
-static int bl_cases(int is_vrooom) {
+static int bl_cases(int negative) {
     const VkBool32 on[12] = {VK_TRUE, VK_TRUE}, off = VK_FALSE;
     const VkColorBlendEquationEXT keep[2] = {BL_KEEP, BL_KEEP};
     const VkColorBlendEquationEXT mixed[12] = {BL_KEEP, BL_INVERT};
@@ -1559,6 +1559,10 @@ static int bl_cases(int is_vrooom) {
     if (bl_begin(1, bl_one)) return 1;
     bl_set(0, VK_TRUE, &BL_INVERT);
     rc |= bl_end(1, "blend_equation_applies", BL_INVERTED, NULL);
+    // The dynamic enable replaces a static VK_FALSE.
+    if (bl_begin(1, bl_off)) return 1;
+    bl_set(0, VK_TRUE, &BL_INVERT);
+    rc |= bl_end(1, "blend_enable_over_static_off", BL_INVERTED, NULL);
     // Two draws in one render pass: each setter must invalidate the state slot.
     if (bl_begin(1, bl_one)) return 1;
     bl_set(0, VK_TRUE, &BL_KEEP);
@@ -1599,7 +1603,7 @@ static int bl_cases(int is_vrooom) {
     if (bl_begin(1, bl_dual)) return 1;
     bl_set(0, VK_TRUE, &BL_DUAL);
     rc |= bl_end(1, "blend_dual_source", BL_DUAL_OUT, NULL);
-    if (!is_vrooom) return rc;
+    if (!negative) return rc;
 
     // Out-of-range ranges are invalid usage; the driver must clamp or ignore them.
     if (bl_begin(2, bl_two)) return 1;
@@ -1650,6 +1654,9 @@ static void bl_create(const VkGraphicsPipelineCreateInfo* base, VkShaderModule m
     ci.pDynamicState = &dyn;
     VkResult res = vkCreateShaderModule(dev, &smci, NULL, &dual);
     res |= vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &bl_one);
+    cba.blendEnable = VK_FALSE;
+    res |= vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &bl_off);
+    cba.blendEnable = VK_TRUE;
     ci.stageCount = 3;
     res |= vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &bl_gs);
     ci.stageCount = 2;
@@ -1669,7 +1676,7 @@ static void bl_create(const VkGraphicsPipelineCreateInfo* base, VkShaderModule m
     };
     ci.pNext = &prci;
     res |= vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &bl_two);
-    VkRenderingAttachmentLocationInfo locations = BL_LOCATIONS;
+    VkRenderingAttachmentLocationInfoKHR locations = BL_LOCATIONS;
     prci.pNext = &locations;
     res |= vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &bl_remap);
     vkDestroyShaderModule(dev, dual, NULL);
@@ -1791,9 +1798,9 @@ static int wm_run(const VkGraphicsPipelineCreateInfo* base, VkCommandPool pool,
         rc |= wm_clamp();
         rc |= wm_unset_uses_static();
     }
-    rc |= bl_cases(is_vrooom);
-    VkPipeline bl_all[5] = {bl_one, bl_two, bl_gs, bl_dual, bl_remap};
-    for (int i = 0; i < 5; i++) vkDestroyPipeline(dev, bl_all[i], NULL);
+    rc |= bl_cases(is_vrooom && run_neg);
+    VkPipeline bl_all[6] = {bl_one, bl_off, bl_two, bl_gs, bl_dual, bl_remap};
+    for (int i = 0; i < 6; i++) vkDestroyPipeline(dev, bl_all[i], NULL);
     rc |= ms_run(base, alpha_path, geom_path, is_vrooom, run_neg);
     rc |= cwe_run(&ci, geom, is_vrooom, run_neg);
     rc |= lo_cases(&ci, mrt, geom, is_vrooom, run_neg);
@@ -2088,8 +2095,8 @@ int main(int argc, char** argv) {
         .extendedDynamicState3LogicOpEnable = VK_TRUE,
     };
     cwe.pNext = &eds3_on;
-    VkPhysicalDeviceDynamicRenderingLocalReadFeatures local_read = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES,
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR local_read = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,
         .pNext = &cwe,
         .dynamicRenderingLocalRead = VK_TRUE,
     };
