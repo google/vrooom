@@ -728,6 +728,9 @@ pub(super) struct WaveLowerer<'a> {
     /// Stack of variable lists recorded during loop-header emission so newly declared Cranelift
     /// variables are zero-initialized in the loop's pre-header block for SSA dominance.
     pub(super) hdr_var_recording: Vec<Vec<(Variable, types::Type)>>,
+    /// Deferred zero-init variables for the outermost enclosing loop's `pre_init_blk` (so inner
+    /// loops never wipe exited outer lanes on outer iteration 2+).
+    pub(super) outer_loop_pre_init_vars: Option<Vec<(Variable, types::Type)>>,
     /// True while emitting a loop header's non-Phi instructions inside `clif_body` so `define_ssa`
     /// lane-blends by `exec_mask_var` (preserving exited lanes' last-active values).
     pub(super) in_loop_hdr_emit: bool,
@@ -1232,6 +1235,7 @@ impl<'a> WaveLowerer<'a> {
             call_depth: 0,
             emitted_blocks: 0,
             hdr_var_recording: Vec::new(),
+            outer_loop_pre_init_vars: None,
             in_loop_hdr_emit: false,
         }
     }

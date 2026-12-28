@@ -452,6 +452,7 @@ impl SpirvModule {
                 }
                 Decoration::FPRoundingMode if dec_args.len() >= 2 => {
                     entry.fp_rounding_mode = Some(dec_args[1]);
+                    self.uses_float_controls = true;
                 }
                 Decoration::FPFastMathMode => {
                     self.uses_float_controls = true;
@@ -703,10 +704,10 @@ impl SpirvModule {
                                 ExecutionMode::DerivativeGroupQuadsKHR => {
                                     deriv_group_quads.insert(ep_id);
                                 }
-                                ExecutionMode::RoundingModeRTZ
-                                    if ops.len() >= 3 && ops[2] == 16 =>
-                                {
-                                    rtz_16_eps.insert(ep_id);
+                                ExecutionMode::RoundingModeRTZ => {
+                                    if ops.len() >= 3 && ops[2] == 16 {
+                                        rtz_16_eps.insert(ep_id);
+                                    }
                                     module.uses_float_controls = true;
                                 }
                                 ExecutionMode::SignedZeroInfNanPreserve

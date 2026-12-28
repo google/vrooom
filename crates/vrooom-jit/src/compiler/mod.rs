@@ -916,6 +916,7 @@ fn demote_loop_hoisted_vconsts(
     jit_module: &mut JITModule,
     ctx: &mut cranelift_codegen::Context,
     ptr_ty: types::Type,
+    uses_float_controls: bool,
 ) -> Result<(), CompileError> {
     const MIN_HOISTED_VCONSTS: usize = 5;
 
@@ -966,34 +967,58 @@ fn demote_loop_hoisted_vconsts(
     }
     // Rewrite `fdiv.f32x4(x, vconst_c)` into `fmul.f32x4(x, vconst_(1/c))` whenever all 4 lanes
     // and their reciprocals are normal finite floats (<= 1.0 ULP error vs. Vulkan's 2.5 ULP
-    // OpFDiv bound). Runs post-`ctx.optimize` so constants arriving through inlined helpers or
-    // `OpCompositeConstruct` (e.g. `vec3(PI)`) are caught across all stages.
+    // OpFDiv bound). Skip completely under `VK_KHR_shader_float_controls` (`uses_float_controls`)
+    // and never rewrite an `Fdiv` feeding `Trunc` or `Floor` (`OpFRem`/`OpFMod` require exact
+    // `x / c` so `41.0 / 41.0` never rounds down to `0.99999994` and truncates to `0.0`).
     let mut fdiv_rewrites: Vec<(cranelift_codegen::ir::Inst, Value, [u8; 16])> = Vec::new();
-    for blk in ctx.func.layout.blocks() {
-        for inst in ctx.func.layout.block_insts(blk) {
-            if ctx.func.dfg.insts[inst].opcode() != Opcode::Fdiv {
-                continue;
-            }
-            let args = ctx.func.dfg.inst_args(inst);
-            if args.len() != 2 {
-                continue;
-            }
-            let lhs = args[0];
-            let rhs = ctx.func.dfg.resolve_aliases(args[1]);
-            if let Some(&(_, types::F32X4, bytes)) = vconst_bytes.get(&rhs) {
-                let mut inv_bytes = [0u8; 16];
-                let mut all_ok = true;
-                for lane in 0..4 {
-                    let c = f32::from_le_bytes(bytes[lane * 4..lane * 4 + 4].try_into().unwrap());
-                    let inv = 1.0f32 / c;
-                    if !c.is_normal() || !inv.is_normal() {
-                        all_ok = false;
-                        break;
+    if !uses_float_controls {
+        let mut trunc_or_floor_args: HashSet<Value> = HashSet::new();
+        for blk in ctx.func.layout.blocks() {
+            for inst in ctx.func.layout.block_insts(blk) {
+                if matches!(
+                    ctx.func.dfg.insts[inst].opcode(),
+                    Opcode::Trunc | Opcode::Floor
+                ) {
+                    for &arg in ctx.func.dfg.inst_args(inst) {
+                        trunc_or_floor_args.insert(ctx.func.dfg.resolve_aliases(arg));
                     }
-                    inv_bytes[lane * 4..lane * 4 + 4].copy_from_slice(&inv.to_le_bytes());
                 }
-                if all_ok {
-                    fdiv_rewrites.push((inst, lhs, inv_bytes));
+            }
+        }
+        for blk in ctx.func.layout.blocks() {
+            for inst in ctx.func.layout.block_insts(blk) {
+                if ctx.func.dfg.insts[inst].opcode() != Opcode::Fdiv {
+                    continue;
+                }
+                let res = ctx
+                    .func
+                    .dfg
+                    .resolve_aliases(ctx.func.dfg.first_result(inst));
+                if trunc_or_floor_args.contains(&res) {
+                    continue;
+                }
+                let args = ctx.func.dfg.inst_args(inst);
+                if args.len() != 2 {
+                    continue;
+                }
+                let lhs = args[0];
+                let rhs = ctx.func.dfg.resolve_aliases(args[1]);
+                if let Some(&(_, types::F32X4, bytes)) = vconst_bytes.get(&rhs) {
+                    let mut inv_bytes = [0u8; 16];
+                    let mut all_ok = true;
+                    for lane in 0..4 {
+                        let c =
+                            f32::from_le_bytes(bytes[lane * 4..lane * 4 + 4].try_into().unwrap());
+                        let inv = 1.0f32 / c;
+                        if !c.is_normal() || !inv.is_normal() {
+                            all_ok = false;
+                            break;
+                        }
+                        inv_bytes[lane * 4..lane * 4 + 4].copy_from_slice(&inv.to_le_bytes());
+                    }
+                    if all_ok {
+                        fdiv_rewrites.push((inst, lhs, inv_bytes));
+                    }
                 }
             }
         }
@@ -1391,11 +1416,12 @@ fn define_optimized_function(
     func_id: FuncId,
     ctx: &mut cranelift_codegen::Context,
     ptr_ty: types::Type,
+    uses_float_controls: bool,
     label: &str,
 ) -> Result<(), CompileError> {
     let prof = compile_profile_enabled();
     let t_demote = prof.then(std::time::Instant::now);
-    demote_loop_hoisted_vconsts(jit_module, ctx, ptr_ty)?;
+    demote_loop_hoisted_vconsts(jit_module, ctx, ptr_ty, uses_float_controls)?;
     if let Some(t0) = t_demote {
         eprintln!(
             "[vrooom-prof]   demote+opt total ({label}): {:.2} ms",
@@ -1672,7 +1698,14 @@ fn compile_stage_internal(
             lowerer.fb.finalize(target_cfg);
         }
         peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
-        define_optimized_function(&mut jit_module, h_clif_id, &mut ctx, ptr_ty, &hname)?;
+        define_optimized_function(
+            &mut jit_module,
+            h_clif_id,
+            &mut ctx,
+            ptr_ty,
+            spv.uses_float_controls,
+            &hname,
+        )?;
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
                 eprintln!("=== VROOOM ASM: {hname} ===\n{vcode}");
@@ -1809,7 +1842,14 @@ fn compile_stage_internal(
         ctx.set_disasm(true);
     }
     peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
-    define_optimized_function(&mut jit_module, clif_func_id, &mut ctx, ptr_ty, export_name)?;
+    define_optimized_function(
+        &mut jit_module,
+        clif_func_id,
+        &mut ctx,
+        ptr_ty,
+        spv.uses_float_controls,
+        export_name,
+    )?;
     if dump_asm {
         if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
             eprintln!("=== VROOOM ASM: {export_name} ===\n{vcode}");
@@ -1884,7 +1924,14 @@ fn compile_stage_internal(
             lowerer.fb.finalize(target_cfg);
         }
         peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
-        define_optimized_function(&mut jit_module, fid, &mut ctx, ptr_ty, &fast_name)?;
+        define_optimized_function(
+            &mut jit_module,
+            fid,
+            &mut ctx,
+            ptr_ty,
+            spv.uses_float_controls,
+            &fast_name,
+        )?;
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
                 eprintln!("=== VROOOM ASM: {fast_name} ===\n{vcode}");
@@ -1964,7 +2011,14 @@ fn compile_stage_internal(
             lowerer.fb.finalize(target_cfg);
         }
         peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
-        define_optimized_function(&mut jit_module, fid, &mut ctx, ptr_ty, &fast_name)?;
+        define_optimized_function(
+            &mut jit_module,
+            fid,
+            &mut ctx,
+            ptr_ty,
+            spv.uses_float_controls,
+            &fast_name,
+        )?;
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
                 eprintln!("=== VROOOM ASM: {fast_name} ===\n{vcode}");

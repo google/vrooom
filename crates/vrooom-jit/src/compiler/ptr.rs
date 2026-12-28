@@ -873,6 +873,76 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
+    /// Checked 64-bit `RawAddr` step (`cur + idx * stride`), poisoning any lane to `0` (null)
+    /// when `cur == 0`, multiplication overflows, or 64-bit address addition wraps around.
+    /// When `allow_negative` is `true` (`OpPtrAccessChain`, SPIR-V §3.42.19), `idx` is treated
+    /// as signed and may step backward within bounds without underflowing past `0`.
+    /// When `allow_negative` is `false` (`OpAccessChain`), signed negative indices also poison.
+    fn emit_checked_raw_addr_step(
+        &mut self,
+        addrs: &[Variable; 4],
+        idx_id: u32,
+        stride: u32,
+        allow_negative: bool,
+    ) -> Result<(), CompileError> {
+        let idx64 = self.eval_index_i64x4(idx_id, allow_negative)?;
+        let idx_ty = self
+            .ssa_types
+            .get(&idx_id)
+            .copied()
+            .or_else(|| self.spv.consts.get(&idx_id).and_then(|c| c.ty_id(None)));
+        let type_signed = matches!(
+            idx_ty.and_then(|t| self.spv.types.get(&t)),
+            Some(SpirvType::Int { signed: true, .. })
+        );
+        let stride64 = self.fb.ins().iconst(types::I64, stride as i64);
+        let zero64 = self.fb.ins().iconst(types::I64, 0);
+        for lane in 0..4 {
+            let cur = self.fb.use_var(addrs[lane]);
+            let non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, cur, 0);
+            let idx = idx64[lane];
+            let delta = self.fb.ins().imul(idx, stride64);
+            let added = self.fb.ins().iadd(cur, delta);
+            let ok = if allow_negative {
+                let hi = self.fb.ins().smulhi(idx, stride64);
+                let sign_ext = self.fb.ins().sshr_imm_u(delta, 63);
+                let mul_ok = self.fb.ins().icmp(IntCC::Equal, hi, sign_ext);
+                let delta_neg = self.fb.ins().icmp_imm_s(IntCC::SignedLessThan, delta, 0);
+                let no_wrap_pos = self
+                    .fb
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, added, cur);
+                let no_wrap_neg = self
+                    .fb
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThanOrEqual, added, cur);
+                let add_ok = self.fb.ins().select(delta_neg, no_wrap_neg, no_wrap_pos);
+                let ok0 = self.fb.ins().band(non_null, mul_ok);
+                self.fb.ins().band(ok0, add_ok)
+            } else {
+                let hi = self.fb.ins().umulhi(idx, stride64);
+                let mul_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, hi, 0);
+                let add_ok = self
+                    .fb
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, added, cur);
+                let ok0 = self.fb.ins().band(non_null, mul_ok);
+                let mut ok = self.fb.ins().band(ok0, add_ok);
+                if type_signed {
+                    let non_neg = self
+                        .fb
+                        .ins()
+                        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, idx, 0);
+                    ok = self.fb.ins().band(ok, non_neg);
+                }
+                ok
+            };
+            let next = self.fb.ins().select(ok, added, zero64);
+            self.fb.def_var(addrs[lane], next);
+        }
+        Ok(())
+    }
+
     pub(super) fn eval_index_i64x4(
         &mut self,
         idx_id: u32,
@@ -1323,16 +1393,7 @@ impl<'a> WaveLowerer<'a> {
                     self.spv.type_byte_size(*pointee_ty).max(1)
                 };
                 // SPIR-V §3.42.19: Element in OpPtrAccessChain is always treated as signed.
-                let idx64 = self.eval_index_i64x4(elem_idx_id, true)?;
-                let zero64 = self.fb.ins().iconst(types::I64, 0);
-                for lane in 0..4 {
-                    let cur = self.fb.use_var(addrs[lane]);
-                    let is_null = self.fb.ins().icmp_imm_u(IntCC::Equal, cur, 0);
-                    let delta = self.fb.ins().imul_imm_u(idx64[lane], stride as i64);
-                    let added = self.fb.ins().iadd(cur, delta);
-                    let next = self.fb.ins().select(is_null, zero64, added);
-                    self.fb.def_var(addrs[lane], next);
-                }
+                self.emit_checked_raw_addr_step(addrs, elem_idx_id, stride, true)?;
             }
             PtrVal::Buffer {
                 const_offset,
@@ -2228,9 +2289,16 @@ impl<'a> WaveLowerer<'a> {
                                 let zero64 = self.fb.ins().iconst(types::I64, 0);
                                 for lane in 0..4 {
                                     let cur = self.fb.use_var(addrs[lane]);
-                                    let is_null = self.fb.ins().icmp_imm_u(IntCC::Equal, cur, 0);
+                                    let non_null =
+                                        self.fb.ins().icmp_imm_u(IntCC::NotEqual, cur, 0);
                                     let added = self.fb.ins().iadd_imm_u(cur, off);
-                                    let next = self.fb.ins().select(is_null, zero64, added);
+                                    let no_wrap = self.fb.ins().icmp(
+                                        IntCC::UnsignedGreaterThanOrEqual,
+                                        added,
+                                        cur,
+                                    );
+                                    let ok = self.fb.ins().band(non_null, no_wrap);
+                                    let next = self.fb.ins().select(ok, added, zero64);
                                     self.fb.def_var(addrs[lane], next);
                                 }
                             }
@@ -2273,17 +2341,7 @@ impl<'a> WaveLowerer<'a> {
                                 *matrix_stride = 0;
                                 s
                             };
-                            let idx64 = self.eval_index_i64x4(idx_id, false)?;
-                            let zero64 = self.fb.ins().iconst(types::I64, 0);
-                            for lane in 0..4 {
-                                let cur = self.fb.use_var(addrs[lane]);
-                                let is_null = self.fb.ins().icmp_imm_u(IntCC::Equal, cur, 0);
-                                let delta =
-                                    self.fb.ins().imul_imm_u(idx64[lane], actual_stride as i64);
-                                let added = self.fb.ins().iadd(cur, delta);
-                                let next = self.fb.ins().select(is_null, zero64, added);
-                                self.fb.def_var(addrs[lane], next);
-                            }
+                            self.emit_checked_raw_addr_step(addrs, idx_id, actual_stride, false)?;
                             *pointee_ty = col_ty;
                         }
                         Some(SpirvType::RuntimeArray { elem_ty, stride })
@@ -2295,17 +2353,7 @@ impl<'a> WaveLowerer<'a> {
                             } else {
                                 self.spv.type_byte_size(elem_ty)
                             };
-                            let idx64 = self.eval_index_i64x4(idx_id, false)?;
-                            let zero64 = self.fb.ins().iconst(types::I64, 0);
-                            for lane in 0..4 {
-                                let cur = self.fb.use_var(addrs[lane]);
-                                let is_null = self.fb.ins().icmp_imm_u(IntCC::Equal, cur, 0);
-                                let delta =
-                                    self.fb.ins().imul_imm_u(idx64[lane], actual_stride as i64);
-                                let added = self.fb.ins().iadd(cur, delta);
-                                let next = self.fb.ins().select(is_null, zero64, added);
-                                self.fb.def_var(addrs[lane], next);
-                            }
+                            self.emit_checked_raw_addr_step(addrs, idx_id, actual_stride, false)?;
                             *pointee_ty = elem_ty;
                         }
                         Some(SpirvType::Vector { elem_ty, .. }) => {
@@ -2314,16 +2362,7 @@ impl<'a> WaveLowerer<'a> {
                             } else {
                                 self.spv.type_byte_size(elem_ty).max(1)
                             };
-                            let idx64 = self.eval_index_i64x4(idx_id, false)?;
-                            let zero64 = self.fb.ins().iconst(types::I64, 0);
-                            for lane in 0..4 {
-                                let cur = self.fb.use_var(addrs[lane]);
-                                let is_null = self.fb.ins().icmp_imm_u(IntCC::Equal, cur, 0);
-                                let delta = self.fb.ins().imul_imm_u(idx64[lane], elem_sz as i64);
-                                let added = self.fb.ins().iadd(cur, delta);
-                                let next = self.fb.ins().select(is_null, zero64, added);
-                                self.fb.def_var(addrs[lane], next);
-                            }
+                            self.emit_checked_raw_addr_step(addrs, idx_id, elem_sz, false)?;
                             *pointee_ty = elem_ty;
                             *row_major = false;
                             *matrix_stride = 0;
@@ -3403,12 +3442,18 @@ impl<'a> WaveLowerer<'a> {
             let active = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m_lane, 0);
             let base = addrs[lane as usize];
             let non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base, 0);
+            let mut ok = self.fb.ins().band(active, non_null);
             let addr = if byte_delta == 0 {
                 base
             } else {
-                self.fb.ins().iadd_imm_u(base, byte_delta as i64)
+                let a = self.fb.ins().iadd_imm_u(base, byte_delta as i64);
+                let no_wrap = self
+                    .fb
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, a, base);
+                ok = self.fb.ins().band(ok, no_wrap);
+                a
             };
-            let mut ok = self.fb.ins().band(active, non_null);
             if let Some((b_bases, b_ends)) = bounds {
                 let lo = b_bases[lane as usize];
                 let hi = b_ends[lane as usize];
@@ -3428,11 +3473,15 @@ impl<'a> WaveLowerer<'a> {
             }
             #[cfg(feature = "hardened")]
             if bounds.is_none() {
+                // Pass `0` on inactive/null/wrapped lanes so `validate_device_addr_range` takes
+                // its O(1) null fast-return without locking `MEM_RANGES`.
+                let zero64 = self.fb.ins().iconst(types::I64, 0);
+                let check_addr = self.fb.ins().select(ok, addr, zero64);
                 let sz_v = self.fb.ins().iconst(types::I64, elem_bytes);
                 let call = self
                     .fb
                     .ins()
-                    .call(self.math.hardened_check_bda, &[addr, sz_v]);
+                    .call(self.math.hardened_check_bda, &[check_addr, sz_v]);
                 let checked = self.fb.inst_results(call)[0];
                 let valid = self.fb.ins().icmp_imm_u(IntCC::NotEqual, checked, 0);
                 ok = self.fb.ins().band(ok, valid);
@@ -3498,12 +3547,18 @@ impl<'a> WaveLowerer<'a> {
             let active = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m_lane, 0);
             let base = addrs[lane as usize];
             let non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base, 0);
+            let mut ok = self.fb.ins().band(active, non_null);
             let addr = if byte_delta == 0 {
                 base
             } else {
-                self.fb.ins().iadd_imm_u(base, byte_delta as i64)
+                let a = self.fb.ins().iadd_imm_u(base, byte_delta as i64);
+                let no_wrap = self
+                    .fb
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, a, base);
+                ok = self.fb.ins().band(ok, no_wrap);
+                a
             };
-            let mut ok = self.fb.ins().band(active, non_null);
             if let Some((b_bases, b_ends)) = bounds {
                 let lo = b_bases[lane as usize];
                 let hi = b_ends[lane as usize];
@@ -3523,11 +3578,15 @@ impl<'a> WaveLowerer<'a> {
             }
             #[cfg(feature = "hardened")]
             if bounds.is_none() {
+                // Pass `0` on inactive/null/wrapped lanes so `validate_device_addr_range` takes
+                // its O(1) null fast-return without locking `MEM_RANGES`.
+                let zero64 = self.fb.ins().iconst(types::I64, 0);
+                let check_addr = self.fb.ins().select(ok, addr, zero64);
                 let sz_v = self.fb.ins().iconst(types::I64, elem_bytes);
                 let call = self
                     .fb
                     .ins()
-                    .call(self.math.hardened_check_bda, &[addr, sz_v]);
+                    .call(self.math.hardened_check_bda, &[check_addr, sz_v]);
                 let checked = self.fb.inst_results(call)[0];
                 let valid = self.fb.ins().icmp_imm_u(IntCC::NotEqual, checked, 0);
                 ok = self.fb.ins().band(ok, valid);

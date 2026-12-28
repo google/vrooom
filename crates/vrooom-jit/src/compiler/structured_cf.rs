@@ -1203,11 +1203,17 @@ impl<'a> WaveLowerer<'a> {
                 ) => {
                     // Only the outermost loop declares them: an inner loop is entered again on
                     // every outer iteration, and would reset the reads of lanes that already left.
+                    let is_outermost_loop = self.outer_loop_pre_init_vars.is_none();
                     let clock_reads = if loop_ctx.is_none() {
                         self.declare_loop_clock_reads(cur_label, merge_block)
                     } else {
                         Vec::new()
                     };
+                    if is_outermost_loop {
+                        self.outer_loop_pre_init_vars = Some(clock_reads);
+                    } else if let Some(outer_vars) = self.outer_loop_pre_init_vars.as_mut() {
+                        outer_vars.extend(clock_reads);
+                    }
                     let bar_start = self.barriers.len();
                     let sync_loop = self.has_cross_strip_subgroup_ops
                         && self.region_has_subgroup_sync(&[cur_label], &[merge_block]);
@@ -1318,9 +1324,10 @@ impl<'a> WaveLowerer<'a> {
                     self.cf_depth = saved_cf + 1;
 
                     // Emit the loop header's non-Phi instructions ONCE here inside `clif_body`
-                    // (only when at least one lane is active in the loop), zero-initializing any
-                    // newly declared Cranelift variables in `pre_init_blk` so `clif_merge` stays
-                    // strictly dominated and exited lanes preserve their last-active values.
+                    // (only when at least one lane is active in the loop), deferring zero-init of
+                    // newly declared Cranelift variables to the outermost enclosing loop's
+                    // `pre_init_blk` so `clif_merge` stays strictly dominated and nested inner
+                    // loops never wipe exited outer lanes on outer iteration 2+.
                     {
                         let check_skip = self.call_depth == 0
                             && !self.wave_tex_skip_entry.is_empty()
@@ -1342,15 +1349,15 @@ impl<'a> WaveLowerer<'a> {
                         self.in_loop_hdr_emit = saved_in_hdr;
                         let hdr_new_vars = self.hdr_var_recording.pop().unwrap_or_default();
                         hdr_err?;
-                        self.fb.ins().jump(clif_hdr_term, &[]);
-                        self.fb.switch_to_block(pre_init_blk);
-                        for (var, vty) in hdr_new_vars.into_iter().chain(clock_reads) {
-                            let zv = self.zero_vec(vty);
-                            self.fb.def_var(var, zv);
-                            self.record_var_def(var);
+                        if let Some(outer_vars) = self.outer_loop_pre_init_vars.as_mut() {
+                            outer_vars.extend(hdr_new_vars);
                         }
-                        self.fb.ins().jump(pre_guard_blk, &[]);
-                        self.maybe_seal(pre_guard_blk);
+                        self.fb.ins().jump(clif_hdr_term, &[]);
+                        if !is_outermost_loop {
+                            self.fb.switch_to_block(pre_init_blk);
+                            self.fb.ins().jump(pre_guard_blk, &[]);
+                            self.maybe_seal(pre_guard_blk);
+                        }
                         self.fb.switch_to_block(clif_hdr_term);
                         self.maybe_seal(clif_hdr_term);
                     }
@@ -1571,6 +1578,18 @@ impl<'a> WaveLowerer<'a> {
                     self.pop_cf_arm();
                     self.cf_depth = saved_cf;
                     self.fb.ins().jump(clif_hdr, &[]);
+                    if is_outermost_loop {
+                        let pre_init_vars =
+                            self.outer_loop_pre_init_vars.take().unwrap_or_default();
+                        self.fb.switch_to_block(pre_init_blk);
+                        for (var, vty) in pre_init_vars {
+                            let zv = self.zero_vec(vty);
+                            self.fb.def_var(var, zv);
+                            self.record_var_def(var);
+                        }
+                        self.fb.ins().jump(pre_guard_blk, &[]);
+                        self.maybe_seal(pre_guard_blk);
+                    }
                     self.maybe_seal(clif_hdr);
 
                     self.fb.switch_to_block(clif_merge);
@@ -2496,7 +2515,10 @@ impl<'a> WaveLowerer<'a> {
         } else {
             None
         });
-        let saved_callee_early_ret = core::mem::replace(&mut self.callee_early_returned, false);
+        // Keep `callee_early_returned` monotonic into nested callees: if an outer callee
+        // already executed a divergent `OpReturn`, the nested callee still has inactive lanes
+        // at `cf_depth == 0` and must keep local stores lane-masked.
+        let saved_callee_early_ret = self.callee_early_returned;
         let saved_in_hdr_call = core::mem::replace(&mut self.in_loop_hdr_emit, false);
         let saved_hdr_rec = core::mem::take(&mut self.hdr_var_recording);
         let saved_early_events = self.early_exit_events;
