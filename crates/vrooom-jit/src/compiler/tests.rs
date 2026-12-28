@@ -12219,4 +12219,168 @@ pub(super) mod shader_clock {
         unsafe { (fs.entry_fn)(&mut ctx) };
         assert!(out[0] != u64::MAX && out[0] < out[1], "{out:?}");
     }
+
+    #[test]
+    fn top_level_loop_header_preserves_ir_dominance_and_divergent_lane_masks() {
+        // Exercises all three top-level `OpLoopMerge` header failure modes under `VROOOM_VERIFY_IR=1`:
+        //  1. Reading a fragment `in` varying in a top-level loop header and again in the merge
+        //     block (must NOT cache a `clif_body` Value into `fs_strip_varying_cache` and break
+        //     Cranelift dominance in `clif_merge`).
+        //  2. Storing to `Function` and `Private` locals inside a divergent top-level loop header
+        //     (exited lanes must NOT be overwritten on later iterations).
+        //  3. Storing to fragment `Output` color and `BuiltIn::FragDepth` inside a divergent
+        //     top-level loop header (exited lanes must preserve their last-active outputs).
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 120, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::Capability, &[61])); // GroupNonUniform
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1])); // Logical GLSL450
+                                                      // EntryPoint Fragment %40 "main" %20(SubgroupLocalInvocationId) %21(in v) %22(out color) %23(FragDepth) %24(Private)
+        w.extend(spv_inst(
+            Op::EntryPoint,
+            &[4, 40, 0x6e69_616d, 0, 20, 21, 22, 23, 24],
+        ));
+        w.extend(spv_inst(Op::ExecutionMode, &[40, 7])); // OriginUpperLeft
+        w.extend(spv_inst(Op::ExecutionMode, &[40, 12])); // DepthReplacing
+        w.extend(spv_inst(
+            Op::Decorate,
+            &[20, 11, BuiltIn::SubgroupLocalInvocationId as u32],
+        ));
+        w.extend(spv_inst(Op::Decorate, &[20, 14])); // Flat
+        w.extend(spv_inst(Op::Decorate, &[21, 30, 0])); // Location 0 (input)
+        w.extend(spv_inst(Op::Decorate, &[22, 30, 0])); // Location 0 (output)
+        w.extend(spv_inst(Op::Decorate, &[23, 11, BuiltIn::FragDepth as u32]));
+        // Types & constants
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::TypeFloat, &[4, 32])); // f32
+        w.extend(spv_inst(Op::TypeVector, &[5, 4, 4])); // vec4<f32>
+        w.extend(spv_inst(Op::TypeBool, &[6]));
+        w.extend(spv_inst(Op::Constant, &[3, 7, 0])); // 0u
+        w.extend(spv_inst(Op::Constant, &[3, 8, 1])); // 1u
+        w.extend(spv_inst(Op::Constant, &[4, 9, 0.25f32.to_bits()]));
+        w.extend(spv_inst(Op::Constant, &[4, 10, 0.0f32.to_bits()]));
+        // Pointers & interface/private variables
+        w.extend(spv_inst(Op::TypePointer, &[11, 1, 3])); // Input u32
+        w.extend(spv_inst(Op::TypePointer, &[12, 1, 4])); // Input f32
+        w.extend(spv_inst(Op::TypePointer, &[13, 3, 5])); // Output vec4
+        w.extend(spv_inst(Op::TypePointer, &[14, 3, 4])); // Output f32
+        w.extend(spv_inst(Op::TypePointer, &[15, 6, 4])); // Private f32
+        w.extend(spv_inst(Op::TypePointer, &[16, 7, 4])); // Function f32
+        w.extend(spv_inst(Op::Variable, &[11, 20, 1]));
+        w.extend(spv_inst(Op::Variable, &[12, 21, 1]));
+        w.extend(spv_inst(Op::Variable, &[13, 22, 3]));
+        w.extend(spv_inst(Op::Variable, &[14, 23, 3]));
+        w.extend(spv_inst(Op::Variable, &[15, 24, 6]));
+        // Function %40
+        w.extend(spv_inst(Op::Function, &[1, 40, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[41]));
+        w.extend(spv_inst(Op::Variable, &[16, 25, 7])); // Function local f32
+        w.extend(spv_inst(Op::Store, &[24, 10])); // priv = 0.0
+        w.extend(spv_inst(Op::Store, &[25, 10])); // fn_local = 0.0
+        w.extend(spv_inst(Op::Load, &[3, 42, 20])); // lane in 0..3
+        w.extend(spv_inst(Op::Branch, &[50]));
+        // Loop header %50 (merge %52, continue %51):
+        // Runs iter = 0, 1, 2, 3; lane k stays active while iter <= k, exiting after iter == k.
+        w.extend(spv_inst(Op::Label, &[50]));
+        w.extend(spv_inst(Op::Phi, &[3, 53, 7, 41, 61, 51])); // iter = phi(0 from %41, iter+1 from %51)
+        w.extend(spv_inst(Op::Load, &[4, 54, 21])); // Read varying in top-level loop header!
+        w.extend(spv_inst(Op::IAdd, &[3, 55, 53, 8])); // step = iter + 1
+        w.extend(spv_inst(Op::ConvertUToF, &[4, 56, 55])); // fstep = float(iter + 1)
+        w.extend(spv_inst(Op::Store, &[24, 56])); // Private store inside loop header
+        w.extend(spv_inst(Op::Store, &[25, 56])); // Function store inside loop header
+        w.extend(spv_inst(Op::FMul, &[4, 57, 56, 9])); // depth = fstep * 0.25
+        w.extend(spv_inst(Op::Store, &[23, 57])); // FragDepth store inside loop header
+        w.extend(spv_inst(Op::CompositeConstruct, &[5, 58, 56, 54, 57, 9]));
+        w.extend(spv_inst(Op::Store, &[22, 58])); // Output color store inside loop header
+        w.extend(spv_inst(Op::ULessThan, &[6, 59, 53, 42])); // continue while iter < lane
+        w.extend(spv_inst(Op::LoopMerge, &[52, 51, 0]));
+        w.extend(spv_inst(Op::BranchConditional, &[59, 51, 52]));
+        // Continue block %51
+        w.extend(spv_inst(Op::Label, &[51]));
+        w.extend(spv_inst(Op::IAdd, &[3, 61, 53, 8]));
+        w.extend(spv_inst(Op::Branch, &[50]));
+        // Merge block %52: re-read varying %21 (tests dominance!) and pack locals into color.gb
+        w.extend(spv_inst(Op::Label, &[52]));
+        w.extend(spv_inst(Op::Load, &[4, 70, 21])); // Re-read varying in merge block!
+        w.extend(spv_inst(Op::Load, &[4, 71, 24])); // Private local
+        w.extend(spv_inst(Op::Load, &[4, 72, 25])); // Function local
+                                                    // Only write to output for lane 3? No, keep color.r from header by loading locals into
+                                                    // color.rgb = (priv, fn_local, v_merge) and verifying FragDepth (written ONLY in header)!
+        w.extend(spv_inst(Op::CompositeConstruct, &[5, 73, 71, 72, 70, 9]));
+        w.extend(spv_inst(Op::Store, &[22, 73]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let fs = compile_fragment_shader(&w, "main")
+            .expect("top-level loop header shader must verify & compile");
+        let mut setup = TriangleSetup::default();
+        setup.varyings[0] = [0.5, 0.0, 0.0]; // constant v = 0.5 across all lanes
+        let mut color = [0.0f32; 256];
+        let mut depth = [0.0f32; 64];
+        let desc = DescriptorTable::default();
+        let mut ctx = FragmentWaveContext {
+            wave_width: 4,
+            exec_mask: 0xf,
+            live_mask: 0xf,
+            tri: &setup,
+            z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
+            out_color: color.as_mut_ptr(),
+            out_depth: depth.as_mut_ptr(),
+            descriptors: &desc,
+            ..Default::default()
+        };
+        unsafe { (fs.entry_fn)(&mut ctx) };
+        for lane in 0..4usize {
+            let expected_step = (lane + 1) as f32;
+            assert!(
+                (color[lane] - expected_step).abs() < 1e-4,
+                "lane {lane} Private local clobbered: got {}, want {expected_step}",
+                color[lane]
+            );
+            assert!(
+                (color[64 + lane] - expected_step).abs() < 1e-4,
+                "lane {lane} Function local clobbered: got {}, want {expected_step}",
+                color[64 + lane]
+            );
+            assert!(
+                (color[2 * 64 + lane] - 0.5).abs() < 1e-4,
+                "lane {lane} merge varying read wrong: got {}, want 0.5",
+                color[2 * 64 + lane]
+            );
+            assert!(
+                (depth[lane] - expected_step * 0.25).abs() < 1e-4,
+                "lane {lane} FragDepth clobbered in loop header: got {}, want {}",
+                depth[lane],
+                expected_step * 0.25
+            );
+        }
+
+        // Also test FsOutput written ONLY inside the top-level loop header (no merge overwrite).
+        // Replace %52's store with a bare Return so color comes strictly from the loop header.
+        let mut w_hdr_out = w.clone();
+        // Truncate from Label %52 onward and emit minimal merge block reading varying %21 only.
+        let label_52 = spv_inst(Op::Label, &[52]);
+        let pos = w_hdr_out
+            .windows(label_52.len())
+            .position(|win| win == label_52.as_slice())
+            .expect("label 52 found");
+        w_hdr_out.truncate(pos);
+        w_hdr_out.extend(spv_inst(Op::Label, &[52]));
+        w_hdr_out.extend(spv_inst(Op::Return, &[]));
+        w_hdr_out.extend(spv_inst(Op::FunctionEnd, &[]));
+        let fs_hdr = compile_fragment_shader(&w_hdr_out, "main")
+            .expect("header-only FsOutput shader must verify & compile");
+        color.fill(-1.0);
+        depth.fill(-1.0);
+        unsafe { (fs_hdr.entry_fn)(&mut ctx) };
+        for lane in 0..4usize {
+            let expected_step = (lane + 1) as f32;
+            assert!(
+                (color[lane] - expected_step).abs() < 1e-4,
+                "lane {lane} header-only FsOutput clobbered: got {}, want {expected_step}",
+                color[lane]
+            );
+        }
+    }
 }

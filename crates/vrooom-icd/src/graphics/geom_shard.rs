@@ -177,7 +177,8 @@ impl GraphicsArena {
                 );
                 *stat_surv += 1;
             } else {
-                self.tri_pool.free_local(worker_id, tri_idx);
+                // SAFETY: `worker_id` is exclusive to the calling geometry worker/CP thread.
+                unsafe { self.tri_pool.free_local(worker_id, tri_idx) };
                 *stat_cull_empty += 1;
             }
         }
@@ -300,7 +301,8 @@ impl GraphicsArena {
     }
     #[inline]
     pub(super) fn alloc_tri_slot_worker(&self, worker_id: usize) -> u32 {
-        if let Some(idx) = self.tri_pool.alloc_local(worker_id) {
+        // SAFETY: `worker_id` is exclusive to the calling geometry worker/CP thread.
+        if let Some(idx) = unsafe { self.tri_pool.alloc_local(worker_id) } {
             return idx;
         }
         self.alloc_tri_slot_worker_slow(worker_id)
@@ -316,13 +318,14 @@ impl GraphicsArena {
         }
         let mut stalls = 0u32;
         loop {
-            if let Some(idx) = self.tri_pool.alloc_local(worker_id) {
+            // SAFETY: `worker_id` is exclusive to the calling geometry worker/CP thread.
+            if let Some(idx) = unsafe { self.tri_pool.alloc_local(worker_id) } {
                 return idx;
             }
             // Return any locally cached bin blocks so sibling workers cannot starve on AB-BA magazines.
-            self.st_sched.blocks.flush_local(worker_id);
+            unsafe { self.st_sched.blocks.flush_local(worker_id) };
             if !self.run_one_supertile(worker_id) {
-                self.tri_pool.flush_local(worker_id);
+                unsafe { self.tri_pool.flush_local(worker_id) };
                 stalls = stalls.wrapping_add(1);
                 if stalls < 64 {
                     core::hint::spin_loop();
@@ -343,12 +346,13 @@ impl GraphicsArena {
         }
         let mut stalls = 0u32;
         loop {
-            if let Some(idx) = self.st_sched.blocks.alloc_local(worker_id) {
+            // SAFETY: `worker_id` is exclusive to the calling geometry worker/CP thread.
+            if let Some(idx) = unsafe { self.st_sched.blocks.alloc_local(worker_id) } {
                 return idx;
             }
-            self.tri_pool.flush_local(worker_id);
+            unsafe { self.tri_pool.flush_local(worker_id) };
             if !self.run_one_supertile(worker_id) {
-                self.st_sched.blocks.flush_local(worker_id);
+                unsafe { self.st_sched.blocks.flush_local(worker_id) };
                 stalls = stalls.wrapping_add(1);
                 if stalls < 64 {
                     core::hint::spin_loop();
@@ -402,7 +406,8 @@ impl GraphicsArena {
         bucket_mask: &mut u32,
     ) {
         if kill_after_setup {
-            self.tri_pool.free_local(worker_id, tri_idx);
+            // SAFETY: `worker_id` is exclusive to the calling geometry worker/CP thread.
+            unsafe { self.tri_pool.free_local(worker_id, tri_idx) };
             return;
         }
         let st_shift: u32 = if ST_PX == 32 { 5 } else { 6 };
@@ -417,7 +422,7 @@ impl GraphicsArena {
         let max_refs = nx * ny;
 
         if max_refs == 0 {
-            self.tri_pool.free_local(worker_id, tri_idx);
+            unsafe { self.tri_pool.free_local(worker_id, tri_idx) };
         } else if max_refs == 1 {
             unsafe {
                 self.tri_pool
@@ -450,7 +455,7 @@ impl GraphicsArena {
                 }
             }
             if st_count == 0 {
-                self.tri_pool.free_local(worker_id, tri_idx);
+                unsafe { self.tri_pool.free_local(worker_id, tri_idx) };
             } else {
                 unsafe {
                     self.tri_pool
@@ -496,8 +501,10 @@ impl GraphicsArena {
                 }
             }
             if skipped > 0 {
-                self.tri_pool
-                    .release_refs_local(worker_id, tri_idx, skipped);
+                unsafe {
+                    self.tri_pool
+                        .release_refs_local(worker_id, tri_idx, skipped)
+                };
             }
         }
     }
@@ -580,7 +587,8 @@ impl GraphicsArena {
                 let local = (em.st_idx as usize) >> 5;
                 let mut blk_idx = open_blocks[local];
                 if blk_idx == NONE_IDX {
-                    blk_idx = match self.st_sched.blocks.alloc_local(worker_id) {
+                    // SAFETY: `worker_id` is exclusive to the calling geometry worker/CP thread.
+                    blk_idx = match unsafe { self.st_sched.blocks.alloc_local(worker_id) } {
                         Some(idx) => idx,
                         None => {
                             // Deadlock-proof stall recovery: publish all privately held blocks in
@@ -593,7 +601,7 @@ impl GraphicsArena {
                                 &mut pending_pub,
                                 &mut pending_pub_len,
                             );
-                            self.st_sched.blocks.flush_local(worker_id);
+                            unsafe { self.st_sched.blocks.flush_local(worker_id) };
                             self.alloc_bin_block_worker_slow(worker_id)
                         }
                     };
@@ -696,7 +704,8 @@ impl GraphicsArena {
             return;
         }
         if self.tri_pool.free_count() < 2048 {
-            self.tri_pool.flush_local(worker_id);
+            // SAFETY: `worker_id` is exclusive to the calling geometry worker/CP thread.
+            unsafe { self.tri_pool.flush_local(worker_id) };
         }
         let t_wait = if prof_on {
             Some(std::time::Instant::now())

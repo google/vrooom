@@ -276,6 +276,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
 ) -> Result<(GraphicsPipelineLibraryPart, [Option<GenHandle>; 3]), sys::VkResult> {
     let mut gpl_flags: sys::VkGraphicsPipelineLibraryFlagsEXT = 0;
     let mut lib_handles: Vec<GenHandle> = Vec::new();
+    let mut lib_oom = false;
     let mut color_att_locs_ci: Option<[u32; MAX_COLOR_ATTACHMENTS]> = None;
     let mut rendering: Option<&sys::VkPipelineRenderingCreateInfo> = None;
 
@@ -286,9 +287,13 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         }
         sys::VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR => {
             let pl = &*(node as *const sys::VkPipelineLibraryCreateInfoKHR);
-            if !pl.pLibraries.is_null() {
-                for k in 0..pl.libraryCount as usize {
-                    lib_handles.push(GenHandle::from_raw_handle(*pl.pLibraries.add(k)));
+            if let Some(libs) = checked_raw_slice(pl.pLibraries, pl.libraryCount as usize) {
+                if lib_handles.try_reserve(libs.len()).is_err() {
+                    lib_oom = true;
+                } else {
+                    for &lh in libs {
+                        lib_handles.push(GenHandle::from_raw_handle(lh));
+                    }
                 }
             }
         }
@@ -308,6 +313,9 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         }
         _ => {}
     });
+    if lib_oom {
+        return Err(sys::VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
 
     let mut part = GraphicsPipelineLibraryPart::default();
     if !lib_handles.is_empty() {
@@ -1530,14 +1538,13 @@ impl VrooomDriver {
             let t_pipe = Instant::now();
             let ci = &*p_create_infos.add(i);
             let pipe_flags = extract_pipeline_create_flags2(ci.flags, ci.pNext);
-            let mut bin_handles: Vec<GenHandle> = Vec::new();
+            let mut first_bin: Option<GenHandle> = None;
             walk_pnext(ci.pNext, |node| {
                 if (*node).sType == sys::VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR {
                     let bi = &*(node as *const sys::VkPipelineBinaryInfoKHR);
-                    if !bi.pPipelineBinaries.is_null() {
-                        for k in 0..bi.binaryCount as usize {
-                            bin_handles
-                                .push(GenHandle::from_raw_handle(*bi.pPipelineBinaries.add(k)));
+                    if first_bin.is_none() && bi.binaryCount > 0 {
+                        if let Some(&[raw]) = checked_raw_slice(bi.pPipelineBinaries, 1) {
+                            first_bin = Some(GenHandle::from_raw_handle(raw));
                         }
                     }
                 }
@@ -1552,8 +1559,7 @@ impl VrooomDriver {
                 binding_remap,
                 subgroup_size,
                 from_binary,
-            ) = if !bin_handles.is_empty() {
-                let bh = bin_handles[0];
+            ) = if let Some(bh) = first_bin {
                 let data = {
                     let bins = dev.pools.pipeline_binaries.lock().unpoisoned();
                     bins.get(bh.slot(), bh.generation()).map(|b| b.data.clone())
@@ -1770,22 +1776,20 @@ impl VrooomDriver {
             // valid pipelines have at most the VS, GS and FS stages.
             let stage_count = (ci.stageCount as usize).min(3);
 
-            let mut bin_handles: Vec<GenHandle> = Vec::new();
+            let mut first_bin: Option<GenHandle> = None;
             walk_pnext(ci.pNext, |node| {
                 if (*node).sType == sys::VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR {
                     let bi = &*(node as *const sys::VkPipelineBinaryInfoKHR);
-                    if !bi.pPipelineBinaries.is_null() {
-                        for k in 0..bi.binaryCount as usize {
-                            bin_handles
-                                .push(GenHandle::from_raw_handle(*bi.pPipelineBinaries.add(k)));
+                    if first_bin.is_none() && bi.binaryCount > 0 {
+                        if let Some(&[raw]) = checked_raw_slice(bi.pPipelineBinaries, 1) {
+                            first_bin = Some(GenHandle::from_raw_handle(raw));
                         }
                     }
                 }
             });
 
-            let from_binary = !bin_handles.is_empty();
-            let (mut part, stage_sm_handles) = if from_binary {
-                let bh = bin_handles[0];
+            let from_binary = first_bin.is_some();
+            let (mut part, stage_sm_handles) = if let Some(bh) = first_bin {
                 let data = {
                     let bins = dev.pools.pipeline_binaries.lock().unpoisoned();
                     bins.get(bh.slot(), bh.generation()).map(|b| b.data.clone())

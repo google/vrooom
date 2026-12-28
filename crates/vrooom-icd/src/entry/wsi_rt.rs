@@ -953,20 +953,27 @@ impl VrooomDriver {
         {
             let _trace_sem =
                 perfetto::scope_frame(perfetto::Category::Api, perfetto::EventName::PresentSemWait);
-            if pi.waitSemaphoreCount > 0 && !pi.pWaitSemaphores.is_null() {
-                let n = pi.waitSemaphoreCount as usize;
+            if pi.waitSemaphoreCount > 0 {
+                let Some(wait_sems) =
+                    checked_raw_slice(pi.pWaitSemaphores, pi.waitSemaphoreCount as usize)
+                else {
+                    return sys::VK_ERROR_DEVICE_LOST;
+                };
                 let mut stack_waits: [Option<Arc<SemaphoreState>>; 8] = Default::default();
                 let mut extra_waits: Vec<Arc<SemaphoreState>> = Vec::new();
                 let mut stack_len = 0usize;
                 {
                     let sems = dev.pools.semaphores.lock().unpoisoned();
-                    for i in 0..n {
-                        let h = GenHandle::from_raw_handle(*pi.pWaitSemaphores.add(i));
+                    for &raw_sem in wait_sems {
+                        let h = GenHandle::from_raw_handle(raw_sem);
                         if let Some(sem) = sems.get(h.slot(), h.generation()) {
                             if stack_len < 8 {
                                 stack_waits[stack_len] = Some(Arc::clone(sem));
                                 stack_len += 1;
                             } else {
+                                if extra_waits.try_reserve(1).is_err() {
+                                    return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                                }
                                 extra_waits.push(Arc::clone(sem));
                             }
                         }
@@ -1501,9 +1508,17 @@ impl VrooomDriver {
         {
             return;
         }
-        let entries =
-            collect_as_build_entries(info_count, p_infos, Some(pp_build_range_infos), None, false);
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let Some(entries) =
+            collect_as_build_entries(info_count, p_infos, Some(pp_build_range_infos), None, false)
+        else {
+            cb.tokens.oom_or_overflow = true;
+            return;
+        };
+        if cb.as_jobs.try_reserve(1).is_err() {
+            cb.tokens.oom_or_overflow = true;
+            return;
+        }
         cb.as_jobs.push(Arc::new(AsCmdJob::Build { entries }));
         let job_ptr = Arc::as_ptr(cb.as_jobs.last().unwrap()) as u64;
         let _ = cb.tokens.push_pod(
@@ -1529,14 +1544,21 @@ impl VrooomDriver {
         {
             return;
         }
-        let entries = collect_as_build_entries(
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let Some(entries) = collect_as_build_entries(
             info_count,
             p_infos,
             None,
             Some((p_indirect_device_addresses, p_indirect_strides)),
             false,
-        );
-        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        ) else {
+            cb.tokens.oom_or_overflow = true;
+            return;
+        };
+        if cb.as_jobs.try_reserve(1).is_err() {
+            cb.tokens.oom_or_overflow = true;
+            return;
+        }
         cb.as_jobs.push(Arc::new(AsCmdJob::Build { entries }));
         let job_ptr = Arc::as_ptr(cb.as_jobs.last().unwrap()) as u64;
         let _ = cb.tokens.push_pod(
@@ -1662,8 +1684,11 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
-        let entries =
-            collect_as_build_entries(info_count, p_infos, Some(pp_build_range_infos), None, true);
+        let Some(entries) =
+            collect_as_build_entries(info_count, p_infos, Some(pp_build_range_infos), None, true)
+        else {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
         execute_as_cmd_job(&dev.pools, &AsCmdJob::Build { entries });
         finish_host_as_op(dev, deferred_operation)
     }
@@ -1806,7 +1831,7 @@ pub(crate) unsafe fn collect_as_build_entries(
     pp_ranges: Option<*const *const sys::VkAccelerationStructureBuildRangeInfoKHR>,
     indirect: Option<(*const sys::VkDeviceAddress, *const u32)>,
     is_host: bool,
-) -> Vec<AsBuildEntry> {
+) -> Option<Vec<AsBuildEntry>> {
     let read_const_addr = |u: sys::VkDeviceOrHostAddressConstKHR| -> u64 {
         if is_host {
             u.hostAddress as u64
@@ -1814,9 +1839,7 @@ pub(crate) unsafe fn collect_as_build_entries(
             u.deviceAddress
         }
     };
-    let Some(mut entries) = try_vec_with_capacity(info_count as usize) else {
-        return Vec::new();
-    };
+    let mut entries = try_vec_with_capacity(info_count as usize)?;
     for i in 0..info_count as usize {
         let info = &*p_infos.add(i);
         let dst_as = GenHandle::from_raw_handle(info.dstAccelerationStructure);
@@ -1853,6 +1876,7 @@ pub(crate) unsafe fn collect_as_build_entries(
             match geom.geometryType {
                 sys::VK_GEOMETRY_TYPE_TRIANGLES_KHR => {
                     let t = geom.geometry.triangles;
+                    blas_geoms.try_reserve(1).ok()?;
                     blas_geoms.push(vrooom_jit::rt::BlasGeomInput::Triangles {
                         geometry_index: g as u32,
                         geometry_flags: geom.flags,
@@ -1871,6 +1895,7 @@ pub(crate) unsafe fn collect_as_build_entries(
                 }
                 sys::VK_GEOMETRY_TYPE_AABBS_KHR => {
                     let a = geom.geometry.aabbs;
+                    blas_geoms.try_reserve(1).ok()?;
                     blas_geoms.push(vrooom_jit::rt::BlasGeomInput::Aabbs {
                         geometry_index: g as u32,
                         geometry_flags: geom.flags,
@@ -1882,6 +1907,7 @@ pub(crate) unsafe fn collect_as_build_entries(
                 }
                 sys::VK_GEOMETRY_TYPE_INSTANCES_KHR => {
                     let inst = geom.geometry.instances;
+                    tlas_geoms.try_reserve(1).ok()?;
                     tlas_geoms.push(vrooom_jit::rt::TlasGeomInput {
                         data: read_const_addr(inst.data),
                         array_of_pointers: inst.arrayOfPointers != 0,
@@ -1903,5 +1929,5 @@ pub(crate) unsafe fn collect_as_build_entries(
             indirect: ind_opt,
         });
     }
-    entries
+    Some(entries)
 }

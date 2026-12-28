@@ -134,7 +134,10 @@ fn build_fullscreen_tri(width: u32, height: u32) -> TriangleSetup {
     tri
 }
 
-fn fnv1a_update(mut hash: u64, out_color: &[f32; 4 * 64], lanes: usize) -> u64 {
+#[repr(C, align(16))]
+struct AlignedF32<const N: usize>([f32; N]);
+
+fn fnv1a_update(mut hash: u64, out_color: &[f32], lanes: usize) -> u64 {
     for lane in 0..lanes {
         for ch in 0..3 {
             let v = out_color[ch * 64 + lane];
@@ -308,8 +311,10 @@ fn main() {
             compiled.entry_fn
         };
 
-        let mut out_color = [0.0f32; 4 * 64];
-        let mut out_depth = [0.5f32; 64];
+        // 8 MRTs + dual-source src1 (9 × 4 channels × 64 lanes = 9,216 B), 16-byte aligned
+        // matching `WorkerWaveScratch` so MRT / dual-source shaders never overflow the buffer.
+        let mut out_color = AlignedF32([0.0f32; 9 * 4 * 64]);
+        let mut out_depth = AlignedF32([0.5f32; 64]);
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
 
         let tiles_x = (width / 8).max(1) as i32;
@@ -326,8 +331,8 @@ fn main() {
                 live_mask: exec_mask,
                 tri: &tri,
                 z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
-                out_color: out_color.as_mut_ptr(),
-                out_depth: out_depth.as_mut_ptr(),
+                out_color: out_color.0.as_mut_ptr(),
+                out_depth: out_depth.0.as_mut_ptr(),
                 descriptors: &desc_table,
                 push_constants: (&push_consts as *const ShadertoyPushConstants).cast::<u8>(),
                 push_constants_size: core::mem::size_of::<ShadertoyPushConstants>() as u32,
@@ -353,8 +358,8 @@ fn main() {
                 live_mask: exec_mask,
                 tri: &tri,
                 z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
-                out_color: out_color.as_mut_ptr(),
-                out_depth: out_depth.as_mut_ptr(),
+                out_color: out_color.0.as_mut_ptr(),
+                out_depth: out_depth.0.as_mut_ptr(),
                 descriptors: &desc_table,
                 push_constants: (&push_consts as *const ShadertoyPushConstants).cast::<u8>(),
                 push_constants_size: core::mem::size_of::<ShadertoyPushConstants>() as u32,
@@ -364,7 +369,7 @@ fn main() {
             unsafe {
                 entry(&mut ctx);
             }
-            hash = fnv1a_update(hash, &out_color, lanes);
+            hash = fnv1a_update(hash, &out_color.0[..4 * 64], lanes);
         }
         let exec_secs = exec_t0.elapsed().as_secs_f64();
         let us_per_wave = if iters > 0 {

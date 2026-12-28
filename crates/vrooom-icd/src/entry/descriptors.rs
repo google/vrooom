@@ -398,12 +398,19 @@ impl VrooomDriver {
                 || sorted_bindings.len() > MAX_BINDINGS_PER_SET
                 || has_var_binding;
             if use_ext {
-                let mut ext_bindings: Vec<(u32, u32, u32)> =
-                    Vec::with_capacity(sorted_bindings.len());
+                let Some(mut ext_bindings) =
+                    try_vec_with_capacity::<(u32, u32, u32)>(sorted_bindings.len())
+                else {
+                    return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                };
                 let mut ext_imm: Vec<(u32, DescriptorSamplerBinding)> = Vec::new();
                 let mut next_dense: usize = 0;
                 let mut next_inline_off: usize = 0;
-                let mut dense_bases: Vec<usize> = vec![0; sorted_bindings.len()];
+                let Some(mut dense_bases) = try_vec_with_capacity::<usize>(sorted_bindings.len())
+                else {
+                    return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                };
+                dense_bases.resize(sorted_bindings.len(), 0);
                 // Pass 1: assign dense slots for inline uniform blocks first so they always fit
                 // inside `0..MAX_BINDINGS_PER_SET` (`inline_mask: u16`).
                 for (idx_i, &(b, fl)) in sorted_bindings.iter().enumerate() {
@@ -472,7 +479,12 @@ impl VrooomDriver {
                     let is_dyn = b.descriptorType == sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
                         || b.descriptorType == sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
                     if is_dyn {
-                        for e in 0..slot_count {
+                        let rem = MAX_DYNAMIC_BUFFERS_PER_SET.saturating_sub(dyn_list.len());
+                        let take = slot_count.min(rem);
+                        if dyn_list.try_reserve(take).is_err() {
+                            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                        }
+                        for e in 0..take {
                             dyn_list.push((base_slot.saturating_add(e)) as u32);
                         }
                     }
@@ -487,6 +499,9 @@ impl VrooomDriver {
                                 if idx < MAX_BINDINGS_PER_SET {
                                     state.immutable_samplers[idx] = Some(s.0);
                                     state.has_immutable_samplers = true;
+                                }
+                                if ext_imm.try_reserve(1).is_err() {
+                                    return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
                                 }
                                 ext_imm.push((idx as u32, s.0));
                             }

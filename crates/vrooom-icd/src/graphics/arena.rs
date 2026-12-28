@@ -72,9 +72,11 @@ impl InBandClearPool {
         }
     }
 
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn alloc_local(&self, worker_id: usize) -> Option<u32> {
-        self.indices.alloc_local(worker_id)
+    pub unsafe fn alloc_local(&self, worker_id: usize) -> Option<u32> {
+        unsafe { self.indices.alloc_local(worker_id) }
     }
 
     #[allow(clippy::mut_from_ref)]
@@ -88,24 +90,30 @@ impl InBandClearPool {
         &*self.slots[idx as usize].get()
     }
 
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn release_ref_local(&self, worker_id: usize, idx: u32) {
+    pub unsafe fn release_ref_local(&self, worker_id: usize, idx: u32) {
         let prev = unsafe {
             (*self.slots[idx as usize].get())
                 .refcount
                 .fetch_sub(1, Ordering::AcqRel)
         };
         if prev == 1 {
-            self.indices.free_local(worker_id, idx);
-            if self.indices.approx_free() < (IN_BAND_CLEAR_POOL_CAP / 2) {
-                self.indices.flush_local(worker_id);
+            unsafe {
+                self.indices.free_local(worker_id, idx);
+                if self.indices.approx_free() < (IN_BAND_CLEAR_POOL_CAP / 2) {
+                    self.indices.flush_local(worker_id);
+                }
             }
         }
     }
 
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn flush_local(&self, worker_id: usize) {
-        self.indices.flush_local(worker_id);
+    pub unsafe fn flush_local(&self, worker_id: usize) {
+        unsafe { self.indices.flush_local(worker_id) };
     }
 }
 
@@ -492,13 +500,16 @@ impl GraphicsArena {
     /// a pool drops below 50% free so steady-state workers keep L1-hot zero-atomic magazines.
     #[inline]
     pub fn flush_worker_caches(&self, worker_id: usize) {
-        if self.st_sched.blocks.free_count() < (BIN_BLOCK_POOL_CAP / 2) {
-            self.st_sched.blocks.flush_local(worker_id);
+        // SAFETY: `worker_id` is exclusively owned by the calling worker / CP thread.
+        unsafe {
+            if self.st_sched.blocks.free_count() < (BIN_BLOCK_POOL_CAP / 2) {
+                self.st_sched.blocks.flush_local(worker_id);
+            }
+            if self.tri_pool.free_count() < (TRI_POOL_CAP / 2) {
+                self.tri_pool.flush_local(worker_id);
+            }
+            self.clear_pool.flush_local(worker_id);
         }
-        if self.tri_pool.free_count() < (TRI_POOL_CAP / 2) {
-            self.tri_pool.flush_local(worker_id);
-        }
-        self.clear_pool.flush_local(worker_id);
     }
 
     /// True when fragment bin-block or triangle pools are >= 75% occupied (backpressure trigger).
@@ -624,8 +635,11 @@ impl GraphicsArena {
                             st_ty0,
                             entry.state_slot,
                         );
-                        self.clear_pool
-                            .release_ref_local(worker_id, entry.state_slot);
+                        // SAFETY: `worker_id` is exclusive to this tile worker / CP thread.
+                        unsafe {
+                            self.clear_pool
+                                .release_ref_local(worker_id, entry.state_slot);
+                        }
                         continue;
                     }
                     let state = unsafe { self.state_ref(entry.state_slot as usize) };
@@ -742,9 +756,10 @@ impl GraphicsArena {
                         }
                     }
 
-                    self.tri_pool.release_ref_local(worker_id, entry.tri_idx);
+                    // SAFETY: `worker_id` is exclusive to this tile worker / CP thread.
+                    unsafe { self.tri_pool.release_ref_local(worker_id, entry.tri_idx) };
                 }
-                self.st_sched.blocks.free_local(worker_id, blk_idx);
+                unsafe { self.st_sched.blocks.free_local(worker_id, blk_idx) };
                 ran += 1;
             }
             ran

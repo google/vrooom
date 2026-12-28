@@ -575,12 +575,19 @@ impl VrooomDriver {
             if heap_entries.is_empty() && stack_len < stack_entries.len() {
                 stack_entries[stack_len] = e;
                 stack_len += 1;
+                true
             } else {
                 if heap_entries.is_empty() {
-                    heap_entries.reserve(stack_len + 16);
+                    if heap_entries.try_reserve(stack_len + 16).is_err() {
+                        return false;
+                    }
                     heap_entries.extend_from_slice(&stack_entries[..stack_len]);
                 }
+                if heap_entries.try_reserve(1).is_err() {
+                    return false;
+                }
                 heap_entries.push(e);
+                true
             }
         };
         for i in 0..descriptor_write_count as usize {
@@ -595,7 +602,7 @@ impl VrooomDriver {
                     }
                     for d in 0..w.descriptorCount as usize {
                         let bi = &*w.pBufferInfo.add(d);
-                        push_entry(PushDescriptorWriteEntry {
+                        if !push_entry(PushDescriptorWriteEntry {
                             dst_binding: w.dstBinding,
                             dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
                             desc_type: w.descriptorType as u32,
@@ -604,7 +611,10 @@ impl VrooomDriver {
                             handle_b: 0,
                             offset: bi.offset,
                             range: bi.range,
-                        });
+                        }) {
+                            cb.tokens.oom_or_overflow = true;
+                            return;
+                        }
                     }
                 }
                 sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
@@ -617,7 +627,7 @@ impl VrooomDriver {
                     }
                     for d in 0..w.descriptorCount as usize {
                         let ii = &*w.pImageInfo.add(d);
-                        push_entry(PushDescriptorWriteEntry {
+                        if !push_entry(PushDescriptorWriteEntry {
                             dst_binding: w.dstBinding,
                             dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
                             desc_type: w.descriptorType as u32,
@@ -626,7 +636,10 @@ impl VrooomDriver {
                             handle_b: GenHandle::from_raw_handle(ii.sampler).0,
                             offset: 0,
                             range: 0,
-                        });
+                        }) {
+                            cb.tokens.oom_or_overflow = true;
+                            return;
+                        }
                     }
                 }
                 sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
@@ -636,7 +649,7 @@ impl VrooomDriver {
                     }
                     for d in 0..w.descriptorCount as usize {
                         let bv = *w.pTexelBufferView.add(d);
-                        push_entry(PushDescriptorWriteEntry {
+                        if !push_entry(PushDescriptorWriteEntry {
                             dst_binding: w.dstBinding,
                             dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
                             desc_type: w.descriptorType as u32,
@@ -645,7 +658,10 @@ impl VrooomDriver {
                             handle_b: 0,
                             offset: 0,
                             range: 0,
-                        });
+                        }) {
+                            cb.tokens.oom_or_overflow = true;
+                            return;
+                        }
                     }
                 }
                 sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK => {
@@ -665,16 +681,21 @@ impl VrooomDriver {
                             .min(w.descriptorCount as usize)
                             .min(MAX_INLINE_UBO_SLAB_BYTES);
                         if let Some(blob) = checked_raw_slice(inline_ptr, n) {
-                            push_entry(PushDescriptorWriteEntry {
-                                dst_binding: w.dstBinding,
-                                dst_array_elem: w.dstArrayElement,
-                                desc_type: w.descriptorType as u32,
-                                kind: 3,
-                                handle_a: 0,
-                                handle_b: 0,
-                                offset: 0,
-                                range: n as u64,
-                            });
+                            if inline_blobs.try_reserve(blob.len()).is_err()
+                                || !push_entry(PushDescriptorWriteEntry {
+                                    dst_binding: w.dstBinding,
+                                    dst_array_elem: w.dstArrayElement,
+                                    desc_type: w.descriptorType as u32,
+                                    kind: 3,
+                                    handle_a: 0,
+                                    handle_b: 0,
+                                    offset: 0,
+                                    range: n as u64,
+                                })
+                            {
+                                cb.tokens.oom_or_overflow = true;
+                                return;
+                            }
                             inline_blobs.extend_from_slice(blob);
                         }
                     }
@@ -696,7 +717,7 @@ impl VrooomDriver {
                         let n = as_count.min(w.descriptorCount as usize);
                         for d in 0..n {
                             let raw_as = *as_ptr_arr.add(d);
-                            push_entry(PushDescriptorWriteEntry {
+                            if !push_entry(PushDescriptorWriteEntry {
                                 dst_binding: w.dstBinding,
                                 dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
                                 desc_type: w.descriptorType as u32,
@@ -705,7 +726,10 @@ impl VrooomDriver {
                                 handle_b: 0,
                                 offset: 0,
                                 range: 0,
-                            });
+                            }) {
+                                cb.tokens.oom_or_overflow = true;
+                                return;
+                            }
                         }
                     }
                 }
@@ -735,7 +759,14 @@ impl VrooomDriver {
                 cb.tokens
                     .push_pod_with_bytes(CmdOpcode::PushDescriptorSet, 0, &hdr, entry_bytes);
         } else {
-            let mut extra = Vec::with_capacity(entry_bytes_len + inline_blobs.len());
+            let Some(total_extra) = entry_bytes_len.checked_add(inline_blobs.len()) else {
+                cb.tokens.oom_or_overflow = true;
+                return;
+            };
+            let Some(mut extra) = try_vec_with_capacity::<u8>(total_extra) else {
+                cb.tokens.oom_or_overflow = true;
+                return;
+            };
             if entry_bytes_len > 0 {
                 extra.extend_from_slice(core::slice::from_raw_parts(
                     entries_slice.as_ptr() as *const u8,
@@ -859,16 +890,23 @@ impl VrooomDriver {
         let mut stack_len: usize = 0;
         let mut heap_entries: Vec<PushDescriptorWriteEntry> = Vec::new();
         let mut inline_blobs: Vec<u8> = Vec::new();
-        let mut push_entry = |e: PushDescriptorWriteEntry| {
+        let mut push_entry = |e: PushDescriptorWriteEntry| -> bool {
             if heap_entries.is_empty() && stack_len < stack_entries.len() {
                 stack_entries[stack_len] = e;
                 stack_len += 1;
+                true
             } else {
                 if heap_entries.is_empty() {
-                    heap_entries.reserve(stack_len + 16);
+                    if heap_entries.try_reserve(stack_len + 16).is_err() {
+                        return false;
+                    }
                     heap_entries.extend_from_slice(&stack_entries[..stack_len]);
                 }
+                if heap_entries.try_reserve(1).is_err() {
+                    return false;
+                }
                 heap_entries.push(e);
+                true
             }
         };
         for entry in tpl_entries.iter() {
@@ -883,7 +921,7 @@ impl VrooomDriver {
                             break;
                         };
                         let bi = &*(base.add(step) as *const sys::VkDescriptorBufferInfo);
-                        push_entry(PushDescriptorWriteEntry {
+                        if !push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
                             desc_type: entry.descriptorType as u32,
@@ -892,7 +930,10 @@ impl VrooomDriver {
                             handle_b: 0,
                             offset: bi.offset,
                             range: bi.range,
-                        });
+                        }) {
+                            cb.tokens.oom_or_overflow = true;
+                            return;
+                        }
                     }
                 }
                 sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
@@ -905,7 +946,7 @@ impl VrooomDriver {
                             break;
                         };
                         let ii = &*(base.add(step) as *const sys::VkDescriptorImageInfo);
-                        push_entry(PushDescriptorWriteEntry {
+                        if !push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
                             desc_type: entry.descriptorType as u32,
@@ -914,7 +955,10 @@ impl VrooomDriver {
                             handle_b: GenHandle::from_raw_handle(ii.sampler).0,
                             offset: 0,
                             range: 0,
-                        });
+                        }) {
+                            cb.tokens.oom_or_overflow = true;
+                            return;
+                        }
                     }
                 }
                 sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
@@ -924,7 +968,7 @@ impl VrooomDriver {
                             break;
                         };
                         let bv = *(base.add(step) as *const sys::VkBufferView);
-                        push_entry(PushDescriptorWriteEntry {
+                        if !push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
                             desc_type: entry.descriptorType as u32,
@@ -933,22 +977,30 @@ impl VrooomDriver {
                             handle_b: 0,
                             offset: 0,
                             range: 0,
-                        });
+                        }) {
+                            cb.tokens.oom_or_overflow = true;
+                            return;
+                        }
                     }
                 }
                 sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK => {
                     let n = (entry.descriptorCount as usize).min(MAX_INLINE_UBO_SLAB_BYTES);
                     if let Some(blob) = checked_raw_slice(base, n) {
-                        push_entry(PushDescriptorWriteEntry {
-                            dst_binding: entry.dstBinding,
-                            dst_array_elem: entry.dstArrayElement,
-                            desc_type: entry.descriptorType as u32,
-                            kind: 3,
-                            handle_a: 0,
-                            handle_b: 0,
-                            offset: 0,
-                            range: n as u64,
-                        });
+                        if inline_blobs.try_reserve(blob.len()).is_err()
+                            || !push_entry(PushDescriptorWriteEntry {
+                                dst_binding: entry.dstBinding,
+                                dst_array_elem: entry.dstArrayElement,
+                                desc_type: entry.descriptorType as u32,
+                                kind: 3,
+                                handle_a: 0,
+                                handle_b: 0,
+                                offset: 0,
+                                range: n as u64,
+                            })
+                        {
+                            cb.tokens.oom_or_overflow = true;
+                            return;
+                        }
                         inline_blobs.extend_from_slice(blob);
                     }
                 }
@@ -958,7 +1010,7 @@ impl VrooomDriver {
                             break;
                         };
                         let raw_as = *(base.add(step) as *const sys::VkAccelerationStructureKHR);
-                        push_entry(PushDescriptorWriteEntry {
+                        if !push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
                             desc_type: entry.descriptorType as u32,
@@ -967,7 +1019,10 @@ impl VrooomDriver {
                             handle_b: 0,
                             offset: 0,
                             range: 0,
-                        });
+                        }) {
+                            cb.tokens.oom_or_overflow = true;
+                            return;
+                        }
                     }
                 }
                 _ => {}
@@ -996,7 +1051,14 @@ impl VrooomDriver {
                 cb.tokens
                     .push_pod_with_bytes(CmdOpcode::PushDescriptorSet, 0, &hdr, entry_bytes);
         } else {
-            let mut extra = Vec::with_capacity(entry_bytes_len + inline_blobs.len());
+            let Some(total_extra) = entry_bytes_len.checked_add(inline_blobs.len()) else {
+                cb.tokens.oom_or_overflow = true;
+                return;
+            };
+            let Some(mut extra) = try_vec_with_capacity::<u8>(total_extra) else {
+                cb.tokens.oom_or_overflow = true;
+                return;
+            };
             if entry_bytes_len > 0 {
                 extra.extend_from_slice(core::slice::from_raw_parts(
                     entries_slice.as_ptr() as *const u8,

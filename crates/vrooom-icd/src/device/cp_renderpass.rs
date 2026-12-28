@@ -3054,12 +3054,13 @@ impl CpTokenSink<'_> {
     }
 
     pub(super) fn alloc_clear_slot(&mut self) -> u32 {
-        if let Some(idx) = self
-            .shared
-            .graphics_arena
-            .clear_pool
-            .alloc_local(CP_WORKER_ID)
-        {
+        // SAFETY: `CP_WORKER_ID` magazine is exclusively owned by the single CP thread.
+        if let Some(idx) = unsafe {
+            self.shared
+                .graphics_arena
+                .clear_pool
+                .alloc_local(CP_WORKER_ID)
+        } {
             return idx;
         }
         if self.state.cp_dirty_count > 0 {
@@ -3068,12 +3069,12 @@ impl CpTokenSink<'_> {
         self.shared.graphics_arena.flush_worker_caches(CP_WORKER_ID);
         let mut stalls = 0u32;
         loop {
-            if let Some(idx) = self
-                .shared
-                .graphics_arena
-                .clear_pool
-                .alloc_local(CP_WORKER_ID)
-            {
+            if let Some(idx) = unsafe {
+                self.shared
+                    .graphics_arena
+                    .clear_pool
+                    .alloc_local(CP_WORKER_ID)
+            } {
                 return idx;
             }
             if stalls == 0 || (stalls & 63) == 0 {

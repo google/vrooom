@@ -1509,16 +1509,20 @@ impl<const CAP: usize> TriangleSetupPool<CAP> {
         self.free.alloc_central()
     }
 
+    /// Allocate a triangle slot using `worker_id`'s exclusive local magazine, prefetching ahead.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn alloc_local(&self, worker_id: usize) -> Option<u32> {
+    pub unsafe fn alloc_local(&self, worker_id: usize) -> Option<u32> {
         // Recycled slots were last touched by another worker: fetch the next ones early.
-        if let Some(next) = self.free.peek_local(worker_id, ALLOC_PREFETCH_DISTANCE) {
+        if let Some(next) = unsafe { self.free.peek_local(worker_id, ALLOC_PREFETCH_DISTANCE) } {
             let base = self.slots[next as usize].get() as *const u8;
             for line in 0..TriangleSetup::HOT_BYTES.div_ceil(64) + 1 {
                 vrooom_sched::prefetch_write(base.wrapping_add(line * 64));
             }
         }
-        self.free.alloc_local(worker_id)
+        unsafe { self.free.alloc_local(worker_id) }
     }
 
     #[inline]
@@ -1526,14 +1530,22 @@ impl<const CAP: usize> TriangleSetupPool<CAP> {
         self.free.free_central(idx);
     }
 
+    /// Free a triangle slot into `worker_id`'s exclusive local magazine.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn free_local(&self, worker_id: usize, idx: u32) {
-        self.free.free_local(worker_id, idx);
+    pub unsafe fn free_local(&self, worker_id: usize, idx: u32) {
+        unsafe { self.free.free_local(worker_id, idx) };
     }
 
+    /// Flush `worker_id`'s exclusive local magazine to the central pool.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn flush_local(&self, worker_id: usize) {
-        self.free.flush_local(worker_id);
+    pub unsafe fn flush_local(&self, worker_id: usize) {
+        unsafe { self.free.flush_local(worker_id) };
     }
 
     #[inline]
@@ -1551,23 +1563,29 @@ impl<const CAP: usize> TriangleSetupPool<CAP> {
     }
 
     /// Decrement a triangle's refcount and recycle via `worker_id`'s 64-entry local free magazine.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn release_ref_local(&self, worker_id: usize, idx: u32) {
+    pub unsafe fn release_ref_local(&self, worker_id: usize, idx: u32) {
         let tri = unsafe { &*self.slots[idx as usize].get() };
         if tri.refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.free_local(worker_id, idx);
+            unsafe { self.free_local(worker_id, idx) };
         }
     }
 
     /// Decrement a triangle's refcount by `count` (e.g. skipped super-tiles) and recycle locally if 0.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn release_refs_local(&self, worker_id: usize, idx: u32, count: u32) {
+    pub unsafe fn release_refs_local(&self, worker_id: usize, idx: u32, count: u32) {
         if count == 0 {
             return;
         }
         let tri = unsafe { &*self.slots[idx as usize].get() };
         if tri.refcount.fetch_sub(count, Ordering::AcqRel) == count {
-            self.free_local(worker_id, idx);
+            unsafe { self.free_local(worker_id, idx) };
         }
     }
 

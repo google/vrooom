@@ -506,8 +506,12 @@ impl<const CAP: usize> MagazineIndexPool<CAP> {
 
     /// Allocate one slot using thread-exclusive worker magazine `worker_id` (0 atomics on hit;
     /// 1 central CAS per 64 allocations on refill).
+    ///
+    /// # Safety
+    /// When `worker_id < MAX_MAG_WORKERS`, no other thread may concurrently access magazine
+    /// `worker_id` (via `alloc_local`, `peek_local`, `free_local`, or `flush_local`).
     #[inline]
-    pub fn alloc_local(&self, worker_id: usize) -> Option<u32> {
+    pub unsafe fn alloc_local(&self, worker_id: usize) -> Option<u32> {
         if worker_id >= MAX_MAG_WORKERS {
             return self.alloc_central();
         }
@@ -549,21 +553,29 @@ impl<const CAP: usize> MagazineIndexPool<CAP> {
 
     /// The slot that `alloc_local(worker_id)` will hand out after `ahead` more allocations, when
     /// it is already in the worker's alloc magazine. Only a prefetch hint.
+    ///
+    /// # Safety
+    /// When `worker_id < MAX_MAG_WORKERS`, no other thread may concurrently access magazine
+    /// `worker_id` (via `alloc_local`, `peek_local`, `free_local`, or `flush_local`).
     #[inline(always)]
-    pub fn peek_local(&self, worker_id: usize, ahead: usize) -> Option<u32> {
+    pub unsafe fn peek_local(&self, worker_id: usize, ahead: usize) -> Option<u32> {
         if worker_id >= MAX_MAG_WORKERS {
             return None;
         }
-        // SAFETY: magazine `worker_id` is exclusive to the calling worker, as in `alloc_local`.
+        // SAFETY: caller guarantees exclusive access to magazine `worker_id`.
         let mag = unsafe { &*self.workers[worker_id].get() };
-        let pos = mag.alloc_len.checked_sub(ahead + 1)?;
+        let pos = mag.alloc_len.checked_sub(1)?.checked_sub(ahead)?;
         mag.alloc_buf.get(pos).copied()
     }
 
     /// Free one slot into thread-exclusive worker magazine `worker_id` (0 atomics until 64
     /// slots accumulate, then 1 central batch push).
+    ///
+    /// # Safety
+    /// When `worker_id < MAX_MAG_WORKERS`, no other thread may concurrently access magazine
+    /// `worker_id` (via `alloc_local`, `peek_local`, `free_local`, or `flush_local`).
     #[inline]
-    pub fn free_local(&self, worker_id: usize, idx: u32) {
+    pub unsafe fn free_local(&self, worker_id: usize, idx: u32) {
         if worker_id >= MAX_MAG_WORKERS {
             self.free_central(idx);
             return;
@@ -582,8 +594,12 @@ impl<const CAP: usize> MagazineIndexPool<CAP> {
 
     /// Return any locally cached indices in `worker_id`'s magazines back to the central tier
     /// so idle workers never strand slots under high occupancy.
+    ///
+    /// # Safety
+    /// When `worker_id < MAX_MAG_WORKERS`, no other thread may concurrently access magazine
+    /// `worker_id` (via `alloc_local`, `peek_local`, `free_local`, or `flush_local`).
     #[inline]
-    pub fn flush_local(&self, worker_id: usize) {
+    pub unsafe fn flush_local(&self, worker_id: usize) {
         if worker_id >= MAX_MAG_WORKERS {
             return;
         }
@@ -2166,11 +2182,16 @@ mod tests {
     #[test]
     fn peek_local_predicts_later_allocations() {
         let pool = MagazineIndexPool::<256>::new_boxed();
-        assert_eq!(pool.peek_local(0, 0), None); // Empty magazine: nothing known yet.
-        assert_eq!(pool.peek_local(MAX_MAG_WORKERS, 0), None);
+        // SAFETY: single-threaded test owns worker magazine 0 exclusively.
+        unsafe {
+            assert_eq!(pool.peek_local(0, 0), None); // Empty magazine: nothing known yet.
+            assert_eq!(pool.peek_local(0, usize::MAX), None); // Overflow guard on huge ahead.
+            assert_eq!(pool.peek_local(MAX_MAG_WORKERS, 0), None);
+        }
         let mut predicted = 0;
         let mut pending = std::collections::VecDeque::from([None; 3]);
-        while let Some(idx) = {
+        while let Some(idx) = unsafe {
+            assert_eq!(pool.peek_local(0, usize::MAX), None);
             pending.push_back(pool.peek_local(0, 3));
             pool.alloc_local(0)
         } {
@@ -2202,7 +2223,8 @@ mod tests {
                 let per_p = total_ops / 4;
                 for _ in 0..per_p {
                     let idx = loop {
-                        if let Some(i) = pool.alloc_local(p) {
+                        // SAFETY: each producer thread exclusively owns magazine `p` (0..4).
+                        if let Some(i) = unsafe { pool.alloc_local(p) } {
                             break i;
                         }
                         thread::yield_now();
@@ -2212,7 +2234,8 @@ mod tests {
                     }
                     prod.fetch_add(1, Ordering::Relaxed);
                 }
-                pool.flush_local(p);
+                // SAFETY: producer thread exclusively owns magazine `p`.
+                unsafe { pool.flush_local(p) };
             }));
         }
         for c in 0..12usize {
@@ -2222,10 +2245,11 @@ mod tests {
             let cons = Arc::clone(&consumed);
             handles.push(thread::spawn(move || loop {
                 if let Some(idx) = ring.try_pop() {
-                    pool.free_local(wid, idx);
+                    // SAFETY: each consumer thread exclusively owns magazine `wid` (4..16).
+                    unsafe { pool.free_local(wid, idx) };
                     cons.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    pool.flush_local(wid);
+                    unsafe { pool.flush_local(wid) };
                     if cons.load(Ordering::Acquire) >= total_ops {
                         break;
                     }
@@ -2241,7 +2265,8 @@ mod tests {
         // Drain all CAP indices and confirm every single unique index 0..CAP is intact.
         let mut seen = vec![false; CAP];
         let mut count = 0usize;
-        while let Some(idx) = pool.alloc_local(0) {
+        // SAFETY: all worker threads have joined; main thread owns magazine 0 exclusively.
+        while let Some(idx) = unsafe { pool.alloc_local(0) } {
             assert!(!seen[idx as usize], "duplicate index {idx}");
             seen[idx as usize] = true;
             count += 1;

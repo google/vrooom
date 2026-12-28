@@ -1096,12 +1096,13 @@ impl CpTokenSink<'_> {
 
     #[inline]
     pub(super) fn alloc_tri_slot(&mut self) -> u32 {
-        if let Some(idx) = self
-            .shared
-            .graphics_arena
-            .tri_pool
-            .alloc_local(CP_WORKER_ID)
-        {
+        // SAFETY: `CP_WORKER_ID` magazine is exclusively owned by the single CP thread.
+        if let Some(idx) = unsafe {
+            self.shared
+                .graphics_arena
+                .tri_pool
+                .alloc_local(CP_WORKER_ID)
+        } {
             return idx;
         }
         if self.state.cp_dirty_count > 0 {
@@ -1110,12 +1111,12 @@ impl CpTokenSink<'_> {
         self.shared.graphics_arena.flush_worker_caches(CP_WORKER_ID);
         let mut stalls = 0u32;
         loop {
-            if let Some(idx) = self
-                .shared
-                .graphics_arena
-                .tri_pool
-                .alloc_local(CP_WORKER_ID)
-            {
+            if let Some(idx) = unsafe {
+                self.shared
+                    .graphics_arena
+                    .tri_pool
+                    .alloc_local(CP_WORKER_ID)
+            } {
                 return idx;
             }
             if stalls == 0 || (stalls & 63) == 0 {
@@ -1132,13 +1133,14 @@ impl CpTokenSink<'_> {
 
     #[inline]
     pub(super) fn alloc_bin_block(&mut self) -> u32 {
-        if let Some(idx) = self
-            .shared
-            .graphics_arena
-            .st_sched
-            .blocks
-            .alloc_local(CP_WORKER_ID)
-        {
+        // SAFETY: `CP_WORKER_ID` magazine is exclusively owned by the single CP thread.
+        if let Some(idx) = unsafe {
+            self.shared
+                .graphics_arena
+                .st_sched
+                .blocks
+                .alloc_local(CP_WORKER_ID)
+        } {
             return idx;
         }
         if self.state.cp_dirty_count > 0 {
@@ -1147,13 +1149,13 @@ impl CpTokenSink<'_> {
         self.shared.graphics_arena.flush_worker_caches(CP_WORKER_ID);
         let mut stalls = 0u32;
         loop {
-            if let Some(idx) = self
-                .shared
-                .graphics_arena
-                .st_sched
-                .blocks
-                .alloc_local(CP_WORKER_ID)
-            {
+            if let Some(idx) = unsafe {
+                self.shared
+                    .graphics_arena
+                    .st_sched
+                    .blocks
+                    .alloc_local(CP_WORKER_ID)
+            } {
                 return idx;
             }
             if stalls == 0 || (stalls & 63) == 0 {
@@ -1225,10 +1227,13 @@ impl CpTokenSink<'_> {
         state_slot: usize,
     ) {
         if crate::stats::kill_stage() == crate::stats::KillStage::AfterSetup {
-            self.shared
-                .graphics_arena
-                .tri_pool
-                .free_local(CP_WORKER_ID, tri_idx);
+            // SAFETY: `CP_WORKER_ID` magazine is exclusive to the single CP thread.
+            unsafe {
+                self.shared
+                    .graphics_arena
+                    .tri_pool
+                    .free_local(CP_WORKER_ID, tri_idx);
+            }
             return;
         }
         let stats_on = crate::stats::enabled();
@@ -1246,10 +1251,12 @@ impl CpTokenSink<'_> {
         let max_refs = nx * ny;
 
         if max_refs == 0 {
-            self.shared
-                .graphics_arena
-                .tri_pool
-                .free_local(CP_WORKER_ID, tri_idx);
+            unsafe {
+                self.shared
+                    .graphics_arena
+                    .tri_pool
+                    .free_local(CP_WORKER_ID, tri_idx);
+            }
         } else if max_refs == 1 {
             // Fast path (~99% of microtriangles & majority of scene triangles): single super-tile!
             // Avoids copying tri.edges (96 B) or reading state_ref(state_slot).
@@ -1285,10 +1292,12 @@ impl CpTokenSink<'_> {
                 }
             }
             if st_count == 0 {
-                self.shared
-                    .graphics_arena
-                    .tri_pool
-                    .free_local(CP_WORKER_ID, tri_idx);
+                unsafe {
+                    self.shared
+                        .graphics_arena
+                        .tri_pool
+                        .free_local(CP_WORKER_ID, tri_idx);
+                }
             } else {
                 unsafe {
                     self.shared
@@ -1326,11 +1335,13 @@ impl CpTokenSink<'_> {
                 }
             }
             if skipped > 0 {
-                self.shared.graphics_arena.tri_pool.release_refs_local(
-                    CP_WORKER_ID,
-                    tri_idx,
-                    skipped,
-                );
+                unsafe {
+                    self.shared.graphics_arena.tri_pool.release_refs_local(
+                        CP_WORKER_ID,
+                        tri_idx,
+                        skipped,
+                    );
+                }
             }
             self.state.cp_staged_tris += 1;
         }
@@ -1400,10 +1411,13 @@ impl CpTokenSink<'_> {
             if survived {
                 self.submit_tri_slot(tri_idx, state_slot);
             } else {
-                self.shared
-                    .graphics_arena
-                    .tri_pool
-                    .free_local(CP_WORKER_ID, tri_idx);
+                // SAFETY: `CP_WORKER_ID` magazine is exclusive to the single CP thread.
+                unsafe {
+                    self.shared
+                        .graphics_arena
+                        .tri_pool
+                        .free_local(CP_WORKER_ID, tri_idx);
+                }
             }
         }
     }

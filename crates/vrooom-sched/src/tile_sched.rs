@@ -564,9 +564,13 @@ impl<const CAP: usize> WaveStatePool<CAP> {
         Some(idx)
     }
 
+    /// Allocate a wave state slot using `worker_id`'s exclusive local magazine.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn alloc_local(&self, worker_id: usize) -> Option<u32> {
-        let idx = self.free.alloc_local(worker_id)?;
+    pub unsafe fn alloc_local(&self, worker_id: usize) -> Option<u32> {
+        let idx = unsafe { self.free.alloc_local(worker_id)? };
         unsafe {
             (*self.slots[idx as usize].get())
                 .next
@@ -580,14 +584,22 @@ impl<const CAP: usize> WaveStatePool<CAP> {
         self.free.free_central(idx);
     }
 
+    /// Free a wave state slot into `worker_id`'s exclusive local magazine.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn free_local(&self, worker_id: usize, idx: u32) {
-        self.free.free_local(worker_id, idx);
+    pub unsafe fn free_local(&self, worker_id: usize, idx: u32) {
+        unsafe { self.free.free_local(worker_id, idx) };
     }
 
+    /// Flush `worker_id`'s exclusive local magazine to the central pool.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn flush_local(&self, worker_id: usize) {
-        self.free.flush_local(worker_id);
+    pub unsafe fn flush_local(&self, worker_id: usize) {
+        unsafe { self.free.flush_local(worker_id) };
     }
 
     #[inline]
@@ -914,9 +926,13 @@ impl<const CAP: usize> BinBlockPool<CAP> {
         })
     }
 
+    /// Allocate a bin block using `worker_id`'s exclusive local magazine.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn alloc_local(&self, worker_id: usize) -> Option<u32> {
-        let idx = self.free.alloc_local(worker_id)?;
+    pub unsafe fn alloc_local(&self, worker_id: usize) -> Option<u32> {
+        let idx = unsafe { self.free.alloc_local(worker_id)? };
         unsafe {
             let blk = &mut *self.slots.get_unchecked(idx as usize).get();
             blk.next_p1.store(0, Ordering::Relaxed);
@@ -925,14 +941,22 @@ impl<const CAP: usize> BinBlockPool<CAP> {
         Some(idx)
     }
 
+    /// Free a bin block into `worker_id`'s exclusive local magazine.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn free_local(&self, worker_id: usize, idx: u32) {
-        self.free.free_local(worker_id, idx);
+    pub unsafe fn free_local(&self, worker_id: usize, idx: u32) {
+        unsafe { self.free.free_local(worker_id, idx) };
     }
 
+    /// Flush `worker_id`'s exclusive local magazine to the central pool.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn flush_local(&self, worker_id: usize) {
-        self.free.flush_local(worker_id);
+    pub unsafe fn flush_local(&self, worker_id: usize) {
+        unsafe { self.free.flush_local(worker_id) };
     }
 
     #[inline]
@@ -1256,7 +1280,9 @@ impl<const BLOCK_CAP: usize> SuperTileScheduler<BLOCK_CAP> {
 
     /// Drain up to `block_quantum` FIFO `BinBlock`s from an exclusively owned super-tile,
     /// recycling each block into `worker_id`'s 64-entry local free magazine.
-    pub fn run_supertile_quantum(
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
+    pub unsafe fn run_supertile_quantum(
         &self,
         st_idx: usize,
         worker_id: usize,
@@ -1284,8 +1310,8 @@ impl<const BLOCK_CAP: usize> SuperTileScheduler<BLOCK_CAP> {
                 let blk = self.blocks.get(blk_idx);
                 let len = (blk.len as usize).min(BIN_BLOCK_TRIS);
                 exec(&blk.entries[..len]);
+                self.blocks.free_local(worker_id, blk_idx);
             }
-            self.blocks.free_local(worker_id, blk_idx);
             ran += 1;
         }
         ran
@@ -1565,7 +1591,8 @@ mod tests {
             for _b in 0..BLOCKS_PER_ST {
                 for st in 0..NUM_STS {
                     let blk_idx = loop {
-                        if let Some(i) = s_prod.blocks.alloc_local(cp_id) {
+                        // SAFETY: single producer owns `CP_WORKER_ID` exclusively.
+                        if let Some(i) = unsafe { s_prod.blocks.alloc_local(cp_id) } {
                             break i;
                         }
                         thread::yield_now();
@@ -1584,7 +1611,8 @@ mod tests {
                     s_prod.enqueue_block(st, blk_idx);
                 }
             }
-            s_prod.blocks.flush_local(cp_id);
+            // SAFETY: single producer owns `CP_WORKER_ID` exclusively.
+            unsafe { s_prod.blocks.flush_local(cp_id) };
         });
 
         let mut workers = Vec::new();
@@ -1595,15 +1623,18 @@ mod tests {
             let seqs = Arc::clone(&last_seq);
             workers.push(thread::spawn(move || loop {
                 if let Some(st) = s.claim_supertile(wid) {
-                    s.run_supertile_quantum(st, wid, |entries| {
-                        for e in entries {
-                            let prev = seqs[st].swap(e.tri_idx, Ordering::SeqCst);
-                            assert_eq!(prev + 1, e.tri_idx, "out-of-order super-tile {st}");
-                            refs.fetch_add(1, Ordering::Relaxed);
-                        }
-                    });
+                    // SAFETY: each worker thread owns `wid` (0..8) exclusively.
+                    unsafe {
+                        s.run_supertile_quantum(st, wid, |entries| {
+                            for e in entries {
+                                let prev = seqs[st].swap(e.tri_idx, Ordering::SeqCst);
+                                assert_eq!(prev + 1, e.tri_idx, "out-of-order super-tile {st}");
+                                refs.fetch_add(1, Ordering::Relaxed);
+                            }
+                        });
+                    }
                 } else {
-                    s.blocks.flush_local(wid);
+                    unsafe { s.blocks.flush_local(wid) };
                     if done.load(Ordering::Acquire) && refs.load(Ordering::Acquire) >= TOTAL_REFS {
                         break;
                     }

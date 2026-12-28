@@ -1307,6 +1307,16 @@ impl<'a> WaveLowerer<'a> {
                     let z = self.splat_i32(0);
                     self.fb.def_var(loop_cont_var, z);
 
+                    // Enter loop cf_depth BEFORE emitting header instructions inside `clif_body`:
+                    // `clif_body` does not dominate `clif_merge`, and iteration 2+ runs with a
+                    // potentially divergent `exec_mask_var`, so header varying pulls must not
+                    // populate `fs_strip_varying_cache` and header stores must stay lane-masked.
+                    let saved_cf = self.cf_depth;
+                    let saved_blen = self.cf_boundary_labels.len();
+                    self.cf_boundary_labels.push(merge_block);
+                    self.cf_boundary_labels.push(continue_block);
+                    self.cf_depth = saved_cf + 1;
+
                     // Emit the loop header's non-Phi instructions ONCE here inside `clif_body`
                     // (only when at least one lane is active in the loop), zero-initializing any
                     // newly declared Cranelift variables in `pre_init_blk` so `clif_merge` stays
@@ -1345,11 +1355,6 @@ impl<'a> WaveLowerer<'a> {
                         self.maybe_seal(clif_hdr_term);
                     }
 
-                    let saved_cf = self.cf_depth;
-                    let saved_blen = self.cf_boundary_labels.len();
-                    self.cf_boundary_labels.push(merge_block);
-                    self.cf_boundary_labels.push(continue_block);
-                    self.cf_depth = saved_cf + 1;
                     match term {
                         BlockTerminator::Branch(target) => {
                             self.update_target_phis(cur_label, *target)?;
