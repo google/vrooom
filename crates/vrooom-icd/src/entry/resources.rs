@@ -2069,6 +2069,7 @@ impl VrooomDriver {
                 graphics::copy_buffer_to_image(&host_buf, &img, &p);
             }
         }
+        dev.cp_shared.graphics_arena.bump_track_epoch();
         if img.is_uncached_external {
             vrooom_jit::SharedCachePool::invalidate_textures_if_init();
         }
@@ -2243,6 +2244,7 @@ impl VrooomDriver {
             };
             graphics::copy_image(&src_img, &dst_img, &p);
         }
+        dev.cp_shared.graphics_arena.bump_track_epoch();
         if dst_img.is_uncached_external {
             vrooom_jit::SharedCachePool::invalidate_textures_if_init();
         }

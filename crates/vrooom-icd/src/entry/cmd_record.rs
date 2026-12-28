@@ -1523,6 +1523,7 @@ impl VrooomDriver {
                             }
                             override_attachment_count = cnt as u32;
                         } else {
+                            cb.tokens.oom_or_overflow = true;
                             override_attachment_count = 16;
                         }
                     } else {
@@ -1548,7 +1549,9 @@ impl VrooomDriver {
                     extra_bytes.extend_from_slice(&h.to_ne_bytes());
                 }
             } else {
-                // Keep header counts synchronized with empty extra payload on host OOM.
+                // Keep header counts synchronized with empty extra payload on host OOM and latch
+                // command-buffer error so `vkEndCommandBuffer` surfaces `VK_ERROR_OUT_OF_HOST_MEMORY`.
+                cb.tokens.oom_or_overflow = true;
                 total_clear_count = total_clear_count.min(16);
                 override_attachment_count = override_attachment_count.min(16);
                 extra_override_attachments.clear();

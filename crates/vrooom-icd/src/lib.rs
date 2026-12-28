@@ -413,6 +413,18 @@ fn is_supported_extension(name: &str) -> bool {
     INSTANCE_EXTENSIONS.contains(&name) || DEVICE_EXTENSIONS.contains(&name)
 }
 
+/// Extension filter for `vkGetInstanceProcAddr` / `vk_icdGetPhysicalDeviceProcAddr` when given a
+/// live `VkInstance` (Vulkan §4.1): instance-level extension commands require that extension to
+/// be enabled on `inst`, while device-level extension commands remain queryable whenever supported
+/// by the physical device.
+fn is_instance_proc_ext_enabled(inst: &VrooomInstance, name: &str) -> bool {
+    if INSTANCE_EXTENSIONS.contains(&name) {
+        inst.enabled_extensions.contains(name)
+    } else {
+        DEVICE_EXTENSIONS.contains(&name)
+    }
+}
+
 // ============================================================================
 // Dispatchable Instance / PhysicalDevice & WSI Surface Union
 // ============================================================================
@@ -547,7 +559,7 @@ pub unsafe extern "system" fn vk_icdNegotiateLoaderICDInterfaceVersion(
 
 #[no_mangle]
 pub unsafe extern "system" fn vk_icdGetPhysicalDeviceProcAddr(
-    _instance: sys::VkInstance,
+    instance: sys::VkInstance,
     p_name: *const c_char,
 ) -> sys::PFN_vkVoidFunction {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -557,19 +569,22 @@ pub unsafe extern "system" fn vk_icdGetPhysicalDeviceProcAddr(
         let Ok(name) = CStr::from_ptr(p_name).to_str() else {
             return None;
         };
+        let has_ext = |ext: &str| {
+            if instance.is_null() {
+                is_supported_extension(ext)
+            } else {
+                is_instance_proc_ext_enabled(&*(instance as *const VrooomInstance), ext)
+            }
+        };
         #[cfg(all(not(target_os = "android"), feature = "wsi"))]
         if name == "vkGetPhysicalDeviceXlibPresentationSupportKHR"
-            && is_supported_extension(wsi::VK_KHR_XLIB_SURFACE_EXTENSION_NAME)
+            && has_ext(wsi::VK_KHR_XLIB_SURFACE_EXTENSION_NAME)
         {
             return core::mem::transmute::<*const c_void, sys::PFN_vkVoidFunction>(
                 trampoline_vk_get_physical_device_xlib_presentation_support_khr as *const c_void,
             );
         }
-        dispatch::lookup_physical_device_proc::<VrooomDriver>(
-            name,
-            VROOOM_API_VERSION,
-            is_supported_extension,
-        )
+        dispatch::lookup_physical_device_proc::<VrooomDriver>(name, VROOOM_API_VERSION, has_ext)
     }))
     .unwrap_or(None)
 }
@@ -613,14 +628,16 @@ pub unsafe extern "system" fn vk_icdGetInstanceProcAddr(
                 is_supported_extension,
             )
         } else {
+            let inst = &*(instance as *const VrooomInstance);
+            let has_ext = |ext: &str| is_instance_proc_ext_enabled(inst, ext);
             #[cfg(target_os = "android")]
             if let Some(f) = android::lookup_android_instance_proc(name)
-                .or_else(|| android::lookup_android_device_proc(name, is_supported_extension))
+                .or_else(|| android::lookup_android_device_proc(name, has_ext))
             {
                 return Some(f);
             }
             #[cfg(all(not(target_os = "android"), feature = "wsi"))]
-            if is_supported_extension(wsi::VK_KHR_XLIB_SURFACE_EXTENSION_NAME) {
+            if has_ext(wsi::VK_KHR_XLIB_SURFACE_EXTENSION_NAME) {
                 match name {
                     "vkCreateXlibSurfaceKHR" => {
                         return core::mem::transmute::<*const c_void, sys::PFN_vkVoidFunction>(
@@ -636,11 +653,7 @@ pub unsafe extern "system" fn vk_icdGetInstanceProcAddr(
                     _ => {}
                 }
             }
-            dispatch::lookup_instance_proc::<VrooomDriver>(
-                name,
-                VROOOM_API_VERSION,
-                is_supported_extension,
-            )
+            dispatch::lookup_instance_proc::<VrooomDriver>(name, VROOOM_API_VERSION, has_ext)
         }
     }))
     .unwrap_or(None)
@@ -2829,5 +2842,361 @@ mod tests {
             VrooomDriver::destroy_device(dev, core::ptr::null());
             VrooomDriver::destroy_instance(inst, core::ptr::null());
         }
+    }
+
+    #[test]
+    fn gpl_merge_preserves_color_attachment_locations_across_fs_and_fo() {
+        let mut linked = GraphicsPipelineLibraryPart::default();
+        let mut fs_lib = GraphicsPipelineLibraryPart::default();
+        fs_lib.flags = sys::VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
+        fs_lib.color_attachment_locations = Some([2, 1, 0, 3, 4, 5, 6, 7]);
+
+        let mut fo_lib_none = GraphicsPipelineLibraryPart::default();
+        fo_lib_none.flags = sys::VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+        fo_lib_none.color_attachment_locations = None;
+
+        linked.merge_from(&fs_lib);
+        assert_eq!(
+            linked.color_attachment_locations,
+            Some([2, 1, 0, 3, 4, 5, 6, 7])
+        );
+        linked.merge_from(&fo_lib_none);
+        assert_eq!(
+            linked.color_attachment_locations,
+            Some([2, 1, 0, 3, 4, 5, 6, 7]),
+            "FO library with None must not clobber FS library's color_attachment_locations"
+        );
+
+        let mut fo_lib_some = GraphicsPipelineLibraryPart::default();
+        fo_lib_some.flags = sys::VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+        fo_lib_some.color_attachment_locations = Some([7, 6, 5, 4, 3, 2, 1, 0]);
+        linked.merge_from(&fo_lib_some);
+        assert_eq!(
+            linked.color_attachment_locations,
+            Some([7, 6, 5, 4, 3, 2, 1, 0])
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn non_android_sync_fd_export_consumes_temp_fd_and_uses_efd_semaphore() {
+        // 1. Export SYNC_FD must consume `temp_fd` first instead of returning an unsignaled perm_fd.
+        let sem = SemaphoreState::new_with_export(true);
+        let imported = unsafe {
+            libc::eventfd(
+                1,
+                libc::EFD_CLOEXEC | libc::EFD_NONBLOCK | libc::EFD_SEMAPHORE,
+            )
+        };
+        assert!(imported >= 0);
+        assert!(sem.import_fd(
+            imported,
+            sys::VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+            true,
+        ));
+        let exported = sem
+            .export_fd(sys::VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT)
+            .expect("export SYNC_FD should return imported temp_fd");
+        assert_eq!(exported, imported);
+        let mut val: u64 = 0;
+        let n = unsafe { libc::read(exported, (&mut val as *mut u64).cast(), 8) };
+        assert_eq!((n, val), (8, 1));
+        unsafe { libc::close(exported) };
+
+        // 2. Lazy `perm_fd` created on export must use `EFD_SEMAPHORE` (one signal per read).
+        let sem2 = SemaphoreState::new_with_export(false);
+        let dup_fd = sem2
+            .export_fd(sys::VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT)
+            .expect("lazy OPAQUE_FD export should succeed");
+        let two: u64 = 2;
+        assert_eq!(
+            unsafe { libc::write(dup_fd, (&two as *const u64).cast(), 8) },
+            8
+        );
+        let mut v1: u64 = 0;
+        let mut v2: u64 = 0;
+        assert_eq!(
+            unsafe { libc::read(dup_fd, (&mut v1 as *mut u64).cast(), 8) },
+            8
+        );
+        assert_eq!(
+            unsafe { libc::read(dup_fd, (&mut v2 as *mut u64).cast(), 8) },
+            8
+        );
+        assert_eq!((v1, v2), (1, 1), "lazy perm_fd must have EFD_SEMAPHORE");
+        unsafe { libc::close(dup_fd) };
+    }
+
+    #[test]
+    fn wait_semaphores_any_with_invalid_handles_and_host_copy_epoch_and_gipa_filter() {
+        // Create an instance WITHOUT `VK_EXT_debug_utils` or `VK_KHR_get_physical_device_properties2`.
+        let mut inst: sys::VkInstance = core::ptr::null_mut();
+        let ici = sys::VkInstanceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::create_instance(&ici, core::ptr::null(), &mut inst) },
+            sys::VK_SUCCESS
+        );
+
+        // P2-10: Disabled instance extensions return None, while core 1.1+ & device extensions return Some.
+        assert!(
+            unsafe { vk_icdGetInstanceProcAddr(inst, c"vkCreateDebugUtilsMessengerEXT".as_ptr(),) }
+                .is_none(),
+            "disabled instance extension proc must return None"
+        );
+        assert!(
+            unsafe {
+                vk_icdGetInstanceProcAddr(inst, c"vkGetPhysicalDeviceFeatures2KHR".as_ptr())
+            }
+            .is_none(),
+            "disabled KHR instance extension alias must return None"
+        );
+        assert!(
+            unsafe { vk_icdGetInstanceProcAddr(inst, c"vkGetPhysicalDeviceFeatures2".as_ptr()) }
+                .is_some(),
+            "core 1.1 proc must remain queryable"
+        );
+        assert!(
+            unsafe { vk_icdGetInstanceProcAddr(inst, c"vkCreateSwapchainKHR".as_ptr()) }.is_some(),
+            "device extension proc must remain queryable via vkGetInstanceProcAddr"
+        );
+
+        // Also verify enabling VK_EXT_debug_utils exposes its entrypoint.
+        let ext_name = c"VK_EXT_debug_utils".as_ptr();
+        let mut inst_dbg: sys::VkInstance = core::ptr::null_mut();
+        let ici_dbg = sys::VkInstanceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            enabledExtensionCount: 1,
+            ppEnabledExtensionNames: &ext_name,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::create_instance(&ici_dbg, core::ptr::null(), &mut inst_dbg) },
+            sys::VK_SUCCESS
+        );
+        assert!(
+            unsafe {
+                vk_icdGetInstanceProcAddr(inst_dbg, c"vkCreateDebugUtilsMessengerEXT".as_ptr())
+            }
+            .is_some(),
+            "enabled instance extension proc must return Some"
+        );
+        unsafe { VrooomDriver::destroy_instance(inst_dbg, core::ptr::null()) };
+
+        // Create device for P1-7 and P1-10 tests.
+        let mut pd: sys::VkPhysicalDevice = core::ptr::null_mut();
+        let mut pd_cnt = 1u32;
+        assert_eq!(
+            unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut pd_cnt, &mut pd) },
+            sys::VK_SUCCESS
+        );
+        let q_prio = 1.0f32;
+        let qci = sys::VkDeviceQueueCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            queueFamilyIndex: 0,
+            queueCount: 1,
+            pQueuePriorities: &q_prio,
+            ..Default::default()
+        };
+        let dci = sys::VkDeviceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &qci,
+            ..Default::default()
+        };
+        let mut dev: sys::VkDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pd, &dci, core::ptr::null(), &mut dev) },
+            sys::VK_SUCCESS
+        );
+
+        // P1-7: WAIT_ANY with timeout = u64::MAX and invalid semaphore handle must NOT hang.
+        let bad_sem = 0x1234_5678usize as sys::VkSemaphore;
+        let wait_val = 1u64;
+        let wi = sys::VkSemaphoreWaitInfo {
+            sType: sys::VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            flags: sys::VK_SEMAPHORE_WAIT_ANY_BIT,
+            semaphoreCount: 1,
+            pSemaphores: &bad_sem,
+            pValues: &wait_val,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::wait_semaphores(dev, &wi, u64::MAX) },
+            sys::VK_ERROR_INITIALIZATION_FAILED
+        );
+
+        // P1-10: `vkCopyMemoryToImage` and `vkCopyImageToImage` must bump `graphics_arena.track_epoch`.
+        let dev_ref = unsafe { &*(dev as *const VrooomDevice) };
+        let mut mem: sys::VkDeviceMemory = core::ptr::null_mut();
+        let mai = sys::VkMemoryAllocateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            allocationSize: 4096,
+            memoryTypeIndex: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::allocate_memory(dev, &mai, core::ptr::null(), &mut mem) },
+            sys::VK_SUCCESS
+        );
+        let mut img_a: sys::VkImage = core::ptr::null_mut();
+        let mut img_b: sys::VkImage = core::ptr::null_mut();
+        let img_ci = sys::VkImageCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            imageType: sys::VK_IMAGE_TYPE_2D,
+            format: sys::VK_FORMAT_D32_SFLOAT,
+            extent: sys::VkExtent3D {
+                width: 8,
+                height: 8,
+                depth: 1,
+            },
+            mipLevels: 1,
+            arrayLayers: 1,
+            samples: sys::VK_SAMPLE_COUNT_1_BIT,
+            tiling: sys::VK_IMAGE_TILING_OPTIMAL,
+            usage: sys::VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                | sys::VK_IMAGE_USAGE_HOST_TRANSFER_BIT,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::create_image(dev, &img_ci, core::ptr::null(), &mut img_a) },
+            sys::VK_SUCCESS
+        );
+        assert_eq!(
+            unsafe { VrooomDriver::create_image(dev, &img_ci, core::ptr::null(), &mut img_b) },
+            sys::VK_SUCCESS
+        );
+        assert_eq!(
+            unsafe { VrooomDriver::bind_image_memory(dev, img_a, mem, 0) },
+            sys::VK_SUCCESS
+        );
+        assert_eq!(
+            unsafe { VrooomDriver::bind_image_memory(dev, img_b, mem, 1024) },
+            sys::VK_SUCCESS
+        );
+
+        let depth_host = [0.25f32; 64];
+        let ep0 = dev_ref.cp_shared.graphics_arena.current_track_epoch();
+        let r_m2i = sys::VkMemoryToImageCopy {
+            sType: sys::VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY,
+            pHostPointer: depth_host.as_ptr().cast(),
+            imageSubresource: sys::VkImageSubresourceLayers {
+                aspectMask: sys::VK_IMAGE_ASPECT_DEPTH_BIT,
+                mipLevel: 0,
+                baseArrayLayer: 0,
+                layerCount: 1,
+            },
+            imageExtent: sys::VkExtent3D {
+                width: 8,
+                height: 8,
+                depth: 1,
+            },
+            ..Default::default()
+        };
+        let m2i = sys::VkCopyMemoryToImageInfo {
+            sType: sys::VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO,
+            dstImage: img_a,
+            dstImageLayout: sys::VK_IMAGE_LAYOUT_GENERAL,
+            regionCount: 1,
+            pRegions: &r_m2i,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::copy_memory_to_image(dev, &m2i) },
+            sys::VK_SUCCESS
+        );
+        let ep1 = dev_ref.cp_shared.graphics_arena.current_track_epoch();
+        assert!(ep1 > ep0, "copy_memory_to_image must bump track_epoch");
+
+        let r_i2i = sys::VkImageCopy2 {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+            srcSubresource: r_m2i.imageSubresource,
+            dstSubresource: r_m2i.imageSubresource,
+            extent: r_m2i.imageExtent,
+            ..Default::default()
+        };
+        let i2i = sys::VkCopyImageToImageInfo {
+            sType: sys::VK_STRUCTURE_TYPE_COPY_IMAGE_TO_IMAGE_INFO,
+            srcImage: img_a,
+            srcImageLayout: sys::VK_IMAGE_LAYOUT_GENERAL,
+            dstImage: img_b,
+            dstImageLayout: sys::VK_IMAGE_LAYOUT_GENERAL,
+            regionCount: 1,
+            pRegions: &r_i2i,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::copy_image_to_image(dev, &i2i) },
+            sys::VK_SUCCESS
+        );
+        let ep2 = dev_ref.cp_shared.graphics_arena.current_track_epoch();
+        assert!(ep2 > ep1, "copy_image_to_image must bump track_epoch");
+
+        unsafe {
+            VrooomDriver::destroy_image(dev, img_b, core::ptr::null());
+            VrooomDriver::destroy_image(dev, img_a, core::ptr::null());
+            VrooomDriver::free_memory(dev, mem, core::ptr::null());
+            VrooomDriver::destroy_device(dev, core::ptr::null());
+            VrooomDriver::destroy_instance(inst, core::ptr::null());
+        }
+    }
+
+    #[test]
+    fn point_polygon_mode_applies_depth_bias_before_depth_clamp() {
+        // Vulkan §26.9.2 / §26.10: z_ndc = 1.05, poly_bias = -0.1, depthClampEnable = true
+        // must clamp AFTER adding bias -> 0.95 (not clamp(1.05) + (-0.1) = 0.90).
+        let vp = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 64.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+            negative_one_to_one: false,
+        };
+        let clip_rect = PixelRect {
+            min_x: 0,
+            min_y: 0,
+            max_x: 64,
+            max_y: 64,
+        };
+        let mut pv = vrooom_rast::ClipVertex::default();
+        pv.pos = [0.0, 0.0, 1.05, 1.0];
+        pv.point_size = 4.0;
+        let mut q = vrooom_rast::expand_clipped_point_vulkan(&pv, &vp, false)
+            .expect("unclamped point quad");
+        for c in &mut q.corners {
+            c[2] += -0.1;
+        }
+        let opts = vrooom_rast::RasterOptions {
+            depth_clamp: true,
+            ..Default::default()
+        };
+        let mut tri = vrooom_rast::TriangleSetup::default();
+        let v = &q.endpoint_varyings[0];
+        assert!(tri.build_screen_triangle(
+            q.corners[0],
+            q.corners[1],
+            q.corners[2],
+            v,
+            v,
+            v,
+            &vp,
+            clip_rect,
+            0,
+            &opts,
+            q.is_point,
+            true,
+            q.point_min_x,
+            q.point_min_y,
+            q.point_inv_size,
+        ));
+        let z = tri.z0.clamp(tri.z_clamp_min, tri.z_clamp_max);
+        assert!(
+            (z - 0.95).abs() < 1e-5,
+            "POINT polygon mode must add poly_bias before depth clamp: got {z}, want 0.95"
+        );
     }
 }

@@ -596,9 +596,10 @@ impl CpTokenSink<'_> {
                     }
                 } else {
                     for pv in poly {
-                        if let Some(mut q) =
-                            expand_clipped_point_vulkan(pv, viewport, eff_depth_clamp_enable)
-                        {
+                        // Vulkan §26.9.2 / §26.10: polygon depth bias runs before depth clamping.
+                        // Keep `cz` unclamped during point expansion so `poly_bias` adds to the
+                        // un-clamped depth and `quad_opts.depth_clamp` clamps in `build_screen_triangle`.
+                        if let Some(mut q) = expand_clipped_point_vulkan(pv, viewport, false) {
                             q.is_front_facing = is_front;
                             if poly_bias != 0.0 {
                                 for c in &mut q.corners {
@@ -743,8 +744,10 @@ impl CpTokenSink<'_> {
                         if xfb_or_query_active {
                             self.record_xfb_gs_verts(&gs.xfb, s, &[v]);
                         }
-                        if s == rast_stream && !skip_rast {
+                        if s == rast_stream && !eff_rasterizer_discard {
                             rast_stream_prims += 1;
+                        }
+                        if s == rast_stream && !skip_rast {
                             let (vp, cr) = active_vps.get(v.viewport_index);
                             if v.layer < fb_layers && !cr.is_empty() {
                                 let target_slot = self.acquire_layer_state_slot(
@@ -817,8 +820,10 @@ impl CpTokenSink<'_> {
                             if xfb_or_query_active {
                                 self.record_xfb_gs_verts(&gs.xfb, s, &[p0, v]);
                             }
-                            if s == rast_stream && !skip_rast {
+                            if s == rast_stream && !eff_rasterizer_discard {
                                 rast_stream_prims += 1;
+                            }
+                            if s == rast_stream && !skip_rast {
                                 // Keep `(p0, v)` in draw order so line stipple always advances
                                 // forward along the segment; apply `provoking_vertex_last` by
                                 // sourcing viewport/layer/prim_id and flat varyings from `v`.
@@ -949,8 +954,10 @@ impl CpTokenSink<'_> {
                                 };
                                 self.record_xfb_gs_verts(&gs.xfb, s, &xfb_verts);
                             }
-                            if s == rast_stream && !skip_rast {
+                            if s == rast_stream && !eff_rasterizer_discard {
                                 rast_stream_prims += 1;
+                            }
+                            if s == rast_stream && !skip_rast {
                                 let (vp, cr) = active_vps.get(a.viewport_index);
                                 if a.layer < fb_layers && !cr.is_empty() {
                                     let target_slot = self.acquire_layer_state_slot(

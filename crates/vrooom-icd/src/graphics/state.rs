@@ -1202,6 +1202,9 @@ impl GraphicsPipelineLibraryPart {
             self.stencil_front = other.stencil_front;
             self.stencil_back = other.stencil_back;
             self.frag_view_index_from_device_index = other.frag_view_index_from_device_index;
+            if other.color_attachment_locations.is_some() {
+                self.color_attachment_locations = other.color_attachment_locations;
+            }
             if other.has_fs_multisample {
                 self.has_fs_multisample = true;
                 self.fs_rasterization_samples = other.fs_rasterization_samples;
@@ -1217,7 +1220,9 @@ impl GraphicsPipelineLibraryPart {
             self.color_blend_count = other.color_blend_count;
             self.blends = other.blends;
             self.color_write_disable = other.color_write_disable;
-            self.color_attachment_locations = other.color_attachment_locations;
+            if other.color_attachment_locations.is_some() {
+                self.color_attachment_locations = other.color_attachment_locations;
+            }
             self.logic_op_enable = other.logic_op_enable;
             self.logic_op = other.logic_op;
             self.static_blend_constants = other.static_blend_constants;

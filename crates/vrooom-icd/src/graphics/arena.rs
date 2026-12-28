@@ -905,11 +905,21 @@ impl GraphicsArena {
         let sub_y1 = ((st_rect.max_y - st_px_y + 7) >> 3).clamp(0, tps);
 
         if (cmd.aspect_mask & sys::VK_IMAGE_ASPECT_COLOR_BIT) != 0 {
-            let slot_idx = cmd.color_slot as usize;
+            let mut slot_idx = cmd.color_slot as usize;
+            if let Some(existing) = cache.color_slots.iter().position(|s| {
+                !s.base_ptr.is_null()
+                    && s.st_x == st_px_x
+                    && s.st_y == st_px_y
+                    && s.att.ptr == att.ptr
+                    && s.att.format == att.format
+                    && s.att.samples == att.samples
+            }) {
+                slot_idx = existing;
+            }
             let bound = if slot_idx < MAX_CACHED_COLOR_SLOTS {
                 if let Some((q_units, tile_bpp)) = cached_color_tile_layout(att.format, att.samples)
                 {
-                    let fc_opt = if slot_idx == 0
+                    let fc_opt = if cmd.color_slot == 0
                         && (is_cached_color_32_format(att.format)
                             || att.format == sys::VK_FORMAT_R8_UNORM)
                     {

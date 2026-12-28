@@ -2400,3 +2400,268 @@ fn explicit_and_implicit_lod_apply_clamped_mip_lod_bias() {
         }
     }
 }
+
+#[test]
+fn trilinear_wave_simd_truncated_paired_mip_matches_scalar() {
+    use crate::abi::DescriptorTable;
+    // Allocate only mip 0 (8x8 = 256 bytes); mip 1 offset sits at 256 so mip 1 is truncated (OOB).
+    // Trilinear sampling at LOD 0.5 must interpolate valid mip 0 with `robust_oob_texel` rather
+    // than discarding mip 0 and filling the whole output with OOB.
+    let mut mip0_data = [0u8; 8 * 8 * 4];
+    for px in mip0_data.chunks_exact_mut(4) {
+        px.copy_from_slice(&[200, 100, 50, 240]);
+    }
+    let mut desc = Box::new(DescriptorTable::default());
+    let mut img = DescriptorImageBinding::default();
+    img.ptr = mip0_data.as_mut_ptr();
+    img.size = mip0_data.len() as u64; // covers mip 0 only, NOT mip 1
+    img.width = 8;
+    img.height = 8;
+    img.depth = 1;
+    img.mip_count = 2;
+    img.layer_count = 1;
+    img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img.bpp = 4;
+    img.mip_offsets[0] = 0;
+    img.mip_strides[0] = 8 * 4;
+    img.mip_offsets[1] = 256;
+    img.mip_strides[1] = 4 * 4;
+    img.layer_stride = 256 + 64;
+    desc.images[0][0] = img;
+
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.mag_filter = VK_FILTER_LINEAR;
+    samp.min_filter = VK_FILTER_LINEAR;
+    samp.mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.max_lod = 4.0;
+    desc.samplers[0][0] = samp;
+
+    // Test both uniform-mip wave (all quads at LOD 0.5) and divergent-mip wave (quad 0 at LOD 0.0,
+    // quad 1 at LOD 0.5, quad 2 at LOD 1.0 -> exercises both HAS_QUAD4_FAST and generic divergent).
+    for (case_name, quad_lods) in [
+        ("uniform_trilinear", [0.5f32, 0.5, 0.5, 0.5]),
+        ("divergent_trilinear", [0.0f32, 0.5, 1.0, 0.25]),
+    ] {
+        let mut req = TexWaveRequest {
+            img: &desc.images[0][0],
+            samp: &desc.samplers[0][0],
+            flags: SAMPLE_FLAG_EXPLICIT_LOD,
+            lane_count: 16,
+            active_quad_mask: 0xF,
+            lod_offset: 0.0,
+            _pad0: 0,
+            _pad: [0; 8],
+            data: [[0.0; 64]; 4],
+        };
+        for q in 0..4usize {
+            for l in 0..4usize {
+                req.data[0][q * 4 + l] = 0.25 + (l as f32) * 0.1;
+                req.data[1][q * 4 + l] = 0.25 + (q as f32) * 0.1;
+                req.data[3][q * 4 + l] = quad_lods[q];
+            }
+        }
+        let u_copy = req.data[0];
+        let v_copy = req.data[1];
+        let lod_copy = req.data[3];
+        unsafe { select_wave_2d_mip(false, false, true, wave_simd::ADDR_CLAMP)(&mut req) };
+
+        for q in 0..4usize {
+            let b = q * 4;
+            let mut sc = [0.0f32; 16];
+            vrooom_sample_2d_quad(
+                &*desc,
+                0,
+                0,
+                u_copy[b..b + 4].as_ptr(),
+                v_copy[b..b + 4].as_ptr(),
+                lod_copy[b..b + 4].as_ptr(),
+                SAMPLE_FLAG_EXPLICIT_LOD | SAMPLE_FLAG_CONST_OFFSET,
+                sc.as_mut_ptr(),
+            );
+            for l in 0..4usize {
+                for ch in 0..4usize {
+                    let got = req.data[ch][b + l];
+                    let exp = sc[ch * 4 + l];
+                    assert!(
+                        (got - exp).abs() < 1e-3,
+                        "{case_name} q={q} l={l} ch={ch}: wave={got} vs scalar={exp}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn compressed_2d_truncated_alpha_and_wave_block_cache_parity() {
+    use crate::abi::{DescriptorTable, MAX_MIP_LEVELS};
+    use crate::bc::{
+        VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGB_UNORM_BLOCK, VK_FORMAT_BC3_UNORM_BLOCK,
+    };
+    use crate::etc2::VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
+    use vrooom_vk::sys::{VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_FORMAT_ASTC_4x4_UNORM_BLOCK};
+    // 1. Truncated 4-channel compressed textures must return robust_oob_texel alpha = 0.0
+    //    (whereas 3-channel BC1_RGB returns alpha = 1.0).
+    let mut dummy = [0u8; 4]; // smaller than any 8/16-byte block -> triggers truncated OOB path
+    let samp = DescriptorSamplerBinding {
+        mag_filter: 0,
+        min_filter: 0,
+        mipmap_mode: 0,
+        address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        max_lod: 4.0,
+        ..Default::default()
+    };
+    let u4 = [0.25f32; 4];
+    let v4 = [0.25f32; 4];
+    for &(fmt, bpp, bw, bh, expected_alpha) in &[
+        (
+            VK_FORMAT_ASTC_4x4_UNORM_BLOCK as u32,
+            16u32,
+            4u8,
+            4u8,
+            0.0f32,
+        ),
+        (VK_FORMAT_ASTC_4x4_SRGB_BLOCK as u32, 16, 4, 4, 0.0),
+        (VK_FORMAT_BC3_UNORM_BLOCK, 16, 4, 4, 0.0),
+        (VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, 16, 4, 4, 0.0),
+        (VK_FORMAT_BC1_RGB_UNORM_BLOCK, 8, 4, 4, 1.0),
+    ] {
+        let img = DescriptorImageBinding {
+            ptr: dummy.as_mut_ptr(),
+            size: dummy.len() as u64,
+            width: 4,
+            height: 4,
+            depth: 1,
+            mip_count: 1,
+            layer_count: 1,
+            format: fmt,
+            bpp,
+            block_w: bw,
+            block_h: bh,
+            mip_strides: {
+                let mut s = [0u32; MAX_MIP_LEVELS];
+                s[0] = bpp;
+                s
+            },
+            layer_stride: bpp as u64,
+            ..Default::default()
+        };
+        let out = unsafe {
+            if fmt == VK_FORMAT_ASTC_4x4_UNORM_BLOCK as u32 {
+                quad_fast::sample_quad_astc_unorm_soa(&img, &samp, 0, 0, &u4, &v4, false)
+            } else if fmt == VK_FORMAT_ASTC_4x4_SRGB_BLOCK as u32 {
+                quad_fast::sample_quad_compressed_8bit_soa::<
+                    { quad_fast::COMPRESSED_CODEC_ASTC },
+                    true,
+                >(&img, &samp, 0, 0, &u4, &v4, false)
+            } else if fmt == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK {
+                quad_fast::sample_quad_compressed_8bit_soa::<
+                    { quad_fast::COMPRESSED_CODEC_ETC2 },
+                    false,
+                >(&img, &samp, 0, 0, &u4, &v4, false)
+            } else {
+                quad_fast::sample_quad_compressed_8bit_soa::<
+                    { quad_fast::COMPRESSED_CODEC_BC },
+                    false,
+                >(&img, &samp, 0, 0, &u4, &v4, false)
+            }
+        };
+        assert_eq!(
+            out[3], [expected_alpha; 4],
+            "truncated compressed format {fmt} returned wrong alpha {:?}",
+            out[3]
+        );
+    }
+
+    // 2. Multi-quad wave block cache reuse across multiple blocks & mip levels (BC1_RGBA_UNORM)
+    //    must match per-quad scalar sampling bit-for-bit.
+    // 8x8 mip 0 (4 blocks = 32B) + 4x4 mip 1 (1 block = 8B) = 40 bytes.
+    let mut bc_data = [0u8; 40];
+    for (idx, blk) in bc_data.chunks_exact_mut(8).enumerate() {
+        let c0: u16 = ((idx as u16 * 7 + 5) << 11) | ((idx as u16 * 11 + 3) << 5) | 0x1F;
+        let c1: u16 = ((idx as u16 * 3 + 1) << 11) | 0x0010;
+        blk[0..2].copy_from_slice(&c0.to_le_bytes());
+        blk[2..4].copy_from_slice(&c1.to_le_bytes());
+        blk[4..8].copy_from_slice(&(0xE4E4_1B1Bu32 ^ ((idx as u32) * 0x1111_1111)).to_le_bytes());
+    }
+    let mut desc = Box::new(DescriptorTable::default());
+    let mut img = DescriptorImageBinding {
+        ptr: bc_data.as_mut_ptr(),
+        size: bc_data.len() as u64,
+        width: 8,
+        height: 8,
+        depth: 1,
+        mip_count: 2,
+        layer_count: 1,
+        format: VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
+        bpp: 8,
+        block_w: 4,
+        block_h: 4,
+        layout_kind: crate::abi::IMG_LAYOUT_BC,
+        layer_stride: 40,
+        ..Default::default()
+    };
+    img.mip_offsets[0] = 0;
+    img.mip_strides[0] = 16; // 2 blocks wide * 8B
+    img.mip_offsets[1] = 32;
+    img.mip_strides[1] = 8; // 1 block wide * 8B
+    desc.images[0][0] = img;
+    let mut samp_lin = samp;
+    samp_lin.mag_filter = VK_FILTER_LINEAR;
+    samp_lin.min_filter = VK_FILTER_LINEAR;
+    samp_lin.mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    desc.samplers[0][0] = samp_lin;
+
+    let mut req = TexWaveRequest {
+        img: &desc.images[0][0],
+        samp: &desc.samplers[0][0],
+        flags: 0,
+        lane_count: 64,
+        active_quad_mask: 0xFFFF,
+        lod_offset: 0.0,
+        _pad0: 0,
+        _pad: [0; 8],
+        data: [[0.0; 64]; 4],
+    };
+    for q in 0..16usize {
+        // Alternate small and large footprints across quads so block & mip cache switch cleanly.
+        let step = if q % 3 == 0 { 0.05 } else { 0.25 };
+        let u0 = ((q & 3) as f32) * 0.25 + 0.05;
+        let v0 = ((q >> 2) as f32) * 0.25 + 0.05;
+        let b = q * 4;
+        req.data[0][b..b + 4].copy_from_slice(&[u0, u0 + step, u0, u0 + step]);
+        req.data[1][b..b + 4].copy_from_slice(&[v0, v0, v0 + step, v0 + step]);
+    }
+    let u_copy = req.data[0];
+    let v_copy = req.data[1];
+    unsafe { select_wave_compressed_bc_8bit(false)(&mut req) };
+
+    let zero4 = [0.0f32; 4];
+    for q in 0..16usize {
+        let b = q * 4;
+        let mut sc = [0.0f32; 16];
+        vrooom_sample_2d_quad(
+            &*desc,
+            0,
+            0,
+            u_copy[b..b + 4].as_ptr(),
+            v_copy[b..b + 4].as_ptr(),
+            zero4.as_ptr(),
+            SAMPLE_FLAG_CONST_OFFSET,
+            sc.as_mut_ptr(),
+        );
+        for l in 0..4usize {
+            for ch in 0..4usize {
+                assert!(
+                    (req.data[ch][b + l] - sc[ch * 4 + l]).abs() < 1e-4,
+                    "BC wave cache mismatch q={q} l={l} ch={ch}: wave={} vs scalar={}",
+                    req.data[ch][b + l],
+                    sc[ch * 4 + l]
+                );
+            }
+        }
+    }
+}

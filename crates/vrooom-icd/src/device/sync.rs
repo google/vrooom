@@ -1096,6 +1096,21 @@ impl SemaphoreState {
             }
             #[cfg(not(target_os = "android"))]
             {
+                // If a temporary payload is active (e.g. from a prior SYNC_FD import), export
+                // and consume it first so the semaphore resets back to its permanent payload.
+                if let Some(tfd) = g.temp_fd.take() {
+                    g.signaled = false;
+                    if tfd >= 0 {
+                        return Some(tfd);
+                    }
+                    let efd = unsafe {
+                        libc::eventfd(
+                            1,
+                            libc::EFD_CLOEXEC | libc::EFD_NONBLOCK | libc::EFD_SEMAPHORE,
+                        )
+                    };
+                    return (efd >= 0).then_some(efd);
+                }
                 // Check whether already signaled (locally or via eventfd).
                 let mut is_sig = g.signaled;
                 if let Some(efd) = g.perm_fd {
@@ -1107,14 +1122,23 @@ impl SemaphoreState {
                 }
                 if is_sig {
                     g.signaled = false;
-                    let efd = unsafe { libc::eventfd(1, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+                    let efd = unsafe {
+                        libc::eventfd(
+                            1,
+                            libc::EFD_CLOEXEC | libc::EFD_NONBLOCK | libc::EFD_SEMAPHORE,
+                        )
+                    };
                     return (efd >= 0).then_some(efd);
                 }
                 let efd = match g.perm_fd {
                     Some(fd) => fd,
                     None => {
-                        let fd =
-                            unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+                        let fd = unsafe {
+                            libc::eventfd(
+                                0,
+                                libc::EFD_CLOEXEC | libc::EFD_NONBLOCK | libc::EFD_SEMAPHORE,
+                            )
+                        };
                         if fd < 0 {
                             return None;
                         }
@@ -1137,7 +1161,12 @@ impl SemaphoreState {
                 Some(fd) => fd,
                 None => {
                     let init = if g.signaled { 1 } else { 0 };
-                    let fd = unsafe { libc::eventfd(init, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+                    let fd = unsafe {
+                        libc::eventfd(
+                            init,
+                            libc::EFD_CLOEXEC | libc::EFD_NONBLOCK | libc::EFD_SEMAPHORE,
+                        )
+                    };
                     if fd < 0 {
                         return None;
                     }

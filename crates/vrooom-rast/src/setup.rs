@@ -700,6 +700,7 @@ pub fn precheck_triangle_pretransformed(
 /// `floor` call that baseline x86-64 builds would make.
 #[inline(always)]
 pub(crate) fn tile_origin_px(v: f32) -> i32 {
+    debug_assert!((-8_388_608.0..=8_388_608.0).contains(&v));
     let t = v as i32;
     (t - i32::from(v < t as f32)) & !7
 }

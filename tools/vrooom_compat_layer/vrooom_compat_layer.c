@@ -236,6 +236,7 @@ typedef struct InstanceData {
     PFN_vkGetPhysicalDeviceImageFormatProperties GetPhysicalDeviceImageFormatProperties;
     PFN_vkGetPhysicalDeviceImageFormatProperties2 GetPhysicalDeviceImageFormatProperties2;
     PFN_vkGetPhysicalDeviceImageFormatProperties2KHR GetPhysicalDeviceImageFormatProperties2KHR;
+    PFN_vkGetPhysicalDeviceMultisamplePropertiesEXT GetPhysicalDeviceMultisamplePropertiesEXT;
     struct InstanceData* next;
 } InstanceData;
 
@@ -520,6 +521,18 @@ static void clamp_properties_10(VkPhysicalDeviceProperties* p) {
     if (l->maxComputeWorkGroupSize[2] > 64) l->maxComputeWorkGroupSize[2] = 64;
     if (l->maxComputeWorkGroupInvocations > 1024) l->maxComputeWorkGroupInvocations = 1024;
     if (l->maxMemoryAllocationCount > 16384) l->maxMemoryAllocationCount = 16384;
+    if (l->pointSizeRange[1] > 512.0f) l->pointSizeRange[1] = 512.0f;
+    if (l->pointSizeRange[0] > l->pointSizeRange[1]) l->pointSizeRange[0] = l->pointSizeRange[1];
+    if (l->lineWidthRange[1] > 64.0f) l->lineWidthRange[1] = 64.0f;
+    if (l->lineWidthRange[0] > l->lineWidthRange[1]) l->lineWidthRange[0] = l->lineWidthRange[1];
+    if (l->viewportBoundsRange[0] < -32768.0f) l->viewportBoundsRange[0] = -32768.0f;
+    if (l->viewportBoundsRange[1] > 32767.0f) l->viewportBoundsRange[1] = 32767.0f;
+    if (l->discreteQueuePriorities > 2) l->discreteQueuePriorities = 2;
+    l->sparseAddressSpaceSize = 0;
+    if (l->minTexelOffset < -8) l->minTexelOffset = -8;
+    if (l->maxTexelOffset > 7) l->maxTexelOffset = 7;
+    if (l->minTexelGatherOffset < -32) l->minTexelGatherOffset = -32;
+    if (l->maxTexelGatherOffset > 31) l->maxTexelGatherOffset = 31;
     l->strictLines = VK_FALSE;
     // Align offsets to VROOOM's 64-byte minimum alignment so UBO/SSBO offsets are valid on both!
     if (l->minMemoryMapAlignment < 64) l->minMemoryMapAlignment = 64;
@@ -530,6 +543,50 @@ static void clamp_properties_10(VkPhysicalDeviceProperties* p) {
     if (l->optimalBufferCopyOffsetAlignment < 64) l->optimalBufferCopyOffsetAlignment = 64;
     if (l->optimalBufferCopyRowPitchAlignment < 64) l->optimalBufferCopyRowPitchAlignment = 64;
     if (l->nonCoherentAtomSize < 64) l->nonCoherentAtomSize = 64;
+}
+
+static int is_supported_host_image_copy_layout(VkImageLayout layout) {
+    switch (layout) {
+        case VK_IMAGE_LAYOUT_GENERAL:
+        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+#ifdef VK_KHR_dynamic_rendering_local_read
+        case VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR:
+#elif defined(VK_VERSION_1_4)
+        case VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ:
+#endif
+        case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static void filter_host_image_copy_layouts(uint32_t* pCount, VkImageLayout* pLayouts) {
+    if (!pCount) return;
+    if (!pLayouts) {
+        if (*pCount > 17) *pCount = 17;
+        return;
+    }
+    uint32_t dst = 0;
+    for (uint32_t i = 0; i < *pCount; ++i) {
+        if (is_supported_host_image_copy_layout(pLayouts[i])) {
+            pLayouts[dst++] = pLayouts[i];
+        }
+    }
+    *pCount = dst;
 }
 
 static void clamp_properties_pnext(void* pNext) {
@@ -585,6 +642,8 @@ static void clamp_properties_pnext(void* pNext) {
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) {
             VkPhysicalDeviceVulkan12Properties* p12 = (VkPhysicalDeviceVulkan12Properties*)s;
             p12->framebufferIntegerColorSampleCounts &= kSupportedSamples;
+            p12->filterMinmaxSingleComponentFormats = VK_FALSE;
+            p12->filterMinmaxImageComponentMapping = VK_FALSE;
             p12->shaderDenormFlushToZeroFloat16 = VK_FALSE;
             p12->shaderDenormFlushToZeroFloat32 = VK_FALSE;
             p12->shaderDenormFlushToZeroFloat64 = VK_FALSE;
@@ -763,6 +822,21 @@ static void clamp_properties_pnext(void* pNext) {
             if (p14->maxCombinedImageSamplerDescriptorCount > 1) {
                 p14->maxCombinedImageSamplerDescriptorCount = 1;
             }
+            filter_host_image_copy_layouts(&p14->copySrcLayoutCount, p14->pCopySrcLayouts);
+            filter_host_image_copy_layouts(&p14->copyDstLayoutCount, p14->pCopyDstLayouts);
+#endif
+#ifdef VK_EXT_host_image_copy
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES_EXT) {
+            VkPhysicalDeviceHostImageCopyPropertiesEXT* hic =
+                (VkPhysicalDeviceHostImageCopyPropertiesEXT*)s;
+            filter_host_image_copy_layouts(&hic->copySrcLayoutCount, hic->pCopySrcLayouts);
+            filter_host_image_copy_layouts(&hic->copyDstLayoutCount, hic->pCopyDstLayouts);
+#elif defined(VK_VERSION_1_4)
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES) {
+            VkPhysicalDeviceHostImageCopyProperties* hic =
+                (VkPhysicalDeviceHostImageCopyProperties*)s;
+            filter_host_image_copy_layouts(&hic->copySrcLayoutCount, hic->pCopySrcLayouts);
+            filter_host_image_copy_layouts(&hic->copyDstLayoutCount, hic->pCopyDstLayouts);
 #endif
 #ifdef VK_KHR_maintenance5
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR) {
@@ -846,9 +920,176 @@ static void clamp_properties_pnext(void* pNext) {
             if (tb->uniformTexelBufferOffsetAlignmentBytes < 64) {
                 tb->uniformTexelBufferOffsetAlignmentBytes = 64;
             }
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES) {
+            VkPhysicalDeviceSamplerFilterMinmaxProperties* mm =
+                (VkPhysicalDeviceSamplerFilterMinmaxProperties*)s;
+            mm->filterMinmaxSingleComponentFormats = VK_FALSE;
+            mm->filterMinmaxImageComponentMapping = VK_FALSE;
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES) {
+            VkPhysicalDeviceProtectedMemoryProperties* pm =
+                (VkPhysicalDeviceProtectedMemoryProperties*)s;
+            pm->protectedNoFault = VK_FALSE;
+#ifdef VK_KHR_acceleration_structure
+        } else if (s->sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR) {
+            VkPhysicalDeviceAccelerationStructurePropertiesKHR* as =
+                (VkPhysicalDeviceAccelerationStructurePropertiesKHR*)s;
+            if (as->maxGeometryCount > (1ULL << 24)) as->maxGeometryCount = 1ULL << 24;
+            if (as->maxInstanceCount > (1ULL << 24)) as->maxInstanceCount = 1ULL << 24;
+            if (as->maxPrimitiveCount > (1ULL << 29)) as->maxPrimitiveCount = 1ULL << 29;
+            if (as->maxPerStageDescriptorAccelerationStructures > 500000) {
+                as->maxPerStageDescriptorAccelerationStructures = 500000;
+            }
+            if (as->maxPerStageDescriptorUpdateAfterBindAccelerationStructures > 500000) {
+                as->maxPerStageDescriptorUpdateAfterBindAccelerationStructures = 500000;
+            }
+            if (as->maxDescriptorSetAccelerationStructures > 500000) {
+                as->maxDescriptorSetAccelerationStructures = 500000;
+            }
+            if (as->maxDescriptorSetUpdateAfterBindAccelerationStructures > 500000) {
+                as->maxDescriptorSetUpdateAfterBindAccelerationStructures = 500000;
+            }
+            if (as->minAccelerationStructureScratchOffsetAlignment < 256) {
+                as->minAccelerationStructureScratchOffsetAlignment = 256;
+            }
+#endif
+#ifdef VK_EXT_transform_feedback
+        } else if (s->sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT) {
+            VkPhysicalDeviceTransformFeedbackPropertiesEXT* tf =
+                (VkPhysicalDeviceTransformFeedbackPropertiesEXT*)s;
+            if (tf->maxTransformFeedbackStreams > 4) tf->maxTransformFeedbackStreams = 4;
+            if (tf->maxTransformFeedbackBuffers > 4) tf->maxTransformFeedbackBuffers = 4;
+            if (tf->maxTransformFeedbackBufferSize > (1ULL << 30)) {
+                tf->maxTransformFeedbackBufferSize = 1ULL << 30;
+            }
+            if (tf->maxTransformFeedbackStreamDataSize > 512) {
+                tf->maxTransformFeedbackStreamDataSize = 512;
+            }
+            if (tf->maxTransformFeedbackBufferDataSize > 512) {
+                tf->maxTransformFeedbackBufferDataSize = 512;
+            }
+            if (tf->maxTransformFeedbackBufferDataStride > 2048) {
+                tf->maxTransformFeedbackBufferDataStride = 2048;
+            }
+#endif
+#ifdef VK_EXT_custom_border_color
+        } else if (s->sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT) {
+            VkPhysicalDeviceCustomBorderColorPropertiesEXT* cb =
+                (VkPhysicalDeviceCustomBorderColorPropertiesEXT*)s;
+            if (cb->maxCustomBorderColorSamplers > 4096) cb->maxCustomBorderColorSamplers = 4096;
+#endif
+#ifdef VK_KHR_maintenance9
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_9_PROPERTIES_KHR) {
+            VkPhysicalDeviceMaintenance9PropertiesKHR* m9 =
+                (VkPhysicalDeviceMaintenance9PropertiesKHR*)s;
+            m9->image2DViewOf3DSparse = VK_FALSE;
+#endif
+#ifdef VK_KHR_maintenance10
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_10_PROPERTIES_KHR) {
+            VkPhysicalDeviceMaintenance10PropertiesKHR* m10 =
+                (VkPhysicalDeviceMaintenance10PropertiesKHR*)s;
+            m10->resolveSrgbFormatSupportsTransferFunctionControl = VK_FALSE;
+#endif
+#ifdef VK_KHR_compute_shader_derivatives
+        } else if (s->sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_PROPERTIES_KHR) {
+            VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR* csd =
+                (VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR*)s;
+            csd->meshAndTaskShaderDerivatives = VK_FALSE;
+#endif
+#ifdef VK_KHR_pipeline_binary
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_PROPERTIES_KHR) {
+            VkPhysicalDevicePipelineBinaryPropertiesKHR* pb =
+                (VkPhysicalDevicePipelineBinaryPropertiesKHR*)s;
+            pb->pipelineBinaryPrefersInternalCache = VK_FALSE;
+            pb->pipelineBinaryPrecompiledInternalCache = VK_FALSE;
+            pb->pipelineBinaryCompressedData = VK_FALSE;
+#endif
         }
         s = s->pNext;
     }
+}
+
+static int is_compressed_format(VkFormat f) {
+    return (f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
+}
+
+static int is_ycbcr_format(VkFormat f) {
+    return (f >= VK_FORMAT_G8B8G8R8_422_UNORM && f <= VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM);
+}
+
+static int is_multiplane_ycbcr_format(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM:
+        case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
+        case VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM:
+        case VK_FORMAT_G8_B8R8_2PLANE_422_UNORM:
+        case VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM:
+        case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16:
+        case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
+        case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16:
+        case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16:
+        case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16:
+        case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16:
+        case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16:
+        case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16:
+        case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16:
+        case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16:
+        case VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM:
+        case VK_FORMAT_G16_B16R16_2PLANE_420_UNORM:
+        case VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM:
+        case VK_FORMAT_G16_B16R16_2PLANE_422_UNORM:
+        case VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static void clamp_image_format_properties(
+    VkFormat format,
+    VkImageType type,
+    VkImageTiling tiling,
+    VkImageCreateFlags flags,
+    VkImageFormatProperties* p) {
+    if (!p) return;
+    if (type == VK_IMAGE_TYPE_1D) {
+        if (p->maxExtent.width > 16384) p->maxExtent.width = 16384;
+        if (p->maxExtent.height > 1) p->maxExtent.height = 1;
+        if (p->maxExtent.depth > 1) p->maxExtent.depth = 1;
+        if (p->maxMipLevels > 15) p->maxMipLevels = 15;
+        if (p->maxArrayLayers > 2048) p->maxArrayLayers = 2048;
+    } else if (type == VK_IMAGE_TYPE_2D) {
+        if (p->maxExtent.width > 16384) p->maxExtent.width = 16384;
+        if (p->maxExtent.height > 16384) p->maxExtent.height = 16384;
+        if (p->maxExtent.depth > 1) p->maxExtent.depth = 1;
+        uint32_t max_mips = is_multiplane_ycbcr_format(format) ? 1u : 15u;
+        if (p->maxMipLevels > max_mips) p->maxMipLevels = max_mips;
+        if (p->maxArrayLayers > 2048) p->maxArrayLayers = 2048;
+    } else if (type == VK_IMAGE_TYPE_3D) {
+        if (p->maxExtent.width > 2048) p->maxExtent.width = 2048;
+        if (p->maxExtent.height > 2048) p->maxExtent.height = 2048;
+        if (p->maxExtent.depth > 2048) p->maxExtent.depth = 2048;
+        if (p->maxMipLevels > 12) p->maxMipLevels = 12;
+        if (p->maxArrayLayers > 1) p->maxArrayLayers = 1;
+    }
+    if (tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && p->maxMipLevels > 1) {
+        p->maxMipLevels = 1;
+    }
+    int supports_4x =
+        (type == VK_IMAGE_TYPE_2D) &&
+        !is_compressed_format(format) &&
+        !is_ycbcr_format(format) &&
+        format != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 &&
+        format != VK_FORMAT_R10X6_UNORM_PACK16 &&
+        format != VK_FORMAT_R10X6G10X6_UNORM_2PACK16 &&
+        tiling != VK_IMAGE_TILING_LINEAR &&
+        tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+        (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) == 0;
+    p->sampleCounts &=
+        supports_4x ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT) : VK_SAMPLE_COUNT_1_BIT;
 }
 
 LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL compat_PreInstanceEnumerateInstanceExtensionProperties(
@@ -951,6 +1192,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL compat_EnumerateDeviceExtensionProperties(
 static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceFeatures(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures* pFeatures) {
     InstanceData* id = find_instance(physicalDevice);
+    if (!id || !id->GetPhysicalDeviceFeatures) return;
     id->GetPhysicalDeviceFeatures(physicalDevice, pFeatures);
     clamp_features_10(pFeatures);
 }
@@ -958,6 +1200,7 @@ static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceFeatures(
 static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceFeatures2(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures) {
     InstanceData* id = find_instance(physicalDevice);
+    if (!id || !id->GetPhysicalDeviceFeatures2) return;
     id->GetPhysicalDeviceFeatures2(physicalDevice, pFeatures);
     if (pFeatures) {
         clamp_features_10(&pFeatures->features);
@@ -968,10 +1211,13 @@ static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceFeatures2(
 static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceFeatures2KHR(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures) {
     InstanceData* id = find_instance(physicalDevice);
+    if (!id) return;
     if (id->GetPhysicalDeviceFeatures2KHR) {
         id->GetPhysicalDeviceFeatures2KHR(physicalDevice, pFeatures);
     } else if (id->GetPhysicalDeviceFeatures2) {
         id->GetPhysicalDeviceFeatures2(physicalDevice, pFeatures);
+    } else {
+        return;
     }
     if (pFeatures) {
         clamp_features_10(&pFeatures->features);
@@ -982,6 +1228,7 @@ static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceFeatures2KHR(
 static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceProperties(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties* pProperties) {
     InstanceData* id = find_instance(physicalDevice);
+    if (!id || !id->GetPhysicalDeviceProperties) return;
     id->GetPhysicalDeviceProperties(physicalDevice, pProperties);
     clamp_properties_10(pProperties);
 }
@@ -989,6 +1236,7 @@ static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceProperties(
 static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceProperties2(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties) {
     InstanceData* id = find_instance(physicalDevice);
+    if (!id || !id->GetPhysicalDeviceProperties2) return;
     id->GetPhysicalDeviceProperties2(physicalDevice, pProperties);
     if (pProperties) {
         clamp_properties_10(&pProperties->properties);
@@ -999,14 +1247,42 @@ static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceProperties2(
 static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceProperties2KHR(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties) {
     InstanceData* id = find_instance(physicalDevice);
+    if (!id) return;
     if (id->GetPhysicalDeviceProperties2KHR) {
         id->GetPhysicalDeviceProperties2KHR(physicalDevice, pProperties);
     } else if (id->GetPhysicalDeviceProperties2) {
         id->GetPhysicalDeviceProperties2(physicalDevice, pProperties);
+    } else {
+        return;
     }
     if (pProperties) {
         clamp_properties_10(&pProperties->properties);
         clamp_properties_pnext(pProperties->pNext);
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceMultisamplePropertiesEXT(
+    VkPhysicalDevice physicalDevice,
+    VkSampleCountFlagBits samples,
+    VkMultisamplePropertiesEXT* pMultisampleProperties) {
+    InstanceData* id = find_instance(physicalDevice);
+    if (id && id->GetPhysicalDeviceMultisamplePropertiesEXT) {
+        id->GetPhysicalDeviceMultisamplePropertiesEXT(
+            physicalDevice, samples, pMultisampleProperties);
+    }
+    if (pMultisampleProperties) {
+        int supported = (samples & (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)) != 0;
+        if (!supported) {
+            pMultisampleProperties->maxSampleLocationGridSize.width = 0;
+            pMultisampleProperties->maxSampleLocationGridSize.height = 0;
+        } else {
+            if (pMultisampleProperties->maxSampleLocationGridSize.width > 1) {
+                pMultisampleProperties->maxSampleLocationGridSize.width = 1;
+            }
+            if (pMultisampleProperties->maxSampleLocationGridSize.height > 1) {
+                pMultisampleProperties->maxSampleLocationGridSize.height = 1;
+            }
+        }
     }
 }
 
@@ -1019,18 +1295,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL compat_GetPhysicalDeviceImageFormatPropert
     VkImageCreateFlags flags,
     VkImageFormatProperties* pImageFormatProperties) {
     InstanceData* id = find_instance(physicalDevice);
+    if (!id || !id->GetPhysicalDeviceImageFormatProperties) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     VkResult res = id->GetPhysicalDeviceImageFormatProperties(
         physicalDevice, format, type, tiling, usage, flags, pImageFormatProperties);
     if (res == VK_SUCCESS && pImageFormatProperties) {
-        pImageFormatProperties->sampleCounts &= (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT);
-        if (tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
-            tiling == VK_IMAGE_TILING_LINEAR) {
-            pImageFormatProperties->sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
-        }
-        if (tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
-            pImageFormatProperties->maxMipLevels > 1) {
-            pImageFormatProperties->maxMipLevels = 1;
-        }
+        clamp_image_format_properties(format, type, tiling, flags, pImageFormatProperties);
     }
     return res;
 }
@@ -1040,21 +1311,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL compat_GetPhysicalDeviceImageFormatPropert
     const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo,
     VkImageFormatProperties2* pImageFormatProperties) {
     InstanceData* id = find_instance(physicalDevice);
+    if (!id || !id->GetPhysicalDeviceImageFormatProperties2) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     VkResult res = id->GetPhysicalDeviceImageFormatProperties2(
         physicalDevice, pImageFormatInfo, pImageFormatProperties);
-    if (res == VK_SUCCESS && pImageFormatProperties) {
-        pImageFormatProperties->imageFormatProperties.sampleCounts &=
-            (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT);
-        if (pImageFormatInfo &&
-            (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
-             pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR)) {
-            pImageFormatProperties->imageFormatProperties.sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
-        }
-        if (pImageFormatInfo &&
-            pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
-            pImageFormatProperties->imageFormatProperties.maxMipLevels > 1) {
-            pImageFormatProperties->imageFormatProperties.maxMipLevels = 1;
-        }
+    if (res == VK_SUCCESS && pImageFormatProperties && pImageFormatInfo) {
+        clamp_image_format_properties(
+            pImageFormatInfo->format,
+            pImageFormatInfo->type,
+            pImageFormatInfo->tiling,
+            pImageFormatInfo->flags,
+            &pImageFormatProperties->imageFormatProperties);
     }
     return res;
 }
@@ -1064,23 +1332,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL compat_GetPhysicalDeviceImageFormatPropert
     const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo,
     VkImageFormatProperties2* pImageFormatProperties) {
     InstanceData* id = find_instance(physicalDevice);
+    if (!id) return VK_ERROR_INITIALIZATION_FAILED;
     PFN_vkGetPhysicalDeviceImageFormatProperties2 fn = id->GetPhysicalDeviceImageFormatProperties2KHR
         ? id->GetPhysicalDeviceImageFormatProperties2KHR
         : id->GetPhysicalDeviceImageFormatProperties2;
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult res = fn(physicalDevice, pImageFormatInfo, pImageFormatProperties);
-    if (res == VK_SUCCESS && pImageFormatProperties) {
-        pImageFormatProperties->imageFormatProperties.sampleCounts &=
-            (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT);
-        if (pImageFormatInfo &&
-            (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
-             pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR)) {
-            pImageFormatProperties->imageFormatProperties.sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
-        }
-        if (pImageFormatInfo &&
-            pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
-            pImageFormatProperties->imageFormatProperties.maxMipLevels > 1) {
-            pImageFormatProperties->imageFormatProperties.maxMipLevels = 1;
-        }
+    if (res == VK_SUCCESS && pImageFormatProperties && pImageFormatInfo) {
+        clamp_image_format_properties(
+            pImageFormatInfo->format,
+            pImageFormatInfo->type,
+            pImageFormatInfo->tiling,
+            pImageFormatInfo->flags,
+            &pImageFormatProperties->imageFormatProperties);
     }
     return res;
 }
@@ -1120,6 +1384,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL compat_CreateInstance(
     if (res != VK_SUCCESS) return res;
 
     InstanceData* id = (InstanceData*)calloc(1, sizeof(InstanceData));
+    if (!id) {
+        PFN_vkDestroyInstance next_destroy =
+            (PFN_vkDestroyInstance)next_gipa(*pInstance, "vkDestroyInstance");
+        if (next_destroy) next_destroy(*pInstance, pAllocator);
+        *pInstance = VK_NULL_HANDLE;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     id->dispatch_key = get_dispatch_key(*pInstance);
     id->instance = *pInstance;
     id->next_gipa = next_gipa;
@@ -1144,6 +1415,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL compat_CreateInstance(
         (PFN_vkGetPhysicalDeviceImageFormatProperties2)next_gipa(*pInstance, "vkGetPhysicalDeviceImageFormatProperties2");
     id->GetPhysicalDeviceImageFormatProperties2KHR =
         (PFN_vkGetPhysicalDeviceImageFormatProperties2KHR)next_gipa(*pInstance, "vkGetPhysicalDeviceImageFormatProperties2KHR");
+    id->GetPhysicalDeviceMultisamplePropertiesEXT =
+        (PFN_vkGetPhysicalDeviceMultisamplePropertiesEXT)next_gipa(
+            *pInstance, "vkGetPhysicalDeviceMultisamplePropertiesEXT");
 
     pthread_mutex_lock(&g_lock);
     id->next = g_instances;
@@ -1194,6 +1468,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL compat_CreateDevice(
     if (res != VK_SUCCESS) return res;
 
     DeviceData* dd = (DeviceData*)calloc(1, sizeof(DeviceData));
+    if (!dd) {
+        PFN_vkDestroyDevice next_destroy =
+            (PFN_vkDestroyDevice)next_gdpa(*pDevice, "vkDestroyDevice");
+        if (next_destroy) next_destroy(*pDevice, pAllocator);
+        *pDevice = VK_NULL_HANDLE;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     dd->dispatch_key = get_dispatch_key(*pDevice);
     dd->device = *pDevice;
     dd->next_gdpa = next_gdpa;
@@ -1255,6 +1536,9 @@ LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL compat_GetInstanceProcAddr
     if (strcmp(pName, "vkGetPhysicalDeviceImageFormatProperties") == 0) return (PFN_vkVoidFunction)compat_GetPhysicalDeviceImageFormatProperties;
     if (strcmp(pName, "vkGetPhysicalDeviceImageFormatProperties2") == 0) return (PFN_vkVoidFunction)compat_GetPhysicalDeviceImageFormatProperties2;
     if (strcmp(pName, "vkGetPhysicalDeviceImageFormatProperties2KHR") == 0) return (PFN_vkVoidFunction)compat_GetPhysicalDeviceImageFormatProperties2KHR;
+    if (strcmp(pName, "vkGetPhysicalDeviceMultisamplePropertiesEXT") == 0) {
+        return (PFN_vkVoidFunction)compat_GetPhysicalDeviceMultisamplePropertiesEXT;
+    }
 
     InstanceData* id = instance ? find_instance(instance) : NULL;
     if (!id || !id->next_gipa) return NULL;

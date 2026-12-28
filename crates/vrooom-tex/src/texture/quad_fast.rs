@@ -1888,10 +1888,32 @@ pub(super) const COMPRESSED_CODEC_ETC2: u8 = 0;
 pub(super) const COMPRESSED_CODEC_ASTC: u8 = 1;
 pub(super) const COMPRESSED_CODEC_BC: u8 = 2;
 
+/// Per-wave last-decoded compressed block pointer cache.
+///
+/// Safe to reuse across 2×2 quads within a single wave because `img` is invariant for the wave,
+/// `(abs_mip, layer, bx, by)` uniquely identifies the block in `img`, and the TLS block cache
+/// entry stays alive until the next `get_*_block` call (which updates this struct immediately).
+struct LastCompressedBlock<T> {
+    mip: u32,
+    layer: u32,
+    bx: u32,
+    by: u32,
+    ptr: *const T,
+}
+
+impl<T> LastCompressedBlock<T> {
+    const EMPTY: Self = Self {
+        mip: u32::MAX,
+        layer: u32::MAX,
+        bx: u32::MAX,
+        by: u32::MAX,
+        ptr: core::ptr::null(),
+    };
+}
+
 /// Fast 4-lane (2x2 quad) compressed 8-bit block-cached mip level sampler for
 /// ETC2 8-bit (`CODEC=0`), ASTC LDR sRGB `<= 8x8` (`CODEC=1`), and BC1/BC2/BC3/BC7
-/// (`CODEC=2`, both UNORM & SRGB). Caches `(cur_bx, cur_by, cur_blk)` across all 4 lanes /
-/// 16 bilinear corners of the quad so same-block quads perform only 1 thread-local block lookup.
+/// (`CODEC=2`, both UNORM & SRGB).
 #[inline(always)]
 pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB: bool>(
     img: &DescriptorImageBinding,
@@ -1901,6 +1923,24 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB
     u4: &[f32; 4],
     v4: &[f32; 4],
     linear: bool,
+) -> [[f32; 4]; 4] {
+    let mut last = LastCompressedBlock::EMPTY;
+    sample_quad_compressed_8bit_soa_cached::<CODEC, SRGB>(
+        img, samp, mip, layer, u4, v4, linear, &mut last,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sample_quad_compressed_8bit_soa_cached<const CODEC: u8, const SRGB: bool>(
+    img: &DescriptorImageBinding,
+    samp: &DescriptorSamplerBinding,
+    mip: u32,
+    layer: u32,
+    u4: &[f32; 4],
+    v4: &[f32; 4],
+    linear: bool,
+    last: &mut LastCompressedBlock<u32>,
 ) -> [[f32; 4]; 4] {
     const INV255: f32 = 1.0 / 255.0;
     let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32) as usize;
@@ -1940,7 +1980,8 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB
         base_off
     };
     if !dims_ok || block_bytes < req_bytes || plane_end > img.size || img.ptr.is_null() {
-        return [[0.0; 4], [0.0; 4], [0.0; 4], [1.0; 4]];
+        let c = robust_oob_texel_unswizzled(img, false);
+        return [[c[0]; 4], [c[1]; 4], [c[2]; 4], [c[3]; 4]];
     }
     let base_ptr = img.ptr.add(base_off as usize);
     let pow2_w = (mw & (mw - 1)) == 0;
@@ -1949,11 +1990,7 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB
     let addr_v = samp.address_v;
     let mw_f = mw as f32;
     let mh_f = mh as f32;
-
-    // Tiny per-quad last-block pointer cache (safe: we read the u32 immediately before any next miss).
-    let mut cur_bx = u32::MAX;
-    let mut cur_by = u32::MAX;
-    let mut cur_blk: *const u32 = core::ptr::null();
+    let abs_mip_u32 = abs_mip as u32;
 
     let mut fetch_px = |x: i32, y: i32| -> u32 {
         let xu = x as u32;
@@ -1968,17 +2005,19 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB
         } else {
             (yu >> 2, yu & 3)
         };
-        if bx != cur_bx || by != cur_by {
+        if bx != last.bx || by != last.by || abs_mip_u32 != last.mip || layer != last.layer {
             let bptr = base_ptr.add((by as usize) * stride + (bx as usize) * block_bytes);
-            cur_blk = match CODEC {
+            last.ptr = match CODEC {
                 COMPRESSED_CODEC_ASTC => crate::astc::get_astc_srgb_le8_block(fmt, bptr),
                 COMPRESSED_CODEC_BC => crate::bc::get_bc_8bit_block(fmt, bptr),
                 _ => crate::etc2::get_etc2_8bit_block(fmt, bptr),
             };
-            cur_bx = bx;
-            cur_by = by;
+            last.mip = abs_mip_u32;
+            last.layer = layer;
+            last.bx = bx;
+            last.by = by;
         }
-        *cur_blk.add((ly * bw + lx) as usize)
+        *last.ptr.add((ly * bw + lx) as usize)
     };
 
     let mut out = [[0.0f32; 4]; 4];
@@ -2203,8 +2242,18 @@ unsafe fn sample_wave_compressed_impl(
 pub unsafe extern "C" fn vrooom_sample_wave_compressed_8bit<const CODEC: u8, const SRGB: bool>(
     req: *mut TexWaveRequest,
 ) {
+    let mut last_blk = LastCompressedBlock::EMPTY;
     sample_wave_compressed_impl(req, |img, samp, mip, u, v, linear| {
-        sample_quad_compressed_8bit_soa::<CODEC, SRGB>(img, samp, mip, 0, u, v, linear)
+        sample_quad_compressed_8bit_soa_cached::<CODEC, SRGB>(
+            img,
+            samp,
+            mip,
+            0,
+            u,
+            v,
+            linear,
+            &mut last_blk,
+        )
     });
 }
 
@@ -2218,6 +2267,22 @@ pub(super) unsafe fn sample_quad_astc_unorm_soa(
     u4: &[f32; 4],
     v4: &[f32; 4],
     linear: bool,
+) -> [[f32; 4]; 4] {
+    let mut last = LastCompressedBlock::EMPTY;
+    sample_quad_astc_unorm_soa_cached(img, samp, mip, layer, u4, v4, linear, &mut last)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sample_quad_astc_unorm_soa_cached(
+    img: &DescriptorImageBinding,
+    samp: &DescriptorSamplerBinding,
+    mip: u32,
+    layer: u32,
+    u4: &[f32; 4],
+    v4: &[f32; 4],
+    linear: bool,
+    last: &mut LastCompressedBlock<[u16; 4]>,
 ) -> [[f32; 4]; 4] {
     const INV65536: f32 = 1.0 / 65536.0;
     #[inline(always)]
@@ -2252,7 +2317,8 @@ pub(super) unsafe fn sample_quad_astc_unorm_soa(
         ebw as u32 == bw && ebh as u32 == bh && bw.saturating_mul(bh) <= 144
     });
     if !astc_ok || block_bytes < 16 || plane_end > img.size || img.ptr.is_null() {
-        return [[0.0; 4], [0.0; 4], [0.0; 4], [1.0; 4]];
+        let c = robust_oob_texel_unswizzled(img, false);
+        return [[c[0]; 4], [c[1]; 4], [c[2]; 4], [c[3]; 4]];
     }
     let base_ptr = img.ptr.add(base_off as usize);
     let pow2_w = (mw & (mw - 1)) == 0;
@@ -2261,23 +2327,22 @@ pub(super) unsafe fn sample_quad_astc_unorm_soa(
     let addr_v = samp.address_v;
     let mw_f = mw as f32;
     let mh_f = mh as f32;
-
-    let mut cur_bx = u32::MAX;
-    let mut cur_by = u32::MAX;
-    let mut cur_blk: *const [u16; 4] = core::ptr::null();
+    let abs_mip_u32 = abs_mip as u32;
 
     let mut fetch_px = |x: i32, y: i32| -> [u16; 4] {
         let xu = x as u32;
         let yu = y as u32;
         let (bx, lx) = astc_block_divmod(xu, bw);
         let (by, ly) = astc_block_divmod(yu, bh);
-        if bx != cur_bx || by != cur_by {
+        if bx != last.bx || by != last.by || abs_mip_u32 != last.mip || layer != last.layer {
             let bptr = base_ptr.add((by as usize) * stride + (bx as usize) * block_bytes);
-            cur_blk = crate::astc::get_astc_gen16_block(fmt, bptr);
-            cur_bx = bx;
-            cur_by = by;
+            last.ptr = crate::astc::get_astc_gen16_block(fmt, bptr);
+            last.mip = abs_mip_u32;
+            last.layer = layer;
+            last.bx = bx;
+            last.by = by;
         }
-        *cur_blk.add((ly * bw + lx) as usize)
+        *last.ptr.add((ly * bw + lx) as usize)
     };
 
     let mut out = [[0.0f32; 4]; 4];
@@ -2329,8 +2394,9 @@ pub(super) unsafe fn sample_quad_astc_unorm_soa(
 
 /// Fast wave sampler for 2D compressed ASTC UNORM textures (`4x4`..=`12x12`).
 pub unsafe extern "C" fn vrooom_sample_wave_astc_unorm(req: *mut TexWaveRequest) {
+    let mut last_blk = LastCompressedBlock::EMPTY;
     sample_wave_compressed_impl(req, |img, samp, mip, u, v, linear| {
-        sample_quad_astc_unorm_soa(img, samp, mip, 0, u, v, linear)
+        sample_quad_astc_unorm_soa_cached(img, samp, mip, 0, u, v, linear, &mut last_blk)
     });
 }
 

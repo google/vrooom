@@ -1828,6 +1828,10 @@ impl GraphicsArena {
                 }
                 return None;
             }
+            if !fs_has_mem_writes && !fs_uses_subgroup_ops && state.fs_invocations_counter.is_null()
+            {
+                w_exec_eff = expand_to_quad_exec(pre_live_mask);
+            }
             early_z_passed = true;
         }
         if kill == crate::stats::KillStage::AfterHiz {

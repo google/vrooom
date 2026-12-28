@@ -476,6 +476,9 @@ VrooomWlSwapchain *vrooom_wl_swapchain_create(
                         img->dmabuf_fd = dmabuf_fd;
                         img->is_dmabuf = 1;
                     } else {
+                        if (ctx.buffer) {
+                            wl_buffer_destroy(ctx.buffer);
+                        }
                         close(dmabuf_fd);
                         try_dmabuf = 0;
                         all_dmabuf = 0;

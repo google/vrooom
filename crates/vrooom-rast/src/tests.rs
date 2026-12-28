@@ -1360,6 +1360,7 @@ mod tests {
         ];
         let specials = [
             f32::NAN,
+            f32::from_bits(0x7f80_0001), // signaling NaN
             f32::INFINITY,
             f32::NEG_INFINITY,
             f32::MAX,
