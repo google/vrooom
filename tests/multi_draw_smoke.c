@@ -14,7 +14,9 @@
 
 // VK_EXT_multi_draw: every case compares the vertex/geometry shader's SSBO
 // writes with a CPU model of "drawCount separate draws, DrawIndex = position".
-// The draw arrays end at a PROT_NONE page and are unmapped after recording.
+// The draw arrays end 4 bytes before a PROT_NONE page and are unmapped after
+// recording. Every case is valid usage, so this runs on any driver and under the
+// validation layers; multi_draw_tests.rs covers what VROOOM does with invalid usage.
 #define _DEFAULT_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -40,11 +42,13 @@ enum { POINTS, STRIP, STRIP_GS, PIPES };
 typedef struct {
     const char* name;
     int pipe, indexed, secondary;
-    uint32_t draws, stride, misalign, first, step, count;
+    uint32_t draws, instances, stride, first, step, count;
+    uint32_t empty_every;         // every n-th element has a zero count (0: none)
     int32_t elem_offset;          // element i holds vertexOffset = elem_offset + i
     const int32_t* vertex_offset; // pVertexOffset
 } Case;
 
+static VkPhysicalDevice pd;
 static VkDevice dev;
 static VkQueue queue;
 static VkCommandBuffer primary, secondary;
@@ -53,9 +57,20 @@ static VkPipelineLayout layout;
 static VkDescriptorSet set;
 static VkBuffer index_buf;
 static uint32_t* out_map;
-static int is_vrooom, is_llvmpipe;
+static int is_llvmpipe;
 static PFN_vkCmdDrawMultiEXT draw_multi;
 static PFN_vkCmdDrawMultiIndexedEXT draw_multi_indexed;
+
+static uint32_t find_host_mem_type(uint32_t type_bits) {
+    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        if ((type_bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) return i;
+    }
+    CHECK(!"host-visible, coherent memory type");
+    return 0;
+}
 
 static void* create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer* buf) {
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage};
@@ -64,7 +79,8 @@ static void* create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer
     void* map;
     VK_CHECK(vkCreateBuffer(dev, &bci, NULL, buf));
     vkGetBufferMemoryRequirements(dev, *buf, &req);
-    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size};
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
+                                .memoryTypeIndex = find_host_mem_type(req.memoryTypeBits)};
     VK_CHECK(vkAllocateMemory(dev, &mai, NULL, &mem));
     VK_CHECK(vkBindBufferMemory(dev, *buf, mem, 0));
     VK_CHECK(vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, &map));
@@ -83,39 +99,37 @@ static VkShaderModule load_shader(const char* path) {
     return m;
 }
 
+static uint32_t elem_count(const Case* c, uint32_t i) {
+    return c->empty_every && i % c->empty_every == c->empty_every - 1 ? 0 : c->count;
+}
+
 static void record_draws(VkCommandBuffer cb, const Case* c) {
     VkDeviceSize zero = 0;
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[c->pipe]);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL);
     vkCmdBindIndexBuffer(cb, index_buf, zero, VK_INDEX_TYPE_UINT32);
 
-    // A packed indexed array (stride 8) has no vertexOffset member at all.
-    size_t elem = c->indexed && c->stride != 8 ? 12 : 8;
-    uint32_t stored = c->stride ? c->draws : c->draws != 0;
-    size_t size = stored ? (size_t)(stored - 1) * c->stride + elem : 0;
+    size_t elem = c->indexed ? sizeof(VkMultiDrawIndexedInfoEXT) : sizeof(VkMultiDrawInfoEXT);
+    size_t size = (c->draws ? (size_t)(c->draws - 1) * c->stride + elem : 0) + 4;
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    size_t len = (size + c->misalign + page - 1) / page * page + page;
+    size_t len = (size + page - 1) / page * page + page;
     uint8_t* map = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(map != MAP_FAILED);
     CHECK(mprotect(map + len - page, page, PROT_NONE) == 0);
-    uint8_t* infos = map + len - page - size - c->misalign;
-    for (uint32_t i = 0; i < stored; i++) {
-        uint32_t info[3] = {c->first + i * c->step, c->count, (uint32_t)(c->elem_offset + (int32_t)i)};
+    uint8_t* infos = map + len - page - size;
+    for (uint32_t i = 0; i < c->draws; i++) {
+        uint32_t info[3] = {c->first + i * c->step, elem_count(c, i), (uint32_t)(c->elem_offset + (int32_t)i)};
         memcpy(infos + (size_t)i * c->stride, info, elem);
     }
     if (c->indexed) {
-        draw_multi_indexed(cb, c->draws, (const void*)infos, 2, 3, c->stride, c->vertex_offset);
+        draw_multi_indexed(cb, c->draws, (const void*)infos, c->instances, 3, c->stride, c->vertex_offset);
     } else {
-        draw_multi(cb, c->draws, (const void*)infos, 2, 3, c->stride);
+        draw_multi(cb, c->draws, (const void*)infos, c->instances, 3, c->stride);
     }
     CHECK(munmap(map, len) == 0);
-    // drawCount 0 records nothing, as does a null array (invalid usage, ours only).
+    // drawCount 0 records nothing and needs no array.
     draw_multi(cb, 0, NULL, 2, 3, 8);
     draw_multi_indexed(cb, 0, NULL, 2, 3, 12, NULL);
-    if (is_vrooom) {
-        draw_multi(cb, 3, NULL, 2, 3, 8);
-        draw_multi_indexed(cb, 3, NULL, 2, 3, 12, c->vertex_offset);
-    }
 }
 
 static int run_case(const Case* c) {
@@ -156,13 +170,13 @@ static int run_case(const Case* c) {
     static uint32_t want[SLOTS];
     memset(want, 0, sizeof(want));
     for (uint32_t i = 0; i < c->draws; i++) {
-        uint32_t e = c->stride ? i : 0;
-        uint32_t top = c->first + e * c->step;
+        if (elem_count(c, i) == 0) continue;
+        uint32_t top = c->first + i * c->step;
         if (c->indexed) {
-            int32_t off = c->vertex_offset ? *c->vertex_offset : c->elem_offset + (int32_t)e;
+            int32_t off = c->vertex_offset ? *c->vertex_offset : c->elem_offset + (int32_t)i;
             top = (c->first == STRIP_FIRST ? 6 : top) + (uint32_t)off;
         }
-        for (uint32_t k = 0; k < 2; k++) {
+        for (uint32_t k = 0; k < c->instances; k++) {
             want[i * 2 + k] = top + 1;
             if (c->pipe == STRIP_GS) want[8192 + i * 2 + k] = 3;
         }
@@ -182,7 +196,6 @@ int main(int argc, char** argv) {
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
     VkInstance inst;
-    VkPhysicalDevice pd;
     uint32_t n = 1;
     VK_CHECK(vkCreateInstance(&ici, NULL, &inst));
     CHECK(vkEnumeratePhysicalDevices(inst, &n, &pd) >= 0 && n == 1);
@@ -195,10 +208,9 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceFeatures2 feats = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11};
     vkGetPhysicalDeviceProperties2(pd, &props);
     vkGetPhysicalDeviceFeatures2(pd, &feats);
-    is_vrooom = strstr(props.properties.deviceName, "VROOOM") != NULL;
     is_llvmpipe = strstr(props.properties.deviceName, "llvmpipe") != NULL;
     printf("multiDraw=%u maxMultiDrawCount=%u\n", mdf.multiDraw, mdp.maxMultiDrawCount);
-    CHECK(mdf.multiDraw && mdp.maxMultiDrawCount >= 1500);
+    CHECK(mdf.multiDraw && mdp.maxMultiDrawCount >= 1024);
 
     float prio = 1.0f;
     const char* ext = VK_EXT_MULTI_DRAW_EXTENSION_NAME;
@@ -263,19 +275,25 @@ int main(int argc, char** argv) {
 
     static const int32_t replace = 1000;
     uint32_t max = mdp.maxMultiDrawCount < 4096 ? mdp.maxMultiDrawCount : 4096;
-    // name, pipe, indexed, secondary, draws, stride, misalign, first, step, count, elem_offset, pVertexOffset
+    uint32_t many = max < 1500 ? max : 1500; // more than one of VROOOM's 1024-draw tokens
+    // name, pipe, indexed, secondary, draws, instances, stride, first, step, count, empty_every, elem_offset, pVertexOffset
     const Case cases[] = {
-        {"max_draw_count", POINTS, 0, 0, max, 8, 0, 7, 1, 1, 0, NULL},
-        {"indexed_split_secondary", POINTS, 1, 1, 1500, 12, 0, 7, 1, 1, 100, NULL},
-        {"wide_stride_unaligned", POINTS, 0, 0, 5, 20, 1, 7, 3, 1, 0, NULL},
-        {"stride_zero", POINTS, 0, 0, 1500, 0, 0, 7, 1, 1, 0, NULL},
-        {"indexed_stride_unaligned", POINTS, 1, 0, 5, 20, 1, 7, 3, 1, 100, NULL},
-        {"vertex_offset_replaces", POINTS, 1, 0, 5, 12, 0, 7, 3, 1, 100, &replace},
-        {"vertex_offset_packed", POINTS, 1, 1, 1500, 8, 0, 7, 1, 1, 0, &replace},
-        {"primitive_restart", STRIP, 1, 0, 3, 12, 0, STRIP_FIRST, 0, 8, 10, NULL},
-        {"geometry_restart", STRIP_GS, 1, 0, 1500, 12, 0, STRIP_FIRST, 0, 8, 10, NULL},
-        {"geometry_restart_secondary", STRIP_GS, 1, 1, 3, 12, 0, STRIP_FIRST, 0, 8, 0, &replace},
-        {"draw_count_zero", POINTS, 0, 0, 0, 8, 0, 7, 1, 1, 0, NULL},
+        {"max_draw_count", POINTS, 0, 0, max, 2, 8, 7, 1, 1, 0, 0, NULL},
+        {"indexed_split_secondary", POINTS, 1, 1, many, 2, 12, 7, 1, 1, 0, 100, NULL},
+        {"wide_stride", POINTS, 0, 0, 5, 2, 20, 7, 3, 1, 0, 0, NULL},
+        {"indexed_wide_stride", POINTS, 1, 0, 5, 2, 20, 7, 3, 1, 0, 100, NULL},
+        {"stride_zero_single_draw", POINTS, 0, 0, 1, 2, 0, 7, 1, 1, 0, 0, NULL},
+        {"indexed_stride_zero", POINTS, 1, 0, 1, 2, 0, 7, 1, 1, 0, 100, NULL},
+        {"vertex_offset_replaces", POINTS, 1, 0, 5, 2, 12, 7, 3, 1, 0, 100, &replace},
+        {"vertex_offset_secondary", POINTS, 1, 1, many, 2, 12, 7, 1, 1, 0, 100, &replace},
+        {"empty_draws_keep_index", POINTS, 0, 0, many, 2, 8, 7, 1, 1, 3, 0, NULL},
+        {"indexed_empty_draws", POINTS, 1, 0, many, 2, 12, 7, 1, 1, 3, 100, NULL},
+        {"primitive_restart", STRIP, 1, 0, 3, 2, 12, STRIP_FIRST, 0, 8, 0, 10, NULL},
+        {"geometry_restart", STRIP_GS, 1, 0, many, 2, 12, STRIP_FIRST, 0, 8, 0, 10, NULL},
+        {"geometry_restart_secondary", STRIP_GS, 1, 1, 3, 2, 12, STRIP_FIRST, 0, 8, 0, 0, &replace},
+        {"instance_count_zero", POINTS, 0, 0, 5, 0, 8, 7, 1, 1, 0, 0, NULL},
+        {"indexed_instance_count_zero", POINTS, 1, 0, 5, 0, 12, 7, 1, 1, 0, 100, NULL},
+        {"draw_count_zero", POINTS, 0, 0, 0, 2, 8, 7, 1, 1, 0, 0, NULL},
     };
     int failed = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) failed += run_case(&cases[i]);
