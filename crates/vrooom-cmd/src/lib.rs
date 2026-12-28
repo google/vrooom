@@ -676,6 +676,15 @@ pub struct CmdSetColorWriteMaskPayload {
     pub masks: [u8; 8],
 }
 
+/// `vkCmdSetColorWriteEnableEXT`: replaces the disable bits of the first
+/// `attachment_count` attachments; the recorder clamps the count to 8.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CmdSetColorWriteEnablePayload {
+    pub attachment_count: u32,
+    pub disable_mask: u32,
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CmdPushDescriptorSetHeader {

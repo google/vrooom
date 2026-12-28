@@ -480,6 +480,8 @@ pub(super) struct CpState {
     pub(super) dynamic_sample_mask: Option<u32>,
     pub(super) dynamic_alpha_to_coverage_enable: Option<bool>,
     pub(super) dynamic_alpha_to_one_enable: Option<bool>,
+    /// Bit `i` set: color writes are off for attachment `i`. Unset means on.
+    pub(super) dynamic_color_write_disable: u8,
     pub(super) dynamic_depth_bias_enable: Option<bool>,
     pub(super) dynamic_primitive_restart_enable: Option<bool>,
     pub(super) dynamic_logic_op: Option<sys::VkLogicOp>,
@@ -576,6 +578,10 @@ impl CpState {
         if self.dynamic_alpha_to_one_enable.take().is_some() {
             self.gfx_state_dirty = true;
         }
+        if self.dynamic_color_write_disable != 0 {
+            self.dynamic_color_write_disable = 0;
+            self.gfx_state_dirty = true;
+        }
         self.xfb_active = false;
         self.xfb_ptrs = [core::ptr::null_mut(); 4];
         self.xfb_sizes = [0; 4];
@@ -651,8 +657,9 @@ impl CpTokenSink<'_> {
         }
     }
 
-    /// Pipeline blend state with the dynamic color write masks applied. Indexed
-    /// by color attachment, before any attachment location remapping.
+    /// Pipeline blend state with the dynamic color write masks and the color
+    /// write enables applied. Indexed by color attachment, before any
+    /// attachment location remapping.
     #[inline]
     pub(super) fn effective_color_blends(
         &self,
@@ -664,6 +671,17 @@ impl CpTokenSink<'_> {
                 if let Some(mask) = mask {
                     blend.write_mask = u32::from(mask);
                 }
+            }
+        }
+        // A disabled attachment writes nothing, whatever its mask says.
+        let disable = if (pipe.dynamic_state_mask & DYN_COLOR_WRITE_ENABLE_EXT) != 0 {
+            self.state.dynamic_color_write_disable
+        } else {
+            pipe.color_write_disable
+        };
+        for (i, blend) in blends.iter_mut().enumerate() {
+            if (disable & (1 << i)) != 0 {
+                blend.write_mask = 0;
             }
         }
         blends
@@ -1175,6 +1193,17 @@ impl CpTokenSink<'_> {
         let nv = Some(raw != 0);
         if self.state.dynamic_alpha_to_one_enable != nv {
             self.state.dynamic_alpha_to_one_enable = nv;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_color_write_enable_ext(&mut self, p: CmdSetColorWriteEnablePayload) {
+        let covered = ((1u32 << p.attachment_count.min(8)) - 1) as u8;
+        let old = self.state.dynamic_color_write_disable;
+        let new = (old & !covered) | (p.disable_mask as u8 & covered);
+        if old != new {
+            self.state.dynamic_color_write_disable = new;
             self.state.gfx_state_dirty = true;
         }
     }
@@ -2196,6 +2225,11 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::SetColorWriteMaskEXT => {
                 if let Some(p) = unsafe { packet.read_pod::<CmdSetColorWriteMaskPayload>() } {
                     self.exec_set_color_write_mask_ext(p);
+                }
+            }
+            CmdOpcode::SetColorWriteEnableEXT => {
+                if let Some(p) = unsafe { packet.read_pod::<CmdSetColorWriteEnablePayload>() } {
+                    self.exec_set_color_write_enable_ext(p);
                 }
             }
             CmdOpcode::SetPrimitiveRestartEnable => {

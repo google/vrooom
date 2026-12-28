@@ -963,6 +963,7 @@ pub const DYN_COLOR_WRITE_MASK_EXT: u64 = 1 << 32;
 pub const DYN_SAMPLE_MASK_EXT: u64 = 1 << 33;
 pub const DYN_ALPHA_TO_COVERAGE_ENABLE_EXT: u64 = 1 << 34;
 pub const DYN_ALPHA_TO_ONE_ENABLE_EXT: u64 = 1 << 35;
+pub const DYN_COLOR_WRITE_ENABLE_EXT: u64 = 1 << 36;
 
 #[derive(Clone)]
 pub struct RawStageDesc {
@@ -1035,6 +1036,8 @@ pub struct GraphicsPipelineLibraryPart {
     pub frag_view_index_from_device_index: bool,
     // Fragment output interface subset
     pub color_blend_count: usize,
+    /// Bit `i` set: static `pColorWriteEnables[i]` is `VK_FALSE`.
+    pub color_write_disable: u8,
     pub blends: [ColorBlendState; MAX_COLOR_ATTACHMENTS],
     pub color_attachment_locations: Option<[u32; MAX_COLOR_ATTACHMENTS]>,
     pub logic_op_enable: bool,
@@ -1109,6 +1112,7 @@ impl Default for GraphicsPipelineLibraryPart {
             fs_static_sample_locations: None,
             frag_view_index_from_device_index: false,
             color_blend_count: 0,
+            color_write_disable: 0,
             blends: [ColorBlendState::default(); MAX_COLOR_ATTACHMENTS],
             color_attachment_locations: None,
             logic_op_enable: false,
@@ -1212,6 +1216,7 @@ impl GraphicsPipelineLibraryPart {
         {
             self.color_blend_count = other.color_blend_count;
             self.blends = other.blends;
+            self.color_write_disable = other.color_write_disable;
             self.color_attachment_locations = other.color_attachment_locations;
             self.logic_op_enable = other.logic_op_enable;
             self.logic_op = other.logic_op;
@@ -1273,6 +1278,8 @@ pub struct GraphicsPipelineState {
     pub stencil_back: StencilFaceState,
     #[allow(dead_code)]
     pub color_blend_count: usize,
+    /// Bit `i` set: static `pColorWriteEnables[i]` is `VK_FALSE`.
+    pub color_write_disable: u8,
     pub blends: [ColorBlendState; MAX_COLOR_ATTACHMENTS],
     pub color_attachment_locations: Option<[u32; MAX_COLOR_ATTACHMENTS]>,
     pub logic_op_enable: bool,

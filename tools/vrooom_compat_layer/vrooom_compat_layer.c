@@ -73,6 +73,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_KHR_external_semaphore_fd",
     "VK_EXT_provoking_vertex",
     "VK_EXT_extended_dynamic_state3",
+    "VK_EXT_color_write_enable",
     "VK_EXT_sample_locations",
     "VK_KHR_image_format_list",
     "VK_KHR_create_renderpass2",

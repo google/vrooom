@@ -2083,6 +2083,28 @@ impl VrooomDriver {
             .push_pod(CmdOpcode::SetColorWriteMaskEXT, 0, &payload);
     }
 
+    pub(crate) unsafe fn cmd_set_color_write_enable_ext(
+        command_buffer: sys::VkCommandBuffer,
+        attachment_count: u32,
+        p_color_write_enables: *const sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let count = (attachment_count as usize).min(MAX_COLOR_ATTACHMENTS);
+        let Some(enables) = checked_raw_slice(p_color_write_enables, count) else {
+            return;
+        };
+        let payload = CmdSetColorWriteEnablePayload {
+            attachment_count: count as u32,
+            disable_mask: u32::from(color_write_disable_bits(enables)),
+        };
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetColorWriteEnableEXT, 0, &payload);
+    }
+
     pub(crate) unsafe fn cmd_set_depth_bias_enable(
         command_buffer: sys::VkCommandBuffer,
         depth_bias_enable: sys::VkBool32,

@@ -630,6 +630,14 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
                 extendedDynamicState3ShadingRateImageEnable
             )
         }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceColorWriteEnableFeaturesEXT>(node);
+            f.colorWriteEnable = sys::VK_TRUE;
+            feat_end!(
+                sys::VkPhysicalDeviceColorWriteEnableFeaturesEXT,
+                colorWriteEnable
+            )
+        }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT>(
                 node,

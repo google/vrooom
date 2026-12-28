@@ -43,6 +43,12 @@ pub(crate) const MAX_PER_SET_DESCRIPTORS: u32 = 1024;
 /// Advertised `maxInlineUniformBlockSize`, in bytes.
 pub(crate) const MAX_INLINE_UNIFORM_BLOCK_SIZE: u32 = 256;
 
+/// Bit `i` set when `enables[i]` is `VK_FALSE`; at most 8 entries are passed in.
+pub(crate) fn color_write_disable_bits(enables: &[vrooom_vk::sys::VkBool32]) -> u8 {
+    let bits = enables.iter().enumerate();
+    bits.fold(0, |mask, (i, &on)| mask | (u8::from(on == 0) << i))
+}
+
 /// Fallible `Vec::with_capacity` for user-supplied counts so malicious or huge
 /// Vulkan array lengths return `VK_ERROR_OUT_OF_HOST_MEMORY` instead of aborting.
 #[inline]

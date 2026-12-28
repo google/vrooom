@@ -122,6 +122,7 @@ const FEATURE_STRUCTS: &[FeatureStruct] = &[
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, &["VK_EXT_extended_dynamic_state"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT, &["VK_EXT_extended_dynamic_state2"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, &["VK_EXT_extended_dynamic_state3"]),
+    ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT, &["VK_EXT_color_write_enable"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT, &["VK_EXT_vertex_input_dynamic_state"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR, &["VK_KHR_pipeline_executable_properties"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT, &["VK_EXT_image_2d_view_of_3d"]),

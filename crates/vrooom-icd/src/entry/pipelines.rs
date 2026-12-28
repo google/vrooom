@@ -145,6 +145,21 @@ pub(crate) unsafe fn extract_pipeline_create_flags2(
     out
 }
 
+/// Bit `i` set when the chained `VkPipelineColorWriteCreateInfoEXT` disables
+/// color attachment `i`. No struct, or no array, leaves every attachment on.
+unsafe fn static_color_write_disable(cbs: &sys::VkPipelineColorBlendStateCreateInfo) -> u8 {
+    let mut disable = 0;
+    walk_pnext(cbs.pNext, |node| {
+        if (*node).sType == sys::VK_STRUCTURE_TYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT {
+            let info = &*(node as *const sys::VkPipelineColorWriteCreateInfoEXT);
+            let count = (info.attachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
+            let enables = checked_raw_slice(info.pColorWriteEnables, count).unwrap_or_default();
+            disable = color_write_disable_bits(enables);
+        }
+    });
+    disable
+}
+
 /// `DYN_*` bits for one dynamic state, or 0 if the driver does not track it.
 fn dynamic_state_bits(state: sys::VkDynamicState) -> u64 {
     match state {
@@ -182,6 +197,7 @@ fn dynamic_state_bits(state: sys::VkDynamicState) -> u64 {
         sys::VK_DYNAMIC_STATE_SAMPLE_MASK_EXT => DYN_SAMPLE_MASK_EXT,
         sys::VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT => DYN_ALPHA_TO_COVERAGE_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT => DYN_ALPHA_TO_ONE_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT => DYN_COLOR_WRITE_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT => DYN_VIEWPORT | DYN_VIEWPORT_WITH_COUNT,
         sys::VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT => DYN_SCISSOR | DYN_SCISSOR_WITH_COUNT,
         _ => 0,
@@ -639,6 +655,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         let dyn_blend_constants = (part.dynamic_state_mask & DYN_BLEND_CONSTANTS) != 0;
         part.blends = [ColorBlendState::default(); MAX_COLOR_ATTACHMENTS];
         part.color_blend_count = 0;
+        part.color_write_disable = 0;
         part.logic_op_enable = false;
         part.logic_op = sys::VK_LOGIC_OP_COPY;
         part.static_blend_constants = if dyn_blend_constants {
@@ -650,6 +667,9 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
             let cbs = &*ci.pColorBlendState;
             part.logic_op_enable = cbs.logicOpEnable != 0;
             part.logic_op = cbs.logicOp;
+            if (part.dynamic_state_mask & DYN_COLOR_WRITE_ENABLE_EXT) == 0 {
+                part.color_write_disable = static_color_write_disable(cbs);
+            }
             if !dyn_blend_constants {
                 part.static_blend_constants = Some(cbs.blendConstants);
             }
@@ -1243,6 +1263,9 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
         // Extraction reads at most MAX_COLOR_ATTACHMENTS attachments.
         let count = (cb.attachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
         fnv1a_update(&mut h, &(count as u32).to_le_bytes());
+        if !dynamic(DYN_COLOR_WRITE_ENABLE_EXT) {
+            fnv1a_update(&mut h, &[static_color_write_disable(cb)]);
+        }
         for a in checked_raw_slice(cb.pAttachments, count).unwrap_or_default() {
             fnv1a_update(&mut h, &a.blendEnable.to_le_bytes());
             fnv1a_update(&mut h, &(a.srcColorBlendFactor as u32).to_le_bytes());
@@ -2071,6 +2094,7 @@ impl VrooomDriver {
                     stencil_front: part.stencil_front,
                     stencil_back: part.stencil_back,
                     color_blend_count: part.color_blend_count,
+                    color_write_disable: part.color_write_disable,
                     blends: part.blends,
                     color_attachment_locations: part.color_attachment_locations,
                     logic_op_enable: part.logic_op_enable,

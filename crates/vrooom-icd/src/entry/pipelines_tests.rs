@@ -88,6 +88,8 @@ struct Desc {
     ds: VkPipelineDepthStencilStateCreateInfo,
     blends: Vec<VkPipelineColorBlendAttachmentState>,
     cb: VkPipelineColorBlendStateCreateInfo,
+    color_write_enables: [VkBool32; 1],
+    color_write: VkPipelineColorWriteCreateInfoEXT,
     dyn_states: Vec<VkDynamicState>,
     dyn_ci: VkPipelineDynamicStateCreateInfo,
     remap: Vec<(u32, u32, u32)>,
@@ -277,6 +279,12 @@ impl Desc {
                 blendConstants: [0.1, 0.2, 0.3, 0.4],
                 ..Default::default()
             },
+            color_write_enables: [VK_TRUE],
+            color_write: VkPipelineColorWriteCreateInfoEXT {
+                sType: VK_STRUCTURE_TYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT,
+                attachmentCount: 1,
+                ..Default::default()
+            },
             dyn_states: Vec::new(),
             dyn_ci: VkPipelineDynamicStateCreateInfo {
                 sType: VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
@@ -351,6 +359,10 @@ impl Desc {
         if !self.blends.is_empty() {
             self.cb.attachmentCount = self.blends.len() as u32;
             self.cb.pAttachments = self.blends.as_ptr();
+        }
+        self.color_write.pColorWriteEnables = self.color_write_enables.as_ptr();
+        if self.chain_ext {
+            self.cb.pNext = (&self.color_write as *const VkPipelineColorWriteCreateInfoEXT).cast();
         }
         self.dyn_ci.dynamicStateCount = self.dyn_states.len() as u32;
         self.dyn_ci.pDynamicStates = opt_ptr(&self.dyn_states);
@@ -449,6 +461,7 @@ const COLOR_BLEND_FIELDS: &[(&str, Edit)] = &[
         d.blends[0].alphaBlendOp = VK_BLEND_OP_MAX
     }),
     ("colorWriteMask", |d| d.blends[0].colorWriteMask = 0x7),
+    ("colorWriteEnable", |d| d.color_write_enables[0] = VK_FALSE),
     ("logicOp", |d| d.cb.logicOp = VK_LOGIC_OP_XOR),
     ("logicOpEnable", |d| d.cb.logicOpEnable = VK_FALSE),
     ("blendConstants[0]", |d| d.cb.blendConstants[0] = 0.9),
@@ -1027,6 +1040,11 @@ const DYNAMIC_STATE_VALUES: &[(VkDynamicState, &str, Edit)] = &[
         VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT,
         "ALPHA_TO_ONE_ENABLE_EXT",
         |d| d.ms.alphaToOneEnable = VK_TRUE,
+    ),
+    (
+        VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT,
+        "COLOR_WRITE_ENABLE_EXT",
+        |d| d.color_write_enables[0] = VK_FALSE,
     ),
 ];
 

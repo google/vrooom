@@ -914,6 +914,181 @@ static int ms_run(const VkGraphicsPipelineCreateInfo* base, const char* frag_pat
     return rc;
 }
 
+static PFN_vkCmdSetColorWriteEnableEXT pfn_set_write_enable;
+
+static int cwe_make(VkGraphicsPipelineCreateInfo ci, uint32_t colors, const VkBool32* enables,
+                    int dynamic, int blend, int logic, VkPipeline* out) {
+    VkPipelineColorWriteCreateInfoEXT cwci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT,
+        .attachmentCount = colors,
+        .pColorWriteEnables = enables,
+    };
+    VkPipelineColorBlendAttachmentState att = {
+        .blendEnable = blend ? VK_TRUE : VK_FALSE,
+        .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstColorBlendFactor = VK_BLEND_FACTOR_ONE,
+        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+        .colorWriteMask = WM_ALL,
+    };
+    VkPipelineColorBlendAttachmentState atts[2] = {att, att};
+    VkPipelineColorBlendStateCreateInfo cbs = *ci.pColorBlendState;
+    cbs.pNext = &cwci;
+    cbs.attachmentCount = colors;
+    cbs.pAttachments = atts;
+    cbs.logicOpEnable = logic ? VK_TRUE : VK_FALSE;
+    cbs.logicOp = VK_LOGIC_OP_INVERT;
+    VkPipelineRenderingCreateInfo prci = *(const VkPipelineRenderingCreateInfo*)ci.pNext;
+    prci.colorAttachmentCount = colors;
+    VkDynamicState states[4] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT,
+                                VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT};
+    VkPipelineDynamicStateCreateInfo dyn = *ci.pDynamicState;
+    dyn.dynamicStateCount = dynamic ? 4 : 2;
+    dyn.pDynamicStates = states;
+    ci.pNext = &prci;
+    ci.pColorBlendState = &cbs;
+    ci.pDynamicState = &dyn;
+    VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, out));
+    return 0;
+}
+
+// Dynamic pipelines need both states set; the write mask stays fully open.
+static void cwe_bind(VkCommandBuffer target, VkPipeline pipe) {
+    const VkColorComponentFlags masks[2] = {WM_ALL, WM_ALL};
+    wm_bind(target, pipe);
+    pfn_set_write_mask(target, 0, 2, masks);
+}
+
+// One draw per entry of `seq`; -1 leaves the dynamic state unset.
+static int cwe_case(const char* name, VkPipeline pipe, uint32_t colors, int draws,
+                    const int (*seq)[2], const uint8_t want0[4], const uint8_t want1[4]) {
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(colors, 0);
+    cwe_bind(cb, pipe);
+    for (int d = 0; d < draws; d++) {
+        if (seq[d][0] >= 0) {
+            const VkBool32 en[2] = {(VkBool32)seq[d][0], (VkBool32)seq[d][1]};
+            pfn_set_write_enable(cb, colors ? colors : 1, en);
+        }
+        vkCmdDraw(cb, 3, 1, 0, 0);
+    }
+    if (wm_submit(colors)) return 1;
+    int rc = wm_expect(name, 0, want0);
+    if (colors != 1) rc |= wm_expect(name, 1, want1);
+    return rc;
+}
+
+static int cwe_run(const VkGraphicsPipelineCreateInfo* base, VkShaderModule geom, int is_vrooom) {
+    static const VkBool32 off[2] = {VK_FALSE, VK_FALSE}, second[2] = {VK_FALSE, VK_TRUE};
+    static const uint8_t inverted[4] = {204, 153, 102, 51};
+    static const int unset[][2] = {{-1, -1}}, dis[][2] = {{0, 0}}, en[][2] = {{1, 1}};
+    static const int first_on[][2] = {{1, 0}}, second_on[][2] = {{0, 1}};
+    static const int off_on[][2] = {{0, 0}, {1, 1}}, on_off[][2] = {{1, 1}, {0, 0}};
+    static const int off_on_off[][2] = {{0, 0}, {1, 1}, {0, 0}};
+    VkPipeline dyn1, dyn2, dyn_logic, dyn_gs, fixed, mrt, blend, logic;
+    // `off` is chained into the dynamic pipelines too: dynamic state must ignore it.
+    if (cwe_make(*base, 1, off, 1, 0, 0, &dyn1) || cwe_make(*base, 2, off, 1, 0, 0, &dyn2) ||
+        cwe_make(*base, 1, off, 1, 0, 1, &dyn_logic) || cwe_make(*base, 1, off, 0, 0, 0, &fixed) ||
+        cwe_make(*base, 2, second, 0, 0, 0, &mrt) || cwe_make(*base, 1, off, 0, 1, 0, &blend) ||
+        cwe_make(*base, 1, off, 0, 0, 1, &logic)) {
+        return 1;
+    }
+    VkPipelineShaderStageCreateInfo stages[3] = {base->pStages[0], base->pStages[1],
+                                                 base->pStages[1]};
+    stages[2].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+    stages[2].module = geom;
+    VkGraphicsPipelineCreateInfo gs = *base;
+    gs.stageCount = 3;
+    gs.pStages = stages;
+    if (cwe_make(gs, 1, off, 1, 0, 0, &dyn_gs)) return 1;
+
+    int rc = 0;
+    rc |= cwe_case("cwe_static_off", fixed, 1, 1, unset, WM_CLEAR, NULL);
+    rc |= cwe_case("cwe_static_off_blend", blend, 1, 1, unset, WM_CLEAR, NULL);
+    rc |= cwe_case("cwe_static_off_logic_op", logic, 1, 1, unset, WM_CLEAR, NULL);
+    rc |= cwe_case("cwe_static_per_attachment", mrt, 2, 1, unset, WM_CLEAR, WM_WHITE);
+    rc |= cwe_case("cwe_dynamic_overrides_static", dyn1, 1, 1, en, WM_WHITE, NULL);
+    rc |= cwe_case("cwe_dynamic_off", dyn1, 1, 1, dis, WM_CLEAR, NULL);
+    rc |= cwe_case("cwe_dynamic_att0_only", dyn2, 2, 1, first_on, WM_WHITE, WM_CLEAR);
+    rc |= cwe_case("cwe_dynamic_att1_only", dyn2, 2, 1, second_on, WM_CLEAR, WM_WHITE);
+    rc |= cwe_case("cwe_toggle_off_on", dyn1, 1, 2, off_on, WM_WHITE, NULL);
+    // INVERT makes every extra or missing draw visible.
+    rc |= cwe_case("cwe_toggle_on_off", dyn_logic, 1, 2, on_off, inverted, NULL);
+    rc |= cwe_case("cwe_toggle_off_on_off", dyn_logic, 1, 3, off_on_off, inverted, NULL);
+    rc |= cwe_case("cwe_paths_gs_layer", dyn_gs, 0, 1, dis, WM_CLEAR, WM_CLEAR);
+
+    // A static pipeline ignores an earlier dynamic value.
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(1, 0);
+    cwe_bind(cb, dyn1);
+    pfn_set_write_enable(cb, 1, (const VkBool32[]){VK_TRUE});
+    cwe_bind(cb, fixed);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    if (wm_submit(1)) return 1;
+    rc |= wm_expect("cwe_static_pipe_after_dynamic", 0, WM_CLEAR);
+
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(1, 0);
+    cwe_bind(cb, dyn1);
+    pfn_set_write_enable(cb, 1, off);
+    vkCmdDrawIndirect(cb, wm_indirect.buf, 0, 1, sizeof(VkDrawIndirectCommand));
+    if (wm_submit(1)) return 1;
+    rc |= wm_expect("cwe_paths_indirect", 0, WM_CLEAR);
+
+    VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkCommandBufferInheritanceRenderingInfo inherit_rendering = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+        .colorAttachmentCount = 1,
+        .pColorAttachmentFormats = &fmt,
+        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+    };
+    VkCommandBufferInheritanceInfo inherit = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+        .pNext = &inherit_rendering,
+    };
+    VkCommandBufferBeginInfo begin = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
+        .pInheritanceInfo = &inherit,
+    };
+    VK_CHECK(vkResetCommandBuffer(wm_secondary, 0));
+    VK_CHECK(vkBeginCommandBuffer(wm_secondary, &begin));
+    cwe_bind(wm_secondary, dyn1);
+    pfn_set_write_enable(wm_secondary, 1, off);
+    vkCmdDraw(wm_secondary, 3, 1, 0, 0);
+    VK_CHECK(vkEndCommandBuffer(wm_secondary));
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(1, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+    vkCmdExecuteCommands(cb, 1, &wm_secondary);
+    if (wm_submit(1)) return 1;
+    rc |= wm_expect("cwe_paths_secondary", 0, WM_CLEAR);
+
+    // Driver-specific handling of invalid usage, so VROOOM only.
+    if (is_vrooom) {
+        // Oversized counts are clamped and any non-zero VkBool32 is true.
+        const VkBool32 many[12] = {2, VK_FALSE};
+        if (wm_begin_cb()) return 1;
+        wm_begin_rendering(2, 0);
+        cwe_bind(cb, dyn2);
+        pfn_set_write_enable(cb, 12, many);
+        pfn_set_write_enable(cb, 0, off);
+        pfn_set_write_enable(cb, 2, NULL);
+        vkCmdDraw(cb, 3, 1, 0, 0);
+        if (wm_submit(2)) return 1;
+        rc |= wm_expect("cwe_clamp", 0, WM_WHITE) | wm_expect("cwe_clamp", 1, WM_CLEAR);
+        // The previous command buffer's disable must not survive into this one.
+        rc |= cwe_case("cwe_unset_prior", dyn1, 1, 1, dis, WM_CLEAR, NULL);
+        rc |= cwe_case("cwe_unset_enables", dyn1, 1, 1, unset, WM_WHITE, NULL);
+    }
+
+    VkPipeline pipes[8] = {dyn1, dyn2, dyn_logic, dyn_gs, fixed, mrt, blend, logic};
+    for (int i = 0; i < 8; i++) {
+        vkDestroyPipeline(dev, pipes[i], NULL);
+    }
+    return rc;
+}
+
 // `base` is the pipeline create info of the depth/polygon cases.
 static int wm_run(const VkGraphicsPipelineCreateInfo* base, VkCommandPool pool,
                   const char* mrt_path, const char* geom_path, const char* alpha_path,
@@ -1026,6 +1201,7 @@ static int wm_run(const VkGraphicsPipelineCreateInfo* base, VkCommandPool pool,
         rc |= wm_unset_uses_static();
     }
     rc |= ms_run(base, alpha_path, geom_path, is_vrooom);
+    rc |= cwe_run(&ci, geom, is_vrooom);
 
     vkDestroyPipeline(dev, wm_one, NULL);
     vkDestroyPipeline(dev, wm_one_static_zero, NULL);
@@ -1198,11 +1374,12 @@ int main(int argc, char** argv) {
     VK_CHECK(vkEnumerateDeviceExtensionProperties(pd, NULL, &ext_count, NULL));
     VkExtensionProperties* exts = calloc(ext_count, sizeof(*exts));
     VK_CHECK(vkEnumerateDeviceExtensionProperties(pd, NULL, &ext_count, exts));
-    int found_ext = 0;
+    int found_ext = 0, found_cwe = 0;
     for (uint32_t i = 0; i < ext_count; i++) {
         if (strcmp(exts[i].extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) == 0) {
             found_ext = 1;
         }
+        found_cwe |= !strcmp(exts[i].extensionName, VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME);
     }
     free(exts);
     if (!found_ext) {
@@ -1270,6 +1447,17 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    VkPhysicalDeviceColorWriteEnableFeaturesEXT cwe = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT,
+    };
+    feats2.pNext = &cwe;
+    vkGetPhysicalDeviceFeatures2(pd, &feats2);
+    if (!found_cwe || cwe.colorWriteEnable != VK_TRUE) {
+        fprintf(stderr, "FAIL: VK_EXT_color_write_enable enumerated=%d colorWriteEnable=%u\n",
+                found_cwe, cwe.colorWriteEnable);
+        return 1;
+    }
+
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -1291,6 +1479,7 @@ int main(int argc, char** argv) {
         .extendedDynamicState3AlphaToCoverageEnable = VK_TRUE,
         .extendedDynamicState3AlphaToOneEnable = VK_TRUE,
     };
+    cwe.pNext = &eds3_on;
     VkPhysicalDeviceFeatures enabled = {0};
     enabled.depthClamp = VK_TRUE;
     enabled.fillModeNonSolid = VK_TRUE;
@@ -1301,13 +1490,14 @@ int main(int argc, char** argv) {
     enabled.shaderClipDistance = VK_TRUE;
     enabled.shaderCullDistance = VK_TRUE;
     enabled.alphaToOne = VK_TRUE;
-    const char* dev_exts[] = {VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME};
+    const char* dev_exts[] = {VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
+                              VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME};
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .pNext = &eds3_on,
+        .pNext = &cwe,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
-        .enabledExtensionCount = 1,
+        .enabledExtensionCount = 2,
         .ppEnabledExtensionNames = dev_exts,
         .pEnabledFeatures = &enabled,
     };
@@ -1319,6 +1509,8 @@ int main(int argc, char** argv) {
         (PFN_vkCmdSetDepthClampEnableEXT)vkGetDeviceProcAddr(dev, "vkCmdSetDepthClampEnableEXT");
     pfn_set_write_mask =
         (PFN_vkCmdSetColorWriteMaskEXT)vkGetDeviceProcAddr(dev, "vkCmdSetColorWriteMaskEXT");
+    pfn_set_write_enable =
+        (PFN_vkCmdSetColorWriteEnableEXT)vkGetDeviceProcAddr(dev, "vkCmdSetColorWriteEnableEXT");
     pfn_set_sample_mask =
         (PFN_vkCmdSetSampleMaskEXT)vkGetDeviceProcAddr(dev, "vkCmdSetSampleMaskEXT");
     pfn_set_a2c = (PFN_vkCmdSetAlphaToCoverageEnableEXT)vkGetDeviceProcAddr(
@@ -1326,6 +1518,7 @@ int main(int argc, char** argv) {
     pfn_set_a2o = (PFN_vkCmdSetAlphaToOneEnableEXT)vkGetDeviceProcAddr(
         dev, "vkCmdSetAlphaToOneEnableEXT");
     if (!pfn_set_polygon_mode || !pfn_set_depth_clamp || !pfn_set_write_mask ||
+        !pfn_set_write_enable ||
         !pfn_set_sample_mask || !pfn_set_a2c || !pfn_set_a2o) {
         fprintf(stderr, "FAIL: EDS3 entry points not resolved\n");
         return 1;
@@ -1574,6 +1767,6 @@ int main(int argc, char** argv) {
     vkFreeMemory(dev, readback.mem, NULL);
     vkDestroyDevice(dev, NULL);
     vkDestroyInstance(inst, NULL);
-    printf("PASS: EDS3 depthClamp, polygonMode, colorWriteMask, sampleMask, alphaToCoverage, alphaToOne\n");
+    printf("PASS: EDS3 depthClamp, polygonMode, colorWriteMask, sampleMask, alphaToCoverage, alphaToOne, colorWriteEnable\n");
     return 0;
 }
