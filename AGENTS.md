@@ -2,6 +2,8 @@
 
 VROOOM (**Vulkan Rust Out-of-Order Machine**) is a pure-Rust software Vulkan 1.4 ICD using a Cranelift wide-wave SIMD JIT (`W = 4 | 16 | 64`), tile-based 2-level super-tile wave scheduling, pull-model barycentric fragment shading, and portable SIMD via `fearless_simd`.
 
+See [docs/CONTRIBUTING_MAP.md](docs/CONTRIBUTING_MAP.md) for the per-task file map and feature-wiring checklist.
+
 ## Workspace Crate Map (9 Crates)
 
 | Crate | Path | Responsibility |

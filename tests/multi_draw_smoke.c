@@ -93,6 +93,7 @@ static VkShaderModule load_shader(const char* path) {
     CHECK(f);
     size_t n = fread(code, 1, sizeof(code), f);
     fclose(f);
+    CHECK(n > 0 && n < sizeof(code) && (n & 3) == 0);
     VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = n, .pCode = code};
     VkShaderModule m;
     VK_CHECK(vkCreateShaderModule(dev, &ci, NULL, &m));

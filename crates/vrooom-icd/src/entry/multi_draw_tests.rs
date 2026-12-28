@@ -330,10 +330,7 @@ fn span_rejects_arrays_no_allocation_can_hold() {
     assert_eq!(multi_draw_span(3, 20, 12), Some(52));
     assert_eq!(multi_draw_span(u32::MAX, 0, 8), Some(8));
     assert_eq!(multi_draw_span(u32::MAX, u32::MAX, 8), None);
-    // The largest span the recorder can ask for.
-    let max = 2047 * u32::MAX as usize + 12;
-    assert_eq!(
-        multi_draw_span(MAX_MULTI_DRAW_COUNT, u32::MAX, 12),
-        Some(max)
-    );
+    // The largest span the recorder can ask for (fits only on 64-bit targets).
+    let max = usize::try_from(u64::from(MAX_MULTI_DRAW_COUNT - 1) * u64::from(u32::MAX) + 12).ok();
+    assert_eq!(multi_draw_span(MAX_MULTI_DRAW_COUNT, u32::MAX, 12), max);
 }

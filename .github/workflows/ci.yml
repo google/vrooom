@@ -159,12 +159,12 @@ jobs:
             -o /tmp/libVkLayer_vrooom_compat.so
           rm -f /tmp/libVkLayer_vrooom_compat.so
 
-      - name: Run Rust workspace unit tests (release, default + all-features, verify Cranelift IR)
+      - name: Run Rust workspace unit tests (ci-test, default + all-features, verify Cranelift IR)
         env:
           VROOOM_VERIFY_IR: "1"
         run: |
-          cargo test --locked --release --workspace
-          cargo test --locked --release --workspace --all-features
+          cargo test --locked --profile ci-test --workspace
+          cargo test --locked --profile ci-test --workspace --all-features
 
       - name: Build release ICD, check ELF .dynsym exports & generate manifest
         run: |

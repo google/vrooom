@@ -2225,6 +2225,9 @@ impl VrooomDriver {
             return;
         }
         let count = (attachment_count as usize).min(MAX_COLOR_ATTACHMENTS);
+        if count == 0 {
+            return;
+        }
         let Some(enables) = checked_raw_slice(p_color_write_enables, count) else {
             return;
         };

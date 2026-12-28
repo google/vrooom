@@ -839,7 +839,7 @@ static int ms_end(const char* name, int red, int alpha) {
 }
 
 static int ms_run(const VkGraphicsPipelineCreateInfo* base, const char* frag_path,
-                  const char* geom_path, int is_vrooom) {
+                  const char* geom_path, int is_vrooom, int run_neg) {
     VkShaderModule frag = wm_module(frag_path);
     VkShaderModule geom = wm_module(geom_path);
     VkPipelineShaderStageCreateInfo stages[3] = {base->pStages[0], base->pStages[1],
@@ -847,7 +847,7 @@ static int ms_run(const VkGraphicsPipelineCreateInfo* base, const char* frag_pat
     stages[1].module = frag;
     stages[2].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
     stages[2].module = geom;
-    ms_dangling_mask = is_vrooom;
+    ms_dangling_mask = is_vrooom && run_neg;
 
     const VkSampleCountFlagBits x1 = VK_SAMPLE_COUNT_1_BIT, x4 = VK_SAMPLE_COUNT_4_BIT;
     VkPipeline dyn = ms_pipeline(base, x4, 1, 0, 0, 0, stages, 2);
@@ -963,7 +963,7 @@ static int ms_run(const VkGraphicsPipelineCreateInfo* base, const char* frag_pat
     ms_bind(fixed);
     ms_draw(0);
     rc |= ms_end("static_pipe_after_dynamic", 128, 64);
-    if (is_vrooom) {
+    if (is_vrooom && run_neg) {
         // Invalid usage, kept as a robustness check: nothing set in this command
         // buffer falls back to the pipeline values.
         ms_begin(x4, dyn_on);
@@ -1054,7 +1054,8 @@ static int cwe_case(const char* name, VkPipeline pipe, uint32_t colors, int draw
     return rc;
 }
 
-static int cwe_run(const VkGraphicsPipelineCreateInfo* base, VkShaderModule geom, int is_vrooom) {
+static int cwe_run(const VkGraphicsPipelineCreateInfo* base, VkShaderModule geom, int is_vrooom,
+                   int run_neg) {
     static const VkBool32 off[2] = {VK_FALSE, VK_FALSE}, second[2] = {VK_FALSE, VK_TRUE};
     static const uint8_t inverted[4] = {204, 153, 102, 51};
     static const int unset[][2] = {{-1, -1}}, dis[][2] = {{0, 0}}, en[][2] = {{1, 1}};
@@ -1139,8 +1140,8 @@ static int cwe_run(const VkGraphicsPipelineCreateInfo* base, VkShaderModule geom
     if (wm_submit(1)) return 1;
     rc |= wm_expect("cwe_paths_secondary", 0, WM_CLEAR);
 
-    // Driver-specific handling of invalid usage, so VROOOM only.
-    if (is_vrooom) {
+    // Driver-specific handling of invalid usage, so VROOOM only (skipped under VROOOM_SKIP_NEGATIVE_VVL=1).
+    if (is_vrooom && run_neg) {
         // Oversized counts are clamped and any non-zero VkBool32 is true.
         const VkBool32 many[12] = {2, VK_FALSE};
         if (wm_begin_cb()) return 1;
@@ -1275,8 +1276,8 @@ static int wm_run(const VkGraphicsPipelineCreateInfo* base, VkCommandPool pool,
         rc |= wm_clamp();
         rc |= wm_unset_uses_static();
     }
-    rc |= ms_run(base, alpha_path, geom_path, is_vrooom);
-    rc |= cwe_run(&ci, geom, is_vrooom);
+    rc |= ms_run(base, alpha_path, geom_path, is_vrooom, run_neg);
+    rc |= cwe_run(&ci, geom, is_vrooom, run_neg);
 
     vkDestroyPipeline(dev, wm_one, NULL);
     vkDestroyPipeline(dev, wm_one_static_zero, NULL);

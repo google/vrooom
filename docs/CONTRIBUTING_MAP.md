@@ -32,7 +32,7 @@ Paths are relative to `crates/`, except `scripts/`, `tests/`, and `tools/`, whic
 Advertise only what is wired end to end. Skip the steps that do not apply:
 
 1. **Advertise**: add the name to `DEVICE_EXTENSIONS`, set the bits in `fill_feature_struct_node` (also in the `VkPhysicalDeviceVulkan1xFeatures` struct if promoted to core), and report limits in `get_physical_device_properties2`. Leave unwired bits `VK_FALSE`.
-2. **Compat layer**: mirror the extension and feature bits in `tools/vrooom_compat_layer/vrooom_compat_layer.c`.
+2. **Compat layer**: mirror the extension and feature bits in `tools/vrooom_compat_layer/vrooom_compat_layer.c`, and clamp any newly advertised extension properties/limits in `clamp_properties_pnext`.
 3. **Entry points**: implement them under `entry/` and list them in `delegate_vulkan_driver!` in `vrooom-icd/src/lib.rs`. Unlisted commands keep the generated stub, which only logs when `VROOOM_TRACE_UNIMPL` is set.
 4. **Commands**: add the payload to `vrooom-cmd` and handle the opcode in `CpTokenSink::on_token` (`cp_sink.rs`). A direct handler in `build_cp_dispatch_table` (`cp_threaded.rs`) is optional; other opcodes fall back to `on_token`.
 5. **Command processor state**: add the `CpState` field, initialize it in `device/mod.rs`, reset it in `reset_primary_cb_transient_bindings`, and set `gfx_state_dirty` when the value changes. Read it in both `cp_draw.rs` and `cp_gs_compute.rs`.

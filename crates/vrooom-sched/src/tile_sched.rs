@@ -92,13 +92,25 @@ impl<T, const N: usize> core::ops::DerefMut for ZeroedArray<T, N> {
 
 impl<T, const N: usize> Drop for ZeroedArray<T, N> {
     fn drop(&mut self) {
-        // SAFETY: `array` is still initialized, and `base` came from `alloc_zeroed(Self::LAYOUT)`
-        // unless the array is zero-sized, in which case nothing was allocated.
+        struct DeallocGuard {
+            base: *mut u8,
+            layout: std::alloc::Layout,
+        }
+        impl Drop for DeallocGuard {
+            fn drop(&mut self) {
+                // SAFETY: `base` came from `alloc_zeroed(layout)` with non-zero size.
+                unsafe { std::alloc::dealloc(self.base, self.layout) };
+            }
+        }
+
+        // Guard ensures backing memory is still freed if `T::drop` unwinds (matching `Box`).
+        let _dealloc = (core::mem::size_of::<[T; N]>() != 0).then(|| DeallocGuard {
+            base: self.base.as_ptr(),
+            layout: Self::LAYOUT,
+        });
+        // SAFETY: `array` is still initialized and owned by `self`; `_dealloc` drops after.
         unsafe {
             core::ptr::drop_in_place(self.array.as_ptr());
-            if core::mem::size_of::<[T; N]>() != 0 {
-                std::alloc::dealloc(self.base.as_ptr(), Self::LAYOUT);
-            }
         }
     }
 }
@@ -1293,7 +1305,7 @@ impl<const BLOCK_CAP: usize> SuperTileScheduler<BLOCK_CAP> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::Arc;
     use std::thread;
 
@@ -1314,6 +1326,9 @@ mod tests {
                 assert!(bytes.iter().all(|&b| b == 0));
             }
         }
+        #[repr(align(128))]
+        struct AlignedZst;
+
         check::<u8, 3>();
         check::<u16, 4097>();
         check::<CachePadded<AtomicU64>, 1>();
@@ -1321,17 +1336,42 @@ mod tests {
         check::<BinBlock, 5>();
         check::<CachePadded<AtomicU64>, MAX_SUPER_TILES>();
         check::<u64, 0>();
+        assert_eq!(core::mem::size_of::<AlignedZst>(), 0);
+        assert_eq!(core::mem::align_of::<AlignedZst>(), 128);
+        check::<AlignedZst, 7>();
 
         // Elements stay writable up to the last one and are dropped with the array.
+        // `Option<Box<_>>` is guaranteed to represent `None` as all-zero bytes.
         let shared = Arc::new(());
-        let mut a = unsafe { box_zeroed_array::<CachePadded<Option<Arc<()>>>, 33>() };
+        let mut a = unsafe { box_zeroed_array::<CachePadded<Option<Box<Arc<()>>>>, 33>() };
         for slot in a.iter_mut() {
             assert!(slot.0.is_none());
-            slot.0 = Some(Arc::clone(&shared));
+            slot.0 = Some(Box::new(Arc::clone(&shared)));
         }
         assert_eq!(Arc::strong_count(&shared), 34);
         drop(a);
         assert_eq!(Arc::strong_count(&shared), 1);
+
+        // A panicking element drop still drops remaining elements and frees the backing allocation.
+        struct PanicOnFirst(Option<Box<(Arc<AtomicUsize>, bool)>>);
+        impl Drop for PanicOnFirst {
+            fn drop(&mut self) {
+                if let Some(inner) = self.0.take() {
+                    inner.0.fetch_add(1, Ordering::Relaxed);
+                    if inner.1 {
+                        panic!("intentional drop unwind");
+                    }
+                }
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut panicky = unsafe { box_zeroed_array::<PanicOnFirst, 4>() };
+        for (i, slot) in panicky.iter_mut().enumerate() {
+            slot.0 = Some(Box::new((Arc::clone(&drops), i == 1)));
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(panicky)));
+        assert!(res.is_err());
+        assert_eq!(drops.load(Ordering::Relaxed), 4);
     }
 
     #[test]
