@@ -665,11 +665,12 @@ impl VrooomDriver {
             // The largest count for which this query still answers VK_TRUE:
             // the guaranteed room, or the recordable capacity past it,
             // whichever is larger.
-            max_var_count = if is_inline {
+            max_var_count = if !others.inline_fits() {
+                0
+            } else if is_inline {
                 // Inline storage is bounded by the slab, mask and advertised block size
                 // even inside the maxPerSetDescriptors guarantee.
-                let capacity = if others.inline_fits()
-                    && others.inline_blocks < MAX_BINDINGS_PER_SET as u64
+                let capacity = if others.inline_blocks < MAX_BINDINGS_PER_SET as u64
                     && (others.descriptors < MAX_PER_SET_DESCRIPTORS as u64
                         || (others.representable() && others.dense_slots < MAX_DESC_SET_SLOTS))
                 {
@@ -1769,6 +1770,9 @@ impl VrooomDriver {
                 let copy_len = (c.descriptorCount as usize)
                     .min(d_sz - d_off)
                     .min(s_sz - s_off);
+                if copy_len == 0 {
+                    return;
+                }
                 if let Some(ref src_slab) = src_ref.inline_ubo {
                     let start = s_base + s_off;
                     dst.write_inline_ubo(d0, d_off, &src_slab[start..start + copy_len]);
@@ -2583,6 +2587,39 @@ mod descriptor_layout_support_tests {
         assert!(!query(&with(room + 1), true).0);
     }
 
+    fn variable_image_after_inline_blocks(blocks: usize, bytes: u32) -> (bool, u32) {
+        let mut list = vec![(INLINE, bytes); blocks];
+        list.push((SAMPLED, 1));
+        query(&list, true)
+    }
+
+    #[test]
+    fn variable_image_max_respects_fixed_inline_slab_limit() {
+        assert_eq!(
+            variable_image_after_inline_blocks(4, 256),
+            (true, SLOT_CAP - 4)
+        );
+        assert_eq!(variable_image_after_inline_blocks(5, 256), (false, 0));
+    }
+
+    #[test]
+    fn variable_image_max_respects_fixed_inline_block_size() {
+        assert_eq!(
+            variable_image_after_inline_blocks(1, 256),
+            (true, SLOT_CAP - 1)
+        );
+        assert_eq!(variable_image_after_inline_blocks(1, 512), (false, 0));
+    }
+
+    #[test]
+    fn variable_image_max_respects_fixed_inline_mask_limit() {
+        assert_eq!(
+            variable_image_after_inline_blocks(16, 4),
+            (true, SLOT_CAP - 16)
+        );
+        assert_eq!(variable_image_after_inline_blocks(17, 4), (false, 0));
+    }
+
     #[test]
     fn zero_sized_variable_binding_counts_as_one_descriptor_or_four_bytes() {
         assert!(supported(&[(STORAGE, SLOT_CAP - 1), (SAMPLED, 0)]));
@@ -3157,6 +3194,7 @@ mod descriptor_layout_support_tests {
         assert_eq!(layered.layeredApiCount, 0);
         assert_eq!(layered.pLayeredApis, sentinel_ptr);
     }
+
     #[test]
     fn inline_variable_max_includes_the_descriptor_guarantee() {
         assert_eq!(
@@ -3217,7 +3255,8 @@ mod descriptor_layout_support_tests {
     #[test]
     fn zero_count_layout_refreshes_inline_metadata_on_reuse() {
         let dev = Device::new();
-        let (pool, _) = dev.allocate_set(dev.layout(&[(INLINE, 16)], false).0, None);
+        // Slot 1 must be cleared even though the next layout only writes slot 0.
+        let (pool, _) = dev.allocate_set(dev.layout(&[(INLINE, 16), (INLINE, 16)], false).0, None);
         assert_eq!(
             unsafe { VrooomDriver::reset_descriptor_pool(dev.device, pool, 0) },
             sys::VK_SUCCESS
