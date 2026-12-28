@@ -3744,16 +3744,29 @@ impl SpirvModule {
                             }
                             // VUID-StandaloneSpirv-OpReadClockKHR-04652: Subgroup or Device.
                             Op::ReadClockKHR => {
-                                let scope = match ops.get(2).and_then(|id| self.consts.get(id)) {
-                                    Some(SpirvConst::Scalar { bits, .. }) => Some(*bits),
-                                    _ => None,
-                                };
-                                if !matches!(scope, Some(1 | 3))
-                                    || !matches!(
-                                        rt_kind,
-                                        Some((ScalarKind::Int(64), 1) | (ScalarKind::Int(32), 2))
+                                // `scalar_kind` drops signedness and flattens matrices, so look
+                                // at the types themselves.
+                                let is_uint = |ty: u32, bits: u32| {
+                                    matches!(
+                                        self.types.get(&ty),
+                                        Some(SpirvType::Int { width, signed: false }) if *width == bits
                                     )
-                                {
+                                };
+                                let result_ok = match self.types.get(&rt) {
+                                    Some(SpirvType::Vector { elem_ty, count: 2 }) => {
+                                        is_uint(*elem_ty, 32)
+                                    }
+                                    _ => is_uint(rt, 64),
+                                };
+                                let scope_ok = matches!(
+                                    ops.get(2).and_then(|id| self.consts.get(id)),
+                                    Some(SpirvConst::Scalar { ty_id, bits: 1 | 3 })
+                                        if matches!(
+                                            self.types.get(ty_id),
+                                            Some(SpirvType::Int { width: 32, .. })
+                                        )
+                                );
+                                if ops.len() != 3 || !result_ok || !scope_ok {
                                     return mismatch();
                                 }
                             }
@@ -5026,22 +5039,40 @@ mod tests {
     }
 
     #[test]
-    fn read_clock_requires_subgroup_or_device_scope_and_a_64_bit_result() {
-        let validate = |result_ty: u32, scope: u32| {
-            let mut w = base_header(16);
+    fn read_clock_requires_subgroup_or_device_scope_and_an_unsigned_64_bit_result() {
+        // `scope_const` is the `OpConstant` operands after the result id 6; `extra` follows Scope.
+        let validate_words = |result_ty: u32, scope_ty: u32, scope_const: &[u32], extra: &[u32]| {
+            let mut w = base_header(20);
             w.extend(mk_inst(Op::TypeVoid, &[1]));
             w.extend(mk_inst(Op::TypeFunction, &[2, 1]));
             w.extend(mk_inst(Op::TypeInt, &[3, 32, 0]));
             w.extend(mk_inst(Op::TypeInt, &[4, 64, 0]));
             w.extend(mk_inst(Op::TypeVector, &[5, 3, 2]));
-            w.extend(mk_inst(Op::Constant, &[3, 6, scope]));
+            w.extend(mk_inst(Op::TypeInt, &[10, 64, 1]));
+            w.extend(mk_inst(Op::TypeInt, &[11, 32, 1]));
+            w.extend(mk_inst(Op::TypeVector, &[12, 11, 2]));
+            w.extend(mk_inst(Op::TypeFloat, &[14, 32]));
+            w.extend(mk_inst(Op::TypeInt, &[15, 16, 0]));
+            w.extend(mk_inst(Op::TypeVector, &[16, 3, 3]));
+            w.extend(mk_inst(Op::TypeFloat, &[17, 64]));
+            if result_ty == 13 {
+                w.extend(mk_inst(Op::TypeMatrix, &[13, 3, 2]));
+            }
+            w.extend(mk_inst(
+                Op::Constant,
+                &[&[scope_ty, 6][..], scope_const].concat(),
+            ));
             w.extend(mk_inst(Op::Function, &[1, 7, 0, 2]));
             w.extend(mk_inst(Op::Label, &[8]));
-            w.extend(mk_inst(Op::ReadClockKHR, &[result_ty, 9, 6]));
+            w.extend(mk_inst(
+                Op::ReadClockKHR,
+                &[&[result_ty, 9, 6][..], extra].concat(),
+            ));
             w.extend(mk_inst(Op::Return, &[]));
             w.extend(mk_inst(Op::FunctionEnd, &[]));
             SpirvModule::from_words(&w).unwrap().validate_for_jit()
         };
+        let validate = |result_ty, scope| validate_words(result_ty, 3, &[scope], &[]);
         // Scope 1 is Device and 3 is Subgroup (VUID-StandaloneSpirv-OpReadClockKHR-04652).
         for result_ty in [4, 5] {
             for scope in [1, 3] {
@@ -5051,10 +5082,38 @@ mod tests {
                 assert!(validate(result_ty, scope).is_err(), "{result_ty} {scope}");
             }
         }
-        assert!(
-            validate(3, 3).is_err(),
-            "a 32-bit scalar cannot hold the clock"
-        );
+        // `OpTypeMatrix %u32 2` never gets as far as the read: its columns must be float vectors.
+        assert_eq!(validate(13, 3), Err(SpirvValidationError::InvalidType(13)));
+        // A signed 32-bit Scope constant is still a 32-bit integer.
+        assert!(validate_words(4, 11, &[3], &[]).is_ok());
+
+        let mut accepted = Vec::new();
+        for (what, ty) in [
+            ("u32", 3),
+            ("i64", 10),
+            ("ivec2", 12),
+            ("uvec3", 16),
+            ("f64", 17),
+        ] {
+            if validate(ty, 3).is_ok() {
+                accepted.push(format!("result type {what}"));
+            }
+        }
+        for scope in [1, 3] {
+            for (what, ty, words) in [
+                ("f32", 14, &[scope][..]),
+                ("u64", 4, &[scope, 0]),
+                ("u16", 15, &[scope]),
+            ] {
+                if validate_words(4, ty, words, &[]).is_ok() {
+                    accepted.push(format!("{what} Scope constant with the bits of {scope}"));
+                }
+            }
+        }
+        if validate_words(4, 3, &[3], &[6]).is_ok() {
+            accepted.push("operand after Scope".into());
+        }
+        assert!(accepted.is_empty(), "accepted: {accepted:#?}");
     }
 
     #[test]
