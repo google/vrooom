@@ -3930,9 +3930,12 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
 ///
 /// `direct_ok_ids` is a **fail-closed allowlist**: any SPIR-V result ID NOT in
 /// `direct_ok_ids` falls back to Cranelift `Variable`s via `SSABuilder`.
-/// `loop_hdr_escaping_ids` tracks the exact subset of loop-header definitions
-/// read outside their enclosing loop (the only defs needing `pre_init_blk`
-/// zero-initialization and `in_loop_hdr_emit` lane-blending).
+/// `loop_hdr_escaping_ids` tracks the exact subset of loop definitions read outside
+/// their innermost loop, both loop-header defs and loop-body defs. These need
+/// `pre_init_blk` zero-initialization and lane-blending by `exec_mask_var` while the
+/// header (`in_loop_hdr_emit`) or the body (`in_loop_body_emit`) is emitted.
+/// If the walk aborts, the plan is empty and only header defs are listed; the aborts
+/// reachable in practice (region depth, block budget) make compilation fail instead.
 #[derive(Default, Clone)]
 pub(super) struct FuncSsaPlan {
     pub(super) direct_ok_ids: HashSet<u32>,
@@ -3941,7 +3944,8 @@ pub(super) struct FuncSsaPlan {
 
 /// Classify every SPIR-V SSA definition in `func` as either direct-`Value`-eligible
 /// (strictly dominating every use in VROOOM's predicated SIMD4 Cranelift CFG) or
-/// requiring a Cranelift `Variable`, and identify loop-header defs escaping their loop.
+/// requiring a Cranelift `Variable`, and identify loop defs (header or body) escaping
+/// their innermost loop.
 pub(super) fn classify_func_ssa(
     spv: &SpirvModule,
     func: &SpirvFunction,
@@ -4303,7 +4307,10 @@ pub(super) fn classify_func_ssa(
                         if self.inst_splits_barrier_epoch(inst) {
                             self.bar_epoch = self.bar_epoch.saturating_add(1);
                         }
-                        self.record_inst_def(inst, None);
+                        // Body defs carry their innermost loop so a use after that loop
+                        // marks them as loop-escaping (lane-blended in `define_ssa`).
+                        let innermost = self.loop_stack.last().copied();
+                        self.record_inst_def(inst, innermost);
                     }
                 }
 

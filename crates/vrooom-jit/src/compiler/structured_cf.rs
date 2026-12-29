@@ -1362,6 +1362,8 @@ impl<'a> WaveLowerer<'a> {
                         self.maybe_seal(clif_hdr_term);
                     }
 
+                    // Body defs that escape the loop must lane-blend too (see `define_ssa`).
+                    let saved_in_body = core::mem::replace(&mut self.in_loop_body_emit, true);
                     match term {
                         BlockTerminator::Branch(target) => {
                             self.update_target_phis(cur_label, *target)?;
@@ -1577,6 +1579,7 @@ impl<'a> WaveLowerer<'a> {
                     self.cf_boundary_labels.truncate(saved_blen);
                     self.pop_cf_arm();
                     self.cf_depth = saved_cf;
+                    self.in_loop_body_emit = saved_in_body;
                     self.fb.ins().jump(clif_hdr, &[]);
                     if is_outermost_loop {
                         let pre_init_vars =
@@ -2520,6 +2523,7 @@ impl<'a> WaveLowerer<'a> {
         // at `cf_depth == 0` and must keep local stores lane-masked.
         let saved_callee_early_ret = self.callee_early_returned;
         let saved_in_hdr_call = core::mem::replace(&mut self.in_loop_hdr_emit, false);
+        let saved_in_body_call = core::mem::replace(&mut self.in_loop_body_emit, false);
         let saved_hdr_rec = core::mem::take(&mut self.hdr_var_recording);
         let saved_outer_loop_pre_init = self.outer_loop_pre_init_vars.take();
         let saved_early_events = self.early_exit_events;
@@ -2536,6 +2540,7 @@ impl<'a> WaveLowerer<'a> {
         self.outer_loop_pre_init_vars = saved_outer_loop_pre_init;
         self.hdr_var_recording = saved_hdr_rec;
         self.in_loop_hdr_emit = saved_in_hdr_call;
+        self.in_loop_body_emit = saved_in_body_call;
         self.callee_early_returned = saved_callee_early_ret;
         self.fn_early_exit_stack.pop();
         // Propagate only Kill events to caller; callee Return stays scoped to callee!

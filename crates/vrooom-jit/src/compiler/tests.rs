@@ -13190,3 +13190,276 @@ pub(super) mod shader_clock {
         );
     }
 }
+
+#[test]
+fn loop_exited_lanes_keep_body_value_read_after_loop() {
+    // Each lane leaves the loop after `id + 1` iterations. `v` is defined in the loop body
+    // and read in the loop merge block without an OpPhi. A lane that left early must keep
+    // its own last `v`, not the value written by the lanes that are still iterating.
+    // Counters start at 100, so the expected result is 100 + id.
+    //
+    // The SPIR-V below is embedded so the test does not need `spirv-opt` at run time.
+    // It is `spirv-opt -O` output of this GLSL (glslang 15.1):
+    //
+    //   #version 450
+    //   layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+    //   layout(set = 0, binding = 0) buffer Counter { uint counter[]; };
+    //   layout(set = 0, binding = 1) writeonly buffer Out { uint value[]; };
+    //   void main() {
+    //       uint id = gl_GlobalInvocationID.x;
+    //       uint i = 0u;
+    //       uint v = 0u;
+    //       for (;;) {
+    //           v = atomicAdd(counter[id], 1u);
+    //           if (i >= id) break;
+    //           i = i + 1u;
+    //       }
+    //       value[id] = v;
+    //   }
+    //
+    // Regenerate with: glslangValidator -V in.comp -o raw.spv && spirv-opt -O raw.spv -o opt.spv
+    #[rustfmt::skip]
+    const SPV: &[u32] = &[
+    0x07230203, 0x00010000, 0x0008000b, 0x00000034, 0x00000000, 0x00020011,
+    0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
+    0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0006000f, 0x00000005,
+    0x00000004, 0x6e69616d, 0x00000000, 0x0000000b, 0x00060010, 0x00000004,
+    0x00000011, 0x00000008, 0x00000001, 0x00000001, 0x00030003, 0x00000002,
+    0x000001c2, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00080005,
+    0x0000000b, 0x475f6c67, 0x61626f6c, 0x766e496c, 0x7461636f, 0x496e6f69,
+    0x00000044, 0x00040005, 0x00000017, 0x6e756f43, 0x00726574, 0x00050006,
+    0x00000017, 0x00000000, 0x6e756f63, 0x00726574, 0x00030005, 0x00000019,
+    0x00000000, 0x00030005, 0x0000002b, 0x0074754f, 0x00050006, 0x0000002b,
+    0x00000000, 0x756c6176, 0x00000065, 0x00030005, 0x0000002d, 0x00000000,
+    0x00040047, 0x0000000b, 0x0000000b, 0x0000001c, 0x00040047, 0x00000016,
+    0x00000006, 0x00000004, 0x00030047, 0x00000017, 0x00000003, 0x00050048,
+    0x00000017, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000019,
+    0x00000021, 0x00000000, 0x00040047, 0x00000019, 0x00000022, 0x00000000,
+    0x00040047, 0x0000002a, 0x00000006, 0x00000004, 0x00030047, 0x0000002b,
+    0x00000003, 0x00040048, 0x0000002b, 0x00000000, 0x00000019, 0x00050048,
+    0x0000002b, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x0000002d,
+    0x00000019, 0x00040047, 0x0000002d, 0x00000021, 0x00000001, 0x00040047,
+    0x0000002d, 0x00000022, 0x00000000, 0x00040047, 0x00000032, 0x0000000b,
+    0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002,
+    0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x00040017, 0x00000009,
+    0x00000006, 0x00000003, 0x00040020, 0x0000000a, 0x00000001, 0x00000009,
+    0x0004003b, 0x0000000a, 0x0000000b, 0x00000001, 0x0004002b, 0x00000006,
+    0x0000000c, 0x00000000, 0x00040020, 0x0000000d, 0x00000001, 0x00000006,
+    0x0003001d, 0x00000016, 0x00000006, 0x0003001e, 0x00000017, 0x00000016,
+    0x00040020, 0x00000018, 0x00000002, 0x00000017, 0x0004003b, 0x00000018,
+    0x00000019, 0x00000002, 0x00040015, 0x0000001a, 0x00000020, 0x00000001,
+    0x0004002b, 0x0000001a, 0x0000001b, 0x00000000, 0x00040020, 0x0000001d,
+    0x00000002, 0x00000006, 0x0004002b, 0x00000006, 0x0000001f, 0x00000001,
+    0x00020014, 0x00000023, 0x0003001d, 0x0000002a, 0x00000006, 0x0003001e,
+    0x0000002b, 0x0000002a, 0x00040020, 0x0000002c, 0x00000002, 0x0000002b,
+    0x0004003b, 0x0000002c, 0x0000002d, 0x00000002, 0x0004002b, 0x00000006,
+    0x00000031, 0x00000008, 0x0006002c, 0x00000009, 0x00000032, 0x00000031,
+    0x0000001f, 0x0000001f, 0x00050036, 0x00000002, 0x00000004, 0x00000000,
+    0x00000003, 0x000200f8, 0x00000005, 0x00050041, 0x0000000d, 0x0000000e,
+    0x0000000b, 0x0000000c, 0x0004003d, 0x00000006, 0x0000000f, 0x0000000e,
+    0x000200f9, 0x00000012, 0x000200f8, 0x00000012, 0x000700f5, 0x00000006,
+    0x00000033, 0x0000000c, 0x00000005, 0x00000029, 0x00000015, 0x000400f6,
+    0x00000025, 0x00000015, 0x00000000, 0x000200f9, 0x00000013, 0x000200f8,
+    0x00000013, 0x00060041, 0x0000001d, 0x0000001e, 0x00000019, 0x0000001b,
+    0x0000000f, 0x000700ea, 0x00000006, 0x00000020, 0x0000001e, 0x0000001f,
+    0x0000000c, 0x0000001f, 0x000500ae, 0x00000023, 0x00000024, 0x00000033,
+    0x0000000f, 0x000300f7, 0x00000026, 0x00000000, 0x000400fa, 0x00000024,
+    0x00000025, 0x00000026, 0x000200f8, 0x00000025, 0x00060041, 0x0000001d,
+    0x00000030, 0x0000002d, 0x0000001b, 0x0000000f, 0x0003003e, 0x00000030,
+    0x00000020, 0x000100fd, 0x000200f8, 0x00000026, 0x00050080, 0x00000006,
+    0x00000029, 0x00000033, 0x0000001f, 0x000200f9, 0x00000015, 0x000200f8,
+    0x00000015, 0x000200f9, 0x00000012, 0x00010038,
+    ];
+    let compiled = compile_compute_shader(SPV, "main").expect("JIT compile failed");
+    assert_eq!(compiled.local_size, [8, 1, 1]);
+
+    const N: u32 = 8;
+    for wave_w in [4u32, 16u32, 64u32] {
+        let mut counters = vec![100u32; N as usize];
+        let mut out = vec![0u32; N as usize];
+        let mut desc = DescriptorTable::default();
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: counters.as_mut_ptr() as *mut u8,
+            size: (counters.len() * 4) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: (out.len() * 4) as u64,
+        };
+
+        let mut base = 0u32;
+        while base < N {
+            let lanes = (N - base).min(wave_w);
+            let mask = (1u64 << lanes) - 1;
+            let mut ctx = ComputeWaveContext {
+                wave_width: wave_w,
+                local_linear_base: base,
+                exec_mask: mask,
+                workgroup_id: [0, 0, 0],
+                _pad0: 0,
+                num_workgroups: [1, 1, 1],
+                _pad1: 0,
+                local_size: [N, 1, 1],
+                _pad2: 0,
+                descriptors: &desc,
+                push_constants: core::ptr::null(),
+                push_constants_size: 0,
+                resume_phase: 0,
+                workgroup_mem: core::ptr::null_mut(),
+                workgroup_mem_size: 0,
+                spill_stride: 0,
+                spill_ptr: core::ptr::null_mut(),
+                sg_scratch_write: core::ptr::null_mut(),
+                sg_scratch_read: core::ptr::null(),
+            };
+            unsafe { (compiled.entry_fn)(&mut ctx) };
+            base += wave_w;
+        }
+
+        let expected: Vec<u32> = (0..N).map(|id| 100 + id).collect();
+        assert_eq!(out, expected, "wave_w={wave_w}");
+    }
+}
+
+#[test]
+fn loop_exited_lanes_keep_nested_loop_value_read_after_inner_loop() {
+    // Outer loop runs twice. Each pass runs an inner loop where lane `id` leaves after
+    // `id + 1` atomic adds, then reads `v` (defined in the inner loop body) after the inner
+    // loop. Counters start at 100. Pass 0 gives v = 100 + id; pass 1 gives v = 101 + 2 * id.
+    // The result is v0 + 2 * v1 = 302 + 5 * id.
+    //
+    // Embedded `spirv-opt -O` output of this GLSL (glslang 15.1):
+    //
+    //   #version 450
+    //   layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+    //   layout(set = 0, binding = 0) buffer Counter { uint counter[]; };
+    //   layout(set = 0, binding = 1) writeonly buffer Out { uint value[]; };
+    //   void main() {
+    //       uint id = gl_GlobalInvocationID.x;
+    //       uint acc = 0u;
+    //       for (uint o = 0u; o < 2u; o = o + 1u) {
+    //           uint i = 0u;
+    //           uint v = 0u;
+    //           for (;;) {
+    //               v = atomicAdd(counter[id], 1u);
+    //               if (i >= id) break;
+    //               i = i + 1u;
+    //           }
+    //           acc = acc + v * (o + 1u);
+    //       }
+    //       value[id] = acc;
+    //   }
+    //
+    // Regenerate with: glslangValidator -V in.comp -o raw.spv && spirv-opt -O raw.spv -o opt.spv
+    #[rustfmt::skip]
+    const SPV: &[u32] = &[
+    0x07230203, 0x00010000, 0x0008000b, 0x00000048, 0x00000000, 0x00020011,
+    0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
+    0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0006000f, 0x00000005,
+    0x00000004, 0x6e69616d, 0x00000000, 0x0000000b, 0x00060010, 0x00000004,
+    0x00000011, 0x00000008, 0x00000001, 0x00000001, 0x00030003, 0x00000002,
+    0x000001c2, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00080005,
+    0x0000000b, 0x475f6c67, 0x61626f6c, 0x766e496c, 0x7461636f, 0x496e6f69,
+    0x00000044, 0x00040005, 0x00000022, 0x6e756f43, 0x00726574, 0x00050006,
+    0x00000022, 0x00000000, 0x6e756f63, 0x00726574, 0x00030005, 0x00000024,
+    0x00000000, 0x00030005, 0x0000003d, 0x0074754f, 0x00050006, 0x0000003d,
+    0x00000000, 0x756c6176, 0x00000065, 0x00030005, 0x0000003f, 0x00000000,
+    0x00040047, 0x0000000b, 0x0000000b, 0x0000001c, 0x00040047, 0x00000021,
+    0x00000006, 0x00000004, 0x00030047, 0x00000022, 0x00000003, 0x00050048,
+    0x00000022, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000024,
+    0x00000021, 0x00000000, 0x00040047, 0x00000024, 0x00000022, 0x00000000,
+    0x00040047, 0x0000003c, 0x00000006, 0x00000004, 0x00030047, 0x0000003d,
+    0x00000003, 0x00040048, 0x0000003d, 0x00000000, 0x00000019, 0x00050048,
+    0x0000003d, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x0000003f,
+    0x00000019, 0x00040047, 0x0000003f, 0x00000021, 0x00000001, 0x00040047,
+    0x0000003f, 0x00000022, 0x00000000, 0x00040047, 0x00000044, 0x0000000b,
+    0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002,
+    0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x00040017, 0x00000009,
+    0x00000006, 0x00000003, 0x00040020, 0x0000000a, 0x00000001, 0x00000009,
+    0x0004003b, 0x0000000a, 0x0000000b, 0x00000001, 0x0004002b, 0x00000006,
+    0x0000000c, 0x00000000, 0x00040020, 0x0000000d, 0x00000001, 0x00000006,
+    0x0004002b, 0x00000006, 0x00000018, 0x00000002, 0x00020014, 0x00000019,
+    0x0003001d, 0x00000021, 0x00000006, 0x0003001e, 0x00000022, 0x00000021,
+    0x00040020, 0x00000023, 0x00000002, 0x00000022, 0x0004003b, 0x00000023,
+    0x00000024, 0x00000002, 0x00040015, 0x00000025, 0x00000020, 0x00000001,
+    0x0004002b, 0x00000025, 0x00000026, 0x00000000, 0x00040020, 0x00000028,
+    0x00000002, 0x00000006, 0x0004002b, 0x00000006, 0x0000002a, 0x00000001,
+    0x0003001d, 0x0000003c, 0x00000006, 0x0003001e, 0x0000003d, 0x0000003c,
+    0x00040020, 0x0000003e, 0x00000002, 0x0000003d, 0x0004003b, 0x0000003e,
+    0x0000003f, 0x00000002, 0x0004002b, 0x00000006, 0x00000043, 0x00000008,
+    0x0006002c, 0x00000009, 0x00000044, 0x00000043, 0x0000002a, 0x0000002a,
+    0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
+    0x00000005, 0x00050041, 0x0000000d, 0x0000000e, 0x0000000b, 0x0000000c,
+    0x0004003d, 0x00000006, 0x0000000f, 0x0000000e, 0x000200f9, 0x00000012,
+    0x000200f8, 0x00000012, 0x000700f5, 0x00000006, 0x00000046, 0x0000000c,
+    0x00000005, 0x00000039, 0x00000015, 0x000700f5, 0x00000006, 0x00000045,
+    0x0000000c, 0x00000005, 0x00000037, 0x00000015, 0x000500b0, 0x00000019,
+    0x0000001a, 0x00000045, 0x00000018, 0x000400f6, 0x00000014, 0x00000015,
+    0x00000000, 0x000400fa, 0x0000001a, 0x00000013, 0x00000014, 0x000200f8,
+    0x00000013, 0x000200f9, 0x0000001d, 0x000200f8, 0x0000001d, 0x000700f5,
+    0x00000006, 0x00000047, 0x0000000c, 0x00000013, 0x00000033, 0x00000020,
+    0x000400f6, 0x0000002f, 0x00000020, 0x00000000, 0x000200f9, 0x0000001e,
+    0x000200f8, 0x0000001e, 0x00060041, 0x00000028, 0x00000029, 0x00000024,
+    0x00000026, 0x0000000f, 0x000700ea, 0x00000006, 0x0000002b, 0x00000029,
+    0x0000002a, 0x0000000c, 0x0000002a, 0x000500ae, 0x00000019, 0x0000002e,
+    0x00000047, 0x0000000f, 0x000300f7, 0x00000030, 0x00000000, 0x000400fa,
+    0x0000002e, 0x0000002f, 0x00000030, 0x000200f8, 0x0000002f, 0x00050080,
+    0x00000006, 0x00000037, 0x00000045, 0x0000002a, 0x00050084, 0x00000006,
+    0x00000038, 0x0000002b, 0x00000037, 0x00050080, 0x00000006, 0x00000039,
+    0x00000046, 0x00000038, 0x000200f9, 0x00000015, 0x000200f8, 0x00000030,
+    0x00050080, 0x00000006, 0x00000033, 0x00000047, 0x0000002a, 0x000200f9,
+    0x00000020, 0x000200f8, 0x00000020, 0x000200f9, 0x0000001d, 0x000200f8,
+    0x00000015, 0x000200f9, 0x00000012, 0x000200f8, 0x00000014, 0x00060041,
+    0x00000028, 0x00000042, 0x0000003f, 0x00000026, 0x0000000f, 0x0003003e,
+    0x00000042, 0x00000046, 0x000100fd, 0x00010038,
+    ];
+    let compiled = compile_compute_shader(SPV, "main").expect("JIT compile failed");
+    assert_eq!(compiled.local_size, [8, 1, 1]);
+
+    const N: u32 = 8;
+    for wave_w in [4u32, 16u32, 64u32] {
+        let mut counters = vec![100u32; N as usize];
+        let mut out = vec![0u32; N as usize];
+        let mut desc = DescriptorTable::default();
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: counters.as_mut_ptr() as *mut u8,
+            size: (counters.len() * 4) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: (out.len() * 4) as u64,
+        };
+
+        let mut base = 0u32;
+        while base < N {
+            let lanes = (N - base).min(wave_w);
+            let mask = (1u64 << lanes) - 1;
+            let mut ctx = ComputeWaveContext {
+                wave_width: wave_w,
+                local_linear_base: base,
+                exec_mask: mask,
+                workgroup_id: [0, 0, 0],
+                _pad0: 0,
+                num_workgroups: [1, 1, 1],
+                _pad1: 0,
+                local_size: [N, 1, 1],
+                _pad2: 0,
+                descriptors: &desc,
+                push_constants: core::ptr::null(),
+                push_constants_size: 0,
+                resume_phase: 0,
+                workgroup_mem: core::ptr::null_mut(),
+                workgroup_mem_size: 0,
+                spill_stride: 0,
+                spill_ptr: core::ptr::null_mut(),
+                sg_scratch_write: core::ptr::null_mut(),
+                sg_scratch_read: core::ptr::null(),
+            };
+            unsafe { (compiled.entry_fn)(&mut ctx) };
+            base += wave_w;
+        }
+
+        let expected: Vec<u32> = (0..N).map(|id| 302 + 5 * id).collect();
+        assert_eq!(out, expected, "wave_w={wave_w}");
+    }
+}

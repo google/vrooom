@@ -734,6 +734,8 @@ pub(super) struct WaveLowerer<'a> {
     /// True while emitting a loop header's non-Phi instructions inside `clif_body` so `define_ssa`
     /// lane-blends by `exec_mask_var` (preserving exited lanes' last-active values).
     pub(super) in_loop_hdr_emit: bool,
+    /// True while emitting a loop's body blocks; body defs that escape the loop lane-blend.
+    pub(super) in_loop_body_emit: bool,
 }
 
 /// Returns `true` if `OpControlBarrier` has execution scope <= `Scope::Workgroup` (2),
@@ -1237,6 +1239,7 @@ impl<'a> WaveLowerer<'a> {
             hdr_var_recording: Vec::new(),
             outer_loop_pre_init_vars: None,
             in_loop_hdr_emit: false,
+            in_loop_body_emit: false,
         }
     }
 
@@ -2409,7 +2412,8 @@ impl<'a> WaveLowerer<'a> {
 
     #[inline(always)]
     pub(super) fn is_escaping_loop_hdr_def(&self, id: u32) -> bool {
-        self.in_loop_hdr_emit && self.ssa_plan.loop_hdr_escaping_ids.contains(&id)
+        (self.in_loop_hdr_emit || self.in_loop_body_emit)
+            && self.ssa_plan.loop_hdr_escaping_ids.contains(&id)
     }
 
     pub(super) fn get_or_build_ssa_plan(&mut self, func: &SpirvFunction) -> Arc<FuncSsaPlan> {
