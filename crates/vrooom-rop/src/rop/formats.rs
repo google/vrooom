@@ -796,6 +796,45 @@ pub(super) unsafe fn read_rt_const<const FMT: u32>(ptr: *const u8) -> [f32; 4] {
     }
 }
 
+/// Byte layout of SNORM formats whose masked-out channels must keep their raw bytes:
+/// (channel slot per RGBA channel, channel count, bytes per channel).
+const fn snorm_masked_layout<const FMT: u32>() -> Option<([usize; 4], usize, usize)> {
+    match FMT {
+        sys::VK_FORMAT_R8_SNORM => Some(([0, 0, 0, 0], 1, 1)),
+        sys::VK_FORMAT_R8G8_SNORM => Some(([0, 1, 0, 0], 2, 1)),
+        sys::VK_FORMAT_R8G8B8A8_SNORM => Some(([0, 1, 2, 3], 4, 1)),
+        sys::VK_FORMAT_B8G8R8A8_SNORM => Some(([2, 1, 0, 3], 4, 1)),
+        sys::VK_FORMAT_R16_SNORM => Some(([0, 0, 0, 0], 1, 2)),
+        sys::VK_FORMAT_R16G16_SNORM => Some(([0, 1, 0, 0], 2, 2)),
+        sys::VK_FORMAT_R16G16B16A16_SNORM => Some(([0, 1, 2, 3], 4, 2)),
+        _ => None,
+    }
+}
+
+/// Writes `rgba` but restores the original bytes of channels whose `write_mask` bit is clear.
+/// SNORM decode/encode is not an exact round trip (byte 0x80 -> -1.0 -> 0x81), so masked-out
+/// channels must not be re-encoded from floats (Vulkan leaves them unmodified).
+#[inline(always)]
+pub(super) unsafe fn write_rt_const_masked<const FMT: u32>(
+    ptr: *mut u8,
+    rgba: [f32; 4],
+    write_mask: u32,
+) {
+    let Some((slots, channels, width)) = snorm_masked_layout::<FMT>() else {
+        write_rt_const::<FMT>(ptr, rgba);
+        return;
+    };
+    let mut saved = [0u8; 8];
+    core::ptr::copy_nonoverlapping(ptr, saved.as_mut_ptr(), rt_fmt_bpp::<FMT>());
+    write_rt_const::<FMT>(ptr, rgba);
+    for c in 0..channels {
+        if (write_mask & (1 << c)) == 0 {
+            let off = slots[c] * width;
+            core::ptr::copy_nonoverlapping(saved.as_ptr().add(off), ptr.add(off), width);
+        }
+    }
+}
+
 #[inline(always)]
 pub(super) unsafe fn write_rt_const<const FMT: u32>(ptr: *mut u8, rgba: [f32; 4]) {
     match FMT {

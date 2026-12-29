@@ -404,7 +404,7 @@ unsafe fn apply_rt_pixel_const<const FMT: u32, const MODE: u8>(
                     dst[3]
                 },
             ];
-            write_rt_const::<FMT>(dst_ptr, out);
+            write_rt_const_masked::<FMT>(dst_ptr, out, write_mask);
         }
         MODE_ALPHA_OVER => {
             let src = clamp_blend_rgba::<FMT>(src);
@@ -462,7 +462,7 @@ unsafe fn apply_rt_pixel_const<const FMT: u32, const MODE: u8>(
             if (write_mask & 8) == 0 {
                 out[3] = dst[3];
             }
-            write_rt_const::<FMT>(dst_ptr, out);
+            write_rt_const_masked::<FMT>(dst_ptr, out, write_mask);
         }
         MODE_LOGIC_OP => {
             apply_logic_op_pixel_const::<FMT>(dst_ptr, src, logic_op, write_mask);
@@ -2597,5 +2597,115 @@ mod tests {
 
         let level = Level::new();
         fearless_simd::dispatch!(level, simd => check_clamp_unit_simd(simd));
+    }
+}
+
+#[cfg(test)]
+mod snorm_masked_channel_tests {
+    use super::*;
+
+    /// Masked-out channels of SNORM attachments must keep their original bytes.
+    /// Byte 0x80 (-128) decodes to -1.0 and re-encodes to 0x81 (-127), so a
+    /// decode/re-encode round trip corrupts it.
+    fn run<const FMT: u32, const MODE: u8>(
+        init: &[u8],
+        src: [f32; 4],
+        blend: ColorBlendState,
+        write_mask: u32,
+    ) -> Vec<u8> {
+        let mut px = init.to_vec();
+        let soa = [0.0f32; 256];
+        unsafe {
+            apply_rt_pixel_const::<FMT, MODE>(
+                px.as_mut_ptr(),
+                src,
+                soa.as_ptr(),
+                0,
+                &blend,
+                [0.0; 4],
+                sys::VK_LOGIC_OP_COPY,
+                write_mask,
+            );
+        }
+        px
+    }
+
+    fn blend_pass_through(write_mask: u32) -> ColorBlendState {
+        ColorBlendState {
+            enable: true,
+            src_color: sys::VK_BLEND_FACTOR_ONE,
+            dst_color: sys::VK_BLEND_FACTOR_ZERO,
+            color_op: sys::VK_BLEND_OP_ADD,
+            src_alpha: sys::VK_BLEND_FACTOR_ONE,
+            dst_alpha: sys::VK_BLEND_FACTOR_ZERO,
+            alpha_op: sys::VK_BLEND_OP_ADD,
+            write_mask,
+        }
+    }
+
+    #[test]
+    fn snorm8_rgba_masked_keeps_unmasked_bytes() {
+        let src = [0.3f32, -0.5, 0.25, 0.9];
+        let enc = |v: f32| f32_to_i8_snorm(v);
+        let expect = vec![0x80, enc(-0.5), enc(0.25), 0x80];
+        let got = run::<{ sys::VK_FORMAT_R8G8B8A8_SNORM }, MODE_OPAQUE_MASKED>(
+            &[0x80; 4],
+            src,
+            ColorBlendState::default(),
+            0x6,
+        );
+        assert_eq!(got, expect, "R8G8B8A8_SNORM opaque masked 0x6");
+        let got = run::<{ sys::VK_FORMAT_R8G8B8A8_SNORM }, MODE_GENERIC_BLEND>(
+            &[0x80; 4],
+            src,
+            blend_pass_through(0x6),
+            0x6,
+        );
+        assert_eq!(got, expect, "R8G8B8A8_SNORM generic blend mask 0x6");
+    }
+
+    #[test]
+    fn snorm8_rg_masked_keeps_unmasked_bytes() {
+        let got = run::<{ sys::VK_FORMAT_R8G8_SNORM }, MODE_OPAQUE_MASKED>(
+            &[0x80; 2],
+            [0.3, -0.5, 0.0, 1.0],
+            ColorBlendState::default(),
+            0x2,
+        );
+        assert_eq!(
+            got,
+            vec![0x80, f32_to_i8_snorm(-0.5)],
+            "R8G8_SNORM mask 0x2"
+        );
+    }
+
+    #[test]
+    fn snorm16_rg_masked_keeps_unmasked_bytes() {
+        let got = run::<{ sys::VK_FORMAT_R16G16_SNORM }, MODE_OPAQUE_MASKED>(
+            &[0x00, 0x80, 0x00, 0x80],
+            [0.3, -0.5, 0.0, 1.0],
+            ColorBlendState::default(),
+            0x2,
+        );
+        let g = f32_to_i16_snorm(-0.5).to_le_bytes();
+        assert_eq!(got, vec![0x00, 0x80, g[0], g[1]], "R16G16_SNORM mask 0x2");
+    }
+
+    #[test]
+    fn snorm_single_channel_fully_masked_keeps_bytes() {
+        let got = run::<{ sys::VK_FORMAT_R16_SNORM }, MODE_OPAQUE_MASKED>(
+            &[0x00, 0x80],
+            [0.3, 0.0, 0.0, 1.0],
+            ColorBlendState::default(),
+            0x0,
+        );
+        assert_eq!(got, vec![0x00, 0x80], "R16_SNORM mask 0x0");
+        let got = run::<{ sys::VK_FORMAT_R8_SNORM }, MODE_GENERIC_BLEND>(
+            &[0x80],
+            [0.3, 0.0, 0.0, 1.0],
+            blend_pass_through(0x0),
+            0x0,
+        );
+        assert_eq!(got, vec![0x80], "R8_SNORM generic blend mask 0x0");
     }
 }
