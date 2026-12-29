@@ -4286,13 +4286,17 @@ impl<'a> WaveLowerer<'a> {
                     } else {
                         SimdVal::Vector(src)
                     };
-                    self.map_unary(&av, |s, x| {
+                    let same_width = self.map_unary(&av, |s, x| {
                         if s.fb.func.dfg.value_type(x) == dst_ty {
                             x
                         } else {
                             s.fb.ins().bitcast(dst_ty, MemFlagsData::new(), x)
                         }
-                    })
+                    });
+                    // A same-width int<->int bitcast keeps the bits but not the 8/16-bit
+                    // extension: re-normalize to the result signedness, so that e.g. u8 0x80
+                    // bitcast to i8 is -128 for OpSwitch, not 128.
+                    self.normalize_int_result(same_width, dst_elem_ty)
                 };
                 self.define_ssa(rid, rt, r);
                 Ok(())

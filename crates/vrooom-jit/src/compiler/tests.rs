@@ -8068,6 +8068,7 @@ fn jit_workgroup_many_small_vars_and_vec_alignment() {
     assert_eq!(&out[8..11], &[50, 60, 70]);
 }
 
+mod narrow_int_switch;
 mod untyped_pointers;
 
 mod copy_memory_sized {
