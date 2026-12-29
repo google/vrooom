@@ -1646,7 +1646,9 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     SimdVal::Vector(exp_raw)
                 };
-                self.map_binary(&x, &exp, |s, xv, ev| s.emit_lane_ldexp(xv, ev))
+                let r = self.map_binary(&x, &exp, |s, xv, ev| s.emit_lane_ldexp(xv, ev));
+                // Table 4 requires ldexp to be correctly rounded: binary16 results round too.
+                self.maybe_round_f16(r, res_ty)
             }
             GlslStd450Op::PackUnorm2x16 => {
                 let v = self.eval_val(args[0])?.as_components();

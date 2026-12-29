@@ -1187,6 +1187,12 @@ impl<'a> WaveLowerer<'a> {
                 }
             }
         };
+        // Float16 sums and products are FAdd/FMul results: round each to binary16 (RTE/RTZ).
+        let out = if matches!(inst.op, Op::GroupNonUniformFAdd | Op::GroupNonUniformFMul) {
+            self.maybe_round_f16(out, rt)
+        } else {
+            out
+        };
         let out = self.normalize_int_result(out, rt);
         self.define_ssa(rid, rt, out);
         Ok(())

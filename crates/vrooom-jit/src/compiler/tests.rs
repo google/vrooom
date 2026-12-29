@@ -13190,3 +13190,64 @@ pub(super) mod shader_clock {
         );
     }
 }
+
+#[test]
+fn f16_subgroup_add_and_ldexp_round_to_half_under_rte() {
+    // Under RoundingModeRTE 16 every f16 result must be a binary16 value. A
+    // subgroup sum of 2048 + 1 must round to 2048 (ties to even, not 2049), and
+    // ldexp(1, 16) overflows to +Inf while ldexp(1, -25) is a tie that rounds to 0.
+    let spv = compile_glsl(
+        "comp",
+        r#"
+        #version 450
+        #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+        #extension GL_EXT_shader_subgroup_extended_types_float16 : require
+        #extension GL_KHR_shader_subgroup_arithmetic : require
+        #extension GL_EXT_spirv_intrinsics : require
+        spirv_execution_mode(capabilities = [4467], 4462, 16); // RoundingModeRTE 16
+        layout(local_size_x = 64) in;
+        layout(std430, binding = 0) writeonly buffer Data { float results[]; };
+        void main() {
+            uint i = gl_LocalInvocationIndex;
+            float16_t a = i == 0u ? 2048.0hf : (i == 1u ? 1.0hf : 0.0hf);
+            float16_t one = 1.0hf;
+            results[4 * i + 0] = float(subgroupAdd(a));
+            results[4 * i + 1] = float(ldexp(one, 16));
+            results[4 * i + 2] = float(ldexp(one, -25));
+            results[4 * i + 3] = float(ldexp(one, 15));
+        }"#,
+    );
+    let cs = compile_compute_shader(&spv, "main").unwrap();
+    let mut desc = Box::new(DescriptorTable::default());
+    for wave_width in [4, 16, 64] {
+        let mut results = [0.0f32; 256];
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: results.as_mut_ptr().cast(),
+            size: std::mem::size_of_val(&results) as u64,
+        };
+        // Only lanes 0 and 1 run, so the subgroup sum is exactly 2048 + 1.
+        let mut ctx = ComputeWaveContext {
+            wave_width,
+            exec_mask: 0b11,
+            local_size: cs.local_size,
+            num_workgroups: [1; 3],
+            descriptors: &*desc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+        for lane in 0..2 {
+            let r = &results[4 * lane..4 * lane + 4];
+            assert_eq!(r[0], 2048.0, "wave {wave_width}, lane {lane}: subgroupAdd");
+            assert_eq!(
+                r[1],
+                f32::INFINITY,
+                "wave {wave_width}, lane {lane}: ldexp overflow"
+            );
+            assert_eq!(
+                r[2], 0.0,
+                "wave {wave_width}, lane {lane}: ldexp tie to even"
+            );
+            assert_eq!(r[3], 32768.0, "wave {wave_width}, lane {lane}: ldexp exact");
+        }
+    }
+}
