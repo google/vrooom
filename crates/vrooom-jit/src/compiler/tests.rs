@@ -13251,3 +13251,341 @@ fn f16_subgroup_add_and_ldexp_round_to_half_under_rte() {
         }
     }
 }
+
+/// Runs subgroup 0 of `cs`, following the cross-strip yields of wide subgroups.
+fn run_first_subgroup(cs: &CompiledComputeShader, desc: &DescriptorTable, exec_mask: u64) {
+    let mut sg_scratch = [
+        SubgroupScratch::new_zeroed_box(),
+        SubgroupScratch::new_zeroed_box(),
+    ];
+    let sg_ptrs = [
+        sg_scratch[0].as_mut() as *mut SubgroupScratch,
+        sg_scratch[1].as_mut() as *mut SubgroupScratch,
+    ];
+    let mut spill = vec![0u8; 16 * cs.spill_frame_bytes.max(16)];
+    let (mut phase, mut sg_buf) = (0u32, 0usize);
+    loop {
+        let mut ctx = ComputeWaveContext {
+            wave_width: cs.subgroup_size,
+            exec_mask,
+            local_size: cs.local_size,
+            num_workgroups: [1; 3],
+            descriptors: desc,
+            resume_phase: phase,
+            spill_stride: cs.spill_frame_bytes as u32,
+            spill_ptr: spill.as_mut_ptr(),
+            sg_scratch_write: sg_ptrs[sg_buf],
+            sg_scratch_read: sg_ptrs[sg_buf ^ 1],
+            ..unsafe { core::mem::zeroed() }
+        };
+        phase = unsafe { (cs.entry_fn)(&mut ctx) };
+        if (phase & SG_PHASE_BIT) == 0 {
+            break;
+        }
+        sg_buf ^= 1;
+    }
+    assert_eq!(phase, 0);
+}
+
+#[test]
+fn f16_subgroup_add_mul_round_every_combine_step() {
+    use crate::texture::{vrooom_f16_to_f32, vrooom_f32_to_f16, vrooom_f32_to_f16_rtz};
+
+    // Factors whose unrounded product differs from the step-by-step binary16 one:
+    // 1.015625^3 under RTE, 1.0185546875^3 under RTZ, and overflow for +-65504.
+    const MUL: [f32; 4] = [1.015625, 1.0185546875, 65504.0, -65504.0];
+    // [2048, 2050, 0.5] sums to 4096 in every binary16 order, but 4098.5 rounds to 4100.
+    const ADD: [f32; 3] = [2048.0, 2050.0, 0.5];
+    const OPS: [&str; 12] = [
+        "Add",
+        "InclusiveAdd",
+        "ExclusiveAdd",
+        "ClusteredAdd2",
+        "ClusteredAdd4",
+        "ClusteredAdd8",
+        "Mul",
+        "InclusiveMul",
+        "ExclusiveMul",
+        "ClusteredMul2",
+        "ClusteredMul4",
+        "ClusteredMul8",
+    ];
+    // Active lanes: one strip, across two strips, across three strips, far apart, all.
+    let placements: [Vec<u32>; 5] = [
+        vec![0, 1, 2, 3],
+        vec![1, 4, 6, 7],
+        vec![1, 6, 11, 12],
+        vec![3, 20, 41, 63],
+        (0..64).collect(),
+    ];
+
+    let mut failures = Vec::new();
+    for (capability, mode, rtz) in [(4467, 4462, false), (4468, 4463, true)] {
+        let round = |v: f32| {
+            vrooom_f16_to_f32(if rtz {
+                vrooom_f32_to_f16_rtz(v)
+            } else {
+                vrooom_f32_to_f16(v)
+            })
+        };
+        for (ty, comps) in [("float16_t", 1usize), ("f16vec4", 4)] {
+            let src = format!(
+                r#"
+                #version 450
+                #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+                #extension GL_EXT_shader_subgroup_extended_types_float16 : require
+                #extension GL_KHR_shader_subgroup_arithmetic : require
+                #extension GL_KHR_shader_subgroup_clustered : require
+                #extension GL_EXT_spirv_intrinsics : require
+                spirv_execution_mode(capabilities = [{capability}], {mode}, 16);
+                layout(local_size_x = 64) in;
+                layout(std430, binding = 0) readonly buffer In {{ vec4 in_v[]; }};
+                layout(std430, binding = 1) writeonly buffer Out {{ vec4 out_v[]; }};
+                void main() {{
+                    uint i = gl_LocalInvocationIndex;
+                    {ty} a = {ty}(in_v[2u * i]);
+                    {ty} m = {ty}(in_v[2u * i + 1u]);
+                    out_v[12u * i + 0u] = vec4(subgroupAdd(a));
+                    out_v[12u * i + 1u] = vec4(subgroupInclusiveAdd(a));
+                    out_v[12u * i + 2u] = vec4(subgroupExclusiveAdd(a));
+                    out_v[12u * i + 3u] = vec4(subgroupClusteredAdd(a, 2u));
+                    out_v[12u * i + 4u] = vec4(subgroupClusteredAdd(a, 4u));
+                    out_v[12u * i + 5u] = vec4(subgroupClusteredAdd(a, 8u));
+                    out_v[12u * i + 6u] = vec4(subgroupMul(m));
+                    out_v[12u * i + 7u] = vec4(subgroupInclusiveMul(m));
+                    out_v[12u * i + 8u] = vec4(subgroupExclusiveMul(m));
+                    out_v[12u * i + 9u] = vec4(subgroupClusteredMul(m, 2u));
+                    out_v[12u * i + 10u] = vec4(subgroupClusteredMul(m, 4u));
+                    out_v[12u * i + 11u] = vec4(subgroupClusteredMul(m, 8u));
+                }}"#
+            );
+            let spv = compile_glsl("comp", &src);
+            for sg_size in [4u32, 8, 16, 32, 64] {
+                let cs = compile_compute_shader_with_subgroup_size(
+                    &spv,
+                    "main",
+                    &HashMap::new(),
+                    &[],
+                    sg_size,
+                )
+                .unwrap();
+                for lanes in &placements {
+                    let all = lanes.len() == 64;
+                    let lanes: Vec<u32> = lanes
+                        .iter()
+                        .copied()
+                        .filter(|&lane| lane < sg_size)
+                        .collect();
+                    if !all && lanes.len() != 4 {
+                        continue;
+                    }
+                    for rot in 0..4usize {
+                        // Operand of the k-th active lane, component c.
+                        let add = |k: usize, c: usize| match (all, k) {
+                            (true, _) => 65504.0,
+                            (false, 3) => 0.0,
+                            (false, _) => ADD[(k + c + rot) % 3],
+                        };
+                        let mul = |k: usize, c: usize| match (all, k) {
+                            (true, 0) => -65504.0,
+                            (true, _) => 65504.0,
+                            (false, 3) => 1.0,
+                            (false, _) => MUL[(c + rot) % 4],
+                        };
+                        let mut input = vec![[0.0f32; 4]; 128];
+                        for (k, &lane) in lanes.iter().enumerate() {
+                            input[2 * lane as usize] = core::array::from_fn(|c| add(k, c));
+                            input[2 * lane as usize + 1] = core::array::from_fn(|c| mul(k, c));
+                        }
+                        let mut output = vec![[0.0f32; 4]; 768];
+                        let mut desc = Box::new(DescriptorTable::default());
+                        desc.buffers[0][0] = DescriptorBufferBinding {
+                            ptr: input.as_mut_ptr().cast(),
+                            size: std::mem::size_of_val(input.as_slice()) as u64,
+                        };
+                        desc.buffers[0][1] = DescriptorBufferBinding {
+                            ptr: output.as_mut_ptr().cast(),
+                            size: std::mem::size_of_val(output.as_slice()) as u64,
+                        };
+                        let exec_mask = lanes.iter().fold(0u64, |m, &lane| m | (1u64 << lane));
+                        run_first_subgroup(&cs, &desc, exec_mask);
+
+                        for (k, &lane) in lanes.iter().enumerate() {
+                            for (op, name) in OPS.iter().enumerate() {
+                                let is_mul = op >= 6;
+                                for c in 0..comps {
+                                    // Left fold over the lanes this result covers.
+                                    let expected = lanes
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|&(j, &other)| match op % 6 {
+                                            0 => true,
+                                            1 => j <= k,
+                                            2 => j < k,
+                                            3 => other / 2 == lane / 2,
+                                            4 => other / 4 == lane / 4,
+                                            _ => other / 8.min(sg_size) == lane / 8.min(sg_size),
+                                        })
+                                        .map(|(j, _)| if is_mul { mul(j, c) } else { add(j, c) })
+                                        .reduce(|x, y| round(if is_mul { x * y } else { x + y }))
+                                        .unwrap_or(if is_mul { 1.0 } else { 0.0 });
+                                    let got = output[12 * lane as usize + op][c];
+                                    if got.to_bits() != expected.to_bits() {
+                                        failures.push(format!(
+                                            "rtz={rtz} {ty} sg={sg_size} lanes={:?} rot={rot} \
+                                             {name} lane={lane} c={c}: got {got}, want {expected}",
+                                            &lanes[..lanes.len().min(4)]
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} mismatches, first ones:\n{}",
+        failures.len(),
+        failures[..failures.len().min(40)].join("\n")
+    );
+}
+
+#[test]
+fn f16_ldexp_overflow_and_underflow_follow_rounding_mode() {
+    const INF: f32 = f32::INFINITY;
+    const TINY: f32 = 5.960_464_5e-8; // 2^-24, the smallest binary16 subnormal
+                                      // (x, exp, RTE result, RTZ result)
+    const CASES: [(f32, i32, f32, f32); 16] = [
+        (1.0, 128, INF, 65504.0),
+        (-1.0, 128, -INF, -65504.0),
+        (1.0, i32::MAX, INF, 65504.0),
+        (1.0, 16, INF, 65504.0),
+        (TINY, 48, INF, 65504.0),
+        (TINY, 39, 32768.0, 32768.0),
+        (65504.0, -48, 0.0, 0.0),
+        (-65504.0, i32::MIN, -0.0, -0.0),
+        (0.0, i32::MAX, 0.0, 0.0),
+        (-0.0, 128, -0.0, -0.0),
+        (INF, i32::MIN, INF, INF),
+        (-INF, -128, -INF, -INF),
+        (f32::NAN, 128, f32::NAN, f32::NAN),
+        (1.0, -25, 0.0, 0.0),
+        (1.5, -25, TINY, 0.0),
+        (1.0, 15, 32768.0, 32768.0),
+    ];
+    let mut xs: [f32; 16] = core::array::from_fn(|j| CASES[j].0);
+    let mut exps: [i32; 16] = core::array::from_fn(|j| CASES[j].1);
+
+    let mut failures = Vec::new();
+    for (capability, mode, rtz) in [(4467, 4462, false), (4468, 4463, true)] {
+        let src = format!(
+            r#"
+            #version 450
+            #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+            #extension GL_EXT_spirv_intrinsics : require
+            spirv_execution_mode(capabilities = [{capability}], {mode}, 16);
+            layout(local_size_x = 64) in;
+            layout(std430, binding = 0) readonly buffer X {{ vec4 xs[]; }};
+            layout(std430, binding = 1) readonly buffer E {{ ivec4 exps[]; }};
+            layout(std430, binding = 2) writeonly buffer Out {{ vec4 out_v[]; }};
+            void main() {{
+                uint i = gl_LocalInvocationIndex;
+                uint j = i % 16u;
+                float16_t x = float16_t(xs[j / 4u][j % 4u]);
+                out_v[2u * i] = vec4(float(ldexp(x, exps[j / 4u][j % 4u])));
+                out_v[2u * i + 1u] = vec4(ldexp(f16vec4(xs[j / 4u]), exps[j / 4u]));
+            }}"#
+        );
+        let spv = compile_glsl("comp", &src);
+        let cs = compile_compute_shader(&spv, "main").unwrap();
+        for wave_width in [4u32, 16, 64] {
+            let mut output = vec![[0.0f32; 4]; 128];
+            let mut desc = Box::new(DescriptorTable::default());
+            desc.buffers[0][0] = DescriptorBufferBinding {
+                ptr: xs.as_mut_ptr().cast(),
+                size: std::mem::size_of_val(&xs) as u64,
+            };
+            desc.buffers[0][1] = DescriptorBufferBinding {
+                ptr: exps.as_mut_ptr().cast(),
+                size: std::mem::size_of_val(&exps) as u64,
+            };
+            desc.buffers[0][2] = DescriptorBufferBinding {
+                ptr: output.as_mut_ptr().cast(),
+                size: std::mem::size_of_val(output.as_slice()) as u64,
+            };
+            let mut ctx = ComputeWaveContext {
+                wave_width,
+                exec_mask: u64::MAX >> (64 - wave_width),
+                local_size: cs.local_size,
+                num_workgroups: [1; 3],
+                descriptors: &*desc,
+                ..unsafe { core::mem::zeroed() }
+            };
+            assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+            for lane in 0..wave_width as usize {
+                let j = lane % 16;
+                let mut check = |shape: &str, case: usize, got: f32| {
+                    let (x, exp, rte, toward_zero) = CASES[case];
+                    let want = if rtz { toward_zero } else { rte };
+                    let same = got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan());
+                    if !same {
+                        failures.push(format!(
+                            "rtz={rtz} wave={wave_width} lane={lane} {shape} \
+                             ldexp({x}, {exp}): got {got}, want {want}"
+                        ));
+                    }
+                };
+                check("scalar", j, output[2 * lane][0]);
+                for c in 0..4 {
+                    check("f16vec4", j / 4 * 4 + c, output[2 * lane + 1][c]);
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} mismatches, first ones:\n{}",
+        failures.len(),
+        failures[..failures.len().min(40)].join("\n")
+    );
+}
+
+#[test]
+fn f16_subgroup_add_mul_round_an_uncombined_operand() {
+    // sqrt(2.0hf) is not rounded by the sqrt lowering; with a single active lane no combine
+    // step runs, so the group op must still return the binary16 value.
+    let spv = compile_glsl(
+        "comp",
+        r#"
+        #version 450
+        #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+        #extension GL_EXT_shader_subgroup_extended_types_float16 : require
+        #extension GL_KHR_shader_subgroup_arithmetic : require
+        #extension GL_EXT_spirv_intrinsics : require
+        spirv_execution_mode(capabilities = [4467], 4462, 16); // RoundingModeRTE 16
+        layout(local_size_x = 64) in;
+        layout(std430, binding = 0) buffer Data { float two; float results[]; };
+        void main() {
+            float16_t root = sqrt(float16_t(two));
+            results[0] = float(subgroupAdd(root));
+            results[1] = float(subgroupMul(root));
+            results[2] = float(subgroupInclusiveAdd(root));
+        }"#,
+    );
+    for sg_size in [4u32, 16] {
+        let cs =
+            compile_compute_shader_with_subgroup_size(&spv, "main", &HashMap::new(), &[], sg_size)
+                .unwrap();
+        let mut data = [2.0f32, 0.0, 0.0, 0.0];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: data.as_mut_ptr().cast(),
+            size: std::mem::size_of_val(&data) as u64,
+        };
+        run_first_subgroup(&cs, &desc, 0b1);
+        assert_eq!(data[1..], [1.4140625; 3], "subgroup size {sg_size}");
+    }
+}

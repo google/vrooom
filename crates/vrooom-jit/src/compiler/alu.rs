@@ -1646,6 +1646,21 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     SimdVal::Vector(exp_raw)
                 };
+                // Under float controls keep `x * 2^exp` finite in f32: RTZ must saturate to
+                // 65504, but an f32 overflow reaches the f16 rounding as Inf. +-48 still
+                // overflows or underflows every finite non-zero binary16 `x`.
+                let exp = if self.spv.uses_float_controls
+                    && self.float_scalar_width(res_ty) == Some(16)
+                {
+                    self.map_unary(&exp, |s, v| {
+                        let lo = s.splat_i32(-48);
+                        let hi = s.splat_i32(48);
+                        let at_least_lo = s.fb.ins().smax(v, lo);
+                        s.fb.ins().smin(at_least_lo, hi)
+                    })
+                } else {
+                    exp
+                };
                 let r = self.map_binary(&x, &exp, |s, xv, ev| s.emit_lane_ldexp(xv, ev));
                 // Table 4 requires ldexp to be correctly rounded: binary16 results round too.
                 self.maybe_round_f16(r, res_ty)
