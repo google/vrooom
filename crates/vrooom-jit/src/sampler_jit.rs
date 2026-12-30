@@ -130,6 +130,8 @@ pub struct SamplerCacheKey {
     pub has_base_mip: bool,
     /// The sampler's `border_swizzle` applies and names another mapping than the view swizzle.
     pub border_swizzle_mismatch: bool,
+    /// `VkSamplerReductionMode` (`0` = weighted average, `1` = min, `2` = max).
+    pub reduction_mode: u8,
 }
 
 /// A `VkComponentMapping` with every `R`, `G`, `B`, `A` in its own position stored as `IDENTITY`.
@@ -187,6 +189,7 @@ impl SamplerCacheKey {
             has_pixel_stride: img.plane0_pixel_stride > img.bpp,
             has_base_mip: img.base_mip != 0,
             border_swizzle_mismatch: border_swizzle_enable && border_swizzle != swizzle,
+            reduction_mode: samp.reduction_mode,
         }
     }
 
@@ -223,6 +226,7 @@ impl SamplerCacheKey {
         h.update_u8(u8::from(self.has_pixel_stride));
         h.update_u8(u8::from(self.has_base_mip));
         h.update_u8(u8::from(self.border_swizzle_mismatch));
+        h.update_u8(self.reduction_mode);
         h.finalize()
     }
 }
@@ -425,6 +429,7 @@ fn can_jit_specialize_inline(key: &SamplerCacheKey) -> bool {
         || !lod_is_noop_single_mip(key)
         || key.is_stencil
         || key.ycbcr_enable
+        || key.reduction_mode != 0
         || key.layout_kind != 0
         // The kernel maps border taps through the view swizzle.
         || (has_border && (!matches!(key.border_color, 0 | 2 | 4) || key.border_swizzle_mismatch))
@@ -474,6 +479,7 @@ fn select_fast_simd_single_mip(key: &SamplerCacheKey) -> Option<SpecializedSampl
         || !lod_is_noop_single_mip(key)
         || key.is_stencil
         || key.ycbcr_enable
+        || key.reduction_mode != 0
         || key.layout_kind != 0
         || key.border_color >= 1_000_287_003
         || key.is_dref
@@ -575,6 +581,7 @@ fn select_fast_simd_mip_rgba8(key: &SamplerCacheKey) -> Option<SpecializedSample
         || key.has_pixel_stride
         || key.is_stencil
         || key.ycbcr_enable
+        || key.reduction_mode != 0
         || key.layout_kind != 0
         || key.border_color >= 1_000_287_003
         || key.is_dref
@@ -622,6 +629,7 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
         || key.has_pixel_stride
         || key.is_arrayed
         || key.ycbcr_enable
+        || key.reduction_mode != 0
         || key.has_offset
         || key.has_grad
         || key.has_min_lod
@@ -1043,7 +1051,8 @@ fn build_cranelift_sampler_kernel(
                 | ((key.has_min_lod as u64) << 1)
                 | ((key.is_stencil as u64) << 2)
                 | ((key.compare_enable as u64) << 3)
-                | ((key.ycbcr_enable as u64) << 4);
+                | ((key.ycbcr_enable as u64) << 4)
+                | (((key.reduction_mode as u64) & 0x3) << 5);
             let v0 = fb.ins().iconst(types::I64, k0 as i64);
             let v1 = fb.ins().iconst(types::I64, k1 as i64);
             let vc = fb.ins().iconst(types::I64, 1);
@@ -2936,6 +2945,29 @@ mod tests {
                     ..base
                 },
                 "ycbcr",
+            );
+            no_quad_path(
+                SamplerCacheKey {
+                    reduction_mode: 1,
+                    ..base
+                },
+                "reduction_mode min",
+            );
+            no_quad_path(
+                SamplerCacheKey {
+                    reduction_mode: 2,
+                    ..base
+                },
+                "reduction_mode max",
+            );
+            assert_eq!(
+                select_fast_wave_sampler(&SamplerCacheKey {
+                    format: VK_FORMAT_R8G8B8A8_UNORM,
+                    swizzle: [0; 4],
+                    reduction_mode: 1,
+                    ..base
+                }) as usize,
+                vrooom_sample_wave_fallback as *const () as usize
             );
             no_quad_path(
                 SamplerCacheKey {

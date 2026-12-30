@@ -27,12 +27,12 @@ use crate::graphics::{
 /// Global key encoding target architecture and serialization format version so cached
 /// binaries never silently mismatch across ISA/ABI/format upgrades.
 pub const GLOBAL_PIPELINE_BINARY_KEY: [u8; 32] = if cfg!(target_arch = "aarch64") {
-    *b"VROOOM-PIPEBIN-AARCH64-CL136-V10"
+    *b"VROOOM-PIPEBIN-AARCH64-CL136-V11"
 } else {
-    *b"VROOOM-PIPEBIN-X86_64--CL136-V10"
+    *b"VROOOM-PIPEBIN-X86_64--CL136-V11"
 };
 pub(crate) const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC5";
-pub(crate) const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG9";
+pub(crate) const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBGA";
 
 pub fn hash_256(tag: &[u8], payload: &[u8]) -> [u8; 32] {
     vrooom_jit::sha256_tagged(tag, payload)
@@ -681,6 +681,11 @@ pub fn serialize_graphics_binary(part: &GraphicsPipelineLibraryPart) -> Vec<u8> 
     w.bool(part.alpha_to_one_enable);
     w.bool(part.sample_locations_enable);
     w.sample_locs(&part.static_sample_locations);
+    w.bool(part.is_dynamic_rendering);
+    w.u8(part.dyn_color_format_mask);
+    w.bool(part.dyn_has_depth_format);
+    w.bool(part.dyn_has_stencil_format);
+    w.u32(part.feedback_loop_aspects);
     w.u64(part.dynamic_state_mask);
     w.bool(part.is_descriptor_buffer);
     w.db_layout(part.db_layout.as_deref());
@@ -848,6 +853,11 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     part.alpha_to_one_enable = r.bool()?;
     part.sample_locations_enable = r.bool()?;
     part.static_sample_locations = r.sample_locs()?;
+    part.is_dynamic_rendering = r.bool()?;
+    part.dyn_color_format_mask = r.u8()?;
+    part.dyn_has_depth_format = r.bool()?;
+    part.dyn_has_stencil_format = r.bool()?;
+    part.feedback_loop_aspects = r.u32()?;
     part.dynamic_state_mask = r.u64()?;
     part.is_descriptor_buffer = r.bool()?;
     part.db_layout = r.db_layout()?;
@@ -904,7 +914,7 @@ mod tests {
     fn dynamic_state_mask_bit_meanings_and_high_bits_round_trip() {
         use crate::graphics::*;
         // Snapshot: widening the mask must not renumber any existing state.
-        let bits: [u64; 47] = [
+        let bits: [u64; 48] = [
             DYN_VIEWPORT,
             DYN_SCISSOR,
             DYN_LINE_WIDTH,
@@ -952,6 +962,7 @@ mod tests {
             DYN_PROVOKING_VERTEX_MODE_EXT,
             DYN_LINE_RASTERIZATION_MODE_EXT,
             DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT,
+            DYN_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT,
         ];
         for (i, bit) in bits.iter().enumerate() {
             assert_eq!(*bit, 1u64 << i, "bit {i} renumbered");
@@ -962,14 +973,30 @@ mod tests {
         part.dynamic_state_mask =
             DYN_POLYGON_MODE_EXT | DYN_COLOR_WRITE_MASK_EXT | (1u64 << 33) | (1u64 << 63);
         part.color_write_disable = 0x82;
+        part.is_dynamic_rendering = true;
+        part.dyn_color_format_mask = 0x05;
+        part.dyn_has_depth_format = true;
+        part.dyn_has_stencil_format = false;
+        part.feedback_loop_aspects = sys::VK_IMAGE_ASPECT_COLOR_BIT;
         let encoded = serialize_graphics_binary(&part);
         let decoded = deserialize_graphics_binary(&encoded).expect("valid graphics binary");
         assert_eq!(decoded.dynamic_state_mask, part.dynamic_state_mask);
         assert_eq!(decoded.color_write_disable, part.color_write_disable);
+        assert!(decoded.is_dynamic_rendering);
+        assert_eq!(decoded.dyn_color_format_mask, 0x05);
+        assert!(decoded.dyn_has_depth_format);
+        assert!(!decoded.dyn_has_stencil_format);
+        assert_eq!(
+            decoded.feedback_loop_aspects,
+            sys::VK_IMAGE_ASPECT_COLOR_BIT
+        );
         // Linking a fragment-output library carries the disable bits over.
         part.flags = sys::VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
         let mut linked = GraphicsPipelineLibraryPart::default();
         linked.merge_from(&part);
         assert_eq!(linked.color_write_disable, part.color_write_disable);
+        assert!(linked.is_dynamic_rendering);
+        assert_eq!(linked.dyn_color_format_mask, 0x05);
+        assert_eq!(linked.feedback_loop_aspects, sys::VK_IMAGE_ASPECT_COLOR_BIT);
     }
 }

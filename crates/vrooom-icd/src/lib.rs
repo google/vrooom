@@ -176,14 +176,15 @@ use graphics::{
     BufferViewState, ColorBlendState, DescriptorSetExtStorage, FramebufferState,
     GraphicsPipelineLibraryPart, GraphicsPipelineState, ImageState, ImageViewState, RawStageDesc,
     RenderPassState, SubpassState, VertexAttrDesc, VertexBindingDesc,
-    DYN_ALPHA_TO_COVERAGE_ENABLE_EXT, DYN_ALPHA_TO_ONE_ENABLE_EXT, DYN_BLEND_ATTACHMENT_STATE,
-    DYN_BLEND_CONSTANTS, DYN_COLOR_BLEND_ENABLE_EXT, DYN_COLOR_BLEND_EQUATION_EXT,
-    DYN_COLOR_WRITE_ENABLE_EXT, DYN_COLOR_WRITE_MASK_EXT, DYN_CULL_MODE, DYN_DEPTH_BIAS,
-    DYN_DEPTH_BIAS_ENABLE, DYN_DEPTH_BOUNDS, DYN_DEPTH_BOUNDS_TEST_ENABLE,
-    DYN_DEPTH_CLAMP_ENABLE_EXT, DYN_DEPTH_CLIP_ENABLE_EXT, DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT,
-    DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE, DYN_DEPTH_WRITE_ENABLE, DYN_FRONT_FACE,
-    DYN_LINE_RASTERIZATION_MODE_EXT, DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT, DYN_LINE_WIDTH,
-    DYN_LOGIC_OP_ENABLE_EXT, DYN_LOGIC_OP_EXT, DYN_PATCH_CONTROL_POINTS_EXT, DYN_POLYGON_MODE_EXT,
+    DYN_ALPHA_TO_COVERAGE_ENABLE_EXT, DYN_ALPHA_TO_ONE_ENABLE_EXT,
+    DYN_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT, DYN_BLEND_ATTACHMENT_STATE, DYN_BLEND_CONSTANTS,
+    DYN_COLOR_BLEND_ENABLE_EXT, DYN_COLOR_BLEND_EQUATION_EXT, DYN_COLOR_WRITE_ENABLE_EXT,
+    DYN_COLOR_WRITE_MASK_EXT, DYN_CULL_MODE, DYN_DEPTH_BIAS, DYN_DEPTH_BIAS_ENABLE,
+    DYN_DEPTH_BOUNDS, DYN_DEPTH_BOUNDS_TEST_ENABLE, DYN_DEPTH_CLAMP_ENABLE_EXT,
+    DYN_DEPTH_CLIP_ENABLE_EXT, DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT, DYN_DEPTH_COMPARE_OP,
+    DYN_DEPTH_TEST_ENABLE, DYN_DEPTH_WRITE_ENABLE, DYN_FRONT_FACE, DYN_LINE_RASTERIZATION_MODE_EXT,
+    DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT, DYN_LINE_WIDTH, DYN_LOGIC_OP_ENABLE_EXT,
+    DYN_LOGIC_OP_EXT, DYN_PATCH_CONTROL_POINTS_EXT, DYN_POLYGON_MODE_EXT,
     DYN_PRIMITIVE_RESTART_ENABLE, DYN_PRIMITIVE_TOPOLOGY, DYN_PROVOKING_VERTEX_MODE_EXT,
     DYN_RASTERIZATION_SAMPLES_EXT, DYN_RASTERIZATION_STREAM_EXT, DYN_RASTERIZER_DISCARD_ENABLE,
     DYN_SAMPLE_LOCATIONS_ENABLE_EXT, DYN_SAMPLE_LOCATIONS_EXT, DYN_SAMPLE_MASK_EXT, DYN_SCISSOR,
@@ -276,7 +277,7 @@ pub const VROOOM_PIPELINE_CACHE_UUID: [u8; 16] = [
     VROOOM_DRIVER_VERSION_PATCH as u8,
     b'B',
     b'1',
-    b'0',
+    b'1',
 ];
 /// Google PCI-SIG vendor ID (distinct from SwiftShader's 0xC0DE deviceID and Mesa's 0x10005,
 /// preventing Chromium from matching ancient Mesa `< 19.3.5` GPU driver bug workarounds against
@@ -412,6 +413,10 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_EXT_line_rasterization",
     "VK_IMG_relaxed_line_rasterization",
     "VK_KHR_dynamic_rendering_local_read",
+    "VK_EXT_dynamic_rendering_unused_attachments",
+    "VK_EXT_attachment_feedback_loop_layout",
+    "VK_EXT_attachment_feedback_loop_dynamic_state",
+    "VK_EXT_sampler_filter_minmax",
     "VK_EXT_host_image_copy",
     "VK_EXT_subgroup_size_control",
     "VK_EXT_image_robustness",
@@ -482,6 +487,7 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_deferred_host_operations",
     "VK_KHR_acceleration_structure",
     "VK_KHR_ray_query",
+    "VK_KHR_ray_tracing_position_fetch",
     #[cfg(target_os = "android")]
     "VK_ANDROID_native_buffer",
     #[cfg(target_os = "android")]
@@ -507,6 +513,7 @@ const HOST_IMAGE_COPY_LAYOUTS: &[sys::VkImageLayout] = &[
     sys::VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
     sys::VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
     sys::VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
+    sys::VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
     sys::VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
 ];
 
@@ -1002,6 +1009,7 @@ vrooom_vk::delegate_vulkan_driver!(VrooomDriver {
     cmd_set_provoking_vertex_mode_ext,
     cmd_set_line_rasterization_mode_ext,
     cmd_set_depth_clip_negative_one_to_one_ext,
+    cmd_set_attachment_feedback_loop_enable_ext,
     cmd_set_polygon_mode_ext,
     cmd_set_color_write_mask_ext,
     cmd_set_sample_mask_ext,
@@ -3696,6 +3704,214 @@ mod tests {
             VrooomDriver::destroy_image_view(dev, iv, core::ptr::null());
             VrooomDriver::destroy_image(dev, img, core::ptr::null());
             VrooomDriver::destroy_buffer(dev, buf, core::ptr::null());
+            VrooomDriver::destroy_device(dev, core::ptr::null());
+            VrooomDriver::destroy_instance(inst, core::ptr::null());
+        }
+    }
+
+    #[test]
+    fn quick_win_extensions_features_properties_formats_and_sampler_reduction() {
+        let inst_ci = sys::VkInstanceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            ..Default::default()
+        };
+        let mut inst: sys::VkInstance = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_instance(&inst_ci, core::ptr::null(), &mut inst) },
+            sys::VK_SUCCESS
+        );
+        let mut pd_count = 1u32;
+        let mut pd: sys::VkPhysicalDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut pd_count, &mut pd) },
+            sys::VK_SUCCESS
+        );
+
+        // Query all 4 new feature structs + Vulkan 1.2 samplerFilterMinmax.
+        let mut rt_pos = sys::VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR,
+            ..Default::default()
+        };
+        let mut unused_att = sys::VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT,
+            pNext: (&mut rt_pos as *mut sys::VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR).cast(),
+            ..Default::default()
+        };
+        let mut fb_layout = sys::VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT {
+            sType:
+                sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT,
+            pNext: (&mut unused_att
+                as *mut sys::VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT)
+                .cast(),
+            ..Default::default()
+        };
+        let mut fb_dyn = sys::VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT,
+            pNext: (&mut fb_layout as *mut sys::VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT).cast(),
+            ..Default::default()
+        };
+        let mut f12 = sys::VkPhysicalDeviceVulkan12Features {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+            pNext: (&mut fb_dyn
+                as *mut sys::VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT)
+                .cast(),
+            ..Default::default()
+        };
+        let mut f2 = sys::VkPhysicalDeviceFeatures2 {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            pNext: (&mut f12 as *mut sys::VkPhysicalDeviceVulkan12Features).cast(),
+            ..Default::default()
+        };
+        unsafe { VrooomDriver::get_physical_device_features2(pd, &mut f2) };
+        assert_eq!(rt_pos.rayTracingPositionFetch, sys::VK_TRUE);
+        assert_eq!(unused_att.dynamicRenderingUnusedAttachments, sys::VK_TRUE);
+        assert_eq!(fb_layout.attachmentFeedbackLoopLayout, sys::VK_TRUE);
+        assert_eq!(fb_dyn.attachmentFeedbackLoopDynamicState, sys::VK_TRUE);
+        assert_eq!(f12.samplerFilterMinmax, sys::VK_TRUE);
+
+        // Query Vulkan 1.2 + standalone sampler filter minmax properties.
+        let mut mm_props = sys::VkPhysicalDeviceSamplerFilterMinmaxProperties {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES,
+            ..Default::default()
+        };
+        let mut p12 = sys::VkPhysicalDeviceVulkan12Properties {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
+            pNext: (&mut mm_props as *mut sys::VkPhysicalDeviceSamplerFilterMinmaxProperties)
+                .cast(),
+            ..Default::default()
+        };
+        let mut p2 = sys::VkPhysicalDeviceProperties2 {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            pNext: (&mut p12 as *mut sys::VkPhysicalDeviceVulkan12Properties).cast(),
+            ..Default::default()
+        };
+        unsafe { VrooomDriver::get_physical_device_properties2(pd, &mut p2) };
+        assert_eq!(p12.filterMinmaxSingleComponentFormats, sys::VK_TRUE);
+        assert_eq!(p12.filterMinmaxImageComponentMapping, sys::VK_TRUE);
+        assert_eq!(mm_props.filterMinmaxSingleComponentFormats, sys::VK_TRUE);
+        assert_eq!(mm_props.filterMinmaxImageComponentMapping, sys::VK_TRUE);
+
+        // Verify mandatory CTS formats advertise VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT
+        // while integer, stencil-only, and YCbCr formats omit it.
+        let mandatory_minmax = [
+            sys::VK_FORMAT_R8_UNORM,
+            sys::VK_FORMAT_R8_SNORM,
+            sys::VK_FORMAT_R16_UNORM,
+            sys::VK_FORMAT_R16_SNORM,
+            sys::VK_FORMAT_R16_SFLOAT,
+            sys::VK_FORMAT_R32_SFLOAT,
+            sys::VK_FORMAT_D16_UNORM,
+            sys::VK_FORMAT_X8_D24_UNORM_PACK32,
+            sys::VK_FORMAT_D32_SFLOAT,
+            sys::VK_FORMAT_D16_UNORM_S8_UINT,
+            sys::VK_FORMAT_D24_UNORM_S8_UINT,
+            sys::VK_FORMAT_D32_SFLOAT_S8_UINT,
+            sys::VK_FORMAT_R8G8B8A8_UNORM,
+            sys::VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
+        ];
+        for fmt in mandatory_minmax {
+            let mut fp2 = sys::VkFormatProperties2 {
+                sType: sys::VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+                ..Default::default()
+            };
+            unsafe { VrooomDriver::get_physical_device_format_properties2(pd, fmt, &mut fp2) };
+            assert_ne!(
+                fp2.formatProperties.optimalTilingFeatures
+                    & sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT,
+                0,
+                "format {fmt} missing SAMPLED_IMAGE_FILTER_MINMAX_BIT"
+            );
+        }
+        for fmt in [
+            sys::VK_FORMAT_R32_UINT,
+            sys::VK_FORMAT_R8G8B8A8_SINT,
+            sys::VK_FORMAT_S8_UINT,
+            sys::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+        ] {
+            let mut fp2 = sys::VkFormatProperties2 {
+                sType: sys::VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+                ..Default::default()
+            };
+            unsafe { VrooomDriver::get_physical_device_format_properties2(pd, fmt, &mut fp2) };
+            assert_eq!(
+                fp2.formatProperties.optimalTilingFeatures
+                    & sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT,
+                0,
+                "format {fmt} must not advertise SAMPLED_IMAGE_FILTER_MINMAX_BIT"
+            );
+        }
+
+        // Create device with all 4 new feature structs enabled and verify VkSampler reductionMode.
+        let prio = 1.0f32;
+        let qci = sys::VkDeviceQueueCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            queueFamilyIndex: 0,
+            queueCount: 1,
+            pQueuePriorities: &prio,
+            ..Default::default()
+        };
+        let dci = sys::VkDeviceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            pNext: (&f12 as *const sys::VkPhysicalDeviceVulkan12Features).cast(),
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &qci,
+            ..Default::default()
+        };
+        let mut dev: sys::VkDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pd, &dci, core::ptr::null(), &mut dev) },
+            sys::VK_SUCCESS
+        );
+        let dev_ref = unsafe { &*(dev as *const VrooomDevice) };
+        for &(vk_mode, expected_u8) in &[
+            (
+                sys::VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE,
+                vrooom_jit::SAMPLER_REDUCTION_WEIGHTED_AVERAGE,
+            ),
+            (
+                sys::VK_SAMPLER_REDUCTION_MODE_MIN,
+                vrooom_jit::SAMPLER_REDUCTION_MIN,
+            ),
+            (
+                sys::VK_SAMPLER_REDUCTION_MODE_MAX,
+                vrooom_jit::SAMPLER_REDUCTION_MAX,
+            ),
+        ] {
+            let rm_ci = sys::VkSamplerReductionModeCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO,
+                reductionMode: vk_mode,
+                ..Default::default()
+            };
+            let sci = sys::VkSamplerCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                pNext: (&rm_ci as *const sys::VkSamplerReductionModeCreateInfo).cast(),
+                magFilter: sys::VK_FILTER_LINEAR,
+                minFilter: sys::VK_FILTER_LINEAR,
+                ..Default::default()
+            };
+            let mut samp: sys::VkSampler = core::ptr::null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_sampler(dev, &sci, core::ptr::null(), &mut samp) },
+                sys::VK_SUCCESS
+            );
+            let sh = GenHandle::from_raw_handle(samp);
+            let got = dev_ref
+                .pools
+                .samplers
+                .lock()
+                .unpoisoned()
+                .get(sh.slot(), sh.generation())
+                .unwrap()
+                .0
+                .reduction_mode;
+            assert_eq!(got, expected_u8);
+            unsafe { VrooomDriver::destroy_sampler(dev, samp, core::ptr::null()) };
+        }
+
+        assert!(HOST_IMAGE_COPY_LAYOUTS
+            .contains(&sys::VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT));
+
+        unsafe {
             VrooomDriver::destroy_device(dev, core::ptr::null());
             VrooomDriver::destroy_instance(inst, core::ptr::null());
         }

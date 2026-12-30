@@ -2751,6 +2751,21 @@ impl VrooomDriver {
         );
     }
 
+    pub(crate) unsafe fn cmd_set_attachment_feedback_loop_enable_ext(
+        command_buffer: sys::VkCommandBuffer,
+        aspect_mask: sys::VkImageAspectFlags,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetAttachmentFeedbackLoopEnableEXT,
+            0,
+            &aspect_mask,
+        );
+    }
+
     pub(crate) unsafe fn cmd_set_polygon_mode_ext(
         command_buffer: sys::VkCommandBuffer,
         polygon_mode: sys::VkPolygonMode,

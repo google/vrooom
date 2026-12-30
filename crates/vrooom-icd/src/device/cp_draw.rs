@@ -1016,14 +1016,22 @@ impl CpTokenSink<'_> {
                     let cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
                     (0..cnt).any(|i| locs[i] != i as u32)
                 });
-                if non_identity_locs {
+                let eff_fb_aspects = self.effective_feedback_loop_aspects(&pipe);
+                let color_feedback = (eff_fb_aspects & sys::VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+                let ds_feedback = (eff_fb_aspects
+                    & (sys::VK_IMAGE_ASPECT_DEPTH_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT))
+                    != 0;
+                let has_feedback_loop = color_feedback || ds_feedback;
+                if non_identity_locs || has_feedback_loop {
                     if self.state.gpu_work_dirty
                         || self.shared.graphics_arena.fast_clear.color.is_active()
+                        || (ds_feedback && self.shared.graphics_arena.fast_clear.depth.is_active())
                     {
                         self.flush_and_wait_idle();
                     }
                     let cur_ep = self.shared.graphics_arena.current_track_epoch();
-                    if self.state.active_color_count > 0
+                    if (non_identity_locs || color_feedback)
+                        && self.state.active_color_count > 0
                         && self.state.active_colors[0].samples > 1
                         && is_cached_color_32_format(self.state.active_colors[0].format)
                         && self.shared.graphics_arena.color_packed.matches_owner(
@@ -1045,6 +1053,38 @@ impl CpTokenSink<'_> {
                             self.state.active_colors[0].height,
                             0,
                         );
+                    }
+                    if ds_feedback && !self.state.active_depth.ptr.is_null() {
+                        if self.state.active_depth.samples > 1
+                            && self.shared.graphics_arena.depth_packed.matches_owner(
+                                &self.state.active_depth,
+                                self.state.render_area,
+                                cur_ep,
+                            )
+                        {
+                            unsafe {
+                                replicate_packed_tiles_msaa4(
+                                    &self.state.active_depth,
+                                    self.state.render_area,
+                                    &self.shared.graphics_arena.depth_packed,
+                                );
+                            }
+                            self.shared.graphics_arena.depth_packed.reset_area(
+                                self.state.render_area,
+                                self.state.active_depth.width,
+                                self.state.active_depth.height,
+                                0,
+                            );
+                        }
+                        self.shared.graphics_arena.hiz.reset_area(
+                            self.state.render_area,
+                            f32::NEG_INFINITY,
+                            f32::INFINITY,
+                        );
+                        self.shared.graphics_arena.hiz.invalidate_all();
+                    }
+                    if has_feedback_loop && self.state.active_has_uncached_rt {
+                        vrooom_jit::SharedCachePool::invalidate_textures_if_init();
                     }
                 }
 
@@ -1118,7 +1158,14 @@ impl CpTokenSink<'_> {
                     dst_state.view_index = view_idx;
                     dst_state.push_constants = self.state.push_constants;
                     dst_state.push_constants_size = self.state.push_constants_size;
-                    dst_state.depth_target = if view_idx == 0 {
+                    let eff_active_depth_enabled = self.state.active_depth_enabled
+                        && (!pipe.is_dynamic_rendering || pipe.dyn_has_depth_format);
+                    let eff_active_stencil_enabled = self.state.active_stencil_enabled
+                        && (!pipe.is_dynamic_rendering || pipe.dyn_has_stencil_format);
+                    let eff_has_ds = eff_active_depth_enabled || eff_active_stencil_enabled;
+                    dst_state.depth_target = if !eff_has_ds {
+                        ActiveAttachment::default()
+                    } else if view_idx == 0 {
                         self.state.active_depth
                     } else {
                         offset_attachment_layer(&self.state.active_depth, view_idx)
@@ -1129,13 +1176,15 @@ impl CpTokenSink<'_> {
                     dst_state.line_stipple_pattern = eff_stipple_pattern;
                     dst_state.logic_op_enable = self.effective_logic_op_enable(&pipe);
                     dst_state.logic_op = eff_logic_op;
-                    dst_state.depth_test_enable = eff_depth_test && self.state.active_depth_enabled;
-                    dst_state.depth_write_enable =
-                        eff_depth_write && self.state.active_depth_enabled;
+                    dst_state.depth_test_enable = eff_depth_test && eff_active_depth_enabled;
+                    dst_state.depth_write_enable = eff_depth_write && eff_active_depth_enabled;
                     dst_state.depth_compare_op = eff_depth_cmp;
-                    dst_state.depth_bounds = self.effective_depth_bounds(pipe.as_ref());
-                    dst_state.stencil_test_enable =
-                        eff_stencil_test && self.state.active_stencil_enabled;
+                    dst_state.depth_bounds = if eff_active_depth_enabled {
+                        self.effective_depth_bounds(pipe.as_ref())
+                    } else {
+                        DepthBounds::DISABLED
+                    };
+                    dst_state.stencil_test_enable = eff_stencil_test && eff_active_stencil_enabled;
                     dst_state.stencil_front = eff_stencil_front;
                     dst_state.stencil_back = eff_stencil_back;
                     (
@@ -1165,17 +1214,18 @@ impl CpTokenSink<'_> {
                     } else {
                         (core::ptr::null(), None)
                     };
-                    dst_state.early_z_fn = if !self.state.active_depth.ptr.is_null() {
-                        Some(resolve_early_z_fn(
-                            self.state.active_depth.format,
-                            eff_depth_cmp,
-                        ))
-                    } else {
-                        None
-                    };
-                    dst_state.ds_wave_fn = if !self.state.active_depth.ptr.is_null() {
+                    dst_state.early_z_fn =
+                        if !dst_state.depth_target.ptr.is_null() && eff_active_depth_enabled {
+                            Some(resolve_early_z_fn(
+                                dst_state.depth_target.format,
+                                eff_depth_cmp,
+                            ))
+                        } else {
+                            None
+                        };
+                    dst_state.ds_wave_fn = if !dst_state.depth_target.ptr.is_null() {
                         resolve_ds_wave_fn(
-                            self.state.active_depth.format,
+                            dst_state.depth_target.format,
                             dst_state.depth_test_enable,
                             dst_state.depth_write_enable,
                             eff_depth_cmp,
@@ -1186,9 +1236,14 @@ impl CpTokenSink<'_> {
                     };
                     dst_state.rt_wave_fns = [None; MAX_COLOR_ATTACHMENTS];
                     dst_state.rt_tile_fns = [None; MAX_COLOR_ATTACHMENTS];
-                    dst_state.depth_cache_disabled = self.state.active_depth_cache_disabled;
+                    dst_state.depth_cache_disabled =
+                        self.state.active_depth_cache_disabled || ds_feedback;
                     let eff_blends = self.effective_color_blends(&pipe);
                     let eff_multisample = self.effective_multisample(&pipe);
+                    let color_att_used = |att_i: usize| -> bool {
+                        !pipe.is_dynamic_rendering
+                            || (pipe.dyn_color_format_mask & (1u8 << att_i)) != 0
+                    };
                     if non_identity_locs {
                         let locs = eff_color_locs.unwrap();
                         dst_state.color_targets =
@@ -1200,6 +1255,9 @@ impl CpTokenSink<'_> {
                         let att_cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
                         let mut max_loc = 0usize;
                         for att_i in 0..att_cnt {
+                            if !color_att_used(att_i) {
+                                continue;
+                            }
                             let loc = locs[att_i];
                             if loc != sys::VK_ATTACHMENT_UNUSED as u32
                                 && (loc as usize) < MAX_COLOR_ATTACHMENTS
@@ -1228,27 +1286,29 @@ impl CpTokenSink<'_> {
                             }
                         }
                     } else {
-                        if view_idx == 0 {
-                            dst_state.color_targets = self.state.active_colors;
-                        } else {
-                            dst_state.color_targets =
-                                [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
-                            let rt_cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
-                            for rt in 0..rt_cnt {
-                                dst_state.color_targets[rt] = offset_attachment_layer(
-                                    &self.state.active_colors[rt],
-                                    view_idx,
-                                );
-                            }
-                        }
+                        let rt_cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
+                        dst_state.color_targets =
+                            [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
                         dst_state.color_blends = eff_blends;
                         dst_state.color_target_count = self.state.active_color_count;
-                        dst_state.color_cache_plans = self.state.active_color_cache_plans;
-                        let rt_cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
+                        dst_state.color_cache_plans =
+                            [ColorCachePlan::UNCACHED; MAX_COLOR_ATTACHMENTS];
                         for rt in 0..rt_cnt {
-                            if !self.state.active_colors[rt].ptr.is_null() {
+                            if !color_att_used(rt) {
+                                continue;
+                            }
+                            dst_state.color_targets[rt] = if view_idx == 0 {
+                                self.state.active_colors[rt]
+                            } else {
+                                offset_attachment_layer(&self.state.active_colors[rt], view_idx)
+                            };
+                            if !color_feedback {
+                                dst_state.color_cache_plans[rt] =
+                                    self.state.active_color_cache_plans[rt];
+                            }
+                            if !dst_state.color_targets[rt].ptr.is_null() {
                                 dst_state.rt_wave_fns[rt] = Some(resolve_rt_wave_fn(
-                                    self.state.active_colors[rt].format,
+                                    dst_state.color_targets[rt].format,
                                     &dst_state.color_blends[rt],
                                     dst_state.logic_op_enable,
                                 ));
@@ -1256,7 +1316,7 @@ impl CpTokenSink<'_> {
                                     && !dst_state.color_cache_plans[rt].is_msaa
                                 {
                                     dst_state.rt_tile_fns[rt] = resolve_rt_tile_fn(
-                                        self.state.active_colors[rt].format,
+                                        dst_state.color_targets[rt].format,
                                         &dst_state.color_blends[rt],
                                         dst_state.logic_op_enable,
                                     );
@@ -1278,7 +1338,7 @@ impl CpTokenSink<'_> {
                     dst_state.clip_rects = active_vps.clip_rects;
                     dst_state.viewport_count = active_vps.count as u8;
                     dst_state.wave_width = wave_width;
-                    dst_state.disable_hiz = self.state.active_fb_layers > 1;
+                    dst_state.disable_hiz = self.state.active_fb_layers > 1 || ds_feedback;
                     dst_state.rasterization_samples = eff_rasterization_samples;
                     dst_state.sample_locations = eff_sample_locs;
                     dst_state.sample_locations_custom = sample_locs_custom;
@@ -1298,6 +1358,7 @@ impl CpTokenSink<'_> {
                     let (c0_aliased, ds_aliased) = self.packed_attachment_aliasing();
                     dst_state.disable_packed_table = self.state.active_fb_layers > 1
                         || non_identity_locs
+                        || has_feedback_loop
                         || c0_aliased
                         || ds_aliased;
                     let mut any_tracked_rt = false;
@@ -1395,7 +1456,11 @@ impl CpTokenSink<'_> {
                         .cp_desc_ns
                         .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
-                if !non_identity_locs && pipe.gs.is_none() && !pipe.vs.writes_layer {
+                if !non_identity_locs
+                    && !has_feedback_loop
+                    && pipe.gs.is_none()
+                    && !pipe.vs.writes_layer
+                {
                     self.state.gfx_state_dirty = false;
                     self.state.last_gfx_state_slot = Some(state_slot);
                     self.state.last_gfx_view_index = self.state.current_view_index;
@@ -1404,6 +1469,9 @@ impl CpTokenSink<'_> {
                     self.state.cached_desc_buf_epoch = cur_buf_epoch;
                     self.state.cached_gfx_set_versions = cur_set_versions;
                 } else {
+                    if has_feedback_loop {
+                        self.state.sync_tex_write_dirty = true;
+                    }
                     self.state.gfx_state_dirty = true;
                     self.state.last_gfx_state_slot = None;
                 }

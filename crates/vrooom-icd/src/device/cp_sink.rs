@@ -546,6 +546,7 @@ pub(super) struct CpState {
     pub(super) dynamic_provoking_vertex_last: Option<bool>,
     pub(super) dynamic_line_rasterization_mode: Option<u32>,
     pub(super) dynamic_negative_one_to_one: Option<bool>,
+    pub(super) dynamic_feedback_loop_aspects: Option<u32>,
     pub(super) dynamic_polygon_mode: Option<sys::VkPolygonMode>,
     /// Indexed by color attachment; `None` falls back to the pipeline value.
     pub(super) dynamic_color_write_masks: [Option<u8>; MAX_COLOR_ATTACHMENTS],
@@ -691,6 +692,9 @@ impl CpState {
             self.gfx_state_dirty = true;
         }
         self.dynamic_negative_one_to_one = None;
+        if self.dynamic_feedback_loop_aspects.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
         if self.dynamic_polygon_mode.take().is_some() {
             self.gfx_state_dirty = true;
         }
@@ -999,6 +1003,30 @@ impl CpTokenSink<'_> {
                 .unwrap_or(pipe.negative_one_to_one)
         } else {
             pipe.negative_one_to_one
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_attachment_feedback_loop_enable_ext(&mut self, aspect_mask: u32) {
+        let masked = aspect_mask
+            & (sys::VK_IMAGE_ASPECT_COLOR_BIT
+                | sys::VK_IMAGE_ASPECT_DEPTH_BIT
+                | sys::VK_IMAGE_ASPECT_STENCIL_BIT);
+        if self.state.dynamic_feedback_loop_aspects != Some(masked) {
+            self.state.dynamic_feedback_loop_aspects = Some(masked);
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn effective_feedback_loop_aspects(
+        &self,
+        pipe: &crate::graphics::GraphicsPipelineState,
+    ) -> u32 {
+        if (pipe.dynamic_state_mask & DYN_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT) != 0 {
+            self.state.dynamic_feedback_loop_aspects.unwrap_or(0)
+        } else {
+            pipe.feedback_loop_aspects
         }
     }
 
@@ -1348,6 +1376,7 @@ impl CpTokenSink<'_> {
             | (sys::VK_PIPELINE_STAGE_ALL_COMMANDS_BIT as u64)
             | sys::VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
         let need_drain = ext_acquire || (p.src_stage_mask & !SYNC_ONLY_SRC_STAGES) != 0;
+        let had_gpu_work = self.state.gpu_work_dirty;
         let had_async_writes = self.state.async_mem_write_dirty;
         let had_sync_tex_writes =
             self.state.sync_tex_write_dirty && (p.src_stage_mask & PRE_RAST_SRC_STAGES) != 0;
@@ -1389,7 +1418,11 @@ impl CpTokenSink<'_> {
                     );
                 }
             }
-            if ext_acquire || had_async_writes || had_sync_tex_writes {
+            if ext_acquire
+                || had_async_writes
+                || had_sync_tex_writes
+                || (had_gpu_work && self.state.active_has_uncached_rt)
+            {
                 vrooom_jit::SharedCachePool::invalidate_textures_if_init();
                 self.state.sync_tex_write_dirty = false;
                 if ext_acquire && vrooom_jit::SharedCachePool::discard_on_invalidate_enabled() {
@@ -2737,6 +2770,11 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::SetDepthClipNegativeOneToOneEXT => {
                 if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
                     self.state.dynamic_negative_one_to_one = Some(raw != 0);
+                }
+            }
+            CmdOpcode::SetAttachmentFeedbackLoopEnableEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.exec_set_attachment_feedback_loop_enable_ext(raw);
                 }
             }
             CmdOpcode::SetPolygonModeEXT => {

@@ -1028,6 +1028,7 @@ pub const DYN_SAMPLE_LOCATIONS_ENABLE_EXT: u64 = 1 << 43;
 pub const DYN_PROVOKING_VERTEX_MODE_EXT: u64 = 1 << 44;
 pub const DYN_LINE_RASTERIZATION_MODE_EXT: u64 = 1 << 45;
 pub const DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT: u64 = 1 << 46;
+pub const DYN_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT: u64 = 1 << 47;
 /// With all of these dynamic, `pAttachments` is ignored and may dangle.
 pub const DYN_BLEND_ATTACHMENT_STATE: u64 =
     DYN_COLOR_BLEND_ENABLE_EXT | DYN_COLOR_BLEND_EQUATION_EXT | DYN_COLOR_WRITE_MASK_EXT;
@@ -1125,6 +1126,19 @@ pub struct GraphicsPipelineLibraryPart {
     pub alpha_to_one_enable: bool,
     pub sample_locations_enable: bool,
     pub static_sample_locations: Option<SampleLocations>,
+    /// True when the fragment-output interface uses dynamic rendering (`renderPass == NULL`),
+    /// enabling `VK_EXT_dynamic_rendering_unused_attachments` masking of `VK_FORMAT_UNDEFINED`
+    /// color/depth/stencil slots against the active `vkCmdBeginRendering` attachments.
+    pub is_dynamic_rendering: bool,
+    /// Bit `i` set iff `VkPipelineRenderingCreateInfo::pColorAttachmentFormats[i] != UNDEFINED`.
+    pub dyn_color_format_mask: u8,
+    /// True iff `VkPipelineRenderingCreateInfo::depthAttachmentFormat != UNDEFINED`.
+    pub dyn_has_depth_format: bool,
+    /// True iff `VkPipelineRenderingCreateInfo::stencilAttachmentFormat != UNDEFINED`.
+    pub dyn_has_stencil_format: bool,
+    /// Static attachment feedback loop aspect mask derived from
+    /// `VK_PIPELINE_CREATE_{COLOR,DEPTH_STENCIL}_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT`.
+    pub feedback_loop_aspects: u32,
     // Accumulated dynamic state mask across included subsets
     pub dynamic_state_mask: u64,
 }
@@ -1205,6 +1219,11 @@ impl Default for GraphicsPipelineLibraryPart {
             alpha_to_one_enable: false,
             sample_locations_enable: false,
             static_sample_locations: None,
+            is_dynamic_rendering: false,
+            dyn_color_format_mask: 0xFF,
+            dyn_has_depth_format: true,
+            dyn_has_stencil_format: true,
+            feedback_loop_aspects: 0,
             dynamic_state_mask: 0,
         }
     }
@@ -1214,6 +1233,7 @@ impl GraphicsPipelineLibraryPart {
     pub fn merge_from(&mut self, other: &Self) {
         self.flags |= other.flags;
         self.dynamic_state_mask |= other.dynamic_state_mask;
+        self.feedback_loop_aspects |= other.feedback_loop_aspects;
         for &entry in &other.binding_remap {
             if !self.binding_remap.contains(&entry) {
                 self.binding_remap.push(entry);
@@ -1334,6 +1354,10 @@ impl GraphicsPipelineLibraryPart {
             self.alpha_to_one_enable = other.alpha_to_one_enable;
             self.sample_locations_enable = other.sample_locations_enable;
             self.static_sample_locations = other.static_sample_locations;
+            self.is_dynamic_rendering = other.is_dynamic_rendering;
+            self.dyn_color_format_mask = other.dyn_color_format_mask;
+            self.dyn_has_depth_format = other.dyn_has_depth_format;
+            self.dyn_has_stencil_format = other.dyn_has_stencil_format;
         }
     }
 }
@@ -1400,6 +1424,11 @@ pub struct GraphicsPipelineState {
     pub alpha_to_one_enable: bool,
     pub sample_locations_enable: bool,
     pub static_sample_locations: Option<SampleLocations>,
+    pub is_dynamic_rendering: bool,
+    pub dyn_color_format_mask: u8,
+    pub dyn_has_depth_format: bool,
+    pub dyn_has_stencil_format: bool,
+    pub feedback_loop_aspects: u32,
     pub is_descriptor_buffer: bool,
     pub db_immutable_samplers:
         [Option<Arc<[vrooom_jit::DescriptorSamplerBinding]>>; vrooom_jit::MAX_DESCRIPTOR_SETS],

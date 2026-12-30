@@ -1127,6 +1127,11 @@ const DYNAMIC_STATE_VALUES: &[(VkDynamicState, &str, Edit)] = &[
         "DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT",
         |d| d.depth_clip.negativeOneToOne = VK_TRUE,
     ),
+    (
+        VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT,
+        "ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT",
+        |d| d.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT,
+    ),
 ];
 
 #[test]

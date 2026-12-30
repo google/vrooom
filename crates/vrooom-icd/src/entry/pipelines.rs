@@ -246,6 +246,9 @@ fn dynamic_state_bits(state: sys::VkDynamicState) -> u64 {
         sys::VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT => {
             DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT
         }
+        sys::VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT => {
+            DYN_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT
+        }
         sys::VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT => DYN_VIEWPORT | DYN_VIEWPORT_WITH_COUNT,
         sys::VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT => DYN_SCISSOR | DYN_SCISSOR_WITH_COUNT,
         _ => 0,
@@ -385,6 +388,14 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
     let pipe_flags2 = extract_pipeline_create_flags2(ci.flags, ci.pNext);
     if (pipe_flags2 & sys::VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT) != 0 {
         part.is_descriptor_buffer = true;
+    }
+    if (pipe_flags2 & sys::VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0 {
+        part.feedback_loop_aspects |= sys::VK_IMAGE_ASPECT_COLOR_BIT;
+    }
+    if (pipe_flags2 & sys::VK_PIPELINE_CREATE_2_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0
+    {
+        part.feedback_loop_aspects |=
+            sys::VK_IMAGE_ASPECT_DEPTH_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT;
     }
 
     if !ci.layout.is_null() {
@@ -802,6 +813,33 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         if color_att_locs_ci.is_some() {
             part.color_attachment_locations = color_att_locs_ci;
         }
+        if !rast_discard_static && ci.renderPass.is_null() && (!is_library || rendering.is_some()) {
+            part.is_dynamic_rendering = true;
+            if let Some(ri) = rendering {
+                let mut mask = 0u8;
+                let cnt = (ri.colorAttachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
+                if let Some(fmts) = checked_raw_slice(ri.pColorAttachmentFormats, cnt) {
+                    for (i, &f) in fmts.iter().enumerate() {
+                        if f != sys::VK_FORMAT_UNDEFINED {
+                            mask |= 1u8 << i;
+                        }
+                    }
+                }
+                part.dyn_color_format_mask = mask;
+                part.dyn_has_depth_format = ri.depthAttachmentFormat != sys::VK_FORMAT_UNDEFINED;
+                part.dyn_has_stencil_format =
+                    ri.stencilAttachmentFormat != sys::VK_FORMAT_UNDEFINED;
+            } else {
+                part.dyn_color_format_mask = 0;
+                part.dyn_has_depth_format = false;
+                part.dyn_has_stencil_format = false;
+            }
+        } else if !ci.renderPass.is_null() {
+            part.is_dynamic_rendering = false;
+            part.dyn_color_format_mask = 0xFF;
+            part.dyn_has_depth_format = true;
+            part.dyn_has_stencil_format = true;
+        }
     } else if color_att_locs_ci.is_some() {
         part.color_attachment_locations = color_att_locs_ci;
     }
@@ -1022,6 +1060,18 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
     let effective_dyn = own_dynamic | library_dynamic;
     fnv1a_update(&mut h, &effective_dyn.to_le_bytes());
     let dynamic = |bit: u64| (effective_dyn & bit) != 0;
+    if !dynamic(DYN_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT) {
+        let mut fb_aspects = 0u32;
+        if (pipe_flags & sys::VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0 {
+            fb_aspects |= sys::VK_IMAGE_ASPECT_COLOR_BIT;
+        }
+        if (pipe_flags & sys::VK_PIPELINE_CREATE_2_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)
+            != 0
+        {
+            fb_aspects |= sys::VK_IMAGE_ASPECT_DEPTH_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT;
+        }
+        fnv1a_update(&mut h, &fb_aspects.to_le_bytes());
+    }
     // Values behind an enable count if it is on or may be set at draw time. A library cannot
     // know what the pipeline linking it makes dynamic, so it keys them all.
     let may_enable = |enable: sys::VkBool32, bit: u64| enable != 0 || is_library || dynamic(bit);
@@ -2328,6 +2378,11 @@ impl VrooomDriver {
                     alpha_to_one_enable: part.alpha_to_one_enable,
                     sample_locations_enable,
                     static_sample_locations,
+                    is_dynamic_rendering: part.is_dynamic_rendering,
+                    dyn_color_format_mask: part.dyn_color_format_mask,
+                    dyn_has_depth_format: part.dyn_has_depth_format,
+                    dyn_has_stencil_format: part.dyn_has_stencil_format,
+                    feedback_loop_aspects: part.feedback_loop_aspects,
                     is_descriptor_buffer: part.is_descriptor_buffer,
                     db_immutable_samplers: part.db_immutable_samplers.clone(),
                 });

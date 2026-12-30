@@ -431,6 +431,7 @@ pub unsafe fn sample_2d_quad_fast_resolved(
         && (img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) == 0
         && samp.unnormalized == 0
         && samp.ycbcr_enable == 0
+        && samp.reduction_mode == 0
         && samp.address_u != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
         && samp.address_v != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
         && img.swizzle.iter().all(|&s| s <= 6)
@@ -598,6 +599,7 @@ pub fn select_wave_sampler_for_binding(
         || img.samples > 1
         || (img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) != 0
         || samp.ycbcr_enable != 0
+        || samp.reduction_mode != 0
         || samp.unnormalized != 0
         || !is_identity_swizzle(img.swizzle)
     {

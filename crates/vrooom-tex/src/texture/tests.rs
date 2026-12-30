@@ -3207,3 +3207,344 @@ fn sanitize_db_image_preserves_depth_stencil_in_memory_bpp_and_wave_allowlist() 
         fallback_ptr
     );
 }
+
+#[test]
+fn sampler_filter_minmax_1d_2d_3d_cube_mip_aniso_nan_and_hardened() {
+    use crate::abi::{
+        SAMPLER_REDUCTION_MAX, SAMPLER_REDUCTION_MIN, SAMPLER_REDUCTION_WEIGHTED_AVERAGE,
+    };
+
+    // 1. 2D RGBA8 bilinear: MIN/MAX must bail out of fast quad/wave paths and reduce accurately.
+    // 2x2 texture: (0,0)=(20,100,200,50), (1,0)=(80,40,120,250), (0,1)=(60,180,10,150), (1,1)=(40,220,90,100)
+    let mut rgba8: [u8; 16] = [
+        20, 100, 200, 50, 80, 40, 120, 250, 60, 180, 10, 150, 40, 220, 90, 100,
+    ];
+    let img2d = DescriptorImageBinding {
+        ptr: rgba8.as_mut_ptr(),
+        size: rgba8.len() as u64,
+        width: 2,
+        height: 2,
+        depth: 1,
+        mip_count: 1,
+        layer_count: 1,
+        mip0_stride: 8,
+        layer_stride: 16,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        bpp: 4,
+        samples: 1,
+        view_type: 1,
+        fmt_codec_id: resolve_fmt_codec_id(VK_FORMAT_R8G8B8A8_UNORM, 0),
+        ..Default::default()
+    };
+    let mut samp = DescriptorSamplerBinding {
+        mag_filter: VK_FILTER_LINEAR,
+        min_filter: VK_FILTER_LINEAR,
+        mipmap_mode: 0,
+        address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        ..Default::default()
+    };
+    let fallback_ptr = vrooom_sample_wave_fallback as *const () as usize;
+    let u_mid = [0.5f32; 4]; // su = 0.5 -> fx = 0.5 (all 4 taps weight 0.25)
+    let v_mid = [0.5f32; 4];
+    let lod0 = [0.0f32; 4];
+    for &(mode, exp) in &[
+        (
+            SAMPLER_REDUCTION_MIN,
+            [20.0 / 255.0, 40.0 / 255.0, 10.0 / 255.0, 50.0 / 255.0],
+        ),
+        (
+            SAMPLER_REDUCTION_MAX,
+            [80.0 / 255.0, 220.0 / 255.0, 200.0 / 255.0, 250.0 / 255.0],
+        ),
+    ] {
+        samp.reduction_mode = mode;
+        assert_eq!(
+            crate::texture::select_wave_sampler_for_binding(&img2d, &samp, 0) as usize,
+            fallback_ptr,
+            "MIN/MAX must bypass wave fast path"
+        );
+        let mut out = [0.0f32; 16];
+        unsafe {
+            crate::texture::vrooom_sample_2d_quad_fast_ptr(
+                &img2d,
+                &samp,
+                u_mid.as_ptr(),
+                v_mid.as_ptr(),
+                lod0.as_ptr(),
+                SAMPLE_FLAG_EXPLICIT_LOD,
+                out.as_mut_ptr(),
+            );
+        }
+        for c in 0..4 {
+            assert!(
+                (out[c * 4] - exp[c]).abs() < 1e-6,
+                "2D mode={mode} ch={c}: got={} exp={}",
+                out[c * 4],
+                exp[c]
+            );
+        }
+    }
+
+    // 2. Zero-weight exclusion (Vulkan §16.8.1): at exact texel center (u=0.25, v=0.25),
+    //    fx == 0.0 and fy == 0.0 so only texel (0,0) has non-zero weight!
+    let u_ctr = [0.25f32; 4];
+    let v_ctr = [0.25f32; 4];
+    for mode in [SAMPLER_REDUCTION_MIN, SAMPLER_REDUCTION_MAX] {
+        samp.reduction_mode = mode;
+        let mut out = [0.0f32; 16];
+        unsafe {
+            crate::texture::vrooom_sample_2d_quad_fast_ptr(
+                &img2d,
+                &samp,
+                u_ctr.as_ptr(),
+                v_ctr.as_ptr(),
+                lod0.as_ptr(),
+                SAMPLE_FLAG_EXPLICIT_LOD,
+                out.as_mut_ptr(),
+            );
+        }
+        let exp = [20.0 / 255.0, 100.0 / 255.0, 200.0 / 255.0, 50.0 / 255.0];
+        for c in 0..4 {
+            assert!(
+                (out[c * 4] - exp[c]).abs() < 1e-6,
+                "zero-weight center mode={mode} ch={c}: got={} exp={}",
+                out[c * 4],
+                exp[c]
+            );
+        }
+    }
+
+    // 3. 1D linear MIN/MAX + view swizzle (filterMinmaxImageComponentMapping).
+    let mut img1d = img2d;
+    img1d.height = 1;
+    img1d.view_type = 0; // VK_IMAGE_VIEW_TYPE_1D
+    img1d.swizzle = [4, 3, 5, 6]; // G, R, B, A
+    samp.reduction_mode = SAMPLER_REDUCTION_MAX;
+    let mut out = [0.0f32; 16];
+    unsafe {
+        crate::texture::vrooom_sample_2d_quad_fast_ptr(
+            &img1d,
+            &samp,
+            u_mid.as_ptr(),
+            v_mid.as_ptr(),
+            lod0.as_ptr(),
+            SAMPLE_FLAG_EXPLICIT_LOD | SAMPLE_FLAG_DIM_1D,
+            out.as_mut_ptr(),
+        );
+    }
+    // Row 0 texels after GRBA swizzle: (100,20,200,50) and (40,80,120,250) -> MAX = (100,80,200,250)
+    assert!((out[0] - 100.0 / 255.0).abs() < 1e-6);
+    assert!((out[4] - 80.0 / 255.0).abs() < 1e-6);
+    assert!((out[8] - 200.0 / 255.0).abs() < 1e-6);
+    assert!((out[12] - 250.0 / 255.0).abs() < 1e-6);
+
+    // 4. 3D trilinear MIN/MAX across 2x2x2 R32_SFLOAT including qNaN & sNaN!
+    let snan = f32::from_bits(0x7f80_0001);
+    let qnan = f32::NAN;
+    let mut vol: [f32; 8] = [snan, 0.75, -0.25, qnan, 0.5, 1.25, 0.125, 0.25];
+    let img3d = DescriptorImageBinding {
+        ptr: vol.as_mut_ptr().cast(),
+        size: core::mem::size_of_val(&vol) as u64,
+        width: 2,
+        height: 2,
+        depth: 2,
+        mip_count: 1,
+        layer_count: 1,
+        mip0_stride: 8,
+        layer_stride: 16,
+        format: VK_FORMAT_R32_SFLOAT,
+        bpp: 4,
+        samples: 1,
+        view_type: 2, // VK_IMAGE_VIEW_TYPE_3D
+        fmt_codec_id: resolve_fmt_codec_id(VK_FORMAT_R32_SFLOAT, 0),
+        ..Default::default()
+    };
+    for &(mode, exp) in &[
+        (SAMPLER_REDUCTION_MIN, -0.25f32),
+        (SAMPLER_REDUCTION_MAX, 1.25f32),
+    ] {
+        samp.reduction_mode = mode;
+        let mut out3d = [0.0f32; 64];
+        out3d[0..4].fill(0.5); // w = 0.5 -> fz = 0.5
+        unsafe {
+            crate::texture::vrooom_sample_2d_quad_fast_ptr(
+                &img3d,
+                &samp,
+                u_mid.as_ptr(),
+                v_mid.as_ptr(),
+                lod0.as_ptr(),
+                SAMPLE_FLAG_EXPLICIT_LOD | SAMPLE_FLAG_DIM_3D,
+                out3d.as_mut_ptr(),
+            );
+        }
+        assert_eq!(out3d[0], exp, "3D NaN/sNaN reduction mode={mode}");
+    }
+
+    // 5. Seamless Cube corner MIN/MAX: must NOT average the 3 incident faces!
+    // 6 faces, 1x1 each, R32_SFLOAT: +X=10, -X=20, +Y=30, -Y=40, +Z=50, -Z=60.
+    // Corner direction (1, 1, 1) touches +X (10), +Y (30), +Z (50) — avg would be 30,
+    // MIN must be 10.0 and MAX must be 50.0!
+    let mut cube: [f32; 6] = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+    let img_cube = DescriptorImageBinding {
+        ptr: cube.as_mut_ptr().cast(),
+        size: core::mem::size_of_val(&cube) as u64,
+        width: 1,
+        height: 1,
+        depth: 1,
+        mip_count: 1,
+        layer_count: 6,
+        mip0_stride: 4,
+        layer_stride: 4,
+        format: VK_FORMAT_R32_SFLOAT,
+        bpp: 4,
+        samples: 1,
+        view_type: 3, // VK_IMAGE_VIEW_TYPE_CUBE
+        fmt_codec_id: resolve_fmt_codec_id(VK_FORMAT_R32_SFLOAT, 0),
+        ..Default::default()
+    };
+    let ones = [1.0f32; 4];
+    for &(mode, exp) in &[
+        (SAMPLER_REDUCTION_MIN, 10.0f32),
+        (SAMPLER_REDUCTION_MAX, 50.0f32),
+    ] {
+        samp.reduction_mode = mode;
+        let mut out_cube = [0.0f32; 64];
+        out_cube[0..4].fill(1.0); // rz = 1.0 -> dir (1, 1, 1) corner
+        unsafe {
+            crate::texture::vrooom_sample_2d_quad_fast_ptr(
+                &img_cube,
+                &samp,
+                ones.as_ptr(),
+                ones.as_ptr(),
+                lod0.as_ptr(),
+                SAMPLE_FLAG_EXPLICIT_LOD | SAMPLE_FLAG_DIM_CUBE,
+                out_cube.as_mut_ptr(),
+            );
+        }
+        assert_eq!(out_cube[0], exp, "Cube corner reduction mode={mode}");
+    }
+
+    // 6. Trilinear mipmap + D32_SFLOAT MIN/MAX: mip 0 = [0.2, 0.4, 0.6, 0.8], mip 1 = [0.95] at +64 B.
+    let mut mip_data = [0.0f32; 17];
+    mip_data[0..4].copy_from_slice(&[0.2, 0.4, 0.6, 0.8]);
+    mip_data[16] = 0.95;
+    let mut img_mip = DescriptorImageBinding {
+        ptr: mip_data.as_mut_ptr().cast(),
+        size: core::mem::size_of_val(&mip_data) as u64,
+        width: 2,
+        height: 2,
+        depth: 1,
+        mip_count: 2,
+        layer_count: 1,
+        mip0_stride: 8,
+        layer_stride: core::mem::size_of_val(&mip_data) as u64,
+        format: VK_FORMAT_D32_SFLOAT,
+        bpp: 4,
+        samples: 1,
+        view_type: 1,
+        fmt_codec_id: resolve_fmt_codec_id(VK_FORMAT_D32_SFLOAT, 0),
+        ..Default::default()
+    };
+    img_mip.set_mip_offset(1, 64);
+    samp.mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    samp.max_lod = 2.0;
+    let lod_half = [0.5f32; 4];
+    for &(mode, lod_v, exp) in &[
+        (SAMPLER_REDUCTION_MAX, lod_half, 0.95f32),
+        (SAMPLER_REDUCTION_MIN, lod_half, 0.2f32),
+        // Zero mip weight (lod = 0.0) excludes mip 1 (0.95) so MAX stays 0.8!
+        (SAMPLER_REDUCTION_MAX, lod0, 0.8f32),
+    ] {
+        samp.reduction_mode = mode;
+        let mut out_mip = [0.0f32; 16];
+        unsafe {
+            crate::texture::vrooom_sample_2d_quad_fast_ptr(
+                &img_mip,
+                &samp,
+                u_mid.as_ptr(),
+                v_mid.as_ptr(),
+                lod_v.as_ptr(),
+                SAMPLE_FLAG_EXPLICIT_LOD,
+                out_mip.as_mut_ptr(),
+            );
+        }
+        assert!(
+            (out_mip[0] - exp).abs() < 1e-6,
+            "trilinear D32F mode={mode} lod={} got={} exp={}",
+            lod_v[0],
+            out_mip[0],
+            exp
+        );
+    }
+
+    // 7. Anisotropic MIN/MAX: 4x1 strip [0.1, 0.9, 0.2, 0.8], elongated X footprint!
+    let mut strip: [f32; 4] = [0.1, 0.9, 0.2, 0.8];
+    let img_aniso = DescriptorImageBinding {
+        ptr: strip.as_mut_ptr().cast(),
+        size: core::mem::size_of_val(&strip) as u64,
+        width: 4,
+        height: 1,
+        depth: 1,
+        mip_count: 1,
+        layer_count: 1,
+        mip0_stride: 16,
+        layer_stride: 16,
+        format: VK_FORMAT_R32_SFLOAT,
+        bpp: 4,
+        samples: 1,
+        view_type: 1,
+        fmt_codec_id: resolve_fmt_codec_id(VK_FORMAT_R32_SFLOAT, 0),
+        ..Default::default()
+    };
+    let mut aniso_samp = DescriptorSamplerBinding {
+        mag_filter: VK_FILTER_LINEAR,
+        min_filter: VK_FILTER_LINEAR,
+        mipmap_mode: 0,
+        address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        anisotropy_enable: 1,
+        max_anisotropy: 4.0,
+        ..Default::default()
+    };
+    // Quad with du/dx = 1.0 (footprint = 4 texels along X), dv/dy = 0.0 -> aniso_n = 4.
+    let u_aniso = [0.5f32, 1.5, 0.5, 1.5];
+    let v_aniso = [0.5f32; 4];
+    for &(mode, exp) in &[
+        (SAMPLER_REDUCTION_MIN, 0.1f32),
+        (SAMPLER_REDUCTION_MAX, 0.9f32),
+    ] {
+        aniso_samp.reduction_mode = mode;
+        let mut out_a = [0.0f32; 16];
+        unsafe {
+            crate::texture::vrooom_sample_2d_quad_fast_ptr(
+                &img_aniso,
+                &aniso_samp,
+                u_aniso.as_ptr(),
+                v_aniso.as_ptr(),
+                core::ptr::null(),
+                0,
+                out_a.as_mut_ptr(),
+            );
+        }
+        assert!(
+            (out_a[0] - exp).abs() < 1e-6,
+            "aniso mode={mode}: got={} exp={}",
+            out_a[0],
+            exp
+        );
+    }
+
+    // 8. Hardened descriptor-buffer sanitizer clamps invalid reduction_mode to WEIGHTED_AVERAGE.
+    let mut forged = DescriptorSamplerBinding::default();
+    forged.reduction_mode = 99;
+    let clean = unsafe { crate::texture::scalar_ops::sanitize_db_sampler_copy(&forged) };
+    assert_eq!(clean.reduction_mode, SAMPLER_REDUCTION_WEIGHTED_AVERAGE);
+    forged.reduction_mode = SAMPLER_REDUCTION_MIN;
+    let clean_min = unsafe { crate::texture::scalar_ops::sanitize_db_sampler_copy(&forged) };
+    assert_eq!(clean_min.reduction_mode, SAMPLER_REDUCTION_MIN);
+    forged.reduction_mode = SAMPLER_REDUCTION_MAX;
+    let clean_max = unsafe { crate::texture::scalar_ops::sanitize_db_sampler_copy(&forged) };
+    assert_eq!(clean_max.reduction_mode, SAMPLER_REDUCTION_MAX);
+}

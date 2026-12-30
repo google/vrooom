@@ -288,10 +288,18 @@ impl VrooomDriver {
         let mut ycbcr_components = [0u8; 4];
         let mut border_swizzle_enable = 0u8;
         let mut border_swizzle = [0u8; 4];
+        let mut reduction_mode = vrooom_jit::SAMPLER_REDUCTION_WEIGHTED_AVERAGE;
         walk_pnext(ci.pNext, |node| {
             if (*node).sType == sys::VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT {
                 let cb = &*(node as *const sys::VkSamplerCustomBorderColorCreateInfoEXT);
                 custom_border = cb.customBorderColor.uint32;
+            } else if (*node).sType == sys::VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO {
+                let rm = &*(node as *const sys::VkSamplerReductionModeCreateInfo);
+                reduction_mode = match rm.reductionMode {
+                    sys::VK_SAMPLER_REDUCTION_MODE_MIN => vrooom_jit::SAMPLER_REDUCTION_MIN,
+                    sys::VK_SAMPLER_REDUCTION_MODE_MAX => vrooom_jit::SAMPLER_REDUCTION_MAX,
+                    _ => vrooom_jit::SAMPLER_REDUCTION_WEIGHTED_AVERAGE,
+                };
             } else if (*node).sType
                 == sys::VK_STRUCTURE_TYPE_SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT
             {
@@ -372,7 +380,8 @@ impl VrooomDriver {
             ycbcr_chroma_filter,
             ycbcr_force_explicit,
             border_swizzle_enable,
-            _pad0: [0; 2],
+            reduction_mode,
+            _pad0: 0,
             ycbcr_components,
             border_swizzle,
             custom_border,

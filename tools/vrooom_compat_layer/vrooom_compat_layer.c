@@ -170,6 +170,10 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_EXT_line_rasterization",
     "VK_IMG_relaxed_line_rasterization",
     "VK_KHR_dynamic_rendering_local_read",
+    "VK_EXT_dynamic_rendering_unused_attachments",
+    "VK_EXT_attachment_feedback_loop_layout",
+    "VK_EXT_attachment_feedback_loop_dynamic_state",
+    "VK_EXT_sampler_filter_minmax",
     "VK_EXT_host_image_copy",
     "VK_EXT_subgroup_size_control",
     "VK_EXT_image_robustness",
@@ -212,6 +216,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_KHR_deferred_host_operations",
     "VK_KHR_acceleration_structure",
     "VK_KHR_ray_query",
+    "VK_KHR_ray_tracing_position_fetch",
 };
 static const size_t kAllowedDeviceExtensionsCount =
     sizeof(kAllowedDeviceExtensions) / sizeof(kAllowedDeviceExtensions[0]);
@@ -308,7 +313,6 @@ static void clamp_features_pnext(void* pNext) {
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
                 VkPhysicalDeviceVulkan12Features* f = (VkPhysicalDeviceVulkan12Features*)s;
-                f->samplerFilterMinmax = VK_FALSE;
                 f->bufferDeviceAddressCaptureReplay = VK_FALSE;
                 f->bufferDeviceAddressMultiDevice = VK_FALSE;
                 break;
@@ -614,6 +618,9 @@ static int is_supported_host_image_copy_layout(VkImageLayout layout) {
 #elif defined(VK_VERSION_1_4)
         case VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ:
 #endif
+#ifdef VK_EXT_attachment_feedback_loop_layout
+        case VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT:
+#endif
         case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
             return 1;
         default:
@@ -848,8 +855,6 @@ static void clamp_properties_pnext(void* pNext) {
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) {
             VkPhysicalDeviceVulkan12Properties* p12 = (VkPhysicalDeviceVulkan12Properties*)s;
             p12->framebufferIntegerColorSampleCounts &= kSupportedSamples;
-            p12->filterMinmaxSingleComponentFormats = VK_FALSE;
-            p12->filterMinmaxImageComponentMapping = VK_FALSE;
             p12->shaderDenormFlushToZeroFloat16 = VK_FALSE;
             p12->shaderDenormFlushToZeroFloat32 = VK_FALSE;
             p12->shaderDenormFlushToZeroFloat64 = VK_FALSE;
@@ -1111,11 +1116,6 @@ static void clamp_properties_pnext(void* pNext) {
             if (tb->uniformTexelBufferOffsetAlignmentBytes < 64) {
                 tb->uniformTexelBufferOffsetAlignmentBytes = 64;
             }
-        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES) {
-            VkPhysicalDeviceSamplerFilterMinmaxProperties* mm =
-                (VkPhysicalDeviceSamplerFilterMinmaxProperties*)s;
-            mm->filterMinmaxSingleComponentFormats = VK_FALSE;
-            mm->filterMinmaxImageComponentMapping = VK_FALSE;
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES) {
             VkPhysicalDeviceProtectedMemoryProperties* pm =
                 (VkPhysicalDeviceProtectedMemoryProperties*)s;

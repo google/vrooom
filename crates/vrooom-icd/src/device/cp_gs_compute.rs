@@ -121,6 +121,12 @@ impl CpTokenSink<'_> {
 
         let eff_blends = self.effective_color_blends(pipe);
         let eff_multisample = self.effective_multisample(pipe);
+        let eff_fb_aspects = self.effective_feedback_loop_aspects(pipe);
+        let color_feedback = (eff_fb_aspects & sys::VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+        let ds_feedback = (eff_fb_aspects
+            & (sys::VK_IMAGE_ASPECT_DEPTH_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT))
+            != 0;
+        let has_feedback_loop = color_feedback || ds_feedback;
 
         unsafe {
             let dst_state = self.shared.graphics_arena.state_mut(slot);
@@ -184,7 +190,16 @@ impl CpTokenSink<'_> {
             dst_state.push_constants = self.state.push_constants;
             dst_state.push_constants_size = self.state.push_constants_size;
             let rt_cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
-            dst_state.depth_target = offset_attachment_layer(&self.state.active_depth, layer);
+            let eff_active_depth_enabled = self.state.active_depth_enabled
+                && (!pipe.is_dynamic_rendering || pipe.dyn_has_depth_format);
+            let eff_active_stencil_enabled = self.state.active_stencil_enabled
+                && (!pipe.is_dynamic_rendering || pipe.dyn_has_stencil_format);
+            let eff_has_ds = eff_active_depth_enabled || eff_active_stencil_enabled;
+            dst_state.depth_target = if eff_has_ds {
+                offset_attachment_layer(&self.state.active_depth, layer)
+            } else {
+                ActiveAttachment::default()
+            };
             dst_state.blend_constants = eff_blend_constants;
             dst_state.line_stipple_enable = eff_stipple_enable;
             dst_state.line_stipple_factor = eff_stipple_factor.max(1);
@@ -195,11 +210,15 @@ impl CpTokenSink<'_> {
             } else {
                 pipe.logic_op
             };
-            dst_state.depth_test_enable = eff_depth_test && self.state.active_depth_enabled;
-            dst_state.depth_write_enable = eff_depth_write && self.state.active_depth_enabled;
+            dst_state.depth_test_enable = eff_depth_test && eff_active_depth_enabled;
+            dst_state.depth_write_enable = eff_depth_write && eff_active_depth_enabled;
             dst_state.depth_compare_op = eff_depth_cmp;
-            dst_state.depth_bounds = self.effective_depth_bounds(pipe.as_ref());
-            dst_state.stencil_test_enable = eff_stencil_test && self.state.active_stencil_enabled;
+            dst_state.depth_bounds = if eff_active_depth_enabled {
+                self.effective_depth_bounds(pipe.as_ref())
+            } else {
+                DepthBounds::DISABLED
+            };
+            dst_state.stencil_test_enable = eff_stencil_test && eff_active_stencil_enabled;
             dst_state.stencil_front = eff_stencil_front;
             dst_state.stencil_back = eff_stencil_back;
             let view_ord = self.state.current_view_ord;
@@ -231,14 +250,15 @@ impl CpTokenSink<'_> {
             } else {
                 (core::ptr::null(), None)
             };
-            dst_state.early_z_fn = if !dst_state.depth_target.ptr.is_null() {
-                Some(resolve_early_z_fn(
-                    dst_state.depth_target.format,
-                    eff_depth_cmp,
-                ))
-            } else {
-                None
-            };
+            dst_state.early_z_fn =
+                if !dst_state.depth_target.ptr.is_null() && eff_active_depth_enabled {
+                    Some(resolve_early_z_fn(
+                        dst_state.depth_target.format,
+                        eff_depth_cmp,
+                    ))
+                } else {
+                    None
+                };
             dst_state.ds_wave_fn = if !dst_state.depth_target.ptr.is_null() {
                 resolve_ds_wave_fn(
                     dst_state.depth_target.format,
@@ -252,8 +272,11 @@ impl CpTokenSink<'_> {
             };
             dst_state.rt_wave_fns = [None; MAX_COLOR_ATTACHMENTS];
             dst_state.rt_tile_fns = [None; MAX_COLOR_ATTACHMENTS];
-            dst_state.depth_cache_disabled = self.state.active_depth_cache_disabled;
+            dst_state.depth_cache_disabled = self.state.active_depth_cache_disabled || ds_feedback;
             dst_state.color_targets = [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
+            let color_att_used = |att_i: usize| -> bool {
+                !pipe.is_dynamic_rendering || (pipe.dyn_color_format_mask & (1u8 << att_i)) != 0
+            };
             if non_identity_locs {
                 let locs = eff_color_locs.unwrap();
                 dst_state.color_blends =
@@ -261,6 +284,9 @@ impl CpTokenSink<'_> {
                 dst_state.color_cache_plans = [ColorCachePlan::UNCACHED; MAX_COLOR_ATTACHMENTS];
                 let mut max_loc = 0usize;
                 for att_i in 0..rt_cnt {
+                    if !color_att_used(att_i) {
+                        continue;
+                    }
                     let loc = locs[att_i];
                     if loc != sys::VK_ATTACHMENT_UNUSED as u32
                         && (loc as usize) < MAX_COLOR_ATTACHMENTS
@@ -285,10 +311,16 @@ impl CpTokenSink<'_> {
             } else {
                 dst_state.color_target_count = rt_cnt;
                 dst_state.color_blends = eff_blends;
-                dst_state.color_cache_plans = self.state.active_color_cache_plans;
+                dst_state.color_cache_plans = [ColorCachePlan::UNCACHED; MAX_COLOR_ATTACHMENTS];
                 for rt in 0..rt_cnt {
+                    if !color_att_used(rt) {
+                        continue;
+                    }
                     dst_state.color_targets[rt] =
                         offset_attachment_layer(&self.state.active_colors[rt], layer);
+                    if !color_feedback {
+                        dst_state.color_cache_plans[rt] = self.state.active_color_cache_plans[rt];
+                    }
                     if !dst_state.color_targets[rt].ptr.is_null() {
                         dst_state.rt_wave_fns[rt] = Some(resolve_rt_wave_fn(
                             dst_state.color_targets[rt].format,
@@ -319,7 +351,7 @@ impl CpTokenSink<'_> {
             dst_state.clip_rects = active_vps.clip_rects;
             dst_state.viewport_count = active_vps.count as u8;
             dst_state.wave_width = wave_width;
-            dst_state.disable_hiz = self.state.active_fb_layers > 1;
+            dst_state.disable_hiz = self.state.active_fb_layers > 1 || ds_feedback;
             dst_state.rasterization_samples = eff_samples;
             dst_state.sample_locations = eff_sample_locs;
             dst_state.sample_locations_custom = sample_locs_custom;
@@ -337,8 +369,11 @@ impl CpTokenSink<'_> {
                 || !self.state.active_stencil_resolve.ptr.is_null()
                 || self.state.active_fb_layers > 1;
             let (c0_aliased, ds_aliased) = self.packed_attachment_aliasing();
-            dst_state.disable_packed_table =
-                self.state.active_fb_layers > 1 || non_identity_locs || c0_aliased || ds_aliased;
+            dst_state.disable_packed_table = self.state.active_fb_layers > 1
+                || non_identity_locs
+                || has_feedback_loop
+                || c0_aliased
+                || ds_aliased;
             let mut any_tracked_rt = false;
             for rt in 0..dst_state.color_target_count.min(MAX_COLOR_ATTACHMENTS) {
                 let p = dst_state.color_targets[rt].ptr;

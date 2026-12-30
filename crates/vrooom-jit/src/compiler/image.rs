@@ -4091,6 +4091,12 @@ impl<'a> WaveLowerer<'a> {
             samp_ptr,
             offset_of!(DescriptorSamplerBinding, ycbcr_enable) as i32,
         );
+        let red_mode = self.fb.ins().load(
+            types::I8,
+            ro,
+            samp_ptr,
+            offset_of!(DescriptorSamplerBinding, reduction_mode) as i32,
+        );
         let mag_f = self.fb.ins().load(
             types::I8,
             ro,
@@ -4185,6 +4191,8 @@ impl<'a> WaveLowerer<'a> {
         ok = self.fb.ins().band(ok, c_samp);
         let c_yc = self.fb.ins().icmp_imm_u(IntCC::Equal, ycbcr_en, 0);
         ok = self.fb.ins().band(ok, c_yc);
+        let c_rm = self.fb.ins().icmp_imm_u(IntCC::Equal, red_mode, 0);
+        ok = self.fb.ins().band(ok, c_rm);
         let c_w = self.fb.ins().icmp_imm_u(IntCC::SignedGreaterThan, width, 0);
         ok = self.fb.ins().band(ok, c_w);
         let c_h = self
