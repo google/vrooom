@@ -874,6 +874,13 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                 if dst_ptr.is_null() {
                     continue;
                 }
+                #[cfg(feature = "hardened")]
+                let range_valid = vrooom_jit::validate_device_addr_range(dst_ptr as u64, dst_size);
+                #[cfg(not(feature = "hardened"))]
+                let range_valid = true;
+                if !range_valid {
+                    continue;
+                }
                 if dst.ptr.is_null() {
                     let mut guard = pools.accel_structs.lock().unpoisoned();
                     if let Some(a) = guard.get_mut(entry.dst_as.slot(), entry.dst_as.generation()) {
@@ -956,12 +963,29 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                                             raw.acceleration_structure_reference
                                                 as sys::VkAccelerationStructureKHR,
                                         );
-                                        raw.acceleration_structure_reference = as_guard
-                                            .get(bh.slot(), bh.generation())
-                                            .map(|a| {
-                                                resolve_as_ptr_size_with_bufs(a, &bufs).0 as u64
-                                            })
-                                            .unwrap_or(0);
+                                        raw.acceleration_structure_reference = if bh
+                                            .matches_kind(HandleKind::AccelerationStructureKHR)
+                                        {
+                                            as_guard
+                                                .get(bh.slot(), bh.generation())
+                                                .and_then(|a| {
+                                                    let (p, sz) =
+                                                        resolve_as_ptr_size_with_bufs(a, &bufs);
+                                                    let addr = p as u64;
+                                                    if !p.is_null()
+                                                        && sz >= 64
+                                                        && vrooom_jit::validate_as_ptr(addr)
+                                                            .is_some_and(|vs| vs >= 64)
+                                                    {
+                                                        Some(addr)
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                                .unwrap_or(0)
+                                        } else {
+                                            0
+                                        };
                                     }
                                     resolved.push(raw);
                                 }
@@ -1083,6 +1107,13 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                 let (s_ptr, s_size) = resolve_as_ptr_size(pools, &s);
                 let (d_ptr, d_size) = resolve_as_ptr_size(pools, &d);
                 if !d_ptr.is_null() {
+                    #[cfg(feature = "hardened")]
+                    let range_valid = vrooom_jit::validate_device_addr_range(d_ptr as u64, d_size);
+                    #[cfg(not(feature = "hardened"))]
+                    let range_valid = true;
+                    if !range_valid {
+                        return;
+                    }
                     if d.ptr.is_null() {
                         let mut guard = pools.accel_structs.lock().unpoisoned();
                         if let Some(a) = guard.get_mut(dst.slot(), dst.generation()) {
@@ -1140,6 +1171,13 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             if let Some(d) = dst_opt {
                 let (d_ptr, d_size) = resolve_as_ptr_size(pools, &d);
                 if !d_ptr.is_null() {
+                    #[cfg(feature = "hardened")]
+                    let range_valid = vrooom_jit::validate_device_addr_range(d_ptr as u64, d_size);
+                    #[cfg(not(feature = "hardened"))]
+                    let range_valid = true;
+                    if !range_valid {
+                        return;
+                    }
                     if d.ptr.is_null() {
                         let mut guard = pools.accel_structs.lock().unpoisoned();
                         if let Some(a) = guard.get_mut(dst.slot(), dst.generation()) {

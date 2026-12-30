@@ -1409,15 +1409,41 @@ impl VrooomDriver {
                 .lock()
                 .unpoisoned()
                 .remove(h.slot(), h.generation());
+            let mut removed_ptr: Option<u64> = None;
             if let Some(a) = removed {
                 let (p, _) = resolve_as_ptr_size(&dev.pools, &a);
                 if !p.is_null() {
-                    vrooom_jit::unregister_as_range(p as u64);
+                    let addr = p as u64;
+                    removed_ptr = Some(addr);
+                    vrooom_jit::unregister_as_range(addr);
                 }
             }
             dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
             #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
+            {
+                dev.cp_shared.wait_cp_idle();
+                if let Some(addr) = removed_ptr {
+                    // Drain any concurrent host AS build/copy and re-unregister `addr` if no
+                    // newly created live AS now aliases the exact same address.
+                    let _host_w = dev.pools.hardened_host_read_lock.write().unpoisoned();
+                    let bufs = dev.pools.buffers.lock().unpoisoned();
+                    let mut still_aliased = false;
+                    dev.pools
+                        .accel_structs
+                        .lock()
+                        .unpoisoned()
+                        .for_each_live_mut(|a| {
+                            if resolve_as_ptr_size_with_bufs(a, &bufs).0 as u64 == addr {
+                                still_aliased = true;
+                            }
+                        });
+                    if !still_aliased {
+                        vrooom_jit::unregister_as_range(addr);
+                    }
+                }
+            }
+            #[cfg(not(feature = "hardened"))]
+            let _ = removed_ptr;
         }
     }
 
@@ -1684,6 +1710,8 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
+        #[cfg(feature = "hardened")]
+        let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let Some(entries) =
             collect_as_build_entries(info_count, p_infos, Some(pp_build_range_infos), None, true)
         else {
@@ -1702,6 +1730,8 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
+        #[cfg(feature = "hardened")]
+        let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let info = &*p_info;
         execute_as_cmd_job(
             &dev.pools,
@@ -1723,6 +1753,8 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
+        #[cfg(feature = "hardened")]
+        let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let info = &*p_info;
         execute_as_cmd_job(
             &dev.pools,
@@ -1744,6 +1776,8 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
+        #[cfg(feature = "hardened")]
+        let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let info = &*p_info;
         execute_as_cmd_job(
             &dev.pools,
@@ -1769,6 +1803,8 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
+        #[cfg(feature = "hardened")]
+        let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let bufs = dev.pools.buffers.lock().unpoisoned();
         let as_guard = dev.pools.accel_structs.lock().unpoisoned();
         let step = stride.max(core::mem::size_of::<u64>());

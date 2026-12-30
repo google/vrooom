@@ -941,6 +941,14 @@ impl VrooomDriver {
                 #[cfg(not(feature = "hardened"))]
                 dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
                 dev.cp_shared.wait_cp_idle();
+                #[cfg(feature = "hardened")]
+                {
+                    // Final barrier after CP idle + host reader drain: closes any window where an
+                    // in-flight CP or host AS job resolved `dst_ptr` just before
+                    // `scrub_freed_memory_range` ran and re-inserted into `AS_RANGES`.
+                    let _host_w = dev.pools.hardened_host_read_lock.write().unpoisoned();
+                    vrooom_jit::unregister_as_ranges_in(mem_ptr, mem_size);
+                }
                 if mem.is_uncached_external {
                     // Invalidate AFTER CP+workers are idle so no in-flight worker can re-populate
                     // stale texture cache lines before the kernel remaps a new dma-buf at this VA.
@@ -2107,6 +2115,11 @@ impl VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let info = &*p_copy_memory_to_image_info;
         let dst_h = GenHandle::from_raw_handle(info.dstImage);
+        if !dst_h.matches_kind(HandleKind::Image) {
+            return sys::VK_SUCCESS;
+        }
+        #[cfg(feature = "hardened")]
+        let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let img_opt = {
             let imgs = dev.pools.images.lock().unpoisoned();
             imgs.get(dst_h.slot(), dst_h.generation()).copied()
@@ -2220,6 +2233,11 @@ impl VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let info = &*p_copy_image_to_memory_info;
         let src_h = GenHandle::from_raw_handle(info.srcImage);
+        if !src_h.matches_kind(HandleKind::Image) {
+            return sys::VK_SUCCESS;
+        }
+        #[cfg(feature = "hardened")]
+        let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let img_opt = {
             let imgs = dev.pools.images.lock().unpoisoned();
             imgs.get(src_h.slot(), src_h.generation()).copied()
@@ -2330,6 +2348,11 @@ impl VrooomDriver {
         let info = &*p_copy_image_to_image_info;
         let src_h = GenHandle::from_raw_handle(info.srcImage);
         let dst_h = GenHandle::from_raw_handle(info.dstImage);
+        if !src_h.matches_kind(HandleKind::Image) || !dst_h.matches_kind(HandleKind::Image) {
+            return sys::VK_SUCCESS;
+        }
+        #[cfg(feature = "hardened")]
+        let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let (src_opt, dst_opt) = {
             let imgs = dev.pools.images.lock().unpoisoned();
             (

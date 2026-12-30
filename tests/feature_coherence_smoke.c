@@ -176,8 +176,14 @@ static int compare(const char* name, const VkBool32* driver,
     return failures;
 }
 
+static int is_hardened_test_mode(void) {
+    const char* v = getenv("VROOOM_TEST_HARDENED");
+    return v && strcmp(v, "1") == 0;
+}
+
 static int check_features(VkPhysicalDevice gpu) {
     int failures = 0;
+    const int hardened = is_hardened_test_mode();
 
     VkPhysicalDeviceFeatures driver10;
     vkGetPhysicalDeviceFeatures(gpu, &driver10);
@@ -204,6 +210,14 @@ static int check_features(VkPhysicalDevice gpu) {
             .pNext = &driver,
         };
         vkGetPhysicalDeviceFeatures2(gpu, &query);
+        if (hardened &&
+            row->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT) {
+            // Hardened builds intentionally omit VK_EXT_descriptor_buffer and report all
+            // descriptor-buffer features VK_FALSE so vkGetDescriptorEXT cannot disclose host VAs.
+            failures += compare(row->name, (const VkBool32*)((const char*)&driver + start),
+                                (const VkBool32*)((const char*)&compat + start), count);
+            continue;
+        }
         claim_all((VkBool32*)((char*)&compat + start), count);
         clamp_features_pnext(&compat);
 
@@ -313,6 +327,7 @@ static int check_descriptor_limits(VkPhysicalDevice gpu) {
 }
 
 static int check_extensions(VkPhysicalDevice gpu) {
+    const int hardened = is_hardened_test_mode();
     uint32_t count = 0;
     if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, NULL) != VK_SUCCESS) return 1;
     VkExtensionProperties* listed = calloc(count, sizeof(*listed));
@@ -321,12 +336,19 @@ static int check_extensions(VkPhysicalDevice gpu) {
     if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, listed) != VK_SUCCESS) ++failures;
 
     for (uint32_t i = 0; i < count; ++i) {
+        if (hardened && strcmp(listed[i].extensionName, "VK_EXT_descriptor_buffer") == 0) {
+            fprintf(stderr, "FAIL: hardened driver must not advertise VK_EXT_descriptor_buffer\n");
+            ++failures;
+        }
         if (!is_allowed_device_ext(listed[i].extensionName)) {
             fprintf(stderr, "FAIL: compat layer hides %s\n", listed[i].extensionName);
             ++failures;
         }
     }
     for (size_t i = 0; i < kAllowedDeviceExtensionsCount; ++i) {
+        if (hardened && strcmp(kAllowedDeviceExtensions[i], "VK_EXT_descriptor_buffer") == 0) {
+            continue;
+        }
         uint32_t j = 0;
         while (j < count && strcmp(listed[j].extensionName, kAllowedDeviceExtensions[i]) != 0) ++j;
         if (j == count) {

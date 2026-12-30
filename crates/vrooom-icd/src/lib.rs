@@ -483,6 +483,7 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_EXT_shader_viewport_index_layer",
     "VK_EXT_descriptor_indexing",
     "VK_EXT_mutable_descriptor_type",
+    #[cfg(not(feature = "hardened"))]
     "VK_EXT_descriptor_buffer",
     "VK_KHR_deferred_host_operations",
     "VK_KHR_acceleration_structure",

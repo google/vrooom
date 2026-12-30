@@ -442,11 +442,14 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             )
         }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT => {
-            let f = zero_out_struct::<sys::VkPhysicalDeviceDescriptorBufferFeaturesEXT>(node);
-            f.descriptorBuffer = sys::VK_TRUE;
-            f.descriptorBufferCaptureReplay = sys::VK_FALSE;
-            f.descriptorBufferImageLayoutIgnored = sys::VK_TRUE;
-            f.descriptorBufferPushDescriptors = sys::VK_TRUE;
+            let _f = zero_out_struct::<sys::VkPhysicalDeviceDescriptorBufferFeaturesEXT>(node);
+            #[cfg(not(feature = "hardened"))]
+            {
+                _f.descriptorBuffer = sys::VK_TRUE;
+                _f.descriptorBufferCaptureReplay = sys::VK_FALSE;
+                _f.descriptorBufferImageLayoutIgnored = sys::VK_TRUE;
+                _f.descriptorBufferPushDescriptors = sys::VK_TRUE;
+            }
             feat_end!(
                 sys::VkPhysicalDeviceDescriptorBufferFeaturesEXT,
                 descriptorBufferPushDescriptors

@@ -1258,7 +1258,7 @@ pub unsafe fn build_tlas_ext(
             if blas_ptr == 0 || (raw.custom_index_and_mask >> 24) == 0 {
                 continue;
             }
-            if !is_host {
+            if !is_host || cfg!(feature = "hardened") {
                 let Some(blas_sz) = crate::runtime::validate_as_ptr(blas_ptr) else {
                     continue;
                 };

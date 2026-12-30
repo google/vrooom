@@ -4968,6 +4968,7 @@ mod descriptor_layout_support_tests {
         }
     }
 
+    #[cfg(not(feature = "hardened"))]
     #[test]
     fn descriptor_buffer_layout_sizes_offsets_support_and_get_descriptor() {
         use core::ptr::{null, null_mut};
@@ -5260,6 +5261,7 @@ mod descriptor_layout_support_tests {
         }
     }
 
+    #[cfg(not(feature = "hardened"))]
     #[test]
     fn descriptor_buffer_e2e_compute_embedded_push_and_pipeline_binary() {
         use core::ptr::{null, null_mut};
@@ -5750,6 +5752,7 @@ mod descriptor_layout_support_tests {
         }
     }
 
+    #[cfg(not(feature = "hardened"))]
     #[test]
     fn descriptor_buffer_proc_addr_gating_vulkan_14_and_maintenance6() {
         use core::ptr::{null, null_mut};
@@ -5880,6 +5883,7 @@ mod descriptor_layout_support_tests {
         }
     }
 
+    #[cfg(not(feature = "hardened"))]
     #[test]
     fn descriptor_buffer_null_bytes_nan_sampler_and_embedded_limit() {
         use core::ptr::{null, null_mut};
@@ -6594,5 +6598,153 @@ mod descriptor_layout_support_tests {
         crate::entry::resources::scrub_freed_memory_range(vdev, 0x1000_0000, 0x1000, None);
         let dbr = vdev.pools.desc_buffer_ranges.lock().unpoisoned();
         assert_eq!(*dbr, vec![(3, 0x2000_0000, 0x1000)]);
+    }
+
+    #[cfg(feature = "hardened")]
+    #[test]
+    fn hardened_omits_descriptor_buffer_extension_and_rejects_feature_enable() {
+        use core::ptr::{null, null_mut};
+
+        assert!(
+            !crate::DEVICE_EXTENSIONS.contains(&"VK_EXT_descriptor_buffer"),
+            "VK_EXT_descriptor_buffer must be omitted in --features hardened builds"
+        );
+
+        let app = sys::VkApplicationInfo {
+            sType: sys::VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            apiVersion: vrooom_vk::vk_make_api_version(0, 1, 4, 0),
+            ..unsafe { core::mem::zeroed() }
+        };
+        let ici = sys::VkInstanceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            pApplicationInfo: &app,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let mut inst = null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_instance(&ici, null(), &mut inst) },
+            sys::VK_SUCCESS
+        );
+        let mut cnt = 1u32;
+        let mut pdev = null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut cnt, &mut pdev) },
+            sys::VK_SUCCESS
+        );
+
+        // 1. Not enumerated in vkEnumerateDeviceExtensionProperties.
+        let mut ext_cnt = 0u32;
+        assert_eq!(
+            unsafe {
+                VrooomDriver::enumerate_device_extension_properties(
+                    pdev,
+                    null(),
+                    &mut ext_cnt,
+                    null_mut(),
+                )
+            },
+            sys::VK_SUCCESS
+        );
+        let mut exts =
+            vec![unsafe { core::mem::zeroed::<sys::VkExtensionProperties>() }; ext_cnt as usize];
+        assert_eq!(
+            unsafe {
+                VrooomDriver::enumerate_device_extension_properties(
+                    pdev,
+                    null(),
+                    &mut ext_cnt,
+                    exts.as_mut_ptr(),
+                )
+            },
+            sys::VK_SUCCESS
+        );
+        assert!(
+            !exts.iter().any(|e| {
+                let name = unsafe { core::ffi::CStr::from_ptr(e.extensionName.as_ptr()) };
+                name.to_bytes() == b"VK_EXT_descriptor_buffer"
+            }),
+            "hardened ICD must not enumerate VK_EXT_descriptor_buffer"
+        );
+
+        // 2. All VkPhysicalDeviceDescriptorBufferFeaturesEXT bits reported VK_FALSE.
+        let mut db_f = sys::VkPhysicalDeviceDescriptorBufferFeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+            descriptorBuffer: sys::VK_TRUE,
+            descriptorBufferCaptureReplay: sys::VK_TRUE,
+            descriptorBufferImageLayoutIgnored: sys::VK_TRUE,
+            descriptorBufferPushDescriptors: sys::VK_TRUE,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let mut f2 = sys::VkPhysicalDeviceFeatures2 {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            pNext: core::ptr::from_mut(&mut db_f).cast(),
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { VrooomDriver::get_physical_device_features2(pdev, &mut f2) };
+        assert_eq!(db_f.descriptorBuffer, sys::VK_FALSE);
+        assert_eq!(db_f.descriptorBufferCaptureReplay, sys::VK_FALSE);
+        assert_eq!(db_f.descriptorBufferImageLayoutIgnored, sys::VK_FALSE);
+        assert_eq!(db_f.descriptorBufferPushDescriptors, sys::VK_FALSE);
+
+        // 3. Enabling VK_EXT_descriptor_buffer extension or feature bit is rejected.
+        let prio = 1.0f32;
+        let qci = sys::VkDeviceQueueCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            queueCount: 1,
+            pQueuePriorities: &prio,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let db_ext = b"VK_EXT_descriptor_buffer\0".as_ptr().cast();
+        let dci_ext = sys::VkDeviceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &qci,
+            enabledExtensionCount: 1,
+            ppEnabledExtensionNames: &db_ext,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let mut dev = null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pdev, &dci_ext, null(), &mut dev) },
+            sys::VK_ERROR_EXTENSION_NOT_PRESENT
+        );
+
+        let mut db_req = sys::VkPhysicalDeviceDescriptorBufferFeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+            descriptorBuffer: sys::VK_TRUE,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let dci_feat = sys::VkDeviceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            pNext: core::ptr::from_mut(&mut db_req).cast(),
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &qci,
+            ..unsafe { core::mem::zeroed() }
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pdev, &dci_feat, null(), &mut dev) },
+            sys::VK_ERROR_FEATURE_NOT_PRESENT
+        );
+
+        // 4. Plain hardened device does not expose vkGetDescriptorEXT.
+        let dci_ok = sys::VkDeviceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &qci,
+            ..unsafe { core::mem::zeroed() }
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pdev, &dci_ok, null(), &mut dev) },
+            sys::VK_SUCCESS
+        );
+        let pfn = unsafe {
+            VrooomDriver::get_device_proc_addr(dev, b"vkGetDescriptorEXT\0".as_ptr().cast())
+        };
+        assert!(pfn.is_none());
+
+        unsafe {
+            VrooomDriver::destroy_device(dev, null());
+            VrooomDriver::destroy_instance(inst, null());
+        }
     }
 }
