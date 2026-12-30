@@ -2998,4 +2998,143 @@ mod snorm_masked_channel_tests {
             }
         }
     }
+
+    /// Exercise full `resolve_rt_wave_fn` and `resolve_rt_tile_fn` dispatch across
+    /// `MODE_OPAQUE_MASKED`, `MODE_GENERIC_BLEND`, `MODE_ALPHA_OVER_RGB` (`write_mask = 0x7`),
+    /// and `MODE_LOGIC_OP` (`write_mask = 0x5`) for all 8 SNORM layouts.
+    #[test]
+    fn snorm_dispatch_wave_and_tile_masked_keeps_unmasked_bytes() {
+        let mut soa = [0.0f32; 256];
+        for (c, &v) in SRC.iter().enumerate() {
+            soa[c * 64] = v;
+        }
+        for layout in &LAYOUTS {
+            let bpp = layout.bytes();
+            let mut alpha_over_rgb = blend_pass_through(0x7);
+            alpha_over_rgb.src_color = sys::VK_BLEND_FACTOR_SRC_ALPHA;
+            alpha_over_rgb.dst_color = sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            for (name, blend, logic_op_enable, logic_op, expected_opt) in [
+                (
+                    "opaque_0x5",
+                    unblended(0x5),
+                    false,
+                    sys::VK_LOGIC_OP_COPY,
+                    Some(layout.expected(0x5)),
+                ),
+                (
+                    "blend_0x6",
+                    blend_pass_through(0x6),
+                    false,
+                    sys::VK_LOGIC_OP_COPY,
+                    Some(layout.expected(0x6)),
+                ),
+                (
+                    "alpha_over_rgb_0x7",
+                    alpha_over_rgb,
+                    false,
+                    sys::VK_LOGIC_OP_COPY,
+                    Some(layout.expected(0x7)),
+                ),
+                (
+                    "logic_set_0x5",
+                    unblended(0x5),
+                    true,
+                    sys::VK_LOGIC_OP_SET,
+                    None,
+                ),
+            ] {
+                let wave_fn = resolve_rt_wave_fn(layout.format, &blend, logic_op_enable);
+                let init = layout.init();
+                let mut fb = vec![GUARD; bpp + 2];
+                fb[1..1 + bpp].copy_from_slice(&init);
+                let att = ActiveAttachment {
+                    ptr: fb.as_mut_ptr().wrapping_add(1),
+                    width: 1,
+                    height: 1,
+                    row_stride: bpp as u32,
+                    bpp: bpp as u32,
+                    format: layout.format,
+                    samples: 1,
+                    ..ActiveAttachment::default()
+                };
+                unsafe {
+                    wave_fn(
+                        &att,
+                        0,
+                        0,
+                        0,
+                        1,
+                        &soa,
+                        core::ptr::null(),
+                        &blend,
+                        [0.0; 4],
+                        logic_op,
+                    );
+                }
+                if let Some(ref exp) = expected_opt {
+                    assert_eq!(
+                        &fb[1..1 + bpp],
+                        exp.as_slice(),
+                        "wave fmt={} {name}",
+                        layout.format
+                    );
+                } else {
+                    for (c, &slot) in layout.slots.iter().enumerate().take(layout.channels) {
+                        let off = 1 + slot * layout.width;
+                        let expect_byte = if (0x5 & (1 << c)) != 0 { 0xFF } else { 0x80 };
+                        if layout.width == 1 {
+                            assert_eq!(
+                                fb[off], expect_byte,
+                                "wave logic fmt={} ch={c}",
+                                layout.format
+                            );
+                        } else {
+                            let want = if (0x5 & (1 << c)) != 0 {
+                                [0xFF, 0xFF]
+                            } else {
+                                [0x00, 0x80]
+                            };
+                            assert_eq!(
+                                &fb[off..off + 2],
+                                &want,
+                                "wave logic fmt={} ch={c}",
+                                layout.format
+                            );
+                        }
+                    }
+                }
+                assert_eq!((fb[0], fb[1 + bpp]), (GUARD, GUARD));
+
+                if let Some(tile_fn) = resolve_rt_tile_fn(layout.format, &blend, logic_op_enable) {
+                    let mut tile = vec![0u8; 64 * bpp];
+                    for px in 0..64 {
+                        tile[px * bpp..(px + 1) * bpp].copy_from_slice(&init);
+                    }
+                    unsafe {
+                        tile_fn(
+                            tile.as_mut_ptr(),
+                            0,
+                            0,
+                            8,
+                            8,
+                            true,
+                            0,
+                            1,
+                            &soa,
+                            core::ptr::null(),
+                            &blend,
+                            [0.0; 4],
+                            logic_op,
+                        );
+                    }
+                    assert_eq!(
+                        &tile[0..bpp],
+                        &fb[1..1 + bpp],
+                        "tile vs wave mismatch fmt={} {name}",
+                        layout.format
+                    );
+                }
+            }
+        }
+    }
 }

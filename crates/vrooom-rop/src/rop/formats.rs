@@ -1798,6 +1798,7 @@ const fn rt_fmt_is_snorm<const FMT: u32>() -> bool {
         sys::VK_FORMAT_R8_SNORM
             | sys::VK_FORMAT_R8G8_SNORM
             | sys::VK_FORMAT_R8G8B8A8_SNORM
+            | sys::VK_FORMAT_A8B8G8R8_SNORM_PACK32
             | sys::VK_FORMAT_B8G8R8A8_SNORM
             | sys::VK_FORMAT_R16_SNORM
             | sys::VK_FORMAT_R16G16_SNORM

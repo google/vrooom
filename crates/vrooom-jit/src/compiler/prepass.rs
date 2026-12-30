@@ -4216,13 +4216,16 @@ pub(super) fn classify_func_ssa(
             self.walk_region(arm_block, stop_target, loop_ctx, switch_ctx);
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn walk_loop_branch(
             &mut self,
             from_label: u32,
             cond_id: u32,
             true_block: u32,
             false_block: u32,
+            stop_label: Option<u32>,
             lc: WalkLoopCtx,
+            switch_ctx: Option<&WalkSwitchCtx>,
         ) {
             self.seq = self.seq.saturating_add(1);
             self.record_use(cond_id);
@@ -4240,8 +4243,8 @@ pub(super) fn classify_func_ssa(
             }
             self.path.push((from_label, 1));
             self.record_target_phi_uses(from_label, stay_blk);
-            if stay_blk != lc.continue_label && stay_blk != lc.header_label {
-                self.walk_region(stay_blk, Some(lc.merge_label), Some(lc), None);
+            if stay_blk != lc.header_label {
+                self.walk_branch_arm(stay_blk, stop_label, Some(lc), switch_ctx);
             }
             self.path.pop();
         }
@@ -4473,7 +4476,9 @@ pub(super) fn classify_func_ssa(
                                         *cond_id,
                                         *true_block,
                                         *false_block,
+                                        Some(merge_block),
                                         inner_lc,
+                                        None,
                                     );
                                 } else if *true_block == *false_block {
                                     self.seq = self.seq.saturating_add(1);
@@ -4565,7 +4570,9 @@ pub(super) fn classify_func_ssa(
                                     *cond_id,
                                     *true_block,
                                     *false_block,
+                                    stop_label,
                                     lc,
+                                    switch_ctx,
                                 );
                                 return;
                             }

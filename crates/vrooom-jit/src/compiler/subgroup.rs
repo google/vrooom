@@ -243,11 +243,15 @@ impl<'a> WaveLowerer<'a> {
         if !self.spv.uses_float_controls || self.float_scalar_width(ty_id) != Some(16) {
             return v;
         }
+        if self.rounding_mode_rtz_16 {
+            let c1 = self.fb.ins().call(self.math.f32_to_f16_rtz, &[v]);
+            let h = self.fb.inst_results(c1)[0];
+            let c2 = self.fb.ins().call(self.math.f16_to_f32, &[h]);
+            return self.fb.inst_results(c2)[0];
+        }
         let splat = self.fb.ins().splat(types::F32X4, v);
-        self.maybe_round_f16(SimdVal::Scalar(splat), ty_id)
-            .as_components()
-            .first()
-            .map_or(v, |&r| self.fb.ins().extractlane(r, 0))
+        let rounded = self.emit_f32x4_quantize_f16_rte(splat);
+        self.fb.ins().extractlane(rounded, 0)
     }
 
     pub(super) fn emit_subgroup_op(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
@@ -882,7 +886,13 @@ impl<'a> WaveLowerer<'a> {
                 }
                 // Operands must be binary16 values too: a lane that is never combined is
                 // returned as is.
-                if matches!(op_kind, Op::GroupNonUniformFAdd | Op::GroupNonUniformFMul) {
+                if matches!(
+                    op_kind,
+                    Op::GroupNonUniformFAdd
+                        | Op::GroupNonUniformFMul
+                        | Op::GroupNonUniformFMin
+                        | Op::GroupNonUniformFMax
+                ) {
                     val = self.maybe_round_f16(val, rt);
                 }
                 let comps = val.as_components();

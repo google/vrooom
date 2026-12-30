@@ -1646,6 +1646,16 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     SimdVal::Vector(exp_raw)
                 };
+                let exp_int_w = self
+                    .value_type_id(args[1])
+                    .and_then(|t| self.int_scalar_info(t))
+                    .map(|(w, _)| w);
+                let exp = if matches!(exp_int_w, Some(8 | 16)) {
+                    let w = exp_int_w.unwrap();
+                    self.map_unary(&exp, |s, v| s.normalize_small_int_vec(v, w, true))
+                } else {
+                    exp
+                };
                 // Under float controls keep `x * 2^exp` finite in f32: RTZ must saturate to
                 // 65504, but an f32 overflow reaches the f16 rounding as Inf. +-48 still
                 // overflows or underflows every finite non-zero binary16 `x`.
@@ -1870,14 +1880,40 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::FindILsb => {
                 let a = self.eval_val(args[0])?;
-                self.map_unary(&a, |s, v| {
-                    s.emit_lane_unary_i32(v, |fb, sx| {
-                        let is_z = fb.ins().icmp_imm_u(IntCC::Equal, sx, 0);
-                        let tz = fb.ins().ctz(sx);
-                        let m1 = fb.ins().iconst(types::I32, -1);
-                        fb.ins().select(is_z, m1, tz)
-                    })
-                })
+                let src_w = self
+                    .value_type_id(args[0])
+                    .and_then(|t| self.int_scalar_info(t))
+                    .map(|(w, _)| w)
+                    .unwrap_or(32);
+                let comps = a.as_components();
+                let res =
+                    if !comps.is_empty() && self.fb.func.dfg.value_type(comps[0]) == types::I64 {
+                        let out: Vec<Value> = comps
+                            .iter()
+                            .map(|&sx| {
+                                let is_z = self.fb.ins().icmp_imm_u(IntCC::Equal, sx, 0);
+                                let tz = self.fb.ins().ctz(sx);
+                                let m1 = self.fb.ins().iconst(types::I64, -1);
+                                self.fb.ins().select(is_z, m1, tz)
+                            })
+                            .collect();
+                        SimdVal::Vector(out)
+                    } else {
+                        let a_norm = if src_w == 8 || src_w == 16 {
+                            self.map_unary(&a, |s, v| s.normalize_small_int_vec(v, src_w, false))
+                        } else {
+                            a
+                        };
+                        self.map_unary(&a_norm, |s, v| {
+                            s.emit_lane_unary_i32(v, |fb, sx| {
+                                let is_z = fb.ins().icmp_imm_u(IntCC::Equal, sx, 0);
+                                let tz = fb.ins().ctz(sx);
+                                let m1 = fb.ins().iconst(types::I32, -1);
+                                fb.ins().select(is_z, m1, tz)
+                            })
+                        })
+                    };
+                self.normalize_int_result(res, res_ty)
             }
             GlslStd450Op::FindUMsb => {
                 let a = self.eval_val(args[0])?;
@@ -2528,6 +2564,13 @@ impl<'a> WaveLowerer<'a> {
                     .value_type_id(ops[2])
                     .and_then(|t| self.int_scalar_info(t))
                     .unwrap_or((32, is_signed));
+                let res_signed = match self.spv.types.get(&rt) {
+                    Some(SpirvType::Struct { member_tys, .. }) => member_tys
+                        .first()
+                        .and_then(|&mty| self.int_scalar_info(mty))
+                        .map_or(is_signed, |(_, s)| s),
+                    _ => is_signed,
+                };
                 let mut lo_v = Vec::with_capacity(a.len());
                 let mut hi_v = Vec::with_capacity(a.len());
                 if int_w == 64 || (!a.is_empty() && self.fb.func.dfg.value_type(a[0]) == types::I64)
@@ -2563,7 +2606,7 @@ impl<'a> WaveLowerer<'a> {
                             lo = self.fb.ins().insertlane(lo, lo_raw, lane);
                             hi = self.fb.ins().insertlane(hi, hi_m, lane);
                         }
-                        if is_signed {
+                        if res_signed {
                             lo = self.normalize_small_int_vec(lo, int_w, true);
                             hi = self.normalize_small_int_vec(hi, int_w, true);
                         }

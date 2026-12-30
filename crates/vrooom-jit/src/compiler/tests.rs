@@ -14564,19 +14564,79 @@ fn f16_subgroup_add_mul_round_an_uncombined_operand() {
             results[0] = float(subgroupAdd(root));
             results[1] = float(subgroupMul(root));
             results[2] = float(subgroupInclusiveAdd(root));
+            results[3] = float(subgroupMin(root));
+            results[4] = float(subgroupMax(root));
         }"#,
     );
     for sg_size in [4u32, 16] {
         let cs =
             compile_compute_shader_with_subgroup_size(&spv, "main", &HashMap::new(), &[], sg_size)
                 .unwrap();
-        let mut data = [2.0f32, 0.0, 0.0, 0.0];
+        let mut data = [2.0f32, 0.0, 0.0, 0.0, 0.0, 0.0];
         let mut desc = Box::new(DescriptorTable::default());
         desc.buffers[0][0] = DescriptorBufferBinding {
             ptr: data.as_mut_ptr().cast(),
             size: std::mem::size_of_val(&data) as u64,
         };
         run_first_subgroup(&cs, &desc, 0b1);
-        assert_eq!(data[1..], [1.4140625; 3], "subgroup size {sg_size}");
+        assert_eq!(data[1..], [1.4140625; 5], "subgroup size {sg_size}");
+    }
+}
+
+#[test]
+fn nested_loop_divergent_outer_exit_preserves_inner_value() {
+    // Lane `id` runs `id + 1` outer iterations (so lanes exit the outer loop on different
+    // iterations) and inside each outer iteration runs a divergent inner loop whose value
+    // escapes past the outer loop.
+    let spv = compile_glsl(
+        "comp",
+        r#"
+        #version 450
+        layout(local_size_x = 8) in;
+        layout(std430, binding = 0) buffer Out { uint results[8]; };
+        void main() {
+            uint id = gl_LocalInvocationID.x;
+            uint escaped = 0u;
+            for (uint o = 0u; o < id + 1u; ++o) {
+                uint acc = o * 10u;
+                for (uint i = 0u; i < (id % 3u) + 1u; ++i) {
+                    acc += i + 1u;
+                }
+                escaped = acc;
+            }
+            results[id] = escaped;
+        }"#,
+    );
+    let cs = compile_compute_shader(&spv, "main").unwrap();
+    for wave_w in [4u32, 16u32, 64u32] {
+        let mut out = [0u32; 8];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr().cast(),
+            size: std::mem::size_of_val(&out) as u64,
+        };
+        let mut base = 0u32;
+        while base < 8 {
+            let lanes = (8 - base).min(wave_w);
+            let mut ctx = ComputeWaveContext {
+                wave_width: wave_w,
+                local_linear_base: base,
+                exec_mask: (1u64 << lanes) - 1,
+                local_size: [8, 1, 1],
+                num_workgroups: [1; 3],
+                descriptors: &*desc,
+                ..unsafe { core::mem::zeroed() }
+            };
+            assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+            base += wave_w;
+        }
+        // Final outer iter is o = id; inner sum of (1..=(id%3 + 1)) is 1, 3, or 6.
+        let expected: Vec<u32> = (0..8u32)
+            .map(|id| {
+                let k = (id % 3) + 1;
+                id * 10 + k * (k + 1) / 2
+            })
+            .collect();
+        assert_eq!(out.to_vec(), expected, "wave_w={wave_w}");
     }
 }
