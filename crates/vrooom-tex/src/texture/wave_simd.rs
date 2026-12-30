@@ -146,6 +146,9 @@ fn floor_to_i32_sat<S: Simd>(simd: S, fl: S::f32s) -> S::i32s {
     // Map NaN -> 0.0 (matching `fast_floor_i32` / `fcvt_to_sint_sat`) and clamp floored
     // coords strictly inside `[i32::MIN + 128, i32::MAX - 255]` so `truncate_from` never
     // yields x86 `0x8000_0000` on `+Inf`/large values and subsequent `x0 + 1` never wraps.
+    // Note: for non-power-of-two `REPEAT`/`MIRRORED_REPEAT` with out-of-`i32` / `±Inf`
+    // coordinates, clamping at `2_147_483_392` vs scalar `i32::MAX` (`2_147_483_647`)
+    // intentionally shifts modulo residue (Vulkan coordinates from `±Inf` are undefined).
     // `fl_n` is guaranteed non-NaN, so plain `.min/.max` emits single `vminps`/`vmaxps` ops.
     let zero = S::f32s::splat(simd, 0.0);
     let fl_n = fl.simd_eq(fl).select(fl, zero);
@@ -1812,7 +1815,7 @@ unsafe fn sample_single_mip_wave_impl<
         return;
     }
     let samp = &*r.samp;
-    let Some((base_ptr, mw, mh, stride)) = wave_level_info(img, 0, 0) else {
+    let Some((base_ptr, mw, mh, stride)) = wave_level_info(img, 0, 0, F::BPP) else {
         fill_wave_default(req);
         return;
     };
@@ -1915,7 +1918,7 @@ unsafe fn run_mipmapped_wave<
     };
 
     if plan.uniform && (!MIP_LINEAR || !plan.any_blend) {
-        let Some((bp, mw, mh, st)) = wave_level_info(img, plan.u_m0, layer) else {
+        let Some((bp, mw, mh, st)) = wave_level_info(img, plan.u_m0, layer, F::BPP) else {
             fill_oob_lanes(img, out_r, out_g, out_b, out_a, valid_qmask);
             return;
         };
@@ -2002,8 +2005,8 @@ unsafe fn run_mipmapped_wave<
     let full = ((1u32 << qpv) - 1) as u16;
 
     if plan.uniform {
-        let lvl0 = wave_level_info(img, plan.u_m0, layer);
-        let lvl1 = wave_level_info(img, plan.u_m1, layer);
+        let lvl0 = wave_level_info(img, plan.u_m0, layer, F::BPP);
+        let lvl1 = wave_level_info(img, plan.u_m1, layer, F::BPP);
         if lvl0.is_none() && lvl1.is_none() {
             fill_oob_lanes(img, out_r, out_g, out_b, out_a, valid_qmask);
             return;
@@ -2103,9 +2106,9 @@ unsafe fn run_mipmapped_wave<
             let uv4 = f32x4::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(b), 4));
             let vv4 = f32x4::from_slice(simd, core::slice::from_raw_parts(v_ptr.add(b), 4));
             let blend_mips = MIP_LINEAR && plan.m0[q] != plan.m1[q];
-            let lvl0 = wave_level_info(img, plan.m0[q], layer);
+            let lvl0 = wave_level_info(img, plan.m0[q], layer, F::BPP);
             let lvl1 = if blend_mips {
-                wave_level_info(img, plan.m1[q], layer)
+                wave_level_info(img, plan.m1[q], layer, F::BPP)
             } else {
                 lvl0
             };
@@ -2182,9 +2185,9 @@ unsafe fn run_mipmapped_wave<
         let uv = S::f32s::from_slice(simd, &u_rep[..w]);
         let vv = S::f32s::from_slice(simd, &v_rep[..w]);
         let blend_mips = MIP_LINEAR && plan.m0[q] != plan.m1[q];
-        let lvl0 = wave_level_info(img, plan.m0[q], layer);
+        let lvl0 = wave_level_info(img, plan.m0[q], layer, F::BPP);
         let lvl1 = if blend_mips {
-            wave_level_info(img, plan.m1[q], layer)
+            wave_level_info(img, plan.m1[q], layer, F::BPP)
         } else {
             lvl0
         };
@@ -2280,6 +2283,10 @@ unsafe fn resolve_nearest_mip_fast_simd<S: Simd>(
     while q_base < 16 {
         let mc = (valid_qmask >> q_base) & chunk_mask;
         if mc != 0 {
+            if mc != chunk_mask {
+                // Avoid loading uninitialized `TexWaveRequest.data` stack lanes on partial chunks.
+                return resolve_nearest_mip_fast(img, u_ptr, v_ptr, valid_qmask, max_mip_idx);
+            }
             let l_base = q_base * 4;
             let u0 = S::f32s::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(l_base), w));
             let u1 =
@@ -2407,7 +2414,7 @@ unsafe fn sample_mip_wave_impl<
         };
         match resolve_nearest_mip_fast_simd(simd, img, out_r, out_g, valid_qmask, max_mip_idx) {
             NearestMipFast::Uniform(m0) => {
-                if let Some((bp, mw, mh, st)) = wave_level_info(img, m0, 0) {
+                if let Some((bp, mw, mh, st)) = wave_level_info(img, m0, 0, F::BPP) {
                     let pow2 = ADDR == ADDR_REPEAT && (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0;
                     if mag_lin {
                         if pow2 {
@@ -2500,7 +2507,8 @@ unsafe fn sample_mip_wave_impl<
                     let q = rem.trailing_zeros() as usize;
                     rem &= rem - 1;
                     let b = q * 4;
-                    let Some((bp, mw, mh, st)) = wave_level_info(img, m0_arr[q] as u32, 0) else {
+                    let Some((bp, mw, mh, st)) = wave_level_info(img, m0_arr[q] as u32, 0, F::BPP)
+                    else {
                         fill_oob_quad(img, out_r, out_g, out_b, out_a, b);
                         continue;
                     };
@@ -2681,7 +2689,6 @@ unsafe fn project_cube_wave_uniform_face<S: Simd>(
     let c3 = S::u32s::splat(simd, 3);
     let c4 = S::u32s::splat(simd, 4);
     let c5 = S::u32s::splat(simd, 5);
-    let max_layer_v = S::u32s::splat(simd, max_layer);
 
     let n_quads = n_lanes >> 2;
     let valid_qmask = if n_quads >= 16 {
@@ -2751,15 +2758,16 @@ unsafe fn project_cube_wave_uniform_face<S: Simd>(
             let fy = y_pos.select(c2, c3);
             let fz = z_pos.select(c4, c5);
             let face = is_x.select(fx, is_y.select(fy, fz));
-            let layer_v = face.min(max_layer_v);
 
+            // Check uniformity on raw `face` (not clamped `layer_v`) so views with
+            // `layer_count < 6` never mix different cube faces' UVs into one quad derivative.
             if common_face == u32::MAX {
-                let mut lbuf = [0u32; 16];
-                layer_v.store_slice(&mut lbuf[..w]);
-                common_face = lbuf[0];
+                let mut fbuf = [0u32; 16];
+                face.store_slice(&mut fbuf[..w]);
+                common_face = fbuf[0];
                 common_v = S::u32s::splat(simd, common_face);
             }
-            if !layer_v.simd_eq(common_v).all_true() {
+            if !face.simd_eq(common_v).all_true() {
                 return None;
             }
             let valid_ma = ma.simd_gt(eps);
@@ -2771,7 +2779,10 @@ unsafe fn project_cube_wave_uniform_face<S: Simd>(
         }
         base += w;
     }
-    Some(common_face)
+    if common_face == u32::MAX {
+        return None;
+    }
+    Some(common_face.min(max_layer))
 }
 
 #[inline(always)]
@@ -2845,7 +2856,7 @@ unsafe fn sample_cube_wave_impl<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR
         } else {
             plan.u_m0
         };
-        let Some((_, mw, mh, _)) = wave_level_info(img, max_mip_used, common_face) else {
+        let Some((_, mw, mh, _)) = wave_level_info(img, max_mip_used, common_face, F::BPP) else {
             sample_wave_fallback_nonuniform(req);
             return;
         };

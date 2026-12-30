@@ -2530,12 +2530,9 @@ fn compressed_2d_truncated_alpha_and_wave_block_cache_parity() {
         };
         let out = unsafe {
             if fmt == VK_FORMAT_ASTC_4x4_UNORM_BLOCK as u32 {
-                quad_fast::sample_quad_astc_unorm_soa(&img, &samp, 0, 0, &u4, &v4, false)
+                quad_fast::sample_quad_astc_soa::<false>(&img, &samp, 0, 0, &u4, &v4, false)
             } else if fmt == VK_FORMAT_ASTC_4x4_SRGB_BLOCK as u32 {
-                quad_fast::sample_quad_compressed_8bit_soa::<
-                    { quad_fast::COMPRESSED_CODEC_ASTC },
-                    true,
-                >(&img, &samp, 0, 0, &u4, &v4, false)
+                quad_fast::sample_quad_astc_soa::<true>(&img, &samp, 0, 0, &u4, &v4, false)
             } else if fmt == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK {
                 quad_fast::sample_quad_compressed_8bit_soa::<
                     { quad_fast::COMPRESSED_CODEC_ETC2 },
@@ -3547,4 +3544,160 @@ fn sampler_filter_minmax_1d_2d_3d_cube_mip_aniso_nan_and_hardened() {
     forged.reduction_mode = SAMPLER_REDUCTION_MAX;
     let clean_max = unsafe { crate::texture::scalar_ops::sanitize_db_sampler_copy(&forged) };
     assert_eq!(clean_max.reduction_mode, SAMPLER_REDUCTION_MAX);
+}
+
+#[test]
+fn v12_tex_write_alias_oob_nan_lod_and_compressed_oob_alpha_parity() {
+    // 1. P1-3: Single-layer 2D view aliased as image2DArray (`SAMPLE_FLAG_ARRAYED`) must reject
+    //    OOB layers (`layer = 1`, `-1`) instead of overwriting layer 0.
+    let mut px = [10u8, 20, 30, 40];
+    let img2d = DescriptorImageBinding {
+        ptr: px.as_mut_ptr(),
+        size: 4,
+        width: 1,
+        height: 1,
+        depth: 1,
+        mip0_stride: 4,
+        layer_stride: 4,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        bpp: 4,
+        mip_count: 1,
+        layer_count: 1,
+        samples: 1,
+        view_type: 1, // VK_IMAGE_VIEW_TYPE_2D
+        aspect_mask: 1,
+        fmt_codec_id: resolve_fmt_codec_id(VK_FORMAT_R8G8B8A8_UNORM, 0),
+        ..Default::default()
+    };
+    let x4 = [0i32; 4];
+    let y4 = [0i32; 4];
+    let mask4 = [-1i32, -1, 0, 0];
+    let layer4 = [1i32, -1, 0, 0]; // both active lanes OOB for layer_count == 1
+    let rgba4 = [1.0f32; 16];
+    unsafe {
+        crate::texture::vrooom_image_write_quad_ptr(
+            &img2d,
+            x4.as_ptr(),
+            y4.as_ptr(),
+            mask4.as_ptr(),
+            rgba4.as_ptr(),
+            layer4.as_ptr(),
+            core::ptr::null(),
+            SAMPLE_FLAG_ARRAYED,
+        );
+    }
+    assert_eq!(px, [10, 20, 30, 40], "OOB arrayed write corrupted layer 0");
+
+    // 2. P1-6: `footprint_log2(NaN)` returns `-Inf` so scalar/trilinear matches nearest-mip fast
+    //    path (mip 0) on NaN/Inf UVs.
+    assert_eq!(formats::footprint_log2(f32::NAN), f32::NEG_INFINITY);
+    let mut mip_buf = vec![0u8; 64 + 64]; // mip0 (2x2 red), mip1 at +64 (1x1 blue)
+    for i in 0..4 {
+        mip_buf[i * 4..i * 4 + 4].copy_from_slice(&[255, 0, 0, 255]);
+    }
+    mip_buf[64..68].copy_from_slice(&[0, 0, 255, 255]);
+    let mut img_mip = DescriptorImageBinding {
+        ptr: mip_buf.as_mut_ptr(),
+        size: mip_buf.len() as u64,
+        width: 2,
+        height: 2,
+        depth: 1,
+        mip0_stride: 8,
+        layer_stride: mip_buf.len() as u64,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        bpp: 4,
+        mip_count: 2,
+        layer_count: 1,
+        samples: 1,
+        view_type: 1, // VK_IMAGE_VIEW_TYPE_2D
+        aspect_mask: 1,
+        fmt_codec_id: resolve_fmt_codec_id(VK_FORMAT_R8G8B8A8_UNORM, 0),
+        ..Default::default()
+    };
+    img_mip.set_mip_offset(1, 64);
+    let samp_mip = DescriptorSamplerBinding {
+        mag_filter: 0,
+        min_filter: 0,
+        mipmap_mode: 0,
+        address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        min_lod: 0.0,
+        max_lod: 1.0,
+        ..Default::default()
+    };
+    let make_req = || {
+        let mut req = TexWaveRequest {
+            img: &img_mip,
+            samp: &samp_mip,
+            lane_count: 4,
+            active_quad_mask: 1,
+            flags: 0,
+            lod_offset: 0.0,
+            _pad0: 0,
+            _pad: [0; 8],
+            data: [[0.0; 64]; 4],
+        };
+        req.data[0][0..4].copy_from_slice(&[f32::NAN, 0.5, 0.5, 0.5]);
+        req.data[1][0..4].copy_from_slice(&[0.5, 0.5, 0.5, 0.5]);
+        req
+    };
+    let mut req_fast = make_req();
+    let mut req_ref = make_req();
+    let fast_fn = super::select_wave_2d_mip(false, false, false, 1);
+    unsafe {
+        fast_fn(&mut req_fast);
+        quad_fast::vrooom_sample_wave_fallback(&mut req_ref);
+    }
+    for c in 0..4 {
+        assert!(
+            (req_fast.data[c][0] - req_ref.data[c][0]).abs() < 1e-5,
+            "NaN UV mip mismatch ch={c}: fast={} ref={}",
+            req_fast.data[c][0],
+            req_ref.data[c][0]
+        );
+    }
+
+    // 3. P1-9: Truncated alpha-bearing compressed image returns identical OOB alpha `[0,0,0,0]`
+    //    on both fast path and scalar fallback (`textureLod`).
+    let mut tiny = [0u8; 4]; // smaller than 16-byte ASTC block
+    let img_trunc = DescriptorImageBinding {
+        ptr: tiny.as_mut_ptr(),
+        size: 4,
+        width: 4,
+        height: 4,
+        depth: 1,
+        mip0_stride: 16,
+        layer_stride: 16,
+        format: crate::astc::VK_FORMAT_ASTC_4X4_UNORM_BLOCK,
+        bpp: 16,
+        block_w: 4,
+        block_h: 4,
+        layout_kind: crate::IMG_LAYOUT_ASTC_LDR,
+        mip_count: 1,
+        layer_count: 1,
+        samples: 1,
+        view_type: 1, // VK_IMAGE_VIEW_TYPE_2D
+        aspect_mask: 1,
+        ..Default::default()
+    };
+    let mut out_scalar = [9.0f32; 16];
+    let u4 = [0.5f32; 4];
+    let v4 = [0.5f32; 4];
+    let lod4 = [0.0f32; 4];
+    unsafe {
+        crate::texture::vrooom_sample_2d_quad_fast_ptr(
+            &img_trunc,
+            &samp_mip,
+            u4.as_ptr(),
+            v4.as_ptr(),
+            lod4.as_ptr(),
+            SAMPLE_FLAG_EXPLICIT_LOD,
+            out_scalar.as_mut_ptr(),
+        );
+    }
+    assert_eq!(
+        [out_scalar[0], out_scalar[4], out_scalar[8], out_scalar[12]],
+        [0.0, 0.0, 0.0, 0.0],
+        "truncated ASTC scalar fallback must match robust OOB alpha=0"
+    );
 }

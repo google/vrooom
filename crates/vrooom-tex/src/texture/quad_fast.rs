@@ -647,7 +647,7 @@ pub fn select_wave_sampler_for_binding(
             && crate::astc::astc_ldr_info(img.format)
                 .is_some_and(|(bw, bh, _)| img.block_w == bw as u8 && img.block_h == bh as u8)
         {
-            if crate::astc::is_astc_srgb_le8_format(img.format) {
+            if crate::astc::is_astc_srgb_format(img.format) {
                 return select_wave_compressed_8bit(true, true);
             }
             if crate::astc::is_astc_unorm_format(img.format) {
@@ -1428,8 +1428,10 @@ unsafe fn sample_wave_fallback_inner(req: *mut TexWaveRequest) {
     let samp = &*r.samp;
     let flags = r.flags;
     let raw_flags = flags & !SAMPLE_FLAG_UNIFORM_LOD_OFFSET;
-    let has_w =
-        (raw_flags & (SAMPLE_FLAG_ARRAYED | SAMPLE_FLAG_DIM_3D | SAMPLE_FLAG_DIM_CUBE)) != 0;
+    // 1DArray passes its layer in `v` (`data[1]`), leaving `data[2]` uninitialized.
+    let is_1d = (raw_flags & SAMPLE_FLAG_DIM_1D) != 0;
+    let has_w = ((raw_flags & SAMPLE_FLAG_ARRAYED) != 0 && !is_1d)
+        || (raw_flags & (SAMPLE_FLAG_DIM_3D | SAMPLE_FLAG_DIM_CUBE)) != 0;
     let uniform_lod = (flags & SAMPLE_FLAG_UNIFORM_LOD_OFFSET) != 0;
     let n_quads = ((r.lane_count as usize).min(64)) >> 2;
     let mut qmask = r.active_quad_mask;
@@ -1502,7 +1504,11 @@ pub(super) unsafe fn wave_level_info(
     img: &DescriptorImageBinding,
     mip: u32,
     layer: u32,
+    expected_bpp: usize,
 ) -> Option<(*const u8, i32, i32, usize)> {
+    if img.samples > 1 || img.bpp as usize != expected_bpp {
+        return None;
+    }
     let rel_mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
     let mw = mip_dim(img.width, rel_mip) as i32;
     let mh = mip_dim(img.height, rel_mip) as i32;
@@ -1513,7 +1519,7 @@ pub(super) unsafe fn wave_level_info(
     let base_off = ((img.base_layer as u32 + layer) as u64)
         .saturating_mul(img.layer_stride)
         .saturating_add(img.mip_offset(rel_mip));
-    let bpp = img.bpp.max(1) as u64;
+    let bpp = expected_bpp as u64;
     let plane_end = base_off
         .saturating_add(((mh - 1) as u64).saturating_mul(stride as u64))
         .saturating_add((mw as u64).saturating_mul(bpp));
@@ -2295,7 +2301,6 @@ fn astc_block_divmod(x: u32, d: u32) -> (u32, u32) {
 }
 
 pub(super) const COMPRESSED_CODEC_ETC2: u8 = 0;
-pub(super) const COMPRESSED_CODEC_ASTC: u8 = 1;
 pub(super) const COMPRESSED_CODEC_BC: u8 = 2;
 
 /// Per-wave last-decoded compressed block pointer cache.
@@ -2362,15 +2367,6 @@ unsafe fn sample_quad_compressed_8bit_soa_cached<const CODEC: u8, const SRGB: bo
     let block_bytes = img.bpp as usize;
     let fmt = img.format;
     let (req_bytes, dims_ok) = match CODEC {
-        COMPRESSED_CODEC_ASTC => {
-            let ok = crate::astc::astc_ldr_info(fmt).is_some_and(|(ebw, ebh, is_srgb)| {
-                ebw as u32 == bw
-                    && ebh as u32 == bh
-                    && bw.saturating_mul(bh) <= 64
-                    && is_srgb == SRGB
-            });
-            (16usize, ok)
-        }
         COMPRESSED_CODEC_BC => (crate::bc::bc_block_bytes(fmt) as usize, bw == 4 && bh == 4),
         _ => (
             crate::etc2::etc2_eac_block_bytes(fmt) as usize,
@@ -2411,20 +2407,11 @@ unsafe fn sample_quad_compressed_8bit_soa_cached<const CODEC: u8, const SRGB: bo
     let mut fetch_px = |x: i32, y: i32| -> u32 {
         let xu = x as u32;
         let yu = y as u32;
-        let (bx, lx) = if CODEC == COMPRESSED_CODEC_ASTC {
-            astc_block_divmod(xu, bw)
-        } else {
-            (xu >> 2, xu & 3)
-        };
-        let (by, ly) = if CODEC == COMPRESSED_CODEC_ASTC {
-            astc_block_divmod(yu, bh)
-        } else {
-            (yu >> 2, yu & 3)
-        };
+        let (bx, lx) = (xu >> 2, xu & 3);
+        let (by, ly) = (yu >> 2, yu & 3);
         if bx != last.bx || by != last.by || abs_mip_u32 != last.mip || layer != last.layer {
             let bptr = base_ptr.add((by as usize) * stride + (bx as usize) * block_bytes);
             last.ptr = match CODEC {
-                COMPRESSED_CODEC_ASTC => crate::astc::get_astc_srgb_le8_block(fmt, bptr),
                 COMPRESSED_CODEC_BC => crate::bc::get_bc_8bit_block(fmt, bptr),
                 _ => crate::etc2::get_etc2_8bit_block(fmt, bptr),
             };
@@ -2673,9 +2660,10 @@ pub unsafe extern "C" fn vrooom_sample_wave_compressed_8bit<const CODEC: u8, con
     });
 }
 
-/// Fast 4-lane (2x2 quad) ASTC LDR UNORM block-cached mip level sampler.
+/// Fast 4-lane (2x2 quad) ASTC LDR (`UNORM` or `SRGB`) block-cached mip level sampler.
+/// Preserves exact 16-bit linear alpha for both UNORM and sRGB (Khronos DFS §23.20/§23.22).
 #[inline(always)]
-pub(super) unsafe fn sample_quad_astc_unorm_soa(
+pub(super) unsafe fn sample_quad_astc_soa<const SRGB: bool>(
     img: &DescriptorImageBinding,
     samp: &DescriptorSamplerBinding,
     mip: u32,
@@ -2685,12 +2673,12 @@ pub(super) unsafe fn sample_quad_astc_unorm_soa(
     linear: bool,
 ) -> [[f32; 4]; 4] {
     let mut last = LastCompressedBlock::EMPTY;
-    sample_quad_astc_unorm_soa_cached(img, samp, mip, layer, u4, v4, linear, &mut last)
+    sample_quad_astc_soa_cached::<SRGB>(img, samp, mip, layer, u4, v4, linear, &mut last)
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn sample_quad_astc_unorm_soa_cached(
+unsafe fn sample_quad_astc_soa_cached<const SRGB: bool>(
     img: &DescriptorImageBinding,
     samp: &DescriptorSamplerBinding,
     mip: u32,
@@ -2729,8 +2717,8 @@ unsafe fn sample_quad_astc_unorm_soa_cached(
         base_off
     };
     let fmt = img.format;
-    let astc_ok = crate::astc::astc_ldr_info(fmt).is_some_and(|(ebw, ebh, _)| {
-        ebw as u32 == bw && ebh as u32 == bh && bw.saturating_mul(bh) <= 144
+    let astc_ok = crate::astc::astc_ldr_info(fmt).is_some_and(|(ebw, ebh, is_srgb)| {
+        ebw as u32 == bw && ebh as u32 == bh && bw.saturating_mul(bh) <= 144 && is_srgb == SRGB
     });
     if !astc_ok
         || mw <= 0
@@ -2767,16 +2755,24 @@ unsafe fn sample_quad_astc_unorm_soa_cached(
         *last.ptr.add((ly * bw + lx) as usize)
     };
 
+    #[inline(always)]
+    fn decode_ch<const SRGB: bool>(c: usize, v: u16) -> f32 {
+        if SRGB && c < 3 {
+            SRGB_TO_LINEAR_TABLE[(v & 0xFF) as usize]
+        } else {
+            u16_to_unorm(v)
+        }
+    }
+
     let mut out = [[0.0f32; 4]; 4];
     if !linear {
         for l in 0..4 {
             let x = wrap_fast_2d(fast_floor_i32(u4[l] * mw_f), mw, pow2_w, addr_u);
             let y = wrap_fast_2d(fast_floor_i32(v4[l] * mh_f), mh, pow2_h, addr_v);
             let p = fetch_px(x, y);
-            out[0][l] = u16_to_unorm(p[0]);
-            out[1][l] = u16_to_unorm(p[1]);
-            out[2][l] = u16_to_unorm(p[2]);
-            out[3][l] = u16_to_unorm(p[3]);
+            for c in 0..4 {
+                out[c][l] = decode_ch::<SRGB>(c, p[c]);
+            }
         }
         return out;
     }
@@ -2805,27 +2801,27 @@ unsafe fn sample_quad_astc_unorm_soa_cached(
         let w01 = (1.0 - fx) * fy;
         let w11 = fx * fy;
         for c in 0..4 {
-            out[c][l] = u16_to_unorm(p00[c]) * w00
-                + u16_to_unorm(p10[c]) * w10
-                + u16_to_unorm(p01[c]) * w01
-                + u16_to_unorm(p11[c]) * w11;
+            out[c][l] = decode_ch::<SRGB>(c, p00[c]) * w00
+                + decode_ch::<SRGB>(c, p10[c]) * w10
+                + decode_ch::<SRGB>(c, p01[c]) * w01
+                + decode_ch::<SRGB>(c, p11[c]) * w11;
         }
     }
     out
 }
 
-/// Fast wave sampler for 2D compressed ASTC UNORM textures (`4x4`..=`12x12`).
-pub unsafe extern "C" fn vrooom_sample_wave_astc_unorm(req: *mut TexWaveRequest) {
+/// Fast wave sampler for 2D compressed ASTC LDR textures (`4x4`..=`12x12`, UNORM or sRGB).
+pub unsafe extern "C" fn vrooom_sample_wave_astc<const SRGB: bool>(req: *mut TexWaveRequest) {
     let mut last_blk = LastCompressedBlock::EMPTY;
     sample_wave_compressed_impl(req, |img, samp, mip, u, v, linear| {
-        sample_quad_astc_unorm_soa_cached(img, samp, mip, 0, u, v, linear, &mut last_blk)
+        sample_quad_astc_soa_cached::<SRGB>(img, samp, mip, 0, u, v, linear, &mut last_blk)
     });
 }
 
 pub fn select_wave_compressed_8bit(is_astc: bool, srgb: bool) -> crate::abi::WaveSampleFn {
     match (is_astc, srgb) {
-        (true, true) => vrooom_sample_wave_compressed_8bit::<COMPRESSED_CODEC_ASTC, true>,
-        (true, false) => vrooom_sample_wave_astc_unorm,
+        (true, true) => vrooom_sample_wave_astc::<true>,
+        (true, false) => vrooom_sample_wave_astc::<false>,
         (false, false) => vrooom_sample_wave_compressed_8bit::<COMPRESSED_CODEC_ETC2, false>,
         (false, true) => vrooom_sample_wave_compressed_8bit::<COMPRESSED_CODEC_ETC2, true>,
     }

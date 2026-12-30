@@ -190,7 +190,7 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
     image_fetch_sig.params.push(AbiParam::new(types::I32));
     image_fetch_sig.params.push(AbiParam::new(ptr_ty));
 
-    // (desc, img_sb, x4, y4, mask4, rgba4, layer4, sample4) -> void
+    // (desc, img_sb, x4, y4, mask4, rgba4, layer4, sample4, flags) -> void
     let mut image_write_sig = Signature::new(cc);
     image_write_sig.params.push(AbiParam::new(ptr_ty));
     image_write_sig.params.push(AbiParam::new(types::I32));
@@ -200,6 +200,7 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
     image_write_sig.params.push(AbiParam::new(ptr_ty));
     image_write_sig.params.push(AbiParam::new(ptr_ty));
     image_write_sig.params.push(AbiParam::new(ptr_ty));
+    image_write_sig.params.push(AbiParam::new(types::I32));
 
     // (desc, img_sb, lod, out_whdl) -> void
     let mut image_query_sig = Signature::new(cc);
@@ -396,11 +397,12 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
             &image_fetch_nu_sig,
         )
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
-    // (desc, img_sb4, x4, y4, mask4, rgba4, layer4, sample4) -> void
+    // (desc, img_sb4, x4, y4, mask4, rgba4, layer4, sample4, flags) -> void
     let mut image_write_nu_sig = Signature::new(cc);
     for _ in 0..8 {
         image_write_nu_sig.params.push(AbiParam::new(ptr_ty));
     }
+    image_write_nu_sig.params.push(AbiParam::new(types::I32));
     let image_write_nu = module
         .declare_function(
             "vrooom_image_write_quad_nu",
@@ -702,6 +704,7 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
     for _ in 0..7 {
         write_db_sig.params.push(AbiParam::new(ptr_ty));
     }
+    write_db_sig.params.push(AbiParam::new(types::I32));
     let image_write_db = module
         .declare_function("vrooom_image_write_quad_db", Linkage::Import, &write_db_sig)
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;

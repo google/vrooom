@@ -34,9 +34,9 @@ use crate::abi::{
 
 use super::formats::*;
 use super::quad_fast::{
-    lerp_soa_quad, sample_lane_rgba8_aniso_fast, sample_level_rgba8_fast,
-    sample_quad_astc_unorm_soa, sample_quad_compressed_8bit_soa, sample_quad_rgba8_level_soa,
-    store_soa_quad, COMPRESSED_CODEC_ASTC, COMPRESSED_CODEC_BC, COMPRESSED_CODEC_ETC2,
+    lerp_soa_quad, sample_lane_rgba8_aniso_fast, sample_level_rgba8_fast, sample_quad_astc_soa,
+    sample_quad_compressed_8bit_soa, sample_quad_rgba8_level_soa, store_soa_quad,
+    COMPRESSED_CODEC_BC, COMPRESSED_CODEC_ETC2,
 };
 use super::*;
 
@@ -820,9 +820,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             u[l] = cu;
             v[l] = cv;
             let arr = if is_arrayed {
-                (aux_lod_or_layer[l] + 0.5)
-                    .floor()
-                    .clamp(0.0, max_cube as f32) as u32
+                aux_lod_or_layer[l].round().clamp(0.0, max_cube as f32) as u32
             } else {
                 0
             };
@@ -1142,7 +1140,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             && (!is_cube
                 || (layers[0] == layers[1] && layers[0] == layers[2] && layers[0] == layers[3])))
         && ((img.layout_kind == IMG_LAYOUT_ASTC_LDR
-            && (crate::astc::is_astc_srgb_le8_format(img.format)
+            && (crate::astc::is_astc_srgb_format(img.format)
                 || crate::astc::is_astc_unorm_format(img.format)))
             || (img.layout_kind == IMG_LAYOUT_ETC2_EAC
                 && crate::etc2::is_etc2_8bit_format(img.format))
@@ -1152,7 +1150,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         let is_astc = img.layout_kind == IMG_LAYOUT_ASTC_LDR;
         let is_bc = img.layout_kind == IMG_LAYOUT_BC;
         let is_srgb = if is_astc {
-            crate::astc::is_astc_srgb_le8_format(img.format)
+            crate::astc::is_astc_srgb_format(img.format)
         } else if is_bc {
             crate::bc::is_bc_srgb_format(img.format)
         } else {
@@ -1180,12 +1178,10 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             unsafe {
                 match (is_astc, is_bc, is_srgb) {
                     (true, _, true) => {
-                        sample_quad_compressed_8bit_soa::<COMPRESSED_CODEC_ASTC, true>(
-                            img, samp, m, qlayer, &u, &v, use_linear,
-                        )
+                        sample_quad_astc_soa::<true>(img, samp, m, qlayer, &u, &v, use_linear)
                     }
                     (true, _, false) => {
-                        sample_quad_astc_unorm_soa(img, samp, m, qlayer, &u, &v, use_linear)
+                        sample_quad_astc_soa::<false>(img, samp, m, qlayer, &u, &v, use_linear)
                     }
                     (false, true, false) => {
                         sample_quad_compressed_8bit_soa::<COMPRESSED_CODEC_BC, false>(
@@ -1667,9 +1663,13 @@ pub(super) fn image_gather_quad_resolved(
         && !has_const_offsets
         && !has_dyn_offset
         && !has_dyn_comp
+        && img.view_type == VK_IMAGE_VIEW_TYPE_2D
+        && img.samples <= 1
+        && (img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) == 0
         && img.layout_kind == IMG_LAYOUT_LINEAR
         && img.plane0_pixel_stride <= img.bpp
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
+        && samp.ycbcr_enable == 0
         && samp.unnormalized == 0
         && samp.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
         && samp.address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
@@ -1825,7 +1825,7 @@ pub(super) fn image_gather_quad_resolved(
         let (u, v, layer) = if is_cube {
             let (face, cu, cv) = cube_dir_to_face_uv(u_in[lane], v_in[lane], w_coord[lane]);
             let arr = if is_arrayed {
-                (arr_coord[lane] + 0.5).floor().clamp(0.0, max_cube as f32) as u32
+                arr_coord[lane].round().clamp(0.0, max_cube as f32) as u32
             } else {
                 0
             };
@@ -2740,6 +2740,7 @@ pub(super) fn image_fetch_quad_resolved(
 }
 
 /// 4-lane masked storage image / storage texel buffer store (`OpImageWrite`), with optional MSAA `sample4`.
+#[allow(clippy::too_many_arguments)]
 pub extern "C" fn vrooom_image_write_quad(
     desc: *const DescriptorTable,
     img_sb: u32,
@@ -2749,13 +2750,15 @@ pub extern "C" fn vrooom_image_write_quad(
     rgba4: *const f32,
     layer_or_z4: *const i32,
     sample4: *const i32,
+    flags: u32,
 ) {
     let Some((img, _)) = lookup_img_samp(desc, img_sb, 0) else {
         return;
     };
-    image_write_quad_resolved(img, x4, y4, mask4, rgba4, layer_or_z4, sample4);
+    image_write_quad_resolved(img, x4, y4, mask4, rgba4, layer_or_z4, sample4, flags);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn vrooom_image_write_quad_ptr(
     img: *const DescriptorImageBinding,
     x4: *const i32,
@@ -2764,14 +2767,16 @@ pub unsafe extern "C" fn vrooom_image_write_quad_ptr(
     rgba4: *const f32,
     layer_or_z4: *const i32,
     sample4: *const i32,
+    flags: u32,
 ) {
     if img.is_null() || (*img).ptr.is_null() {
         return;
     }
-    image_write_quad_resolved(&*img, x4, y4, mask4, rgba4, layer_or_z4, sample4);
+    image_write_quad_resolved(&*img, x4, y4, mask4, rgba4, layer_or_z4, sample4, flags);
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn image_write_quad_resolved(
     img: &DescriptorImageBinding,
     x4: *const i32,
@@ -2780,21 +2785,32 @@ pub(super) fn image_write_quad_resolved(
     rgba4: *const f32,
     layer_or_z4: *const i32,
     sample4: *const i32,
+    flags: u32,
 ) {
     let xs = unsafe { core::slice::from_raw_parts(x4, 4) };
     let ys = unsafe { core::slice::from_raw_parts(y4, 4) };
     let ms = unsafe { core::slice::from_raw_parts(mask4, 4) };
     let vals = unsafe { core::slice::from_raw_parts(rgba4, 16) };
     let layer_limit = (img.layer_count as u32).max(1);
-    let is_3d = img.view_type == VK_IMAGE_VIEW_TYPE_3D;
-    let is_1d_arr = img.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+    let flag_arrayed = (flags & SAMPLE_FLAG_ARRAYED) != 0;
+    let flag_1d = (flags & SAMPLE_FLAG_DIM_1D) != 0;
+    let flag_3d = (flags & SAMPLE_FLAG_DIM_3D) != 0;
+    let flag_cube = (flags & SAMPLE_FLAG_DIM_CUBE) != 0;
+    let is_3d = img.view_type == VK_IMAGE_VIEW_TYPE_3D || flag_3d;
+    let is_1d_arr = img.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY || (flag_1d && flag_arrayed);
     let is_2d_arr = img.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY
         || img.view_type == VK_IMAGE_VIEW_TYPE_CUBE
-        || img.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+        || img.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
+        || (flag_arrayed && !flag_1d && !is_3d)
+        || flag_cube;
 
     // Fast path for non-arrayed 2D linear storage image writes (`screen_effects.comp`, `ssao_*`!).
     if layer_or_z4.is_null()
         && sample4.is_null()
+        && !flag_arrayed
+        && !flag_1d
+        && !flag_3d
+        && !flag_cube
         && img.view_type != VIEW_TYPE_BUFFER
         && img.view_type != VK_IMAGE_VIEW_TYPE_1D
         && !is_1d_arr
@@ -2887,12 +2903,14 @@ pub(super) fn image_write_quad_resolved(
                             let x = xs[lane];
                             let y = ys[lane];
                             if x >= 0 && x < mw && y >= 0 && y < mh {
-                                let r = (vals[lane].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3FF;
-                                let g =
-                                    (vals[4 + lane].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3FF;
-                                let b =
-                                    (vals[8 + lane].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3FF;
-                                let a = (vals[12 + lane].clamp(0.0, 1.0) * 3.0 + 0.5) as u32 & 0x3;
+                                let r =
+                                    (vals[lane].clamp(0.0, 1.0) * 1023.0).round() as u32 & 0x3FF;
+                                let g = (vals[4 + lane].clamp(0.0, 1.0) * 1023.0).round() as u32
+                                    & 0x3FF;
+                                let b = (vals[8 + lane].clamp(0.0, 1.0) * 1023.0).round() as u32
+                                    & 0x3FF;
+                                let a =
+                                    (vals[12 + lane].clamp(0.0, 1.0) * 3.0).round() as u32 & 0x3;
                                 let p = base_ptr.add((y as usize) * stride + (x as usize) * 4)
                                     as *mut u32;
                                 core::ptr::write_unaligned(
@@ -3007,24 +3025,25 @@ pub(super) fn image_write_quad_resolved(
         } else {
             unsafe { *layer_or_z4.add(lane) }
         };
-        let (y, layer, z) =
-            if img.view_type == VIEW_TYPE_BUFFER || img.view_type == VK_IMAGE_VIEW_TYPE_1D {
-                (0, 0, 0)
-            } else if is_1d_arr {
-                if ys[lane] < 0 || (ys[lane] as u32) >= layer_limit {
-                    continue;
-                }
-                (0, ys[lane] as u32, 0)
-            } else if is_3d {
-                (ys[lane], 0, z_or_l)
-            } else if is_2d_arr {
-                if z_or_l < 0 || (z_or_l as u32) >= layer_limit {
-                    continue;
-                }
-                (ys[lane], z_or_l as u32, 0)
-            } else {
-                (ys[lane], 0, 0)
-            };
+        let (y, layer, z) = if img.view_type == VIEW_TYPE_BUFFER
+            || (img.view_type == VK_IMAGE_VIEW_TYPE_1D && !is_1d_arr)
+        {
+            (0, 0, 0)
+        } else if is_1d_arr {
+            if ys[lane] < 0 || (ys[lane] as u32) >= layer_limit {
+                continue;
+            }
+            (0, ys[lane] as u32, 0)
+        } else if is_3d {
+            (ys[lane], 0, z_or_l)
+        } else if is_2d_arr {
+            if z_or_l < 0 || (z_or_l as u32) >= layer_limit {
+                continue;
+            }
+            (ys[lane], z_or_l as u32, 0)
+        } else {
+            (ys[lane], 0, 0)
+        };
         let c = [
             vals[lane],
             vals[1 * 4 + lane],
@@ -3605,6 +3624,7 @@ pub extern "C" fn vrooom_image_fetch_quad_nu(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub extern "C" fn vrooom_image_write_quad_nu(
     desc: *const DescriptorTable,
     img_sb4: *const u32,
@@ -3614,6 +3634,7 @@ pub extern "C" fn vrooom_image_write_quad_nu(
     rgba4: *const f32,
     layer_or_z4: *const i32,
     sample4: *const i32,
+    flags: u32,
 ) {
     if img_sb4.is_null() || mask4.is_null() {
         return;
@@ -3643,6 +3664,7 @@ pub extern "C" fn vrooom_image_write_quad_nu(
                 rgba4,
                 layer_or_z4,
                 sample4,
+                flags,
             );
         }
     }
@@ -3810,6 +3832,7 @@ pub unsafe extern "C" fn vrooom_image_fetch_quad_nu_ptr(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn vrooom_image_write_quad_nu_ptr(
     img_ptrs4: *const *const DescriptorImageBinding,
     x4: *const i32,
@@ -3818,6 +3841,7 @@ pub unsafe extern "C" fn vrooom_image_write_quad_nu_ptr(
     rgba4: *const f32,
     layer_or_z4: *const i32,
     sample4: *const i32,
+    flags: u32,
 ) {
     if img_ptrs4.is_null() || mask4.is_null() {
         return;
@@ -3837,7 +3861,16 @@ pub unsafe extern "C" fn vrooom_image_write_quad_nu_ptr(
                 done |= 1u8 << k;
             }
         }
-        vrooom_image_write_quad_ptr(ip, x4, y4, sub_mask.as_ptr(), rgba4, layer_or_z4, sample4);
+        vrooom_image_write_quad_ptr(
+            ip,
+            x4,
+            y4,
+            sub_mask.as_ptr(),
+            rgba4,
+            layer_or_z4,
+            sample4,
+            flags,
+        );
     }
 }
 

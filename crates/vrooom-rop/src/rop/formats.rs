@@ -25,12 +25,12 @@ use crate::types::ColorBlendState;
 
 #[inline(always)]
 pub(super) fn f32_to_u8_unorm(v: f32) -> u8 {
-    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 #[inline(always)]
 pub(super) fn f32_to_u16_unorm(v: f32) -> u16 {
-    (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
+    (v.clamp(0.0, 1.0) * 65535.0).round() as u16
 }
 
 #[inline(always)]
@@ -394,7 +394,7 @@ pub(super) unsafe fn read_rt_const<const FMT: u32>(ptr: *const u8) -> [f32; 4] {
             0.0,
             1.0,
         ],
-        sys::VK_FORMAT_R8G8B8A8_UNORM => {
+        sys::VK_FORMAT_R8G8B8A8_UNORM | sys::VK_FORMAT_A8B8G8R8_UNORM_PACK32 => {
             let p = core::slice::from_raw_parts(ptr, 4);
             [
                 p[0] as f32 / 255.0,
@@ -412,7 +412,7 @@ pub(super) unsafe fn read_rt_const<const FMT: u32>(ptr: *const u8) -> [f32; 4] {
                 p[3] as f32 / 255.0,
             ]
         }
-        sys::VK_FORMAT_R8G8B8A8_SRGB => {
+        sys::VK_FORMAT_R8G8B8A8_SRGB | sys::VK_FORMAT_A8B8G8R8_SRGB_PACK32 => {
             let p = core::slice::from_raw_parts(ptr, 4);
             [
                 srgb_u8_to_linear(p[0]),
@@ -432,7 +432,7 @@ pub(super) unsafe fn read_rt_const<const FMT: u32>(ptr: *const u8) -> [f32; 4] {
         }
         sys::VK_FORMAT_R8_SNORM => [snorm8_to_f32(*ptr), 0.0, 0.0, 1.0],
         sys::VK_FORMAT_R8G8_SNORM => [snorm8_to_f32(*ptr), snorm8_to_f32(*ptr.add(1)), 0.0, 1.0],
-        sys::VK_FORMAT_R8G8B8A8_SNORM => [
+        sys::VK_FORMAT_R8G8B8A8_SNORM | sys::VK_FORMAT_A8B8G8R8_SNORM_PACK32 => [
             snorm8_to_f32(*ptr),
             snorm8_to_f32(*ptr.add(1)),
             snorm8_to_f32(*ptr.add(2)),
@@ -702,13 +702,13 @@ pub(super) unsafe fn read_rt_const<const FMT: u32>(ptr: *const u8) -> [f32; 4] {
             0.0,
             f32::from_bits(1),
         ],
-        sys::VK_FORMAT_R8G8B8A8_UINT => [
+        sys::VK_FORMAT_R8G8B8A8_UINT | sys::VK_FORMAT_A8B8G8R8_UINT_PACK32 => [
             f32::from_bits((*ptr) as u32),
             f32::from_bits((*ptr.add(1)) as u32),
             f32::from_bits((*ptr.add(2)) as u32),
             f32::from_bits((*ptr.add(3)) as u32),
         ],
-        sys::VK_FORMAT_R8G8B8A8_SINT => [
+        sys::VK_FORMAT_R8G8B8A8_SINT | sys::VK_FORMAT_A8B8G8R8_SINT_PACK32 => [
             f32::from_bits(((*ptr) as i8 as i32) as u32),
             f32::from_bits(((*ptr.add(1)) as i8 as i32) as u32),
             f32::from_bits(((*ptr.add(2)) as i8 as i32) as u32),
@@ -786,15 +786,17 @@ pub(super) unsafe fn read_rt_const<const FMT: u32>(ptr: *const u8) -> [f32; 4] {
                 f32::from_bits(core::ptr::read_unaligned(u.add(3))),
             ]
         }
-        _ => {
-            let p = core::slice::from_raw_parts(ptr, 4);
-            [
-                p[0] as f32 / 255.0,
-                p[1] as f32 / 255.0,
-                p[2] as f32 / 255.0,
-                p[3] as f32 / 255.0,
-            ]
+        sys::VK_FORMAT_R10X6_UNORM_PACK16 => {
+            let r = ((core::ptr::read_unaligned(ptr as *const u16) >> 6) as f32) / 1023.0;
+            [r, 0.0, 0.0, 1.0]
         }
+        sys::VK_FORMAT_R10X6G10X6_UNORM_2PACK16 => {
+            let h = ptr as *const u16;
+            let r = ((core::ptr::read_unaligned(h) >> 6) as f32) / 1023.0;
+            let g = ((core::ptr::read_unaligned(h.add(1)) >> 6) as f32) / 1023.0;
+            [r, g, 0.0, 1.0]
+        }
+        _ => [0.0, 0.0, 0.0, 0.0],
     }
 }
 
@@ -903,7 +905,7 @@ pub(super) unsafe fn write_rt_const<const FMT: u32>(ptr: *mut u8, rgba: [f32; 4]
             *ptr = linear_to_srgb_u8(rgba[0]);
             *ptr.add(1) = linear_to_srgb_u8(rgba[1]);
         }
-        sys::VK_FORMAT_R8G8B8A8_UNORM => {
+        sys::VK_FORMAT_R8G8B8A8_UNORM | sys::VK_FORMAT_A8B8G8R8_UNORM_PACK32 => {
             let packed = (f32_to_u8_unorm(rgba[0]) as u32)
                 | ((f32_to_u8_unorm(rgba[1]) as u32) << 8)
                 | ((f32_to_u8_unorm(rgba[2]) as u32) << 16)
@@ -917,7 +919,7 @@ pub(super) unsafe fn write_rt_const<const FMT: u32>(ptr: *mut u8, rgba: [f32; 4]
                 | ((f32_to_u8_unorm(rgba[3]) as u32) << 24);
             core::ptr::write_unaligned(ptr as *mut u32, packed);
         }
-        sys::VK_FORMAT_R8G8B8A8_SRGB => {
+        sys::VK_FORMAT_R8G8B8A8_SRGB | sys::VK_FORMAT_A8B8G8R8_SRGB_PACK32 => {
             let packed = (linear_to_srgb_u8(rgba[0]) as u32)
                 | ((linear_to_srgb_u8(rgba[1]) as u32) << 8)
                 | ((linear_to_srgb_u8(rgba[2]) as u32) << 16)
@@ -938,7 +940,7 @@ pub(super) unsafe fn write_rt_const<const FMT: u32>(ptr: *mut u8, rgba: [f32; 4]
             *ptr = f32_to_i8_snorm(rgba[0]);
             *ptr.add(1) = f32_to_i8_snorm(rgba[1]);
         }
-        sys::VK_FORMAT_R8G8B8A8_SNORM => {
+        sys::VK_FORMAT_R8G8B8A8_SNORM | sys::VK_FORMAT_A8B8G8R8_SNORM_PACK32 => {
             let packed = (f32_to_i8_snorm(rgba[0]) as u32)
                 | ((f32_to_i8_snorm(rgba[1]) as u32) << 8)
                 | ((f32_to_i8_snorm(rgba[2]) as u32) << 16)
@@ -953,74 +955,74 @@ pub(super) unsafe fn write_rt_const<const FMT: u32>(ptr: *mut u8, rgba: [f32; 4]
             core::ptr::write_unaligned(ptr as *mut u32, packed);
         }
         sys::VK_FORMAT_R5G6B5_UNORM_PACK16 => {
-            let r = (rgba[0].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
-            let g = (rgba[1].clamp(0.0, 1.0) * 63.0 + 0.5) as u16 & 0x3F;
-            let b = (rgba[2].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
+            let r = (rgba[0].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
+            let g = (rgba[1].clamp(0.0, 1.0) * 63.0).round() as u16 & 0x3F;
+            let b = (rgba[2].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
             core::ptr::write_unaligned(ptr as *mut u16, (r << 11) | (g << 5) | b);
         }
         sys::VK_FORMAT_B5G6R5_UNORM_PACK16 => {
-            let r = (rgba[0].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
-            let g = (rgba[1].clamp(0.0, 1.0) * 63.0 + 0.5) as u16 & 0x3F;
-            let b = (rgba[2].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
+            let r = (rgba[0].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
+            let g = (rgba[1].clamp(0.0, 1.0) * 63.0).round() as u16 & 0x3F;
+            let b = (rgba[2].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
             core::ptr::write_unaligned(ptr as *mut u16, (b << 11) | (g << 5) | r);
         }
         sys::VK_FORMAT_R5G5B5A1_UNORM_PACK16 => {
-            let r = (rgba[0].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
-            let g = (rgba[1].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
-            let b = (rgba[2].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
-            let a = (rgba[3].clamp(0.0, 1.0) + 0.5) as u16 & 0x1;
+            let r = (rgba[0].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
+            let g = (rgba[1].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
+            let b = (rgba[2].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
+            let a = rgba[3].clamp(0.0, 1.0).round() as u16 & 0x1;
             core::ptr::write_unaligned(ptr as *mut u16, (r << 11) | (g << 6) | (b << 1) | a);
         }
         sys::VK_FORMAT_B5G5R5A1_UNORM_PACK16 => {
-            let r = (rgba[0].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
-            let g = (rgba[1].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
-            let b = (rgba[2].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
-            let a = (rgba[3].clamp(0.0, 1.0) + 0.5) as u16 & 0x1;
+            let r = (rgba[0].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
+            let g = (rgba[1].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
+            let b = (rgba[2].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
+            let a = rgba[3].clamp(0.0, 1.0).round() as u16 & 0x1;
             core::ptr::write_unaligned(ptr as *mut u16, (b << 11) | (g << 6) | (r << 1) | a);
         }
         sys::VK_FORMAT_A1R5G5B5_UNORM_PACK16 => {
-            let r = (rgba[0].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
-            let g = (rgba[1].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
-            let b = (rgba[2].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
-            let a = (rgba[3].clamp(0.0, 1.0) + 0.5) as u16 & 0x1;
+            let r = (rgba[0].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
+            let g = (rgba[1].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
+            let b = (rgba[2].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
+            let a = rgba[3].clamp(0.0, 1.0).round() as u16 & 0x1;
             core::ptr::write_unaligned(ptr as *mut u16, (a << 15) | (r << 10) | (g << 5) | b);
         }
         sys::VK_FORMAT_A1B5G5R5_UNORM_PACK16 => {
-            let r = (rgba[0].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
-            let g = (rgba[1].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
-            let b = (rgba[2].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1F;
-            let a = (rgba[3].clamp(0.0, 1.0) + 0.5) as u16 & 0x1;
+            let r = (rgba[0].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
+            let g = (rgba[1].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
+            let b = (rgba[2].clamp(0.0, 1.0) * 31.0).round() as u16 & 0x1F;
+            let a = rgba[3].clamp(0.0, 1.0).round() as u16 & 0x1;
             core::ptr::write_unaligned(ptr as *mut u16, (a << 15) | (b << 10) | (g << 5) | r);
         }
         sys::VK_FORMAT_A8_UNORM => {
             *ptr = f32_to_u8_unorm(rgba[3]);
         }
         sys::VK_FORMAT_R4G4B4A4_UNORM_PACK16 => {
-            let r = (rgba[0].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
-            let g = (rgba[1].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
-            let b = (rgba[2].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
-            let a = (rgba[3].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
+            let r = (rgba[0].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
+            let g = (rgba[1].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
+            let b = (rgba[2].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
+            let a = (rgba[3].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
             core::ptr::write_unaligned(ptr as *mut u16, (r << 12) | (g << 8) | (b << 4) | a);
         }
         sys::VK_FORMAT_B4G4R4A4_UNORM_PACK16 => {
-            let r = (rgba[0].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
-            let g = (rgba[1].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
-            let b = (rgba[2].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
-            let a = (rgba[3].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
+            let r = (rgba[0].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
+            let g = (rgba[1].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
+            let b = (rgba[2].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
+            let a = (rgba[3].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
             core::ptr::write_unaligned(ptr as *mut u16, (b << 12) | (g << 8) | (r << 4) | a);
         }
         sys::VK_FORMAT_A4R4G4B4_UNORM_PACK16 => {
-            let r = (rgba[0].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
-            let g = (rgba[1].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
-            let b = (rgba[2].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
-            let a = (rgba[3].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
+            let r = (rgba[0].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
+            let g = (rgba[1].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
+            let b = (rgba[2].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
+            let a = (rgba[3].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
             core::ptr::write_unaligned(ptr as *mut u16, (a << 12) | (r << 8) | (g << 4) | b);
         }
         sys::VK_FORMAT_A4B4G4R4_UNORM_PACK16 => {
-            let r = (rgba[0].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
-            let g = (rgba[1].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
-            let b = (rgba[2].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
-            let a = (rgba[3].clamp(0.0, 1.0) * 15.0 + 0.5) as u16 & 0xF;
+            let r = (rgba[0].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
+            let g = (rgba[1].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
+            let b = (rgba[2].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
+            let a = (rgba[3].clamp(0.0, 1.0) * 15.0).round() as u16 & 0xF;
             core::ptr::write_unaligned(ptr as *mut u16, (a << 12) | (b << 8) | (g << 4) | r);
         }
         sys::VK_FORMAT_A2R10G10B10_UINT_PACK32 => {
@@ -1038,17 +1040,17 @@ pub(super) unsafe fn write_rt_const<const FMT: u32>(ptr: *mut u8, rgba: [f32; 4]
             core::ptr::write_unaligned(ptr as *mut u32, r | (g << 10) | (b << 20) | (a << 30));
         }
         sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32 => {
-            let r = (rgba[0].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3FF;
-            let g = (rgba[1].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3FF;
-            let b = (rgba[2].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3FF;
-            let a = (rgba[3].clamp(0.0, 1.0) * 3.0 + 0.5) as u32 & 0x3;
+            let r = (rgba[0].clamp(0.0, 1.0) * 1023.0).round() as u32 & 0x3FF;
+            let g = (rgba[1].clamp(0.0, 1.0) * 1023.0).round() as u32 & 0x3FF;
+            let b = (rgba[2].clamp(0.0, 1.0) * 1023.0).round() as u32 & 0x3FF;
+            let a = (rgba[3].clamp(0.0, 1.0) * 3.0).round() as u32 & 0x3;
             core::ptr::write_unaligned(ptr as *mut u32, r | (g << 10) | (b << 20) | (a << 30));
         }
         sys::VK_FORMAT_A2R10G10B10_UNORM_PACK32 => {
-            let r = (rgba[0].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3FF;
-            let g = (rgba[1].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3FF;
-            let b = (rgba[2].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3FF;
-            let a = (rgba[3].clamp(0.0, 1.0) * 3.0 + 0.5) as u32 & 0x3;
+            let r = (rgba[0].clamp(0.0, 1.0) * 1023.0).round() as u32 & 0x3FF;
+            let g = (rgba[1].clamp(0.0, 1.0) * 1023.0).round() as u32 & 0x3FF;
+            let b = (rgba[2].clamp(0.0, 1.0) * 1023.0).round() as u32 & 0x3FF;
+            let a = (rgba[3].clamp(0.0, 1.0) * 3.0).round() as u32 & 0x3;
             core::ptr::write_unaligned(ptr as *mut u32, b | (g << 10) | (r << 20) | (a << 30));
         }
         sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32 => {
@@ -1127,7 +1129,10 @@ pub(super) unsafe fn write_rt_const<const FMT: u32>(ptr: *mut u8, rgba: [f32; 4]
             *ptr = rgba[0].to_bits() as u8;
             *ptr.add(1) = rgba[1].to_bits() as u8;
         }
-        sys::VK_FORMAT_R8G8B8A8_UINT | sys::VK_FORMAT_R8G8B8A8_SINT => {
+        sys::VK_FORMAT_R8G8B8A8_UINT
+        | sys::VK_FORMAT_R8G8B8A8_SINT
+        | sys::VK_FORMAT_A8B8G8R8_UINT_PACK32
+        | sys::VK_FORMAT_A8B8G8R8_SINT_PACK32 => {
             let packed = (rgba[0].to_bits() & 0xFF)
                 | ((rgba[1].to_bits() & 0xFF) << 8)
                 | ((rgba[2].to_bits() & 0xFF) << 16)
@@ -1164,13 +1169,30 @@ pub(super) unsafe fn write_rt_const<const FMT: u32>(ptr: *mut u8, rgba: [f32; 4]
             core::ptr::write_unaligned(u.add(2), rgba[2].to_bits());
             core::ptr::write_unaligned(u.add(3), rgba[3].to_bits());
         }
-        _ => {
-            let packed = (f32_to_u8_unorm(rgba[0]) as u32)
-                | ((f32_to_u8_unorm(rgba[1]) as u32) << 8)
-                | ((f32_to_u8_unorm(rgba[2]) as u32) << 16)
-                | ((f32_to_u8_unorm(rgba[3]) as u32) << 24);
-            core::ptr::write_unaligned(ptr as *mut u32, packed);
+        sys::VK_FORMAT_R10X6_UNORM_PACK16 => {
+            let v = if rgba[0].is_nan() {
+                0u16
+            } else {
+                (rgba[0].clamp(0.0, 1.0) * 1023.0).round() as u16
+            };
+            core::ptr::write_unaligned(ptr as *mut u16, v << 6);
         }
+        sys::VK_FORMAT_R10X6G10X6_UNORM_2PACK16 => {
+            let h = ptr as *mut u16;
+            let r = if rgba[0].is_nan() {
+                0u16
+            } else {
+                (rgba[0].clamp(0.0, 1.0) * 1023.0).round() as u16
+            };
+            let g = if rgba[1].is_nan() {
+                0u16
+            } else {
+                (rgba[1].clamp(0.0, 1.0) * 1023.0).round() as u16
+            };
+            core::ptr::write_unaligned(h, r << 6);
+            core::ptr::write_unaligned(h.add(1), g << 6);
+        }
+        _ => {}
     }
 }
 
@@ -1209,6 +1231,7 @@ pub(super) fn encode_src_channels_const<const FMT: u32>(src: [f32; 4]) -> [u32; 
         | sys::VK_FORMAT_A8_UNORM
         | sys::VK_FORMAT_R8G8_UNORM
         | sys::VK_FORMAT_R8G8B8A8_UNORM
+        | sys::VK_FORMAT_A8B8G8R8_UNORM_PACK32
         | sys::VK_FORMAT_B8G8R8A8_UNORM => [
             f32_to_u8_unorm(src[0]) as u32,
             f32_to_u8_unorm(src[1]) as u32,
@@ -1218,6 +1241,7 @@ pub(super) fn encode_src_channels_const<const FMT: u32>(src: [f32; 4]) -> [u32; 
         sys::VK_FORMAT_R8_SNORM
         | sys::VK_FORMAT_R8G8_SNORM
         | sys::VK_FORMAT_R8G8B8A8_SNORM
+        | sys::VK_FORMAT_A8B8G8R8_SNORM_PACK32
         | sys::VK_FORMAT_B8G8R8A8_SNORM => [
             f32_to_i8_snorm(src[0]) as u32,
             f32_to_i8_snorm(src[1]) as u32,
@@ -1233,10 +1257,10 @@ pub(super) fn encode_src_channels_const<const FMT: u32>(src: [f32; 4]) -> [u32; 
             f32_to_i16_snorm(src[3]) as u32,
         ],
         sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32 | sys::VK_FORMAT_A2R10G10B10_UNORM_PACK32 => [
-            (src[0].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3FF,
-            (src[1].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3FF,
-            (src[2].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3FF,
-            (src[3].clamp(0.0, 1.0) * 3.0 + 0.5) as u32 & 0x3,
+            (src[0].clamp(0.0, 1.0) * 1023.0).round() as u32 & 0x3FF,
+            (src[1].clamp(0.0, 1.0) * 1023.0).round() as u32 & 0x3FF,
+            (src[2].clamp(0.0, 1.0) * 1023.0).round() as u32 & 0x3FF,
+            (src[3].clamp(0.0, 1.0) * 3.0).round() as u32 & 0x3,
         ],
         sys::VK_FORMAT_A2B10G10R10_UINT_PACK32 | sys::VK_FORMAT_A2R10G10B10_UINT_PACK32 => [
             src[0].to_bits() & 0x3FF,
@@ -1248,25 +1272,25 @@ pub(super) fn encode_src_channels_const<const FMT: u32>(src: [f32; 4]) -> [u32; 
         | sys::VK_FORMAT_B4G4R4A4_UNORM_PACK16
         | sys::VK_FORMAT_A4R4G4B4_UNORM_PACK16
         | sys::VK_FORMAT_A4B4G4R4_UNORM_PACK16 => [
-            (src[0].clamp(0.0, 1.0) * 15.0 + 0.5) as u32 & 0xF,
-            (src[1].clamp(0.0, 1.0) * 15.0 + 0.5) as u32 & 0xF,
-            (src[2].clamp(0.0, 1.0) * 15.0 + 0.5) as u32 & 0xF,
-            (src[3].clamp(0.0, 1.0) * 15.0 + 0.5) as u32 & 0xF,
+            (src[0].clamp(0.0, 1.0) * 15.0).round() as u32 & 0xF,
+            (src[1].clamp(0.0, 1.0) * 15.0).round() as u32 & 0xF,
+            (src[2].clamp(0.0, 1.0) * 15.0).round() as u32 & 0xF,
+            (src[3].clamp(0.0, 1.0) * 15.0).round() as u32 & 0xF,
         ],
         sys::VK_FORMAT_R5G6B5_UNORM_PACK16 | sys::VK_FORMAT_B5G6R5_UNORM_PACK16 => [
-            (src[0].clamp(0.0, 1.0) * 31.0 + 0.5) as u32 & 0x1F,
-            (src[1].clamp(0.0, 1.0) * 63.0 + 0.5) as u32 & 0x3F,
-            (src[2].clamp(0.0, 1.0) * 31.0 + 0.5) as u32 & 0x1F,
+            (src[0].clamp(0.0, 1.0) * 31.0).round() as u32 & 0x1F,
+            (src[1].clamp(0.0, 1.0) * 63.0).round() as u32 & 0x3F,
+            (src[2].clamp(0.0, 1.0) * 31.0).round() as u32 & 0x1F,
             0,
         ],
         sys::VK_FORMAT_R5G5B5A1_UNORM_PACK16
         | sys::VK_FORMAT_B5G5R5A1_UNORM_PACK16
         | sys::VK_FORMAT_A1R5G5B5_UNORM_PACK16
         | sys::VK_FORMAT_A1B5G5R5_UNORM_PACK16 => [
-            (src[0].clamp(0.0, 1.0) * 31.0 + 0.5) as u32 & 0x1F,
-            (src[1].clamp(0.0, 1.0) * 31.0 + 0.5) as u32 & 0x1F,
-            (src[2].clamp(0.0, 1.0) * 31.0 + 0.5) as u32 & 0x1F,
-            (src[3].clamp(0.0, 1.0) + 0.5) as u32 & 0x1,
+            (src[0].clamp(0.0, 1.0) * 31.0).round() as u32 & 0x1F,
+            (src[1].clamp(0.0, 1.0) * 31.0).round() as u32 & 0x1F,
+            (src[2].clamp(0.0, 1.0) * 31.0).round() as u32 & 0x1F,
+            src[3].clamp(0.0, 1.0).round() as u32 & 0x1,
         ],
         sys::VK_FORMAT_R16_UNORM
         | sys::VK_FORMAT_R16G16_UNORM
@@ -1281,7 +1305,9 @@ pub(super) fn encode_src_channels_const<const FMT: u32>(src: [f32; 4]) -> [u32; 
         | sys::VK_FORMAT_R8G8_UINT
         | sys::VK_FORMAT_R8G8_SINT
         | sys::VK_FORMAT_R8G8B8A8_UINT
-        | sys::VK_FORMAT_R8G8B8A8_SINT => [
+        | sys::VK_FORMAT_R8G8B8A8_SINT
+        | sys::VK_FORMAT_A8B8G8R8_UINT_PACK32
+        | sys::VK_FORMAT_A8B8G8R8_SINT_PACK32 => [
             src[0].to_bits() & 0xFF,
             src[1].to_bits() & 0xFF,
             src[2].to_bits() & 0xFF,
@@ -1712,7 +1738,7 @@ pub(super) fn eval_blend_factor_rgb(
         sys::VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR => [1.0 - bc[0], 1.0 - bc[1], 1.0 - bc[2]],
         sys::VK_BLEND_FACTOR_CONSTANT_ALPHA => [bc[3]; 3],
         sys::VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA => [1.0 - bc[3]; 3],
-        sys::VK_BLEND_FACTOR_SRC_ALPHA_SATURATE => [src[3].min(1.0 - dst[3]); 3],
+        sys::VK_BLEND_FACTOR_SRC_ALPHA_SATURATE => [min_nan_safe(src[3], 1.0 - dst[3]); 3],
         sys::VK_BLEND_FACTOR_SRC1_COLOR => [src1[0], src1[1], src1[2]],
         sys::VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR => [1.0 - src1[0], 1.0 - src1[1], 1.0 - src1[2]],
         sys::VK_BLEND_FACTOR_SRC1_ALPHA => [src1[3]; 3],
@@ -1751,14 +1777,51 @@ pub(super) fn eval_blend_factor_a(
     }
 }
 
+/// IEEE-754 minNum / maxNum safe for signaling NaNs on both x86-64 and AArch64 NEON
+/// (where `f32::min`/`f32::max` lower to `FMINNM`/`FMAXNM` and quiet `sNaN` instead of
+/// returning the non-NaN operand).
+#[inline(always)]
+fn min_nan_safe(a: f32, b: f32) -> f32 {
+    if a.is_nan() {
+        if b.is_nan() {
+            f32::NAN
+        } else {
+            b
+        }
+    } else if b.is_nan() {
+        a
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+#[inline(always)]
+fn max_nan_safe(a: f32, b: f32) -> f32 {
+    if a.is_nan() {
+        if b.is_nan() {
+            f32::NAN
+        } else {
+            b
+        }
+    } else if b.is_nan() {
+        a
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
 #[inline(always)]
 pub(super) fn apply_blend_op(op: sys::VkBlendOp, s: f32, d: f32) -> f32 {
     match op {
         sys::VK_BLEND_OP_ADD => s + d,
         sys::VK_BLEND_OP_SUBTRACT => s - d,
         sys::VK_BLEND_OP_REVERSE_SUBTRACT => d - s,
-        sys::VK_BLEND_OP_MIN => s.min(d),
-        sys::VK_BLEND_OP_MAX => s.max(d),
+        sys::VK_BLEND_OP_MIN => min_nan_safe(s, d),
+        sys::VK_BLEND_OP_MAX => max_nan_safe(s, d),
         _ => s + d,
     }
 }
@@ -2051,6 +2114,12 @@ pub fn write_color_pixel_fast(ptr: *mut u8, format: sys::VkFormat, rgba: [f32; 4
             sys::VK_FORMAT_R32G32B32A32_SINT => {
                 write_rt_const::<{ sys::VK_FORMAT_R32G32B32A32_SINT }>(ptr, rgba)
             }
+            sys::VK_FORMAT_R10X6_UNORM_PACK16 => {
+                write_rt_const::<{ sys::VK_FORMAT_R10X6_UNORM_PACK16 }>(ptr, rgba)
+            }
+            sys::VK_FORMAT_R10X6G10X6_UNORM_2PACK16 => {
+                write_rt_const::<{ sys::VK_FORMAT_R10X6G10X6_UNORM_2PACK16 }>(ptr, rgba)
+            }
             _ => {}
         }
     }
@@ -2256,5 +2325,60 @@ mod tests {
         assert_eq!(encode_ufloat_n(-1.0, 5), 0);
         assert_eq!(encode_ufloat_n(f32::NEG_INFINITY, 5), 0);
         assert_eq!(encode_ufloat_n(1.0, 5), 0x1E0);
+    }
+
+    #[test]
+    fn r10x6_roundtrip_half_step_rounding_and_snan_blend_ops() {
+        use super::*;
+        // P1-7: R10X6 & R10X6G10X6 clear/write round-trip.
+        let mut buf = [0u8; 4];
+        write_color_pixel_fast(
+            buf.as_mut_ptr(),
+            sys::VK_FORMAT_R10X6_UNORM_PACK16,
+            [0.5, 0.25, 0.75, 1.0],
+        );
+        let r1 = read_color_pixel_fast(buf.as_ptr(), sys::VK_FORMAT_R10X6_UNORM_PACK16);
+        assert!(
+            (r1[0] - (512.0 / 1023.0)).abs() < 1e-4,
+            "R10X6 got {:?}",
+            r1
+        );
+        write_color_pixel_fast(
+            buf.as_mut_ptr(),
+            sys::VK_FORMAT_R10X6G10X6_UNORM_2PACK16,
+            [0.25, 0.75, 0.0, 1.0],
+        );
+        let r2 = read_color_pixel_fast(buf.as_ptr(), sys::VK_FORMAT_R10X6G10X6_UNORM_2PACK16);
+        assert!(
+            (r2[0] - (256.0 / 1023.0)).abs() < 1e-4 && (r2[1] - (767.0 / 1023.0)).abs() < 1e-4,
+            "R10X6G10X6 got {:?}",
+            r2
+        );
+
+        // P1-8: Half-step predecessor values must not double-round up to 1.
+        assert_eq!(f32_to_u8_unorm(f32::from_bits(0x3B00_8080)), 0);
+        let mut a2b10 = [0u8; 4];
+        write_color_pixel_fast(
+            a2b10.as_mut_ptr(),
+            sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+            [0.0, 0.0, 0.0, f32::from_bits(0x3E2A_AAAA)],
+        );
+        assert_eq!(u32::from_le_bytes(a2b10) >> 30, 0);
+
+        // P1-10: sNaN-safe MIN/MAX and SRC_ALPHA_SATURATE on float RTs.
+        let snan = f32::from_bits(0x7F80_0001);
+        assert_eq!(apply_blend_op(sys::VK_BLEND_OP_MIN, snan, 0.5), 0.5);
+        assert_eq!(apply_blend_op(sys::VK_BLEND_OP_MIN, 0.5, snan), 0.5);
+        assert_eq!(apply_blend_op(sys::VK_BLEND_OP_MAX, snan, 0.5), 0.5);
+        assert_eq!(apply_blend_op(sys::VK_BLEND_OP_MAX, 0.5, snan), 0.5);
+        assert!(apply_blend_op(sys::VK_BLEND_OP_MIN, snan, snan).is_nan());
+        let sat = eval_blend_factor_rgb(
+            sys::VK_BLEND_FACTOR_SRC_ALPHA_SATURATE,
+            [0.0, 0.0, 0.0, snan],
+            [0.0; 4],
+            [0.0, 0.0, 0.0, 0.25],
+            [0.0; 4],
+        );
+        assert_eq!(sat, [0.75; 3]);
     }
 }

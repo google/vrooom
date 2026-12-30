@@ -400,9 +400,9 @@ pub fn srgb_u8_to_linear(v: u8) -> f32 {
 pub fn linear_to_srgb_u8(v: f32) -> u8 {
     let c = v.clamp(0.0, 1.0);
     if c <= 0.0031308 {
-        return (c * (12.92 * 255.0) + 0.5) as u8;
+        return (c * (12.92 * 255.0)).round() as u8;
     }
-    let idx = (c * 16383.0 + 0.5) as usize;
+    let idx = (c * 16383.0).round() as usize;
     LINEAR_TO_SRGB_LUT.get_or_init(init_linear_to_srgb)[idx.min(16383)]
 }
 
@@ -467,5 +467,7 @@ mod tests {
         }
         assert_eq!(linear_to_srgb_u8(-1.0), 0);
         assert_eq!(linear_to_srgb_u8(2.0), 255);
+        // P1-8 half-step predecessor must not double-round up to 1.
+        assert_eq!(linear_to_srgb_u8(f32::from_bits(0x391F_22B3)), 0);
     }
 }

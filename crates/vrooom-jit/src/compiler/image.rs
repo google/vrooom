@@ -1908,6 +1908,7 @@ impl<'a> WaveLowerer<'a> {
         let can_inline_write = !is_db_op
             && dyn_binding.is_none()
             && (set as usize) < MAX_DESCRIPTOR_SETS
+            && dim == 1
             && !is_3d
             && !is_cube
             && !is_arrayed
@@ -1994,6 +1995,18 @@ impl<'a> WaveLowerer<'a> {
             self.fb.ins().iconst(self.ptr_ty, 0)
         };
 
+        let mut write_flags = 0u32;
+        if is_arrayed {
+            write_flags |= SAMPLE_FLAG_ARRAYED;
+        }
+        match dim {
+            0 => write_flags |= SAMPLE_FLAG_DIM_1D,
+            2 => write_flags |= SAMPLE_FLAG_DIM_3D,
+            3 => write_flags |= SAMPLE_FLAG_DIM_CUBE,
+            _ => {}
+        }
+        let write_flags_v = self.fb.ins().iconst(types::I32, write_flags as i64);
+
         if is_db_op {
             if dyn_binding.is_some() {
                 let (img_ptrs4_ptr, _) =
@@ -2008,6 +2021,7 @@ impl<'a> WaveLowerer<'a> {
                         rgba4_ptr,
                         layer_ptr,
                         sample_ptr,
+                        write_flags_v,
                     ],
                 );
             } else {
@@ -2015,7 +2029,14 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.ins().call(
                     self.math.image_write_db,
                     &[
-                        img_ptr, x4_ptr, y4_ptr, mask4_ptr, rgba4_ptr, layer_ptr, sample_ptr,
+                        img_ptr,
+                        x4_ptr,
+                        y4_ptr,
+                        mask4_ptr,
+                        rgba4_ptr,
+                        layer_ptr,
+                        sample_ptr,
+                        write_flags_v,
                     ],
                 );
             }
@@ -2039,6 +2060,7 @@ impl<'a> WaveLowerer<'a> {
                     rgba4_ptr,
                     layer_ptr,
                     sample_ptr,
+                    write_flags_v,
                 ],
             );
         } else {
@@ -2054,6 +2076,7 @@ impl<'a> WaveLowerer<'a> {
                     rgba4_ptr,
                     layer_ptr,
                     sample_ptr,
+                    write_flags_v,
                 ],
             );
         }
@@ -2903,6 +2926,8 @@ impl<'a> WaveLowerer<'a> {
         let av_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, av, 2);
         let un_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, unnorm, 0);
         let yc_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, ycbcr_en, 0);
+        let st_bits = self.fb.ins().band_imm_u(hdr.aspect_mask_i32, 4);
+        let no_stencil = self.fb.ins().icmp_imm_u(IntCC::Equal, st_bits, 0);
         let mut base_ok = if ox.unsigned_abs() <= 16384 && oy.unsigned_abs() <= 16384 {
             self.fb.ins().band(hdr.common_ok_i8, samp_valid)
         } else {
@@ -2912,6 +2937,7 @@ impl<'a> WaveLowerer<'a> {
         base_ok = self.fb.ins().band(base_ok, av_ok);
         base_ok = self.fb.ins().band(base_ok, un_ok);
         base_ok = self.fb.ins().band(base_ok, yc_ok);
+        base_ok = self.fb.ins().band(base_ok, no_stencil);
 
         let is_r8 = if const_comp == 0 {
             let f9 = self.fb.ins().icmp_imm_u(IntCC::Equal, hdr.format_i32, 9); // R8_UNORM
@@ -3801,8 +3827,12 @@ impl<'a> WaveLowerer<'a> {
             let half = this.splat_f32(0.5);
             let c0 = this.fb.ins().fmax(v, z);
             let c = this.fb.ins().fmin(c0, one);
-            let sc = this.fast_fma(c, s255, half);
-            this.fb.ins().fcvt_to_uint_sat(types::I32X4, sc)
+            let sc = this.fb.ins().fmul(c, s255);
+            let fl = this.fb.ins().floor(sc);
+            let frac = this.fb.ins().fsub(sc, fl);
+            let up = this.fb.ins().fcmp(FloatCC::GreaterThanOrEqual, frac, half);
+            let fl_i = this.fb.ins().fcvt_to_uint_sat(types::I32X4, fl);
+            this.fb.ins().isub(fl_i, up)
         };
 
         let want_r8 = spv_fmt == 0 || spv_fmt == 15;
@@ -3910,8 +3940,12 @@ impl<'a> WaveLowerer<'a> {
                 let cl = |this: &mut Self, v: Value, scale: Value| -> Value {
                     let c0 = this.fb.ins().fmax(v, z);
                     let c = this.fb.ins().fmin(c0, one);
-                    let sc = this.fast_fma(c, scale, half);
-                    this.fb.ins().fcvt_to_uint_sat(types::I32X4, sc)
+                    let sc = this.fb.ins().fmul(c, scale);
+                    let fl = this.fb.ins().floor(sc);
+                    let frac = this.fb.ins().fsub(sc, fl);
+                    let up = this.fb.ins().fcmp(FloatCC::GreaterThanOrEqual, frac, half);
+                    let fl_i = this.fb.ins().fcvt_to_uint_sat(types::I32X4, fl);
+                    this.fb.ins().isub(fl_i, up)
                 };
                 let r10 = cl(s, rgba[0], s1023);
                 let g10 = cl(s, rgba[1], s1023);
@@ -3963,6 +3997,7 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.ins().store(mf, cv, rgba4_ptr, (c * 16) as i32);
             }
             let img_sb_v = self.emit_sb_i32(set, binding, None);
+            let zero_flags = self.fb.ins().iconst(types::I32, 0);
             self.fb.ins().call(
                 self.math.image_write,
                 &[
@@ -3974,6 +4009,7 @@ impl<'a> WaveLowerer<'a> {
                     rgba4_ptr,
                     null_ptr,
                     null_ptr,
+                    zero_flags,
                 ],
             );
             self.fb.ins().jump(join_blk, &[]);
@@ -4104,6 +4140,12 @@ impl<'a> WaveLowerer<'a> {
             img_ptr,
             offset_of!(DescriptorImageBinding, samples) as i32,
         );
+        let aspect_mask_i32 = self.fb.ins().uload8(
+            types::I32,
+            ro,
+            img_ptr,
+            offset_of!(DescriptorImageBinding, aspect_mask) as i32,
+        );
 
         let min_f = self.fb.ins().load(
             types::I8,
@@ -4191,6 +4233,9 @@ impl<'a> WaveLowerer<'a> {
         ok = self.fb.ins().band(ok, c_fmt);
         let c_bpp = self.fb.ins().icmp_imm_u(IntCC::Equal, bpp_i32, 4);
         ok = self.fb.ins().band(ok, c_bpp);
+        let st_bits = self.fb.ins().band_imm_u(aspect_mask_i32, 4);
+        let c_no_stencil = self.fb.ins().icmp_imm_u(IntCC::Equal, st_bits, 0);
+        ok = self.fb.ins().band(ok, c_no_stencil);
         let sw_z = self.fb.ins().icmp_imm_u(IntCC::Equal, swiz_u32, 0);
         let sw_id = self
             .fb

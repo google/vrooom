@@ -3010,6 +3010,9 @@ impl CpTokenSink<'_> {
                                                     &rast_opts,
                                                     target_slot,
                                                 );
+                                            } else if is_strip_topo {
+                                                // Vulkan §26.5.2: clipping out a strip segment resets stipple counter.
+                                                stipple_counter = 0.0;
                                             }
                                         }
                                     }

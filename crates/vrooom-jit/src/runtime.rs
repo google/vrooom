@@ -1590,6 +1590,7 @@ pub unsafe extern "C" fn vrooom_image_fetch_quad_nu_db(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn vrooom_image_write_quad_db(
     img: *const DescriptorImageBinding,
     x4: *const i32,
@@ -1598,6 +1599,7 @@ pub unsafe extern "C" fn vrooom_image_write_quad_db(
     rgba4: *const f32,
     layer_or_z4: *const i32,
     sample4: *const i32,
+    flags: u32,
 ) {
     #[cfg(feature = "hardened")]
     {
@@ -1610,6 +1612,7 @@ pub unsafe extern "C" fn vrooom_image_write_quad_db(
             rgba4,
             layer_or_z4,
             sample4,
+            flags,
         );
     }
     #[cfg(not(feature = "hardened"))]
@@ -1622,10 +1625,12 @@ pub unsafe extern "C" fn vrooom_image_write_quad_db(
             rgba4,
             layer_or_z4,
             sample4,
+            flags,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn vrooom_image_write_quad_nu_db(
     img_ptrs4: *const *const DescriptorImageBinding,
     x4: *const i32,
@@ -1634,6 +1639,7 @@ pub unsafe extern "C" fn vrooom_image_write_quad_nu_db(
     rgba4: *const f32,
     layer_or_z4: *const i32,
     sample4: *const i32,
+    flags: u32,
 ) {
     #[cfg(feature = "hardened")]
     {
@@ -1652,6 +1658,7 @@ pub unsafe extern "C" fn vrooom_image_write_quad_nu_db(
             rgba4,
             layer_or_z4,
             sample4,
+            flags,
         );
     }
     #[cfg(not(feature = "hardened"))]
@@ -1664,6 +1671,7 @@ pub unsafe extern "C" fn vrooom_image_write_quad_nu_db(
             rgba4,
             layer_or_z4,
             sample4,
+            flags,
         );
     }
 }

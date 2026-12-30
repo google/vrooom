@@ -53,7 +53,7 @@ pub use quad_fast::{
     vrooom_sample_2d_mip_rgba8_swizzled, vrooom_sample_2d_quad_fast_ptr,
     vrooom_sample_2d_quad_uniform_dyn, vrooom_sample_2d_single_mip_cached,
     vrooom_sample_2d_single_mip_fast, vrooom_sample_2d_single_mip_swizzled,
-    vrooom_sample_wave_astc_unorm, vrooom_sample_wave_compressed_8bit, vrooom_sample_wave_dynamic,
+    vrooom_sample_wave_astc, vrooom_sample_wave_compressed_8bit, vrooom_sample_wave_dynamic,
     vrooom_sample_wave_fallback, vrooom_sample_wave_kill, vrooom_sample_wave_rgba8_aniso,
 };
 pub use scalar_ops::{
@@ -159,6 +159,7 @@ pub(super) const VK_IMAGE_ASPECT_STENCIL_BIT: u32 = 0x0000_0004;
 
 // VkImageViewType constants
 pub(super) const VK_IMAGE_VIEW_TYPE_1D: u8 = 0;
+pub(super) const VK_IMAGE_VIEW_TYPE_2D: u8 = 1;
 pub(super) const VK_IMAGE_VIEW_TYPE_3D: u8 = 2;
 pub(super) const VK_IMAGE_VIEW_TYPE_CUBE: u8 = 3;
 pub(super) const VK_IMAGE_VIEW_TYPE_1D_ARRAY: u8 = 4;

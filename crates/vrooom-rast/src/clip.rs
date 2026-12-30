@@ -476,7 +476,7 @@ fn clip_triangle_vulkan_planes(
 }
 
 /// Outline clip for `VK_POLYGON_MODE_LINE` / `POINT`: clips against `w > 0`, Z near/far
-/// (when `!depth_clamp`), and user `ClipDistance` planes, while skipping XY viewport planes
+/// (when `!disable_z_clip`), and user `ClipDistance` planes, while skipping XY viewport planes
 /// so crossing a viewport edge never synthesizes spurious border edges or vertices (matching
 /// Vulkan §26.7 / §27.1 and Mesa Lavapipe). Every output vertex carries the provoking-vertex
 /// bits of `flat` varyings. When clipping was needed, coincident neighbours left by on-plane
@@ -488,7 +488,7 @@ pub fn clip_polygon_outline_vulkan(
     v2: &ClipVertex,
     active_varyings: usize,
     viewport: &Viewport,
-    depth_clamp: bool,
+    disable_z_clip: bool,
     clip_dist_count: usize,
     cull_dist_count: usize,
     flat_mask: u128,
@@ -501,7 +501,7 @@ pub fn clip_polygon_outline_vulkan(
         v1,
         v2,
         active_varyings,
-        depth_clamp,
+        disable_z_clip,
         neg1,
         clip_dist_count,
         cull_dist_count,
@@ -522,7 +522,7 @@ pub fn clip_polygon_outline_vulkan(
     }
     let n_clip = clip_dist_count.min(MAX_CLIP_DISTANCES);
     let inside = [v0, v1, v2].iter().all(|v| {
-        (clip_outcode_opts(v.pos, depth_clamp, neg1) & !0x0F) == 0
+        (clip_outcode_opts(v.pos, disable_z_clip, neg1) & !0x0F) == 0
             && v.clip_dist[..n_clip].iter().all(|&d| d >= 0.0)
     });
     if inside {
@@ -840,13 +840,15 @@ pub fn expand_outline_edge_vulkan(
         }
         (pos, vars)
     };
+    // Vulkan §26.5.2: clipping the start of a segment resets the stipple counter.
+    let eff_stipple_base = if t0 > 0.0 { 0.0 } else { stipple_base };
     line_quad(
         interp_vert(t0),
         interp_vert(t1),
         viewport,
         line_width,
         line_mode,
-        stipple_base,
+        eff_stipple_base,
     )
 }
 
@@ -918,7 +920,7 @@ pub fn clip_and_expand_line_vulkan_mode(
     active_varyings: usize,
     viewport: &Viewport,
     line_width: f32,
-    depth_clamp: bool,
+    disable_z_clip: bool,
     clip_dist_count: usize,
     cull_dist_count: usize,
     line_mode: u32,
@@ -930,7 +932,7 @@ pub fn clip_and_expand_line_vulkan_mode(
         active_varyings,
         viewport,
         line_width,
-        depth_clamp,
+        disable_z_clip,
         clip_dist_count,
         cull_dist_count,
         line_mode,
@@ -950,7 +952,7 @@ pub fn clip_and_expand_line_vulkan_with_interp(
     active_varyings: usize,
     viewport: &Viewport,
     line_width: f32,
-    depth_clamp: bool,
+    disable_z_clip: bool,
     clip_dist_count: usize,
     cull_dist_count: usize,
     line_mode: u32,
@@ -968,7 +970,7 @@ pub fn clip_and_expand_line_vulkan_with_interp(
         }
     }
     let n_clip = clip_dist_count.min(MAX_CLIP_DISTANCES);
-    let base_planes = if depth_clamp { 5usize } else { 6usize };
+    let base_planes = if disable_z_clip { 5usize } else { 6usize };
     let total_planes = base_planes + n_clip;
 
     let neg1 = viewport.negative_one_to_one;
@@ -978,10 +980,10 @@ pub fn clip_and_expand_line_vulkan_with_interp(
             1 => v.pos[3] - v.pos[0],
             2 => v.pos[1] + v.pos[3],
             3 => v.pos[3] - v.pos[1],
-            4 if depth_clamp => v.pos[3] - 1e-6,
+            4 if disable_z_clip => v.pos[3] - 1e-6,
             4 if neg1 => v.pos[2] + v.pos[3],
             4 => v.pos[2],
-            5 if !depth_clamp => v.pos[3] - v.pos[2],
+            5 if !disable_z_clip => v.pos[3] - v.pos[2],
             p => v.clip_dist[p - base_planes],
         }
     };
@@ -1091,13 +1093,15 @@ pub fn clip_and_expand_line_vulkan_with_interp(
         }
         (pos, vars)
     };
+    // Vulkan §26.5.2: clipping the start of a segment resets the stipple counter.
+    let eff_stipple_base = if t0 > 0.0 { 0.0 } else { stipple_base };
     line_quad(
         interp_vert(t0),
         interp_vert(t1),
         viewport,
         line_width,
         line_mode,
-        stipple_base,
+        eff_stipple_base,
     )
 }
 
@@ -1176,25 +1180,43 @@ fn line_quad(
         )
     } else if dx.abs() >= dy.abs() {
         // X-major parallelogram / Bresenham line: offset along Y, stipple steps along X.
-        let step = if dx >= 0.0 { 1.0f32 } else { -1.0f32 };
+        // Anchor stipple step 0 to the first covered pixel-center column so fractional
+        // start offsets (`sx0.fract() > 0.5`) never duplicate step 0 or drift across strip turns.
+        let (step, p0, p_end) = if dx >= 0.0 {
+            (1.0f32, (sx0 - 0.5).ceil() + 0.5, (sx1 - 0.5).ceil() + 0.5)
+        } else {
+            (
+                -1.0f32,
+                (sx0 - 0.5).floor() + 0.5,
+                (sx1 - 0.5).floor() + 0.5,
+            )
+        };
         (
             0.0f32,
             half_w,
             step,
             0.0f32,
-            stipple_base - step * sx0,
-            stipple_base + dx.abs(),
+            stipple_base - step * p0,
+            stipple_base + ((p_end - p0) * step).max(0.0),
         )
     } else {
         // Y-major parallelogram / Bresenham line: offset along X, stipple steps along Y.
-        let step = if dy >= 0.0 { 1.0f32 } else { -1.0f32 };
+        let (step, p0, p_end) = if dy >= 0.0 {
+            (1.0f32, (sy0 - 0.5).ceil() + 0.5, (sy1 - 0.5).ceil() + 0.5)
+        } else {
+            (
+                -1.0f32,
+                (sy0 - 0.5).floor() + 0.5,
+                (sy1 - 0.5).floor() + 0.5,
+            )
+        };
         (
             half_w,
             0.0f32,
             0.0f32,
             step,
-            stipple_base - step * sy0,
-            stipple_base + dy.abs(),
+            stipple_base - step * p0,
+            stipple_base + ((p_end - p0) * step).max(0.0),
         )
     };
 

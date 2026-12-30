@@ -132,6 +132,10 @@ pub struct SamplerCacheKey {
     pub border_swizzle_mismatch: bool,
     /// `VkSamplerReductionMode` (`0` = weighted average, `1` = min, `2` = max).
     pub reduction_mode: u8,
+    /// True when `img.samples > 1` (multisampled images must bypass single-sample fast paths).
+    pub has_msaa: bool,
+    /// Descriptor bytes-per-texel / bytes-per-block (`img.bpp`), validated against fast paths.
+    pub bpp: u8,
 }
 
 /// A `VkComponentMapping` with every `R`, `G`, `B`, `A` in its own position stored as `IDENTITY`.
@@ -190,6 +194,8 @@ impl SamplerCacheKey {
             has_base_mip: img.base_mip != 0,
             border_swizzle_mismatch: border_swizzle_enable && border_swizzle != swizzle,
             reduction_mode: samp.reduction_mode,
+            has_msaa: img.samples > 1,
+            bpp: img.bpp,
         }
     }
 
@@ -227,6 +233,8 @@ impl SamplerCacheKey {
         h.update_u8(u8::from(self.has_base_mip));
         h.update_u8(u8::from(self.border_swizzle_mismatch));
         h.update_u8(self.reduction_mode);
+        h.update_u8(u8::from(self.has_msaa));
+        h.update_u8(self.bpp);
         h.finalize()
     }
 }
@@ -426,6 +434,7 @@ fn can_jit_specialize_inline(key: &SamplerCacheKey) -> bool {
     if key.is_uncached_ro
         || key.has_pixel_stride
         || key.has_base_mip
+        || key.has_msaa
         || !lod_is_noop_single_mip(key)
         || key.is_stencil
         || key.ycbcr_enable
@@ -443,17 +452,17 @@ fn can_jit_specialize_inline(key: &SamplerCacheKey) -> bool {
         return false;
     }
     let fmt_ok = matches!(
-        key.format,
-        VK_FORMAT_R8_UNORM
-            | VK_FORMAT_R8G8_UNORM
-            | VK_FORMAT_R8G8B8A8_UNORM
-            | VK_FORMAT_B8G8R8A8_UNORM
-            | VK_FORMAT_R32_SFLOAT
-            | VK_FORMAT_R32G32_SFLOAT
-            | VK_FORMAT_R32G32B32A32_SFLOAT
-            | VK_FORMAT_D32_SFLOAT
-            | VK_FORMAT_D24_UNORM_S8_UINT
-            | VK_FORMAT_X8_D24_UNORM_PACK32
+        (key.format, key.bpp),
+        (VK_FORMAT_R8_UNORM, 1)
+            | (VK_FORMAT_R8G8_UNORM, 2)
+            | (VK_FORMAT_R8G8B8A8_UNORM, 4)
+            | (VK_FORMAT_B8G8R8A8_UNORM, 4)
+            | (VK_FORMAT_R32_SFLOAT, 4)
+            | (VK_FORMAT_R32G32_SFLOAT, 8)
+            | (VK_FORMAT_R32G32B32A32_SFLOAT, 16)
+            | (VK_FORMAT_D32_SFLOAT, 4)
+            | (VK_FORMAT_D24_UNORM_S8_UINT, 4)
+            | (VK_FORMAT_X8_D24_UNORM_PACK32, 4)
     );
     let addr_ok = matches!(
         key.address_u,
@@ -476,6 +485,8 @@ fn can_jit_specialize_inline(key: &SamplerCacheKey) -> bool {
 /// scalar 4-lane loop with zero JIT compile latency).
 fn select_fast_simd_single_mip(key: &SamplerCacheKey) -> Option<SpecializedSampleFn> {
     if key.has_pixel_stride
+        || key.has_msaa
+        || key.bpp != 4
         || !lod_is_noop_single_mip(key)
         || key.is_stencil
         || key.ycbcr_enable
@@ -579,6 +590,8 @@ fn select_fast_simd_single_mip(key: &SamplerCacheKey) -> Option<SpecializedSampl
 fn select_fast_simd_mip_rgba8(key: &SamplerCacheKey) -> Option<SpecializedSampleFn> {
     if key.is_uncached_ro
         || key.has_pixel_stride
+        || key.has_msaa
+        || key.bpp != 4
         || key.is_stencil
         || key.ycbcr_enable
         || key.reduction_mode != 0
@@ -627,6 +640,7 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
     }
     if key.is_dref
         || key.has_pixel_stride
+        || key.has_msaa
         || key.is_arrayed
         || key.ycbcr_enable
         || key.reduction_mode != 0
@@ -671,8 +685,8 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
 
     // Fast block-cached compressed 2D wave sampler for ASTC LDR and ETC2 8-bit formats.
     if !aniso_eff && !key.is_explicit_lod && key.dim_kind == 0 && key.view_type == 1 {
-        if key.layout_kind == crate::runtime::IMG_LAYOUT_ASTC_LDR {
-            if crate::astc::is_astc_srgb_le8_format(key.format) {
+        if key.layout_kind == crate::runtime::IMG_LAYOUT_ASTC_LDR && key.bpp == 16 {
+            if crate::astc::is_astc_srgb_format(key.format) {
                 return crate::texture::select_wave_compressed_8bit(true, true);
             }
             if crate::astc::is_astc_unorm_format(key.format) {
@@ -681,6 +695,7 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
         }
         if key.layout_kind == crate::runtime::IMG_LAYOUT_ETC2_EAC
             && crate::etc2::is_etc2_8bit_format(key.format)
+            && key.bpp == crate::etc2::etc2_eac_block_bytes(key.format) as u8
         {
             return crate::texture::select_wave_compressed_8bit(
                 false,
@@ -689,6 +704,7 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
         }
         if key.layout_kind == crate::runtime::IMG_LAYOUT_BC
             && crate::bc::is_bc_8bit_format(key.format)
+            && key.bpp == crate::bc::bc_block_bytes(key.format) as u8
         {
             return crate::texture::select_wave_compressed_bc_8bit(crate::bc::is_bc_srgb_format(
                 key.format,
@@ -703,7 +719,7 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
     // 64 KiB 2D RO texture tile cache wave path (SIMD NEON / AVX2 with scalar fallback) for
     // uncached external RGBA8/BGRA8 textures (VM_IO AHB / /dev/dri/renderD128 / dma-buf).
     if key.is_uncached_ro {
-        if single_mip_noop && key.dim_kind == 0 && key.view_type == 1 {
+        if single_mip_noop && key.dim_kind == 0 && key.view_type == 1 && key.bpp == 4 {
             let (bgra, srgb) = match key.format {
                 VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_A8B8G8R8_UNORM_PACK32 => (false, false),
                 VK_FORMAT_B8G8R8A8_UNORM => (true, false),
@@ -735,7 +751,7 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
     // Fast anisotropic 2D RGBA8/BGRA8 wave sampler (vectorized fast path for isotropic quads,
     // hoisted-mip SSE2 bilinear loop for anisotropic lanes).
     if aniso_eff {
-        if key.dim_kind == 0 && key.view_type == 1 {
+        if key.dim_kind == 0 && key.view_type == 1 && key.bpp == 4 {
             let (bgra, srgb) = match key.format {
                 VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_A8B8G8R8_UNORM_PACK32 => (false, false),
                 VK_FORMAT_B8G8R8A8_UNORM => (true, false),
@@ -764,6 +780,7 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
     let mag_lin = key.mag_filter == VK_FILTER_LINEAR;
     let mip_lin = key.mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR;
     if (key.format == VK_FORMAT_R8_UNORM || key.format == VK_FORMAT_A8_UNORM)
+        && key.bpp == 1
         && key.dim_kind == 0
         && key.view_type == 1
     {
@@ -773,18 +790,26 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
         }
         return crate::texture::select_wave_2d_mip_r8(is_alpha, mip_lin, addr_mode);
     }
-    if key.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && key.dim_kind == 0 && key.view_type == 1 {
+    if key.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
+        && key.bpp == 4
+        && key.dim_kind == 0
+        && key.view_type == 1
+    {
         if single_mip_noop {
             return crate::texture::select_wave_2d_single_a2b10g10r10(mag_lin, addr_mode);
         }
         return crate::texture::select_wave_2d_mip_a2b10g10r10(mip_lin, addr_mode);
     }
-    let rgba8_opt = match key.format {
-        VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_A8B8G8R8_UNORM_PACK32 => Some((false, false)),
-        VK_FORMAT_B8G8R8A8_UNORM => Some((true, false)),
-        VK_FORMAT_R8G8B8A8_SRGB | VK_FORMAT_A8B8G8R8_SRGB_PACK32 => Some((false, true)),
-        VK_FORMAT_B8G8R8A8_SRGB => Some((true, true)),
-        _ => None,
+    let rgba8_opt = if key.bpp == 4 {
+        match key.format {
+            VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_A8B8G8R8_UNORM_PACK32 => Some((false, false)),
+            VK_FORMAT_B8G8R8A8_UNORM => Some((true, false)),
+            VK_FORMAT_R8G8B8A8_SRGB | VK_FORMAT_A8B8G8R8_SRGB_PACK32 => Some((false, true)),
+            VK_FORMAT_B8G8R8A8_SRGB => Some((true, true)),
+            _ => None,
+        }
+    } else {
+        None
     };
     if let Some((bgra, srgb)) = rgba8_opt {
         if key.dim_kind == 0 && key.view_type == 1 {

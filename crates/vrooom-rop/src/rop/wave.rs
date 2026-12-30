@@ -883,6 +883,16 @@ fn write_mask_byte_mask<const IS_BGRA: bool>(write_mask: u32) -> u32 {
 /// Opaque UNORM8 write (full or partial color write mask via `const MASKED`).
 /// When `MASKED == false`, LLVM constant-folds away the destination read and byte blend
 /// on full-coverage chunks (`FULL || mc == chunk_bits`).
+/// Exact half-up rounding for non-negative `f32` SIMD lanes (bit-exact with `f32::round()`,
+/// avoiding IEEE-754 double-rounding on `pred(0.5) + 0.5 -> 1.0` even on non-FMA CPUs).
+#[inline(always)]
+fn round_nonneg_to_u32_simd<S: Simd>(simd: S, x: S::f32s, half: S::f32s) -> S::u32s {
+    let one = S::f32s::splat(simd, 1.0);
+    let fl = x.floor();
+    let up = (x - fl).simd_ge(half);
+    S::i32s::truncate_from(up.select(fl + one, fl)).bitcast::<S::u32s>()
+}
+
 #[inline(always)]
 fn rt_tile_opaque_simd<S: Simd, const IS_BGRA: bool, const FULL: bool, const MASKED: bool>(
     simd: S,
@@ -918,10 +928,10 @@ fn rt_tile_opaque_simd<S: Simd, const IS_BGRA: bool, const FULL: bool, const MAS
                 simd,
                 S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
             );
-            let ri = S::i32s::truncate_from(r.mul_add(c255, half)).bitcast::<S::u32s>();
-            let gi = S::i32s::truncate_from(g.mul_add(c255, half)).bitcast::<S::u32s>();
-            let bi = S::i32s::truncate_from(b.mul_add(c255, half)).bitcast::<S::u32s>();
-            let ai = S::i32s::truncate_from(a.mul_add(c255, half)).bitcast::<S::u32s>();
+            let ri = round_nonneg_to_u32_simd::<S>(simd, r * c255, half);
+            let gi = round_nonneg_to_u32_simd::<S>(simd, g * c255, half);
+            let bi = round_nonneg_to_u32_simd::<S>(simd, b * c255, half);
+            let ai = round_nonneg_to_u32_simd::<S>(simd, a * c255, half);
             let packed = pack_unorm8_vec::<S, IS_BGRA>(ri, gi, bi, ai);
             if MASKED {
                 let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
@@ -1121,10 +1131,10 @@ fn rt_tile_additive_simd<S: Simd, const IS_BGRA: bool, const FULL: bool>(
                 simd,
                 S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
             );
-            let ri = S::i32s::truncate_from(r.mul_add(c255, half)).bitcast::<S::u32s>();
-            let gi = S::i32s::truncate_from(g.mul_add(c255, half)).bitcast::<S::u32s>();
-            let bi = S::i32s::truncate_from(b.mul_add(c255, half)).bitcast::<S::u32s>();
-            let ai = S::i32s::truncate_from(a.mul_add(c255, half)).bitcast::<S::u32s>();
+            let ri = round_nonneg_to_u32_simd::<S>(simd, r * c255, half);
+            let gi = round_nonneg_to_u32_simd::<S>(simd, g * c255, half);
+            let bi = round_nonneg_to_u32_simd::<S>(simd, b * c255, half);
+            let ai = round_nonneg_to_u32_simd::<S>(simd, a * c255, half);
             let src_p = pack_unorm8_vec::<S, IS_BGRA>(ri, gi, bi, ai).bitcast::<S::u8s>();
             let dst_u = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
             let packed = src_p
@@ -1735,10 +1745,10 @@ fn rt_tile_a2b10g10r10_opaque_simd<S: Simd>(simd: S, tile: &mut TileU32, soa: &[
             simd,
             S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
         );
-        let ri = S::i32s::truncate_from(r.mul_add(c1023, half)).bitcast::<S::u32s>();
-        let gi = S::i32s::truncate_from(g.mul_add(c1023, half)).bitcast::<S::u32s>();
-        let bi = S::i32s::truncate_from(b.mul_add(c1023, half)).bitcast::<S::u32s>();
-        let ai = S::i32s::truncate_from(a.mul_add(c3, half)).bitcast::<S::u32s>();
+        let ri = round_nonneg_to_u32_simd::<S>(simd, r * c1023, half);
+        let gi = round_nonneg_to_u32_simd::<S>(simd, g * c1023, half);
+        let bi = round_nonneg_to_u32_simd::<S>(simd, b * c1023, half);
+        let ai = round_nonneg_to_u32_simd::<S>(simd, a * c3, half);
         let packed = (ri | (gi << 10)) | ((bi << 20) | (ai << 30));
         packed.store_slice(&mut tile.0[lane..lane + w]);
         lane += w;
@@ -1978,9 +1988,9 @@ unsafe fn write_rt_tile_a2b10g10r10(
                     let dr = (prev & 0x3FF) as f32 * (1.0 / 1023.0);
                     let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                     let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
-                    let ri = (clamp_unit_scalar(sr * sa + dr * inv_sa) * 1023.0 + 0.5) as u32;
-                    let gi = (clamp_unit_scalar(sg * sa + dg * inv_sa) * 1023.0 + 0.5) as u32;
-                    let bi = (clamp_unit_scalar(sb * sa + db * inv_sa) * 1023.0 + 0.5) as u32;
+                    let ri = (clamp_unit_scalar(sr * sa + dr * inv_sa) * 1023.0).round() as u32;
+                    let gi = (clamp_unit_scalar(sg * sa + dg * inv_sa) * 1023.0).round() as u32;
+                    let bi = (clamp_unit_scalar(sb * sa + db * inv_sa) * 1023.0).round() as u32;
                     tile.0[tlane] = (prev & 0xC000_0000) | ri | (gi << 10) | (bi << 20);
                 }
             }
