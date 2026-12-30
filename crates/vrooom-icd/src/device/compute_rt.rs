@@ -861,6 +861,12 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
     match job {
         AsCmdJob::Build { entries } => {
             for entry in entries {
+                if !entry
+                    .dst_as
+                    .matches_kind(HandleKind::AccelerationStructureKHR)
+                {
+                    continue;
+                }
                 let dst_opt = {
                     let guard = pools.accel_structs.lock().unpoisoned();
                     guard
@@ -1096,6 +1102,11 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             }
         }
         AsCmdJob::Copy { src, dst, mode: _ } => {
+            if !src.matches_kind(HandleKind::AccelerationStructureKHR)
+                || !dst.matches_kind(HandleKind::AccelerationStructureKHR)
+            {
+                return;
+            }
             let (src_opt, dst_opt) = {
                 let guard = pools.accel_structs.lock().unpoisoned();
                 (
@@ -1133,7 +1144,7 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             dst_addr,
             is_host,
         } => {
-            if *dst_addr == 0 {
+            if *dst_addr == 0 || !src.matches_kind(HandleKind::AccelerationStructureKHR) {
                 return;
             }
             let src_opt = {
@@ -1161,7 +1172,7 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             dst,
             is_host,
         } => {
-            if *src_addr == 0 {
+            if *src_addr == 0 || !dst.matches_kind(HandleKind::AccelerationStructureKHR) {
                 return;
             }
             let dst_opt = {
@@ -1203,6 +1214,9 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             query_pool,
             first_query,
         } => {
+            if !query_pool.matches_kind(HandleKind::QueryPool) {
+                return;
+            }
             let qp_opt = {
                 let guard = pools.query_pools.lock().unpoisoned();
                 guard
@@ -1219,20 +1233,24 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                 if q >= qp.available.len() || q >= qp.values.len() {
                     break;
                 }
-                let val = if let Some(a) = as_guard.get(as_h.slot(), as_h.generation()) {
-                    let (a_ptr, a_size) = resolve_as_ptr_size_with_bufs(a, &bufs);
-                    match *query_type {
-                        sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
-                        | sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR => unsafe {
-                            vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size)
-                        },
-                        sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => unsafe {
-                            vrooom_jit::rt::query_serialization_size_bounded(a_ptr, a_size)
-                        },
-                        sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR => unsafe {
-                            vrooom_jit::rt::query_serialization_blas_pointers_bounded(a_ptr, a_size)
-                        },
-                        _ => unsafe { vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size) },
+                let val = if as_h.matches_kind(HandleKind::AccelerationStructureKHR) {
+                    if let Some(a) = as_guard.get(as_h.slot(), as_h.generation()) {
+                        let (a_ptr, a_size) = resolve_as_ptr_size_with_bufs(a, &bufs);
+                        match *query_type {
+                            sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
+                            | sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR => unsafe {
+                                vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size)
+                            },
+                            sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => unsafe {
+                                vrooom_jit::rt::query_serialization_size_bounded(a_ptr, a_size)
+                            },
+                            sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR => unsafe {
+                                vrooom_jit::rt::query_serialization_blas_pointers_bounded(a_ptr, a_size)
+                            },
+                            _ => unsafe { vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size) },
+                        }
+                    } else {
+                        0
                     }
                 } else {
                     0

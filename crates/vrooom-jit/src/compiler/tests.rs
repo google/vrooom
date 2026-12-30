@@ -14662,6 +14662,12 @@ fn f16_rtz_exact_f64_add_sub_fma_and_fast_math_subnormal_nan_parity() {
             out_h[4] = halfBitsToUint16(fma(one, a1, b0));  // 0x7BFE
             out_h[5] = halfBitsToUint16(exp(uint16BitsToHalf(in_h[4]))); // exp(12.0h) -> 65504.0h RTZ
             out_h[6] = halfBitsToUint16(sqrt(uint16BitsToHalf(in_h[3]))); // sqrt(2.0h) RTZ
+            float16_t pos_sub = uint16BitsToHalf(in_h[5]);  // +2^-24h
+            // Tiny opposite-sign product (-2^-48) shifts 65504.0h below exact f64 precision
+            // (65504 + (-2^-48) == 65504 in f64), so RTZ must still step down to 65472.0h.
+            out_h[7] = halfBitsToUint16(fma(pos_sub, b0, a1));      // 0x7BFE
+            // Tiny same-sign product (+2^-48) must NOT step down below 65504.0h.
+            out_h[8] = halfBitsToUint16(fma(pos_sub, pos_sub, a1)); // 0x7BFF
             for (int i = 0; i < 16; ++i) {
                 float16_t q = float16_t(in_f[i]);
                 out_bits[i] = uint(halfBitsToUint16(q));
@@ -14720,7 +14726,7 @@ fn f16_rtz_exact_f64_add_sub_fma_and_fast_math_subnormal_nan_parity() {
         core::f32::consts::PI,        // -> RTZ pi
     ];
     let mut buf = RtzBuf {
-        in_h: [0x4000, 0x8001, 0x7BFF, 0x4000, 0x4A00, 0, 0, 0],
+        in_h: [0x4000, 0x8001, 0x7BFF, 0x4000, 0x4A00, 0x0001, 0, 0],
         out_h: [0; 16],
         out_bits: [0; 16],
         in_f: test_floats,
@@ -14752,6 +14758,14 @@ fn f16_rtz_exact_f64_add_sub_fma_and_fast_math_subnormal_nan_parity() {
         buf.out_h[6],
         vrooom_tex::texture::f32_to_f16_rtz_bits(2.0f32.sqrt()),
         "sqrt(2.0h) RTZ"
+    );
+    assert_eq!(
+        buf.out_h[7], 0x7BFE,
+        "fma(2^-24h, -2^-24h, 65504.0h) RTZ must step down to 65472.0h"
+    );
+    assert_eq!(
+        buf.out_h[8], 0x7BFF,
+        "fma(2^-24h, +2^-24h, 65504.0h) RTZ must stay at 65504.0h"
     );
     for (i, &f) in test_floats.iter().enumerate() {
         let want = vrooom_tex::texture::f32_to_f16_rtz_bits(f);
@@ -15121,7 +15135,7 @@ void main() {
         out_add: [u16; 4],
         out_mul: [u16; 4],
     }
-    let cases: [([u16; 4], [u16; 4]); 4] = [
+    let cases: [([u16; 4], [u16; 4]); 5] = [
         // Overflow: 4 * 32768.0h (0x7800) = 131072 -> RTE +Inf (0x7C00), RTZ 65504 (0x7BFF)
         ([0x7800; 4], [0x5C00; 4]), // 256^4 overflows f16 too
         // Tie/subnormal: 1.0h + 0.00048828125h (2^-11 = half-ULP of 1.0h) -> RTE 1.0h (0x3C00), RTZ 1.0h (0x3C00)
@@ -15134,7 +15148,45 @@ void main() {
         ([0x8000; 4], [0x8000, 0x3C00, 0x3C00, 0x3C00]),
         // Subnormal accumulation: 4 * min_subnormal (0x0001) = 4 * 2^-24 = 0x0004
         ([0x0001; 4], [0x0400, 0x0400, 0x3C00, 0x3C00]),
+        // Exact f64 RTZ subgroupAdd: 65504.0h + (-2^-24h) must step down to 65472.0h (0x7BFE)
+        // under RoundingModeRTZ 16 instead of double-rounding through f32 back to 65504.0h.
+        (
+            [0x7BFF, 0x8001, 0x0000, 0x0000],
+            [0x3C00, 0x3C00, 0x3C00, 0x3C00],
+        ),
     ];
+
+    let round_f64 = |v: f64, is_rtz: bool| -> u16 {
+        if !is_rtz {
+            return crate::texture::f32_to_f16_bits(v as f32);
+        }
+        let bits = v.to_bits();
+        let sign = ((bits >> 48) & 0x8000) as u16;
+        let abs_bits = bits & 0x7FFF_FFFF_FFFF_FFFF;
+        if abs_bits >= 0x7FF0_0000_0000_0000 {
+            return if abs_bits == 0x7FF0_0000_0000_0000 {
+                sign | 0x7C00
+            } else {
+                0x7E00
+            };
+        }
+        let exp = ((abs_bits >> 52) as i32) - 1023;
+        let frac = abs_bits & ((1u64 << 52) - 1);
+        if exp > 15 {
+            return sign | 0x7BFF;
+        }
+        if exp >= -14 {
+            let h_exp = ((exp + 15) as u16) << 10;
+            let h_mant = (frac >> 42) as u16;
+            return sign | h_exp | h_mant;
+        }
+        if exp >= -24 {
+            let shift = (-14 - exp) as u32 + 42;
+            let sig = (1u64 << 52) | frac;
+            return sign | ((sig >> shift) as u16);
+        }
+        sign
+    };
 
     for (in_add, in_mul) in cases {
         for (is_rtz, cs) in [(false, &cs_rte), (true, &cs_rtz)] {
@@ -15158,26 +15210,21 @@ void main() {
                 ..unsafe { core::mem::zeroed() }
             };
             assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
-            let round = |v: f32| -> u16 {
-                if is_rtz {
-                    crate::texture::f32_to_f16_rtz_bits(v)
-                } else {
-                    crate::texture::f32_to_f16_bits(v)
-                }
-            };
             // Reference sequential combine matching subgroupAdd/subgroupMul lane order.
-            let mut acc_add = crate::texture::f16_to_f32_bits(in_add[0]);
-            let mut acc_mul = crate::texture::f16_to_f32_bits(in_mul[0]);
+            let mut acc_add = crate::texture::f16_to_f32_bits(in_add[0]) as f64;
+            let mut acc_mul = crate::texture::f16_to_f32_bits(in_mul[0]) as f64;
             for i in 1..4 {
-                acc_add = crate::texture::f16_to_f32_bits(round(
-                    acc_add + crate::texture::f16_to_f32_bits(in_add[i]),
-                ));
-                acc_mul = crate::texture::f16_to_f32_bits(round(
-                    acc_mul * crate::texture::f16_to_f32_bits(in_mul[i]),
-                ));
+                acc_add = crate::texture::f16_to_f32_bits(round_f64(
+                    acc_add + crate::texture::f16_to_f32_bits(in_add[i]) as f64,
+                    is_rtz,
+                )) as f64;
+                acc_mul = crate::texture::f16_to_f32_bits(round_f64(
+                    acc_mul * crate::texture::f16_to_f32_bits(in_mul[i]) as f64,
+                    is_rtz,
+                )) as f64;
             }
-            let exp_add = round(acc_add);
-            let exp_mul = round(acc_mul);
+            let exp_add = round_f64(acc_add, is_rtz);
+            let exp_mul = round_f64(acc_mul, is_rtz);
             for l in 0..4 {
                 assert_eq!(
                     buf.out_add[l], exp_add,
@@ -15190,4 +15237,126 @@ void main() {
             }
         }
     }
+}
+
+#[test]
+fn f16_fconvert_explicit_rte_decoration_overrides_rtz_exec_mode() {
+    use vrooom_spirv::{Decoration, ExecutionMode};
+    // Shader with `RoundingModeRTZ 16` that performs two `OpFConvert %f16` conversions from f32:
+    // - %30: undecorated -> inherits RTZ (65520.0 -> 0x7BFF, 1.0009765625 + 2^-11 -> 0x3C01)
+    // - %31: decorated `FPRoundingMode RTE (0)` -> overrides to RTE (65520.0 -> 0x7C00, tie -> 0x3C02)
+    let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0500, 0, 64, 0];
+    w.extend(spv_inst(Op::Capability, &[1])); // Shader
+    w.extend(spv_inst(Op::Capability, &[9])); // Float16
+    w.extend(spv_inst(Op::Capability, &[4468])); // RoundingModeRTZ
+    w.extend(spv_inst(Op::Capability, &[4467])); // RoundingModeRTE
+    w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+    w.extend(spv_inst(
+        Op::EntryPoint,
+        &[ExecutionModel::GLCompute as u32, 10, 0x6e69_616d, 0],
+    ));
+    w.extend(spv_inst(
+        Op::ExecutionMode,
+        &[10, ExecutionMode::LocalSize as u32, 1, 1, 1],
+    ));
+    w.extend(spv_inst(
+        Op::ExecutionMode,
+        &[10, ExecutionMode::RoundingModeRTZ as u32, 16],
+    ));
+    // Explicit FPRoundingMode(RTE = 0) on %31 and %33
+    w.extend(spv_inst(
+        Op::Decorate,
+        &[31, Decoration::FPRoundingMode as u32, 0],
+    ));
+    w.extend(spv_inst(
+        Op::Decorate,
+        &[33, Decoration::FPRoundingMode as u32, 0],
+    ));
+    w.extend(spv_inst(
+        Op::Decorate,
+        &[7, Decoration::ArrayStride as u32, 4],
+    ));
+    w.extend(spv_inst(
+        Op::MemberDecorate,
+        &[8, 0, Decoration::Offset as u32, 0],
+    ));
+    w.extend(spv_inst(Op::Decorate, &[8, Decoration::Block as u32]));
+    w.extend(spv_inst(
+        Op::Decorate,
+        &[20, Decoration::DescriptorSet as u32, 0],
+    ));
+    w.extend(spv_inst(Op::Decorate, &[20, Decoration::Binding as u32, 0]));
+
+    w.extend(spv_inst(Op::TypeVoid, &[1]));
+    w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+    w.extend(spv_inst(Op::TypeInt, &[5, 32, 0])); // u32
+    w.extend(spv_inst(Op::TypeFloat, &[6, 32])); // f32
+    w.extend(spv_inst(Op::TypeFloat, &[15, 16])); // f16
+    w.extend(spv_inst(Op::TypeInt, &[16, 16, 0])); // u16
+    w.extend(spv_inst(Op::TypeRuntimeArray, &[7, 5])); // u32[]
+    w.extend(spv_inst(Op::TypeStruct, &[8, 7]));
+    w.extend(spv_inst(
+        Op::TypePointer,
+        &[9, StorageClass::StorageBuffer as u32, 8],
+    ));
+    w.extend(spv_inst(
+        Op::TypePointer,
+        &[19, StorageClass::StorageBuffer as u32, 5],
+    ));
+    w.extend(spv_inst(
+        Op::Variable,
+        &[9, 20, StorageClass::StorageBuffer as u32],
+    ));
+
+    let tie_val: f32 = 1.0 + 2.0f32.powi(-10) + 2.0f32.powi(-11); // exact midpoint between 0x3C01 and 0x3C02
+    let ovf_val: f32 = 65520.0; // RTE -> +Inf (0x7C00), RTZ -> 65504.0 (0x7BFF)
+    w.extend(spv_inst(Op::Constant, &[6, 21, tie_val.to_bits()]));
+    w.extend(spv_inst(Op::Constant, &[6, 22, ovf_val.to_bits()]));
+    w.extend(spv_inst(Op::Constant, &[5, 24, 0]));
+    w.extend(spv_inst(Op::Constant, &[5, 25, 1]));
+    w.extend(spv_inst(Op::Constant, &[5, 26, 2]));
+    w.extend(spv_inst(Op::Constant, &[5, 27, 3]));
+
+    w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+    w.extend(spv_inst(Op::Label, &[11]));
+    w.extend(spv_inst(Op::FConvert, &[15, 30, 21])); // RTZ tie -> 0x3C01
+    w.extend(spv_inst(Op::FConvert, &[15, 31, 21])); // RTE tie -> 0x3C02
+    w.extend(spv_inst(Op::FConvert, &[15, 32, 22])); // RTZ ovf -> 0x7BFF
+    w.extend(spv_inst(Op::FConvert, &[15, 33, 22])); // RTE ovf -> 0x7C00
+    w.extend(spv_inst(Op::Bitcast, &[16, 34, 30]));
+    w.extend(spv_inst(Op::UConvert, &[5, 35, 34]));
+    w.extend(spv_inst(Op::Bitcast, &[16, 36, 31]));
+    w.extend(spv_inst(Op::UConvert, &[5, 37, 36]));
+    w.extend(spv_inst(Op::Bitcast, &[16, 38, 32]));
+    w.extend(spv_inst(Op::UConvert, &[5, 39, 38]));
+    w.extend(spv_inst(Op::Bitcast, &[16, 40, 33]));
+    w.extend(spv_inst(Op::UConvert, &[5, 41, 40]));
+
+    for (ac, idx, val) in [(42, 24, 35), (43, 25, 37), (44, 26, 39), (45, 27, 41)] {
+        w.extend(spv_inst(Op::AccessChain, &[19, ac, 20, 24, idx]));
+        w.extend(spv_inst(Op::Store, &[ac, val]));
+    }
+    w.extend(spv_inst(Op::Return, &[]));
+    w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+    let cs = compile_compute_shader(&w, "main").expect("compile FConvert RTE override");
+    let mut out = [0u32; 4];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out.as_mut_ptr().cast(),
+        size: core::mem::size_of_val(&out) as u64,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 4,
+        exec_mask: 1,
+        local_size: [1, 1, 1],
+        num_workgroups: [1, 1, 1],
+        descriptors: &*desc,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+    assert_eq!(out[0], 0x3C01, "undecorated FConvert inherits RTZ on tie");
+    assert_eq!(out[1], 0x3C02, "FPRoundingMode(RTE) overrides RTZ on tie");
+    assert_eq!(out[2], 0x7BFF, "undecorated FConvert inherits RTZ on 65520");
+    assert_eq!(out[3], 0x7C00, "FPRoundingMode(RTE) overrides RTZ on 65520");
 }

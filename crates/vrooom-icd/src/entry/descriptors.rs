@@ -1150,9 +1150,19 @@ impl VrooomDriver {
                 let align = vrooom_jit::DB_OFFSET_ALIGNMENT;
                 let max_range = u32::MAX as u64;
                 let max_emb = MAX_DB_EMBEDDED_IMM_SAMPLERS as u64;
+                let max_imm = MAX_DESC_SET_SLOTS as u64;
                 let mut total_bytes = 0u64;
                 let mut total_emb_samplers = 0u64;
+                let mut total_imm_samplers = 0u64;
                 let mut var_binding: Option<(sys::VkDescriptorSetLayoutBinding, u32)> = None;
+                let has_imm_samplers = |b: &sys::VkDescriptorSetLayoutBinding| -> bool {
+                    !b.pImmutableSamplers.is_null()
+                        && matches!(
+                            b.descriptorType,
+                            sys::VK_DESCRIPTOR_TYPE_SAMPLER
+                                | sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                        )
+                };
                 for (i, &b) in bindings.iter().enumerate() {
                     let fl = flags.get(i).copied().unwrap_or(0);
                     let Some(stride) =
@@ -1169,6 +1179,10 @@ impl VrooomDriver {
                                 total_emb_samplers =
                                     total_emb_samplers.saturating_add(prev.descriptorCount as u64);
                             } else {
+                                if has_imm_samplers(&prev) {
+                                    total_imm_samplers = total_imm_samplers
+                                        .saturating_add(prev.descriptorCount as u64);
+                                }
                                 total_bytes = total_bytes.saturating_add(align - 1) & !(align - 1);
                                 let sz = if prev.descriptorType
                                     == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
@@ -1187,6 +1201,10 @@ impl VrooomDriver {
                         total_emb_samplers =
                             total_emb_samplers.saturating_add(b.descriptorCount as u64);
                     } else {
+                        if has_imm_samplers(&b) {
+                            total_imm_samplers =
+                                total_imm_samplers.saturating_add(b.descriptorCount as u64);
+                        }
                         total_bytes = total_bytes.saturating_add(align - 1) & !(align - 1);
                         let sz = if b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
                         {
@@ -1211,6 +1229,9 @@ impl VrooomDriver {
                     if !is_embedded_samplers {
                         total_bytes = total_bytes.saturating_add(align - 1) & !(align - 1);
                         let rem = max_range.saturating_sub(total_bytes);
+                        if total_imm_samplers > max_imm {
+                            db_supported = false;
+                        }
                         if is_inline {
                             if req > MAX_INLINE_UNIFORM_BLOCK_SIZE || (req as u64) > rem {
                                 db_supported = false;
@@ -1222,7 +1243,15 @@ impl VrooomDriver {
                             if req_bytes > rem {
                                 db_supported = false;
                             }
-                            db_max_var = (rem / var_stride as u64).min(u32::MAX as u64) as u32;
+                            let mut max_var_u64 = (rem / var_stride as u64).min(u32::MAX as u64);
+                            if has_imm_samplers(&var) {
+                                let rem_imm = max_imm.saturating_sub(total_imm_samplers);
+                                if (req as u64) > rem_imm {
+                                    db_supported = false;
+                                }
+                                max_var_u64 = max_var_u64.min(rem_imm);
+                            }
+                            db_max_var = max_var_u64 as u32;
                         }
                     } else {
                         let rem = max_emb.saturating_sub(total_emb_samplers);
@@ -1237,7 +1266,7 @@ impl VrooomDriver {
                     }
                 } else {
                     total_bytes = total_bytes.saturating_add(align - 1) & !(align - 1);
-                    if total_bytes > max_range {
+                    if total_bytes > max_range || total_imm_samplers > max_imm {
                         db_supported = false;
                     }
                 }

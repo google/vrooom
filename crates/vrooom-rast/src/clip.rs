@@ -1180,43 +1180,37 @@ fn line_quad(
         )
     } else if dx.abs() >= dy.abs() {
         // X-major parallelogram / Bresenham line: offset along Y, stipple steps along X.
-        // Anchor stipple step 0 to the first covered pixel-center column so fractional
-        // start offsets (`sx0.fract() > 0.5`) never duplicate step 0 or drift across strip turns.
-        let (step, p0, p_end) = if dx >= 0.0 {
-            (1.0f32, (sx0 - 0.5).ceil() + 0.5, (sx1 - 0.5).ceil() + 0.5)
+        // Accumulate continuous major-axis distance (`dx.abs()`) across line strips so fractional
+        // remainders carry across segment joints without cumulative phase drift. When `dx < 0`,
+        // subtract a tiny epsilon so exact half-integer starts (`sx0 = k + 0.5`, whose first
+        // top-left-covered pixel center is `k - 0.5`, distance 1.0) map to step 0 instead of 1.
+        let (step, bias) = if dx >= 0.0 {
+            (1.0f32, 0.0f32)
         } else {
-            (
-                -1.0f32,
-                (sx0 - 0.5).floor() + 0.5,
-                (sx1 - 0.5).floor() + 0.5,
-            )
+            (-1.0f32, 1e-5f32)
         };
         (
             0.0f32,
             half_w,
             step,
             0.0f32,
-            stipple_base - step * p0,
-            stipple_base + ((p_end - p0) * step).max(0.0),
+            stipple_base - step * sx0 - bias,
+            stipple_base + dx.abs(),
         )
     } else {
         // Y-major parallelogram / Bresenham line: offset along X, stipple steps along Y.
-        let (step, p0, p_end) = if dy >= 0.0 {
-            (1.0f32, (sy0 - 0.5).ceil() + 0.5, (sy1 - 0.5).ceil() + 0.5)
+        let (step, bias) = if dy >= 0.0 {
+            (1.0f32, 0.0f32)
         } else {
-            (
-                -1.0f32,
-                (sy0 - 0.5).floor() + 0.5,
-                (sy1 - 0.5).floor() + 0.5,
-            )
+            (-1.0f32, 1e-5f32)
         };
         (
             half_w,
             0.0f32,
             0.0f32,
             step,
-            stipple_base - step * p0,
-            stipple_base + ((p_end - p0) * step).max(0.0),
+            stipple_base - step * sy0 - bias,
+            stipple_base + dy.abs(),
         )
     };
 

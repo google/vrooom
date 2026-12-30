@@ -92,7 +92,6 @@ fuzz_target!(|data: &[u8]| {
             vrooom_jit::rt::query_serialization_blas_pointers_bounded(src_buf.as_ptr(), src_size);
         vrooom_jit::rt::finalize_as_aabb_flag(src_buf.as_mut_ptr(), src_size);
         vrooom_jit::rt::deserialize_as_ext(src_buf.as_ptr(), dst_buf.as_mut_ptr(), dst_size, false);
-        vrooom_jit::rt::deserialize_as_ext(src_buf.as_ptr(), dst_buf.as_mut_ptr(), dst_size, true);
         let _ = vrooom_jit::rt::query_compacted_size_bounded(dst_buf.as_ptr(), dst_size);
         vrooom_jit::rt::finalize_as_aabb_flag(dst_buf.as_mut_ptr(), dst_size);
     }

@@ -935,11 +935,10 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     core::f32::consts::PI / 180.0
                 };
-                let r = self.map_unary(&a, |s, v| {
+                self.map_unary(&a, |s, v| {
                     let k = s.splat_f32(c);
                     s.fb.ins().fmul(v, k)
-                });
-                self.maybe_round_f16(r, res_ty)
+                })
             }
             GlslStd450Op::Degrees => {
                 let a = self.eval_val(args[0])?;
@@ -949,19 +948,17 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     180.0 / core::f32::consts::PI
                 };
-                let r = self.map_unary(&a, |s, v| {
+                self.map_unary(&a, |s, v| {
                     let k = s.splat_f32(c);
                     s.fb.ins().fmul(v, k)
-                });
-                self.maybe_round_f16(r, res_ty)
+                })
             }
             GlslStd450Op::Fract => {
                 let a = self.eval_val(args[0])?;
-                let r = self.map_unary(&a, |s, v| {
+                self.map_unary(&a, |s, v| {
                     let fl = s.fb.ins().floor(v);
                     s.fb.ins().fsub(v, fl)
-                });
-                self.maybe_round_f16(r, res_ty)
+                })
             }
             GlslStd450Op::FMin => {
                 let (a, b) = (self.eval_val(args[0])?, self.eval_val(args[1])?);
@@ -1100,12 +1097,11 @@ impl<'a> WaveLowerer<'a> {
                     let t2 = self.fb.ins().fmul(t, t);
                     vs.push(self.fb.ins().fmul(t2, k));
                 }
-                let r = if vs.len() == 1 {
+                if vs.len() == 1 {
                     SimdVal::Scalar(vs[0])
                 } else {
                     SimdVal::Vector(vs)
-                };
-                self.maybe_round_f16(r, res_ty)
+                }
             }
             GlslStd450Op::Fma => {
                 let (a, b, c) = (
@@ -1123,6 +1119,17 @@ impl<'a> WaveLowerer<'a> {
                     .map(|((&x, &y), &z)| {
                         if exact_f16_rtz {
                             let mut out = self.zero_vec(types::F32X4);
+                            let c_abs_mask = self
+                                .fb
+                                .ins()
+                                .iconst(types::I64, 0x7FFF_FFFF_FFFF_FFFFu64 as i64);
+                            let c_inf_bits = self
+                                .fb
+                                .ins()
+                                .iconst(types::I64, 0x7FF0_0000_0000_0000u64 as i64);
+                            let c_sign_mask = self.fb.ins().iconst(types::I64, i64::MIN);
+                            let c_zero64 = self.fb.ins().iconst(types::I64, 0);
+                            let c_one64 = self.fb.ins().iconst(types::I64, 1);
                             for lane in 0..4u8 {
                                 let lx = self.fb.ins().extractlane(x, lane);
                                 let ly = self.fb.ins().extractlane(y, lane);
@@ -1130,8 +1137,49 @@ impl<'a> WaveLowerer<'a> {
                                 let dx = self.fb.ins().fpromote(types::F64, lx);
                                 let dy = self.fb.ins().fpromote(types::F64, ly);
                                 let dz = self.fb.ins().fpromote(types::F64, lz);
+                                let prod = self.fb.ins().fmul(dx, dy);
                                 let df = self.fb.ins().fma(dx, dy, dz);
-                                let r32 = self.emit_f64_quantize_f16_rtz_to_f32(df);
+                                // Exact binary16 FMA under RTZ: `dx * dy` is exact in f64 (<= 22
+                                // bits), but when `|dx*dy| < 0.5 * ulp_f64(dz)` (e.g. `2^-48` vs
+                                // `65504.0h`) with opposite sign, f64 RTE rounds `df` back to `dz`.
+                                // Step 1 f64 ULP toward zero in that case so RTZ truncates to
+                                // `prev_f16(dz)` instead of double-rounding back to `dz`.
+                                let df_bits =
+                                    self.fb.ins().bitcast(types::I64, MemFlagsData::new(), df);
+                                let dz_bits =
+                                    self.fb.ins().bitcast(types::I64, MemFlagsData::new(), dz);
+                                let prod_bits =
+                                    self.fb.ins().bitcast(types::I64, MemFlagsData::new(), prod);
+                                let dz_abs = self.fb.ins().band(dz_bits, c_abs_mask);
+                                let prod_abs = self.fb.ins().band(prod_bits, c_abs_mask);
+                                let eq_dz = self.fb.ins().icmp(IntCC::Equal, df_bits, dz_bits);
+                                let dz_fin =
+                                    self.fb
+                                        .ins()
+                                        .icmp(IntCC::UnsignedLessThan, dz_abs, c_inf_bits);
+                                let prod_fin = self.fb.ins().icmp(
+                                    IntCC::UnsignedLessThan,
+                                    prod_abs,
+                                    c_inf_bits,
+                                );
+                                let prod_nz =
+                                    self.fb.ins().icmp(IntCC::NotEqual, prod_abs, c_zero64);
+                                let sign_xor = self.fb.ins().bxor(prod_bits, dz_bits);
+                                let sign_diff_bit = self.fb.ins().band(sign_xor, c_sign_mask);
+                                let opp_sign =
+                                    self.fb.ins().icmp(IntCC::NotEqual, sign_diff_bit, c_zero64);
+                                let c0 = self.fb.ins().band(eq_dz, dz_fin);
+                                let c1 = self.fb.ins().band(prod_fin, prod_nz);
+                                let c2 = self.fb.ins().band(c0, c1);
+                                let nudge = self.fb.ins().band(c2, opp_sign);
+                                let df_minus1 = self.fb.ins().isub(df_bits, c_one64);
+                                let adj_bits = self.fb.ins().select(nudge, df_minus1, df_bits);
+                                let df_adj = self.fb.ins().bitcast(
+                                    types::F64,
+                                    MemFlagsData::new(),
+                                    adj_bits,
+                                );
+                                let r32 = self.emit_f64_quantize_f16_rtz_to_f32(df_adj);
                                 out = self.fb.ins().insertlane(out, r32, lane);
                             }
                             out
@@ -1140,11 +1188,16 @@ impl<'a> WaveLowerer<'a> {
                         }
                     })
                     .collect();
-                if vs.len() == 1 {
+                let out = if vs.len() == 1 {
                     SimdVal::Scalar(vs[0])
                 } else {
                     SimdVal::Vector(vs)
+                };
+                if exact_f16_rtz {
+                    self.define_ssa(res_id, res_ty, out);
+                    return Ok(());
                 }
+                out
             }
             GlslStd450Op::FMix => {
                 let (x, y, a) = (
@@ -1154,8 +1207,7 @@ impl<'a> WaveLowerer<'a> {
                 );
                 let diff = self.map_binary(&y, &x, |s, yy, xx| s.fb.ins().fsub(yy, xx));
                 let scaled = self.map_binary(&diff, &a, |s, d, aa| s.fb.ins().fmul(d, aa));
-                let r = self.map_binary(&x, &scaled, |s, xx, sc| s.fb.ins().fadd(xx, sc));
-                self.maybe_round_f16(r, res_ty)
+                self.map_binary(&x, &scaled, |s, xx, sc| s.fb.ins().fadd(xx, sc))
             }
             GlslStd450Op::IMix => {
                 let (x, y, a) = (
@@ -1730,9 +1782,9 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     exp
                 };
-                let r = self.map_binary(&x, &exp, |s, xv, ev| s.emit_lane_ldexp(xv, ev));
-                // Table 4 requires ldexp to be correctly rounded: binary16 results round too.
-                self.maybe_round_f16(r, res_ty)
+                // Table 4 requires ldexp to be correctly rounded: binary16 results round at the
+                // shared `maybe_round_f16` tail of `lower_glsl_ext_inst`.
+                self.map_binary(&x, &exp, |s, xv, ev| s.emit_lane_ldexp(xv, ev))
             }
             GlslStd450Op::PackUnorm2x16 => {
                 let v = self.eval_val(args[0])?.as_components();
@@ -3902,13 +3954,16 @@ impl<'a> WaveLowerer<'a> {
                     .value_type_id(src_id)
                     .and_then(|t| self.float_scalar_width(t))
                     .unwrap_or(32);
-                let use_rtz = self.rounding_mode_rtz_16
-                    || self
-                        .spv
-                        .decorations
-                        .get(&rid)
-                        .and_then(|d| d.fp_rounding_mode)
-                        == Some(1);
+                let fp_rounding_mode = self
+                    .spv
+                    .decorations
+                    .get(&rid)
+                    .and_then(|d| d.fp_rounding_mode);
+                let use_rtz = match fp_rounding_mode {
+                    Some(1) => true,
+                    Some(0) => false,
+                    _ => self.rounding_mode_rtz_16,
+                };
                 let src_already_exact_f16 = self.exact_f16_ssa.contains(&src_id)
                     || (src_w == 16 && self.spv.consts.contains_key(&src_id));
                 let out = if dst_w == 16 {
@@ -3917,19 +3972,7 @@ impl<'a> WaveLowerer<'a> {
                     } else if !use_rtz {
                         self.map_unary(&a, |s, v| s.emit_f32x4_quantize_f16_rte(v))
                     } else {
-                        self.map_unary(&a, |s, v| {
-                            let f2h = s.math.f32_to_f16_rtz;
-                            let mut res = s.zero_vec(types::F32X4);
-                            for lane in 0..4u8 {
-                                let fx = s.fb.ins().extractlane(v, lane);
-                                let c1 = s.fb.ins().call(f2h, &[fx]);
-                                let h = s.fb.inst_results(c1)[0];
-                                let c2 = s.fb.ins().call(s.math.f16_to_f32, &[h]);
-                                let r = s.fb.inst_results(c2)[0];
-                                res = s.fb.ins().insertlane(res, r, lane);
-                            }
-                            res
-                        })
+                        self.map_unary(&a, |s, v| s.emit_f32x4_quantize_f16_rtz(v))
                     }
                 } else {
                     a

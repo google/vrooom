@@ -41,8 +41,6 @@ pub(super) struct MathHelperIds {
     pub(super) atomic_u32: FuncId,
     pub(super) atomic_u64: FuncId,
     pub(super) image_texel_ptr: FuncId,
-    pub(super) f16_to_f32: FuncId,
-    pub(super) f32_to_f16_rtz: FuncId,
     pub(super) gs_emit_vertex: FuncId,
     pub(super) gs_end_primitive: FuncId,
     pub(super) idot_accsat_64: FuncId,
@@ -107,8 +105,6 @@ pub(super) struct MathHelperRefs {
     pub(super) atomic_u32: FuncRef,
     pub(super) atomic_u64: FuncRef,
     pub(super) image_texel_ptr: FuncRef,
-    pub(super) f16_to_f32: FuncRef,
-    pub(super) f32_to_f16_rtz: FuncRef,
     pub(super) gs_emit_vertex: FuncRef,
     pub(super) gs_end_primitive: FuncRef,
     pub(super) idot_accsat_64: FuncRef,
@@ -228,14 +224,10 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
     query_lod_sig.params.push(AbiParam::new(ptr_ty));
     query_lod_sig.params.push(AbiParam::new(ptr_ty));
 
-    // (u32) -> f32 and (f32) -> u32
-    let mut f16_to_f32_sig = Signature::new(cc);
-    f16_to_f32_sig.params.push(AbiParam::new(types::I32));
-    f16_to_f32_sig.returns.push(AbiParam::new(types::F32));
-
-    let mut f32_to_f16_sig = Signature::new(cc);
-    f32_to_f16_sig.params.push(AbiParam::new(types::F32));
-    f32_to_f16_sig.returns.push(AbiParam::new(types::I32));
+    // (f32) -> i32
+    let mut f32_to_i32_sig = Signature::new(cc);
+    f32_to_i32_sig.params.push(AbiParam::new(types::F32));
+    f32_to_i32_sig.returns.push(AbiParam::new(types::I32));
 
     let mut ldexp_sig = Signature::new(cc);
     ldexp_sig.params.push(AbiParam::new(types::F32));
@@ -308,7 +300,7 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         binary.insert(name, id);
     }
     let frexp_exp = module
-        .declare_function("vrooom_frexp_exp_f32", Linkage::Import, &f32_to_f16_sig)
+        .declare_function("vrooom_frexp_exp_f32", Linkage::Import, &f32_to_i32_sig)
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
     let ldexp = module
         .declare_function("vrooom_ldexp_f32", Linkage::Import, &ldexp_sig)
@@ -418,12 +410,6 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
     let image_texel_ptr = module
         .declare_function("vrooom_image_texel_ptr", Linkage::Import, &texel_ptr_sig)
-        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
-    let f16_to_f32 = module
-        .declare_function("vrooom_f16_to_f32", Linkage::Import, &f16_to_f32_sig)
-        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
-    let f32_to_f16_rtz = module
-        .declare_function("vrooom_f32_to_f16_rtz", Linkage::Import, &f32_to_f16_sig)
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
     let mut gs_emit_sig = Signature::new(cc);
     gs_emit_sig.params.push(AbiParam::new(ptr_ty));
@@ -750,8 +736,6 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         atomic_u32,
         atomic_u64,
         image_texel_ptr,
-        f16_to_f32,
-        f32_to_f16_rtz,
         gs_emit_vertex,
         gs_end_primitive,
         idot_accsat_64,
@@ -829,8 +813,6 @@ pub(super) fn import_math_helpers(
     let atomic_u32 = module.declare_func_in_func(ids.atomic_u32, func);
     let atomic_u64 = module.declare_func_in_func(ids.atomic_u64, func);
     let image_texel_ptr = module.declare_func_in_func(ids.image_texel_ptr, func);
-    let f16_to_f32 = module.declare_func_in_func(ids.f16_to_f32, func);
-    let f32_to_f16_rtz = module.declare_func_in_func(ids.f32_to_f16_rtz, func);
     let gs_emit_vertex = module.declare_func_in_func(ids.gs_emit_vertex, func);
     let gs_end_primitive = module.declare_func_in_func(ids.gs_end_primitive, func);
     let idot_accsat_64 = module.declare_func_in_func(ids.idot_accsat_64, func);
@@ -893,8 +875,6 @@ pub(super) fn import_math_helpers(
         atomic_u32,
         atomic_u64,
         image_texel_ptr,
-        f16_to_f32,
-        f32_to_f16_rtz,
         gs_emit_vertex,
         gs_end_primitive,
         idot_accsat_64,

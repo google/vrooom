@@ -679,10 +679,16 @@ impl CpState {
         self.dynamic_vertex_bindings = [None; 16];
         self.dynamic_vertex_attrs = [None; 16];
         self.dynamic_vertex_attr_count = 0;
-        self.dynamic_viewports = [None; MAX_VIEWPORTS];
-        self.dynamic_viewport_count = 0;
-        self.dynamic_scissors = [None; MAX_VIEWPORTS];
-        self.dynamic_scissor_count = 0;
+        if self.dynamic_viewport_count != 0 {
+            self.dynamic_viewports = [None; MAX_VIEWPORTS];
+            self.dynamic_viewport_count = 0;
+            self.gfx_state_dirty = true;
+        }
+        if self.dynamic_scissor_count != 0 {
+            self.dynamic_scissors = [None; MAX_VIEWPORTS];
+            self.dynamic_scissor_count = 0;
+            self.gfx_state_dirty = true;
+        }
         self.dynamic_cull_mode = None;
         self.dynamic_front_face = None;
         if self.dynamic_blend_constants.take().is_some() {
@@ -696,7 +702,9 @@ impl CpState {
             self.gfx_state_dirty = true;
         }
         self.dynamic_depth_bias = None;
-        self.dynamic_topology = None;
+        if self.dynamic_topology.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
         if self.dynamic_depth_test_enable.take().is_some()
             || self.dynamic_depth_write_enable.take().is_some()
             || self.dynamic_depth_compare_op.take().is_some()
@@ -735,7 +743,9 @@ impl CpState {
         if self.dynamic_line_stipple_enable.take().is_some() {
             self.gfx_state_dirty = true;
         }
-        self.dynamic_negative_one_to_one = None;
+        if self.dynamic_negative_one_to_one.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
         if self.dynamic_feedback_loop_aspects.take().is_some() {
             self.gfx_state_dirty = true;
         }
@@ -1170,11 +1180,11 @@ impl CpTokenSink<'_> {
         }
         self.state.bound_db_count = cnt;
         // Vulkan §14.2.5: binding descriptor buffers invalidates previously set descriptor buffer
-        // offsets and embedded immutable sampler bindings for both graphics and compute bind points.
+        // offsets for both graphics and compute bind points, while embedded immutable sampler
+        // bindings do not reference descriptor buffers and remain valid (verified by Khronos CTS
+        // `dEQP-VK.binding_model.descriptor_buffer.traditional_buffer.embedded_imm_samplers.*`).
         self.state.gfx_db_sets = [DescriptorBufferSetBinding::default(); MAX_DESCRIPTOR_SETS];
         self.state.comp_db_sets = [DescriptorBufferSetBinding::default(); MAX_DESCRIPTOR_SETS];
-        self.state.gfx_db_embedded = core::array::from_fn(|_| None);
-        self.state.comp_db_embedded = core::array::from_fn(|_| None);
         self.state.gfx_state_dirty = true;
         self.state.comp_state_dirty = true;
     }

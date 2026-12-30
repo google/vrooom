@@ -1317,6 +1317,9 @@ impl VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let ci = &*p_create_info;
         let buf_h = GenHandle::from_raw_handle(ci.buffer);
+        if !buf_h.matches_kind(HandleKind::Buffer) {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
         // Note: Vulkan permits calling `vkCreateAccelerationStructureKHR` on a `VkBuffer` whose
         // memory will be bound later via `vkBindBufferMemory` (`m_creationBufferUnbounded` in CTS).
         // When unbound, store `ptr = null` and resolve dynamically via `resolve_as_ptr_size`.
@@ -1492,6 +1495,9 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle((*p_info).accelerationStructure);
+        if !h.matches_kind(HandleKind::AccelerationStructureKHR) {
+            return 0;
+        }
         let a_opt = {
             let pool = dev.pools.accel_structs.lock().unpoisoned();
             pool.get(h.slot(), h.generation()).copied()
@@ -1834,20 +1840,24 @@ impl VrooomDriver {
                 break;
             }
             let h = GenHandle::from_raw_handle(*p_acceleration_structures.add(i));
-            let val = if let Some(a) = as_guard.get(h.slot(), h.generation()) {
-                let (a_ptr, a_size) = resolve_as_ptr_size_with_bufs(a, &bufs);
-                match query_type {
-                    sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
-                    | sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR => {
-                        vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size)
+            let val = if h.matches_kind(HandleKind::AccelerationStructureKHR) {
+                if let Some(a) = as_guard.get(h.slot(), h.generation()) {
+                    let (a_ptr, a_size) = resolve_as_ptr_size_with_bufs(a, &bufs);
+                    match query_type {
+                        sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
+                        | sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR => {
+                            vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size)
+                        }
+                        sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => {
+                            vrooom_jit::rt::query_serialization_size_bounded(a_ptr, a_size)
+                        }
+                        sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR => {
+                            vrooom_jit::rt::query_serialization_blas_pointers_bounded(a_ptr, a_size)
+                        }
+                        _ => vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size),
                     }
-                    sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => {
-                        vrooom_jit::rt::query_serialization_size_bounded(a_ptr, a_size)
-                    }
-                    sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR => {
-                        vrooom_jit::rt::query_serialization_blas_pointers_bounded(a_ptr, a_size)
-                    }
-                    _ => vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size),
+                } else {
+                    0
                 }
             } else {
                 0
@@ -1866,14 +1876,16 @@ pub(crate) unsafe fn finish_host_as_op(
         return sys::VK_SUCCESS;
     }
     let h = GenHandle::from_raw_handle(deferred_operation);
-    if let Some(op) = dev
-        .pools
-        .deferred_ops
-        .lock()
-        .unpoisoned()
-        .get(h.slot(), h.generation())
-    {
-        op.result.store(sys::VK_SUCCESS, Ordering::Release);
+    if h.matches_kind(HandleKind::DeferredOperationKHR) {
+        if let Some(op) = dev
+            .pools
+            .deferred_ops
+            .lock()
+            .unpoisoned()
+            .get(h.slot(), h.generation())
+        {
+            op.result.store(sys::VK_SUCCESS, Ordering::Release);
+        }
     }
     sys::VK_OPERATION_NOT_DEFERRED_KHR
 }

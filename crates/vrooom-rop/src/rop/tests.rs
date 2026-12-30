@@ -2570,3 +2570,162 @@ fn unorm8_alpha_over_rgb_and_srgb_tile_simd_match_scalar() {
         }
     }
 }
+
+#[test]
+fn b10g11r11_masked_write_preserves_non_canonical_nan_payloads() {
+    // Distinct non-canonical NaN payloads in R (11-bit: exp=0x1F, mant=0x15),
+    // G (11-bit: exp=0x1F, mant=0x2A), B (10-bit: exp=0x1F, mant=0x0B), plus finite 0.5
+    // for enabled channels during blend tests (since IEEE `0.0 * NaN = NaN` on enabled lanes).
+    let r_nan = (0x1Fu32 << 6) | 0x15;
+    let g_nan = (0x1Fu32 << 6) | 0x2A;
+    let b_nan = (0x1Fu32 << 5) | 0x0B;
+    let nan_word: u32 = r_nan | (g_nan << 11) | (b_nan << 22);
+    let mut fin_word = 0u32;
+    unsafe {
+        write_rt_const::<{ sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32 }>(
+            (&mut fin_word as *mut u32).cast(),
+            [0.5, 0.5, 0.5, 1.0],
+        );
+    }
+    let src = [1.0f32, 2.0, 4.0, 1.0];
+    let mut full_word = 0u32;
+    unsafe {
+        write_rt_const::<{ sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32 }>(
+            (&mut full_word as *mut u32).cast(),
+            src,
+        );
+    }
+
+    for write_mask in 0u32..8 {
+        let bit_mask = b10g11r11_write_bit_mask(write_mask);
+        // Unblended: all channels start as non-canonical NaNs; enabled get overwritten, disabled preserved.
+        let expected_unblended = (nan_word & !bit_mask) | (full_word & bit_mask);
+        // Blended (ONE/ZERO): disabled channels start as non-canonical NaNs, enabled start finite.
+        let init_blended = (nan_word & !bit_mask) | (fin_word & bit_mask);
+        let expected_blended = (init_blended & !bit_mask) | (full_word & bit_mask);
+
+        // 1. Direct specialized const helper + generic runtime helper.
+        let mut word_const = nan_word;
+        let mut word_dyn = nan_word;
+        unsafe {
+            write_rt_const_masked::<{ sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32 }>(
+                (&mut word_const as *mut u32).cast(),
+                src,
+                write_mask,
+            );
+            write_color_pixel_fast_masked(
+                (&mut word_dyn as *mut u32).cast(),
+                sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+                src,
+                write_mask,
+            );
+        }
+        assert_eq!(
+            word_const, expected_unblended,
+            "const masked mask={write_mask:#x}"
+        );
+        assert_eq!(
+            word_dyn, expected_unblended,
+            "dyn masked mask={write_mask:#x}"
+        );
+
+        // 2. Full wave, tile, & generic ROP paths (both unblended and ONE/ZERO blended).
+        for (blend_enable, init_word, expected) in [
+            (false, nan_word, expected_unblended),
+            (true, init_blended, expected_blended),
+        ] {
+            let blend = ColorBlendState {
+                enable: blend_enable,
+                src_color: sys::VK_BLEND_FACTOR_ONE,
+                dst_color: sys::VK_BLEND_FACTOR_ZERO,
+                color_op: sys::VK_BLEND_OP_ADD,
+                src_alpha: sys::VK_BLEND_FACTOR_ONE,
+                dst_alpha: sys::VK_BLEND_FACTOR_ZERO,
+                alpha_op: sys::VK_BLEND_OP_ADD,
+                write_mask,
+            };
+            let mut soa = [0.0f32; 256];
+            soa[0] = src[0];
+            soa[64] = src[1];
+            soa[128] = src[2];
+            soa[192] = src[3];
+
+            let mut fb_wave = [init_word; 64];
+            let att = ActiveAttachment {
+                ptr: fb_wave.as_mut_ptr().cast(),
+                width: 8,
+                height: 8,
+                row_stride: 32,
+                bpp: 4,
+                format: sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+                samples: 1,
+                sample_stride: 0,
+                layer_stride: 0,
+                layer_count: 1,
+            };
+            let rt_fn = resolve_rt_wave_fn(sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32, &blend, false);
+            unsafe {
+                rt_fn(
+                    &att,
+                    0,
+                    0,
+                    0,
+                    1,
+                    &soa,
+                    core::ptr::null(),
+                    &blend,
+                    [0.0; 4],
+                    0,
+                );
+            }
+            assert_eq!(
+                fb_wave[0], expected,
+                "wave mask={write_mask:#x} blend={blend_enable}"
+            );
+
+            let mut tile_buf = TileU32([init_word; 64]);
+            let tile_fn = resolve_rt_tile_fn(sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32, &blend, false)
+                .expect("b10g11r11 tile fn");
+            unsafe {
+                tile_fn(
+                    (&mut tile_buf as *mut TileU32).cast(),
+                    0,
+                    0,
+                    8,
+                    8,
+                    true,
+                    0,
+                    1,
+                    &soa,
+                    core::ptr::null(),
+                    &blend,
+                    [0.0; 4],
+                    0,
+                );
+            }
+            assert_eq!(
+                tile_buf.0[0], expected,
+                "tile mask={write_mask:#x} blend={blend_enable}"
+            );
+
+            let mut fb_gen = [init_word; 4];
+            let mode = classify_rop_mode(sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32, &blend, false);
+            unsafe {
+                apply_rop_pixel_generic(
+                    fb_gen.as_mut_ptr().cast(),
+                    sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+                    mode,
+                    src,
+                    [0.0; 4],
+                    &blend,
+                    [0.0; 4],
+                    0,
+                );
+            }
+            assert_eq!(
+                fb_gen[0], expected,
+                "generic mask={write_mask:#x} blend={blend_enable}"
+            );
+        }
+    }
+}

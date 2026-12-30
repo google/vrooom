@@ -333,6 +333,32 @@ pub(crate) fn scrub_freed_memory_range(
     dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
 }
 
+/// Post-`wait_cp_idle()` hardened finalizer called right before dropping/unmapping a
+/// `DeviceMemoryState`. Acquires `hardened_host_read_lock.write()` to drain any concurrent host
+/// reader, re-scrubs `pools.accel_structs` in case a lazy-bind CP job cached `a.ptr` during
+/// `wait_cp_idle()`, and sweeps `AS_RANGES` one final time so unmapped memory can never remain
+/// whitelisted or dangling in `accel_structs`.
+#[cfg(feature = "hardened")]
+fn finalize_freed_memory_after_cp_idle(dev: &VrooomDevice, mem_ptr: u64, mem_size: u64) {
+    if mem_ptr == 0 || mem_size == 0 {
+        return;
+    }
+    let mem_end = mem_ptr.saturating_add(mem_size);
+    let _host_w = dev.pools.hardened_host_read_lock.write().unpoisoned();
+    dev.pools
+        .accel_structs
+        .lock()
+        .unpoisoned()
+        .for_each_live_mut(|a| {
+            let addr = a.ptr as u64;
+            if addr >= mem_ptr && addr < mem_end {
+                a.ptr = core::ptr::null_mut();
+                a.size = 0;
+            }
+        });
+    vrooom_jit::unregister_as_ranges_in(mem_ptr, mem_size);
+}
+
 pub(crate) fn apply_drm_modifier_explicit_layout(
     img: &mut ImageState,
     layouts: &[sys::VkSubresourceLayout],
@@ -943,13 +969,7 @@ impl VrooomDriver {
                 dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
                 dev.cp_shared.wait_cp_idle();
                 #[cfg(feature = "hardened")]
-                {
-                    // Final barrier after CP idle + host reader drain: closes any window where an
-                    // in-flight CP or host AS job resolved `dst_ptr` just before
-                    // `scrub_freed_memory_range` ran and re-inserted into `AS_RANGES`.
-                    let _host_w = dev.pools.hardened_host_read_lock.write().unpoisoned();
-                    vrooom_jit::unregister_as_ranges_in(mem_ptr, mem_size);
-                }
+                finalize_freed_memory_after_cp_idle(dev, mem_ptr, mem_size);
                 if mem.is_uncached_external {
                     // Invalidate AFTER CP+workers are idle so no in-flight worker can re-populate
                     // stale texture cache lines before the kernel remaps a new dma-buf at this VA.
@@ -1675,6 +1695,10 @@ impl VrooomDriver {
                 #[cfg(not(feature = "hardened"))]
                 if removed_m.is_some() {
                     dev.cp_shared.wait_cp_idle();
+                }
+                #[cfg(feature = "hardened")]
+                if let Some((_, ref m)) = removed_m {
+                    finalize_freed_memory_after_cp_idle(dev, m.ptr as u64, m.size as u64);
                 }
                 if img.is_uncached_external {
                     vrooom_jit::SharedCachePool::invalidate_textures_if_init();
@@ -2746,6 +2770,12 @@ impl VrooomDriver {
                                 #[cfg(not(feature = "hardened"))]
                                 dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
                                 dev.cp_shared.wait_cp_idle();
+                                #[cfg(feature = "hardened")]
+                                finalize_freed_memory_after_cp_idle(
+                                    dev,
+                                    old_m.ptr as u64,
+                                    old_m.size as u64,
+                                );
                                 vrooom_jit::SharedCachePool::invalidate_textures_if_init();
                                 drop(old_m);
                             }

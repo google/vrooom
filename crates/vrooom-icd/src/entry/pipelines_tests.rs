@@ -2494,3 +2494,142 @@ fn precomputed_spirv_hash_matches_inline_module_and_gates_pipeline_binary_cache(
         "pipeline_binary_cache must stay empty when VK_KHR_pipeline_binary is not enabled"
     );
 }
+
+#[test]
+fn pipeline_binary_internal_cache_enabled_vs_disabled() {
+    let mut inst: VkInstance = core::ptr::null_mut();
+    let app_info = VkApplicationInfo {
+        sType: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        apiVersion: (1u32 << 22) | (4u32 << 12),
+        ..Default::default()
+    };
+    let inst_ci = VkInstanceCreateInfo {
+        sType: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        pApplicationInfo: &app_info,
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe { VrooomDriver::create_instance(&inst_ci, core::ptr::null(), &mut inst) },
+        VK_SUCCESS
+    );
+    let mut pd_count = 1u32;
+    let mut pd: VkPhysicalDevice = core::ptr::null_mut();
+    assert_eq!(
+        unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut pd_count, &mut pd) },
+        VK_SUCCESS
+    );
+    assert_eq!(pd_count, 1);
+
+    let ext_name = c"VK_KHR_pipeline_binary".as_ptr();
+    let prio = 1.0f32;
+    let qci = VkDeviceQueueCreateInfo {
+        sType: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        queueFamilyIndex: 0,
+        queueCount: 1,
+        pQueuePriorities: &prio,
+        ..Default::default()
+    };
+
+    for disable_internal_cache in [false, true] {
+        let mut pb_feat = VkPhysicalDevicePipelineBinaryFeaturesKHR {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR,
+            pipelineBinaries: VK_TRUE,
+            ..Default::default()
+        };
+        let mut cache_ctrl = VkDevicePipelineBinaryInternalCacheControlKHR {
+            sType: VK_STRUCTURE_TYPE_DEVICE_PIPELINE_BINARY_INTERNAL_CACHE_CONTROL_KHR,
+            pNext: (&mut pb_feat as *mut VkPhysicalDevicePipelineBinaryFeaturesKHR).cast(),
+            disableInternalCache: u32::from(disable_internal_cache),
+        };
+        let dev_ci = VkDeviceCreateInfo {
+            sType: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            pNext: (&mut cache_ctrl as *mut VkDevicePipelineBinaryInternalCacheControlKHR).cast(),
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &qci,
+            enabledExtensionCount: 1,
+            ppEnabledExtensionNames: &ext_name,
+            ..Default::default()
+        };
+        let mut vk_dev: VkDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pd, &dev_ci, core::ptr::null(), &mut vk_dev) },
+            VK_SUCCESS
+        );
+        let dev_ref = unsafe { &*(vk_dev as *const VrooomDevice) };
+        assert!(dev_ref.pipeline_binary_enabled);
+        assert_eq!(
+            dev_ref.disable_pipeline_binary_internal_cache,
+            disable_internal_cache
+        );
+
+        let mut d = Desc::baseline();
+        d.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+        d.gpl.flags = VI;
+        let (create_res, pipe) = d.with_ci(|ci| create_ci(dev_ref, core::ptr::null_mut(), ci));
+        assert_eq!(create_res, VK_SUCCESS);
+
+        let lookup_res = d.with_ci(|gfx_ci| {
+            let p_ci = VkPipelineCreateInfoKHR {
+                sType: VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR,
+                pNext: (gfx_ci as *const VkGraphicsPipelineCreateInfo)
+                    .cast_mut()
+                    .cast(),
+            };
+            let bin_ci = VkPipelineBinaryCreateInfoKHR {
+                sType: VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR,
+                pPipelineCreateInfo: &p_ci,
+                ..Default::default()
+            };
+            let mut bin: VkPipelineBinaryKHR = core::ptr::null_mut();
+            let mut handles = VkPipelineBinaryHandlesInfoKHR {
+                sType: VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR,
+                pipelineBinaryCount: 1,
+                pPipelineBinaries: &mut bin,
+                ..Default::default()
+            };
+            let res = unsafe {
+                VrooomDriver::create_pipeline_binaries_khr(
+                    vk_dev,
+                    &bin_ci,
+                    core::ptr::null(),
+                    &mut handles,
+                )
+            };
+            if res == VK_SUCCESS {
+                assert_eq!(handles.pipelineBinaryCount, 1);
+                assert!(!bin.is_null());
+                unsafe {
+                    VrooomDriver::destroy_pipeline_binary_khr(vk_dev, bin, core::ptr::null());
+                }
+            }
+            res
+        });
+
+        if disable_internal_cache {
+            assert_eq!(lookup_res, VK_PIPELINE_BINARY_MISSING_KHR);
+            assert!(dev_ref
+                .pools
+                .pipeline_binary_cache
+                .lock()
+                .unpoisoned()
+                .is_empty());
+        } else {
+            assert_eq!(lookup_res, VK_SUCCESS);
+            assert!(!dev_ref
+                .pools
+                .pipeline_binary_cache
+                .lock()
+                .unpoisoned()
+                .is_empty());
+        }
+
+        unsafe {
+            VrooomDriver::destroy_pipeline(vk_dev, pipe, core::ptr::null());
+            VrooomDriver::destroy_device(vk_dev, core::ptr::null());
+        }
+    }
+
+    unsafe {
+        VrooomDriver::destroy_instance(inst, core::ptr::null());
+    }
+}

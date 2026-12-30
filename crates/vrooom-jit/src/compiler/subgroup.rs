@@ -189,6 +189,15 @@ impl<'a> WaveLowerer<'a> {
     fn emit_subgroup_combine(&mut self, op_kind: Op, rt: u32, a: Value, b: Value) -> Value {
         match op_kind {
             Op::GroupNonUniformFAdd => {
+                if self.spv.uses_float_controls
+                    && self.rounding_mode_rtz_16
+                    && self.float_scalar_width(rt) == Some(16)
+                {
+                    let da = self.fb.ins().fpromote(types::F64, a);
+                    let db = self.fb.ins().fpromote(types::F64, b);
+                    let sum64 = self.fb.ins().fadd(da, db);
+                    return self.emit_f64_quantize_f16_rtz_to_f32(sum64);
+                }
                 let sum = self.fb.ins().fadd(a, b);
                 return self.maybe_round_f16_lane(sum, rt);
             }

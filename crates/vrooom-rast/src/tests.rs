@@ -2117,5 +2117,102 @@ mod tests {
         .unwrap();
         let s_start = (q_clip.point_min_x * 0.5 + q_clip.point_inv_size).max(0.0);
         assert_eq!(s_start as u32, 0, "clipped start must reset stipple to 0");
+
+        // Backward X-major and Y-major non-rectangular lines with exact half-integer start
+        // `5.5 -> 1.5` (power-of-two viewport so `sx0 = 5.5` is exact in f32):
+        // top-left fill `[1.5, 5.5)` excludes `5.5` and first covers pixel center `4.5`, so step 0
+        // must anchor at `4.5` (and advance `next_stipple` by 4 steps: 4.5, 3.5, 2.5, 1.5).
+        let vp128 = Viewport::new(128, 128);
+        let mk_xy = |sx: f32, sy: f32| ClipVertex {
+            pos: [(sx / 64.0) - 1.0, (sy / 64.0) - 1.0, 0.5, 1.0],
+            ..Default::default()
+        };
+        let (qx_back, next_x_back) = clip_and_expand_line_vulkan_mode(
+            &mk_xy(5.5, 20.5),
+            &mk_xy(1.5, 20.5),
+            0,
+            &vp128,
+            1.0,
+            false,
+            0,
+            0,
+            2, // BRESENHAM
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(
+            (qx_back.point_min_x * 4.5 + qx_back.point_min_y * 20.5 + qx_back.point_inv_size)
+                .max(0.0) as u32,
+            0,
+            "backward X-major half-integer start must anchor step 0 at 4.5"
+        );
+        assert_eq!(
+            (qx_back.point_min_x * 3.5 + qx_back.point_min_y * 20.5 + qx_back.point_inv_size)
+                .max(0.0) as u32,
+            1
+        );
+        assert!(
+            (next_x_back - 4.0).abs() < 1e-4,
+            "next_x_back={next_x_back}"
+        );
+
+        // Backward X-major `5.75 -> 1.75`: `5.5 < 5.75` IS covered, so step 0 anchors at `5.5`.
+        let (qx_back2, next_x_back2) = clip_and_expand_line_vulkan_mode(
+            &mk_xy(5.75, 20.5),
+            &mk_xy(1.75, 20.5),
+            0,
+            &vp128,
+            1.0,
+            false,
+            0,
+            0,
+            2, // BRESENHAM
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(
+            (qx_back2.point_min_x * 5.5 + qx_back2.point_min_y * 20.5 + qx_back2.point_inv_size)
+                .max(0.0) as u32,
+            0,
+            "backward X-major 5.75 start must anchor step 0 at 5.5"
+        );
+        assert_eq!(
+            (qx_back2.point_min_x * 4.5 + qx_back2.point_min_y * 20.5 + qx_back2.point_inv_size)
+                .max(0.0) as u32,
+            1
+        );
+        assert!(
+            (next_x_back2 - 4.0).abs() < 1e-4,
+            "next_x_back2={next_x_back2}"
+        );
+
+        let (qy_back, next_y_back) = clip_and_expand_line_vulkan_mode(
+            &mk_xy(20.5, 5.5),
+            &mk_xy(20.5, 1.5),
+            0,
+            &vp128,
+            1.0,
+            false,
+            0,
+            0,
+            2, // BRESENHAM
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(
+            (qy_back.point_min_x * 20.5 + qy_back.point_min_y * 4.5 + qy_back.point_inv_size)
+                .max(0.0) as u32,
+            0,
+            "backward Y-major half-integer start must anchor step 0 at 4.5"
+        );
+        assert_eq!(
+            (qy_back.point_min_x * 20.5 + qy_back.point_min_y * 3.5 + qy_back.point_inv_size)
+                .max(0.0) as u32,
+            1
+        );
+        assert!(
+            (next_y_back - 4.0).abs() < 1e-4,
+            "next_y_back={next_y_back}"
+        );
     }
 }

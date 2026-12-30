@@ -853,7 +853,27 @@ unsafe fn store_enabled_channels(
     }
 }
 
-/// [`write_rt_const`] honoring `write_mask` on the raw bytes of formats with lossy round trips.
+/// Bit mask of the enabled 11/11/10-bit channels of `VK_FORMAT_B10G11R11_UFLOAT_PACK32`.
+///
+/// Masked-out channels must preserve their raw NaN/payload bits rather than round-tripping
+/// through f32 and canonicalizing into a single quiet NaN payload.
+#[inline(always)]
+pub(super) const fn b10g11r11_write_bit_mask(write_mask: u32) -> u32 {
+    let mut bits = 0u32;
+    if (write_mask & 1) != 0 {
+        bits |= 0x0000_07FF; // R: bits 0..11
+    }
+    if (write_mask & 2) != 0 {
+        bits |= 0x003F_F800; // G: bits 11..22
+    }
+    if (write_mask & 4) != 0 {
+        bits |= 0xFFC0_0000; // B: bits 22..32
+    }
+    bits
+}
+
+/// [`write_rt_const`] honoring `write_mask` on the raw bytes/bits of formats with lossy round
+/// trips (SNORM, `R16*_SFLOAT`, and `B10G11R11_UFLOAT_PACK32`).
 /// For other formats `rgba` must already hold the destination value of masked-out channels.
 #[inline(always)]
 pub(super) unsafe fn write_rt_const_masked<const FMT: u32>(
@@ -865,6 +885,17 @@ pub(super) unsafe fn write_rt_const_masked<const FMT: u32>(
         let mut encoded = [0u8; 8];
         write_rt_const::<FMT>(encoded.as_mut_ptr(), rgba);
         store_enabled_channels(ptr, &encoded, layout, write_mask);
+    } else if FMT == sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32 && (write_mask & 7) != 7 {
+        let bit_mask = b10g11r11_write_bit_mask(write_mask);
+        if bit_mask != 0 {
+            let mut new_word = 0u32;
+            write_rt_const::<FMT>((&mut new_word as *mut u32).cast(), rgba);
+            let old_word = core::ptr::read_unaligned(ptr as *const u32);
+            core::ptr::write_unaligned(
+                ptr as *mut u32,
+                (old_word & !bit_mask) | (new_word & bit_mask),
+            );
+        }
     } else {
         write_rt_const::<FMT>(ptr, rgba);
     }
@@ -883,6 +914,17 @@ pub(super) unsafe fn write_color_pixel_fast_masked(
         let mut encoded = [0u8; 8];
         write_color_pixel_fast(encoded.as_mut_ptr(), format, rgba);
         store_enabled_channels(ptr, &encoded, layout, write_mask);
+    } else if format == sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32 && (write_mask & 7) != 7 {
+        let bit_mask = b10g11r11_write_bit_mask(write_mask);
+        if bit_mask != 0 {
+            let mut new_word = 0u32;
+            write_color_pixel_fast((&mut new_word as *mut u32).cast(), format, rgba);
+            let old_word = core::ptr::read_unaligned(ptr as *const u32);
+            core::ptr::write_unaligned(
+                ptr as *mut u32,
+                (old_word & !bit_mask) | (new_word & bit_mask),
+            );
+        }
     } else {
         write_color_pixel_fast(ptr, format, rgba);
     }
