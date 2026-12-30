@@ -527,7 +527,12 @@ def run_driver(drv):
         print(f"[run_motionmark] Renderer : {gl_renderer}", flush=True)
 
         # Verify expected ICD and hardware Vulkan acceleration (no silent SwiftShader fallback!).
-        if audit["vulkan"] != "enabled_on" or audit["2d_canvas"] != "enabled" or audit["gpu_compositing"] != "enabled":
+        # Under Skia GraphiteDawnVulkan, Chrome reports featureStatus.vulkan = disabled_off
+        # because Dawn owns Vulkan directly rather than legacy Ganesh Vulkan.
+        vk_ok = (audit["vulkan"] == "enabled_on") or (
+            enable_graphite and "GraphiteDawnVulkan" in skia_backend
+        )
+        if not vk_ok or audit["2d_canvas"] != "enabled" or audit["gpu_compositing"] != "enabled":
             raise RuntimeError(f"GPU/Vulkan acceleration not enabled: {audit}")
         if drv == "vrooom" and "VROOOM" not in gl_renderer:
             raise RuntimeError(f"Expected VROOOM renderer, got: {gl_renderer}")

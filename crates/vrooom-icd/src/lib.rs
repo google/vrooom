@@ -849,6 +849,7 @@ vrooom_vk::delegate_vulkan_driver!(VrooomDriver {
     get_calibrated_timestamps_khr,
     flush_mapped_memory_ranges,
     invalidate_mapped_memory_ranges,
+    get_device_memory_commitment,
     create_buffer,
     destroy_buffer,
     get_buffer_memory_requirements,
@@ -860,6 +861,8 @@ vrooom_vk::delegate_vulkan_driver!(VrooomDriver {
     destroy_image,
     get_image_memory_requirements,
     get_image_memory_requirements2,
+    get_image_sparse_memory_requirements,
+    get_image_sparse_memory_requirements2,
     get_device_image_memory_requirements,
     get_device_image_sparse_memory_requirements,
     get_image_subresource_layout,
@@ -3389,5 +3392,302 @@ mod tests {
             (z - 0.95).abs() < 1e-5,
             "POINT polygon mode must add poly_bias before depth clamp: got {z}, want 0.95"
         );
+    }
+
+    #[test]
+    fn maintenance9_10_extended_flags_stubs_and_global_priority() {
+        let mut inst: sys::VkInstance = core::ptr::null_mut();
+        let ici = sys::VkInstanceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::create_instance(&ici, core::ptr::null(), &mut inst) },
+            sys::VK_SUCCESS
+        );
+        let mut pd: sys::VkPhysicalDevice = core::ptr::null_mut();
+        let mut cnt = 1u32;
+        assert_eq!(
+            unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut cnt, &mut pd) },
+            sys::VK_SUCCESS
+        );
+
+        // Maintenance 9: QueueFamilyOwnershipTransferPropertiesKHR reports queue family 0 bitmask.
+        let mut ot = sys::VkQueueFamilyOwnershipTransferPropertiesKHR {
+            sType: sys::VK_STRUCTURE_TYPE_QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR,
+            ..Default::default()
+        };
+        let mut qfp2 = sys::VkQueueFamilyProperties2 {
+            sType: sys::VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2,
+            pNext: (&mut ot as *mut sys::VkQueueFamilyOwnershipTransferPropertiesKHR).cast(),
+            ..Default::default()
+        };
+        let mut qcnt = 1u32;
+        unsafe {
+            VrooomDriver::get_physical_device_queue_family_properties2(pd, &mut qcnt, &mut qfp2)
+        };
+        assert_eq!(qcnt, 1);
+        assert_eq!(ot.optimalImageTransferToQueueFamilies, 1);
+
+        // Maintenance 10: Depth/Stencil copy on compute/transfer queue bits populated on D/S formats.
+        let query_fp3 = |fmt: sys::VkFormat| -> u64 {
+            let mut fp3 = sys::VkFormatProperties3 {
+                sType: sys::VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
+                ..Default::default()
+            };
+            let mut fp2 = sys::VkFormatProperties2 {
+                sType: sys::VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+                pNext: (&mut fp3 as *mut sys::VkFormatProperties3).cast(),
+                ..Default::default()
+            };
+            unsafe { VrooomDriver::get_physical_device_format_properties2(pd, fmt, &mut fp2) };
+            fp3.optimalTilingFeatures
+        };
+        let d32_f = query_fp3(sys::VK_FORMAT_D32_SFLOAT);
+        assert_ne!(
+            d32_f & sys::VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT_KHR,
+            0
+        );
+        assert_ne!(
+            d32_f & sys::VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_TRANSFER_QUEUE_BIT_KHR,
+            0
+        );
+        assert_eq!(
+            d32_f & sys::VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_COMPUTE_QUEUE_BIT_KHR,
+            0
+        );
+        let d24s8_f = query_fp3(sys::VK_FORMAT_D24_UNORM_S8_UINT);
+        assert_ne!(
+            d24s8_f & sys::VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT_KHR,
+            0
+        );
+        assert_ne!(
+            d24s8_f & sys::VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_TRANSFER_QUEUE_BIT_KHR,
+            0
+        );
+        let rgba_f = query_fp3(sys::VK_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(
+            rgba_f & sys::VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT_KHR,
+            0
+        );
+        assert_eq!(
+            rgba_f & sys::VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_COMPUTE_QUEUE_BIT_KHR,
+            0
+        );
+
+        // Global priority: invalid priority value rejected with VK_ERROR_NOT_PERMITTED.
+        let bad_gp = sys::VkDeviceQueueGlobalPriorityCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO,
+            pNext: core::ptr::null(),
+            globalPriority: 0xDEAD_BEEF as sys::VkQueueGlobalPriority,
+        };
+        let prio = 1.0f32;
+        let bad_qci = sys::VkDeviceQueueCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            pNext: (&bad_gp as *const sys::VkDeviceQueueGlobalPriorityCreateInfo).cast(),
+            queueFamilyIndex: 0,
+            queueCount: 1,
+            pQueuePriorities: &prio,
+            ..Default::default()
+        };
+        let bad_dci = sys::VkDeviceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &bad_qci,
+            ..Default::default()
+        };
+        let mut bad_dev: sys::VkDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pd, &bad_dci, core::ptr::null(), &mut bad_dev) },
+            sys::VK_ERROR_NOT_PERMITTED
+        );
+
+        let mut dev: sys::VkDevice = core::ptr::null_mut();
+        let dci = sys::VkDeviceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pd, &dci, core::ptr::null(), &mut dev) },
+            sys::VK_SUCCESS
+        );
+        let dev_ref = unsafe { &*(dev as *const VrooomDevice) };
+
+        // Core 1.0/1.1 stubs implemented cleanly (no trace_unimplemented).
+        let mut commit = 0x1234u64;
+        unsafe {
+            VrooomDriver::get_device_memory_commitment(dev, core::ptr::null_mut(), &mut commit)
+        };
+        assert_eq!(commit, 0);
+        let mut sparse_cnt = 99u32;
+        unsafe {
+            VrooomDriver::get_image_sparse_memory_requirements(
+                dev,
+                core::ptr::null_mut(),
+                &mut sparse_cnt,
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(sparse_cnt, 0);
+        sparse_cnt = 77;
+        let smri = sys::VkImageSparseMemoryRequirementsInfo2 {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2,
+            ..Default::default()
+        };
+        unsafe {
+            VrooomDriver::get_image_sparse_memory_requirements2(
+                dev,
+                &smri,
+                &mut sparse_cnt,
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(sparse_cnt, 0);
+
+        // Maintenance 5 + Extended flags: 64-bit upper bits preserved on Buffer, Image, ImageView.
+        let hi_bit = 1u64 << 40;
+        let bu2 = sys::VkBufferUsageFlags2CreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO,
+            pNext: core::ptr::null(),
+            usage: (sys::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT as u64) | hi_bit,
+        };
+        let bci = sys::VkBufferCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            pNext: (&bu2 as *const sys::VkBufferUsageFlags2CreateInfo).cast(),
+            size: 64,
+            ..Default::default()
+        };
+        let mut buf: sys::VkBuffer = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_buffer(dev, &bci, core::ptr::null(), &mut buf) },
+            sys::VK_SUCCESS
+        );
+        let bh = GenHandle::from_raw_handle(buf);
+        assert_eq!(
+            dev_ref
+                .pools
+                .buffers
+                .lock()
+                .unpoisoned()
+                .get(bh.slot(), bh.generation())
+                .unwrap()
+                .usage,
+            bu2.usage
+        );
+
+        let iu2 = sys::VkImageUsageFlags2CreateInfoKHR {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
+            pNext: core::ptr::null_mut(),
+            usage: (sys::VK_IMAGE_USAGE_SAMPLED_BIT as u64) | (1u64 << 37),
+        };
+        let if2 = sys::VkImageCreateFlags2CreateInfoKHR {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+            pNext: (&iu2 as *const sys::VkImageUsageFlags2CreateInfoKHR) as *mut c_void,
+            flags: 1u64 << 38,
+        };
+        let img_ci = sys::VkImageCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            pNext: (&if2 as *const sys::VkImageCreateFlags2CreateInfoKHR).cast(),
+            imageType: sys::VK_IMAGE_TYPE_2D,
+            format: sys::VK_FORMAT_R8G8B8A8_UNORM,
+            extent: sys::VkExtent3D {
+                width: 4,
+                height: 4,
+                depth: 1,
+            },
+            mipLevels: 1,
+            arrayLayers: 1,
+            samples: sys::VK_SAMPLE_COUNT_1_BIT,
+            ..Default::default()
+        };
+        let mut img: sys::VkImage = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_image(dev, &img_ci, core::ptr::null(), &mut img) },
+            sys::VK_SUCCESS
+        );
+        let ih = GenHandle::from_raw_handle(img);
+        {
+            let g = dev_ref.pools.images.lock().unpoisoned();
+            let ist = g.get(ih.slot(), ih.generation()).unwrap();
+            assert_eq!(ist.usage, iu2.usage);
+            assert_eq!(ist.flags, if2.flags);
+        }
+
+        let ivu2 = sys::VkImageViewUsage2CreateInfoKHR {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_2_CREATE_INFO_KHR,
+            pNext: core::ptr::null_mut(),
+            usage: (sys::VK_IMAGE_USAGE_SAMPLED_BIT as u64) | (1u64 << 39),
+        };
+        let iv_ci = sys::VkImageViewCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            pNext: (&ivu2 as *const sys::VkImageViewUsage2CreateInfoKHR).cast(),
+            image: img,
+            viewType: sys::VK_IMAGE_VIEW_TYPE_2D,
+            format: sys::VK_FORMAT_R8G8B8A8_UNORM,
+            subresourceRange: sys::VkImageSubresourceRange {
+                aspectMask: sys::VK_IMAGE_ASPECT_COLOR_BIT,
+                baseMipLevel: 0,
+                levelCount: 1,
+                baseArrayLayer: 0,
+                layerCount: 1,
+            },
+            ..Default::default()
+        };
+        let mut iv: sys::VkImageView = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_image_view(dev, &iv_ci, core::ptr::null(), &mut iv) },
+            sys::VK_SUCCESS
+        );
+        let ivh = GenHandle::from_raw_handle(iv);
+        assert_eq!(
+            dev_ref
+                .pools
+                .image_views
+                .lock()
+                .unpoisoned()
+                .get(ivh.slot(), ivh.generation())
+                .unwrap()
+                .usage,
+            ivu2.usage
+        );
+
+        // Maintenance 9: VK_QUERY_POOL_CREATE_RESET_BIT_KHR starts queries reset (unavailable, 0).
+        let qpci = sys::VkQueryPoolCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            flags: sys::VK_QUERY_POOL_CREATE_RESET_BIT_KHR,
+            queryType: sys::VK_QUERY_TYPE_OCCLUSION,
+            queryCount: 2,
+            ..Default::default()
+        };
+        let mut qp: sys::VkQueryPool = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_query_pool(dev, &qpci, core::ptr::null(), &mut qp) },
+            sys::VK_SUCCESS
+        );
+        let mut qres = [999u64; 2];
+        assert_eq!(
+            unsafe {
+                VrooomDriver::get_query_pool_results(
+                    dev,
+                    qp,
+                    0,
+                    2,
+                    core::mem::size_of_val(&qres),
+                    qres.as_mut_ptr().cast(),
+                    8,
+                    sys::VK_QUERY_RESULT_64_BIT,
+                )
+            },
+            sys::VK_NOT_READY
+        );
+
+        unsafe {
+            VrooomDriver::destroy_query_pool(dev, qp, core::ptr::null());
+            VrooomDriver::destroy_image_view(dev, iv, core::ptr::null());
+            VrooomDriver::destroy_image(dev, img, core::ptr::null());
+            VrooomDriver::destroy_buffer(dev, buf, core::ptr::null());
+            VrooomDriver::destroy_device(dev, core::ptr::null());
+            VrooomDriver::destroy_instance(inst, core::ptr::null());
+        }
     }
 }

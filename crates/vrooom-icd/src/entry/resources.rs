@@ -485,6 +485,32 @@ impl VrooomDriver {
                     }
                 }
             }
+            if let Some(qinfos) =
+                checked_raw_slice(ci.pQueueCreateInfos, ci.queueCreateInfoCount as usize)
+            {
+                let mut priority_unsupported = false;
+                for qci in qinfos {
+                    walk_pnext(qci.pNext, |node| {
+                        if (*node).sType
+                            == sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO
+                        {
+                            let gp = &*(node as *const sys::VkDeviceQueueGlobalPriorityCreateInfo);
+                            if !matches!(
+                                gp.globalPriority,
+                                sys::VK_QUEUE_GLOBAL_PRIORITY_LOW
+                                    | sys::VK_QUEUE_GLOBAL_PRIORITY_MEDIUM
+                                    | sys::VK_QUEUE_GLOBAL_PRIORITY_HIGH
+                                    | sys::VK_QUEUE_GLOBAL_PRIORITY_REALTIME
+                            ) {
+                                priority_unsupported = true;
+                            }
+                        }
+                    });
+                }
+                if priority_unsupported {
+                    return sys::VK_ERROR_NOT_PERMITTED;
+                }
+            }
         }
         if !p_create_info.is_null() && !validate_device_create_features(&*p_create_info) {
             return sys::VK_ERROR_FEATURE_NOT_PRESENT;
@@ -1163,6 +1189,16 @@ impl VrooomDriver {
         sys::VK_SUCCESS
     }
 
+    pub(crate) unsafe fn get_device_memory_commitment(
+        _device: sys::VkDevice,
+        _memory: sys::VkDeviceMemory,
+        p_committed_memory_in_bytes: *mut sys::VkDeviceSize,
+    ) {
+        if !p_committed_memory_in_bytes.is_null() {
+            *p_committed_memory_in_bytes = 0;
+        }
+    }
+
     // ------------------------------------------------------------------------
     // Buffers
     // ------------------------------------------------------------------------
@@ -1178,11 +1214,11 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let info = &*p_create_info;
-        let mut usage = info.usage;
+        let mut usage = info.usage as sys::VkBufferUsageFlags2;
         walk_pnext(info.pNext, |node| {
             if (*node).sType == sys::VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO {
                 let u2 = &*(node as *const sys::VkBufferUsageFlags2CreateInfo);
-                usage = u2.usage as u32;
+                usage = u2.usage;
             }
         });
         let mut guard = dev.pools.buffers.lock().unpoisoned();
@@ -1249,8 +1285,9 @@ impl VrooomDriver {
                 r
             };
             if let Some(b) = removed {
-                const DB_USAGE_MASK: u32 = sys::VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
-                    | sys::VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+                const DB_USAGE_MASK: u64 = (sys::VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
+                    | sys::VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT)
+                    as u64;
                 if (b.usage & DB_USAGE_MASK) != 0 {
                     let mut dbr = dev.pools.desc_buffer_ranges.lock().unpoisoned();
                     dbr.retain(|&(bh, _, _)| bh != h.0);
@@ -1390,8 +1427,9 @@ impl VrooomDriver {
         let b_sz = buf.bound_size;
         let b_usage = buf.usage;
         drop(bufs);
-        const DB_USAGE_MASK: u32 = sys::VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
-            | sys::VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+        const DB_USAGE_MASK: u64 = (sys::VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
+            | sys::VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT)
+            as u64;
         if (b_usage & DB_USAGE_MASK) != 0 {
             let mut dbr = dev.pools.desc_buffer_ranges.lock().unpoisoned();
             if b_addr != 0 && b_sz > 0 {
@@ -1470,6 +1508,8 @@ impl VrooomDriver {
             return comp_res;
         }
         let mut eff_info = *info;
+        let mut eff_usage64 = info.usage as u64;
+        let mut eff_flags64 = info.flags as u64;
         let mut ext_fmt = 0u64;
         let mut native_buf: Option<android::VkNativeBufferANDROID> = None;
         let mut drm_explicit: Option<(u64, Vec<sys::VkSubresourceLayout>)> = None;
@@ -1520,18 +1560,18 @@ impl VrooomDriver {
             }
             sys::VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR => {
                 let u2 = &*(node as *const sys::VkImageUsageFlags2CreateInfoKHR);
-                eff_info.usage = u2.usage as sys::VkImageUsageFlags;
+                eff_usage64 = u2.usage;
             }
             sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR => {
                 let f2 = &*(node as *const sys::VkImageCreateFlags2CreateInfoKHR);
-                eff_info.flags = f2.flags as sys::VkImageCreateFlags;
+                eff_flags64 = f2.flags;
             }
             _ => {}
         });
         if drm_modifier_unsupported {
             return sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
         }
-        let mut img = ImageState::new(&eff_info);
+        let mut img = ImageState::new_with_flags2(&eff_info, eff_usage64, eff_flags64);
         img.external_format = ext_fmt;
         if let Some((_mod0, layouts)) = drm_explicit {
             if let Err(err) = apply_drm_modifier_explicit_layout(&mut img, &layouts) {
@@ -1734,6 +1774,8 @@ impl VrooomDriver {
         }
         let info = &*(*p_info).pCreateInfo;
         let mut eff_info = *info;
+        let mut eff_usage64 = info.usage as u64;
+        let mut eff_flags64 = info.flags as u64;
         let mut ext_fmt = 0u64;
         let mut native_buf: Option<android::VkNativeBufferANDROID> = None;
         let mut drm_explicit: Option<(u64, Vec<sys::VkSubresourceLayout>)> = None;
@@ -1784,11 +1826,11 @@ impl VrooomDriver {
             }
             sys::VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR => {
                 let u2 = &*(node as *const sys::VkImageUsageFlags2CreateInfoKHR);
-                eff_info.usage = u2.usage as sys::VkImageUsageFlags;
+                eff_usage64 = u2.usage;
             }
             sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR => {
                 let f2 = &*(node as *const sys::VkImageCreateFlags2CreateInfoKHR);
-                eff_info.flags = f2.flags as sys::VkImageCreateFlags;
+                eff_flags64 = f2.flags;
             }
             _ => {}
         });
@@ -1796,7 +1838,7 @@ impl VrooomDriver {
             (*p_memory_requirements).memoryRequirements = sys::VkMemoryRequirements::default();
             return;
         }
-        let mut img = ImageState::new(&eff_info);
+        let mut img = ImageState::new_with_flags2(&eff_info, eff_usage64, eff_flags64);
         img.external_format = ext_fmt;
         if let Some((_mod0, layouts)) = drm_explicit {
             if apply_drm_modifier_explicit_layout(&mut img, &layouts).is_err() {
@@ -1839,6 +1881,28 @@ impl VrooomDriver {
                 dr.requiresDedicatedAllocation = sys::VK_FALSE;
             }
         });
+    }
+
+    pub(crate) unsafe fn get_image_sparse_memory_requirements(
+        _device: sys::VkDevice,
+        _image: sys::VkImage,
+        p_sparse_memory_requirement_count: *mut u32,
+        _p_sparse_memory_requirements: *mut sys::VkSparseImageMemoryRequirements,
+    ) {
+        if !p_sparse_memory_requirement_count.is_null() {
+            *p_sparse_memory_requirement_count = 0;
+        }
+    }
+
+    pub(crate) unsafe fn get_image_sparse_memory_requirements2(
+        _device: sys::VkDevice,
+        _p_info: *const sys::VkImageSparseMemoryRequirementsInfo2,
+        p_sparse_memory_requirement_count: *mut u32,
+        _p_sparse_memory_requirements: *mut sys::VkSparseImageMemoryRequirements2,
+    ) {
+        if !p_sparse_memory_requirement_count.is_null() {
+            *p_sparse_memory_requirement_count = 0;
+        }
     }
 
     pub(crate) unsafe fn get_device_image_sparse_memory_requirements(
@@ -1918,6 +1982,8 @@ impl VrooomDriver {
         }
         let info = &*(*p_info).pCreateInfo;
         let mut eff_info = *info;
+        let mut eff_usage64 = info.usage as u64;
+        let mut eff_flags64 = info.flags as u64;
         let mut ext_fmt = 0u64;
         let mut native_buf: Option<android::VkNativeBufferANDROID> = None;
         let mut drm_explicit: Option<(u64, Vec<sys::VkSubresourceLayout>)> = None;
@@ -1968,11 +2034,11 @@ impl VrooomDriver {
             }
             sys::VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR => {
                 let u2 = &*(node as *const sys::VkImageUsageFlags2CreateInfoKHR);
-                eff_info.usage = u2.usage as sys::VkImageUsageFlags;
+                eff_usage64 = u2.usage;
             }
             sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR => {
                 let f2 = &*(node as *const sys::VkImageCreateFlags2CreateInfoKHR);
-                eff_info.flags = f2.flags as sys::VkImageCreateFlags;
+                eff_flags64 = f2.flags;
             }
             _ => {}
         });
@@ -1980,7 +2046,7 @@ impl VrooomDriver {
             (*p_layout).subresourceLayout = sys::VkSubresourceLayout::default();
             return;
         }
-        let mut img = ImageState::new(&eff_info);
+        let mut img = ImageState::new_with_flags2(&eff_info, eff_usage64, eff_flags64);
         img.external_format = ext_fmt;
         if let Some((_mod0, layouts)) = drm_explicit {
             if apply_drm_modifier_explicit_layout(&mut img, &layouts).is_err() {
@@ -2755,6 +2821,18 @@ impl VrooomDriver {
         let info = &*p_create_info;
         let sr = info.subresourceRange;
         let image_h = GenHandle::from_raw_handle(info.image);
+        let mut view_usage: Option<sys::VkImageUsageFlags2KHR> = None;
+        walk_pnext(info.pNext, |node| match (*node).sType {
+            sys::VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO => {
+                let u = &*(node as *const sys::VkImageViewUsageCreateInfo);
+                view_usage = Some(u.usage as u64);
+            }
+            sys::VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_2_CREATE_INFO_KHR => {
+                let u2 = &*(node as *const sys::VkImageViewUsage2CreateInfoKHR);
+                view_usage = Some(u2.usage);
+            }
+            _ => {}
+        });
         let mut view_state = ImageViewState {
             image: image_h,
             format: info.format,
@@ -2786,6 +2864,7 @@ impl VrooomDriver {
                     info.components.a as u8
                 },
             ],
+            usage: view_usage.unwrap_or(0),
             cached_desc_binding: None,
         };
         #[cfg(feature = "hardened")]

@@ -2630,6 +2630,13 @@ impl VrooomDriver {
                         height: 1,
                         depth: 1,
                     };
+                } else if (*node).sType
+                    == sys::VK_STRUCTURE_TYPE_QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR
+                {
+                    let ot = zero_out_struct::<
+                        sys::VkQueueFamilyOwnershipTransferPropertiesKHR,
+                    >(node);
+                    ot.optimalImageTransferToQueueFamilies = 1;
                 }
             });
             *p_queue_family_property_count = 1;
@@ -2689,6 +2696,7 @@ impl VrooomDriver {
         let props = compute_format_properties(format);
         (*p_format_properties).formatProperties = props;
         let is_depth_fmt = format_info(format).map(|fi| fi.is_depth).unwrap_or(false);
+        let is_stencil_fmt = format_info(format).map(|fi| fi.is_stencil).unwrap_or(false);
         let is_ycbcr_fmt = ycbcr::is_supported_ycbcr_format(format as u32);
         let extra_img_2 = |f: u32| -> u64 {
             let mut bits = if f != 0 && !is_ycbcr_fmt {
@@ -2702,6 +2710,18 @@ impl VrooomDriver {
             }
             if is_depth_fmt && (f & sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0 {
                 bits |= sys::VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
+            }
+            let has_transfer = (f
+                & (sys::VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+                    | sys::VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
+                != 0;
+            if has_transfer && is_depth_fmt {
+                bits |= sys::VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT_KHR
+                    | sys::VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_TRANSFER_QUEUE_BIT_KHR;
+            }
+            if has_transfer && is_stencil_fmt {
+                bits |= sys::VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_COMPUTE_QUEUE_BIT_KHR
+                    | sys::VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_TRANSFER_QUEUE_BIT_KHR;
             }
             bits
         };

@@ -565,7 +565,7 @@ impl Drop for DeviceMemoryState {
 pub struct BufferState {
     pub size: u64,
     #[allow(dead_code)]
-    pub usage: sys::VkBufferUsageFlags,
+    pub usage: sys::VkBufferUsageFlags2,
     pub protected: bool,
     pub bound_ptr: *mut u8,
     pub bound_size: u64,

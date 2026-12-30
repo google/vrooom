@@ -60,7 +60,9 @@ pub struct ImageState {
     pub mip_strides: [u32; MAX_MIP_LEVELS],
     pub alloc_size: u64,
     #[allow(dead_code)]
-    pub usage: sys::VkImageUsageFlags,
+    pub usage: sys::VkImageUsageFlags2KHR,
+    #[allow(dead_code)]
+    pub flags: sys::VkImageCreateFlags2KHR,
     pub protected: bool,
     pub bound_ptr: *mut u8,
     pub bound_size: u64,
@@ -211,7 +213,16 @@ impl ImageState {
         }
     }
 
+    #[cfg(test)]
     pub fn new(info: &sys::VkImageCreateInfo) -> Self {
+        Self::new_with_flags2(info, info.usage as u64, info.flags as u64)
+    }
+
+    pub fn new_with_flags2(
+        info: &sys::VkImageCreateInfo,
+        usage: sys::VkImageUsageFlags2KHR,
+        flags: sys::VkImageCreateFlags2KHR,
+    ) -> Self {
         let width = info.extent.width.max(1);
         let height = info.extent.height.max(1);
         let depth = info.extent.depth.max(1);
@@ -219,7 +230,7 @@ impl ImageState {
         let array_layers = info.arrayLayers.max(1);
         let samples = info.samples.max(1);
         let fmt_u32 = info.format as u32;
-        let is_disjoint = (info.flags & sys::VK_IMAGE_CREATE_DISJOINT_BIT) != 0;
+        let is_disjoint = (flags & (sys::VK_IMAGE_CREATE_DISJOINT_BIT as u64)) != 0;
 
         let mut mip_offsets = [0u64; MAX_MIP_LEVELS];
         let mut mip_strides = [0u32; MAX_MIP_LEVELS];
@@ -300,8 +311,9 @@ impl ImageState {
                 mip_offsets,
                 mip_strides,
                 alloc_size: cur_off.max(64),
-                usage: info.usage,
-                protected: (info.flags & sys::VK_IMAGE_CREATE_PROTECTED_BIT) != 0,
+                usage,
+                flags,
+                protected: (flags & (sys::VK_IMAGE_CREATE_PROTECTED_BIT as u64)) != 0,
                 bound_ptr: core::ptr::null_mut(),
                 bound_size: 0,
                 plane_bpps,
@@ -394,8 +406,9 @@ impl ImageState {
             mip_offsets,
             mip_strides,
             alloc_size,
-            usage: info.usage,
-            protected: (info.flags & sys::VK_IMAGE_CREATE_PROTECTED_BIT) != 0,
+            usage,
+            flags,
+            protected: (flags & (sys::VK_IMAGE_CREATE_PROTECTED_BIT as u64)) != 0,
             bound_ptr: core::ptr::null_mut(),
             bound_size: 0,
             plane_bpps,
@@ -452,7 +465,8 @@ impl ImageState {
             mip_offsets,
             mip_strides,
             alloc_size: size,
-            usage,
+            usage: usage as u64,
+            flags: 0,
             protected: false,
             bound_ptr: ptr,
             bound_size: size,
@@ -757,6 +771,8 @@ pub struct ImageViewState {
     pub layer_count: u32,
     pub aspect_mask: u32,
     pub swizzle: [u8; 4],
+    #[allow(dead_code)]
+    pub usage: sys::VkImageUsageFlags2KHR,
     /// Precomputed descriptor payload populated at `vkCreateImageView` time (when the underlying
     /// image is already memory-bound per Vulkan spec), avoiding `images` lock and ~400-insn
     /// `ImageState::to_descriptor_binding` recomputation on every `vkUpdateDescriptorSets`.
