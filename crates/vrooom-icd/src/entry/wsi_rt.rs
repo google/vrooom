@@ -1603,6 +1603,10 @@ impl VrooomDriver {
         }
         let info = &*p_info;
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        if cb.as_jobs.try_reserve(1).is_err() {
+            cb.tokens.oom_or_overflow = true;
+            return;
+        }
         cb.as_jobs.push(Arc::new(AsCmdJob::Copy {
             src: GenHandle::from_raw_handle(info.src),
             dst: GenHandle::from_raw_handle(info.dst),
@@ -1625,6 +1629,10 @@ impl VrooomDriver {
         }
         let info = &*p_info;
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        if cb.as_jobs.try_reserve(1).is_err() {
+            cb.tokens.oom_or_overflow = true;
+            return;
+        }
         cb.as_jobs.push(Arc::new(AsCmdJob::CopyToMemory {
             src: GenHandle::from_raw_handle(info.src),
             dst_addr: info.dst.deviceAddress,
@@ -1647,6 +1655,10 @@ impl VrooomDriver {
         }
         let info = &*p_info;
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        if cb.as_jobs.try_reserve(1).is_err() {
+            cb.tokens.oom_or_overflow = true;
+            return;
+        }
         cb.as_jobs.push(Arc::new(AsCmdJob::CopyFromMemory {
             src_addr: info.src.deviceAddress,
             dst: GenHandle::from_raw_handle(info.dst),
@@ -1675,8 +1687,10 @@ impl VrooomDriver {
         {
             return;
         }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
         let Some(mut accel_structs) = try_vec_with_capacity(acceleration_structure_count as usize)
         else {
+            cb.tokens.oom_or_overflow = true;
             return;
         };
         for i in 0..acceleration_structure_count as usize {
@@ -1684,7 +1698,10 @@ impl VrooomDriver {
                 *p_acceleration_structures.add(i),
             ));
         }
-        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        if cb.as_jobs.try_reserve(1).is_err() {
+            cb.tokens.oom_or_overflow = true;
+            return;
+        }
         cb.as_jobs.push(Arc::new(AsCmdJob::WriteProperties {
             accel_structs,
             query_type,

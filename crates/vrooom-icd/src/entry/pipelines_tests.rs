@@ -1243,14 +1243,15 @@ fn with_dangling_state(ci: &VkGraphicsPipelineCreateInfo) -> VkGraphicsPipelineC
 #[test]
 fn pipeline_key_skips_state_outside_the_library_subset() {
     let dev = device();
-    let groups: [(&str, &[(&str, Edit)]); 7] = [
+    let groups: [(&str, &[(&str, Edit)]); 8] = [
         ("vertex input", VERTEX_INPUT_FIELDS),
         ("viewport", VIEWPORT_FIELDS),
         ("rasterization", RASTERIZATION_FIELDS),
         ("depth/stencil", DEPTH_STENCIL_FIELDS),
         ("multisample", MULTISAMPLE_FIELDS),
         ("color blend", COLOR_BLEND_FIELDS),
-        ("formats", &RENDERING_FIELDS[1..4]),
+        ("color formats", &RENDERING_FIELDS[1..2]),
+        ("ds formats", &RENDERING_FIELDS[2..4]),
     ];
     let subsets: [(Edit, &[&str]); 4] = [
         (
@@ -1263,11 +1264,11 @@ fn pipeline_key_skips_state_outside_the_library_subset() {
         ),
         (
             |d| d.gpl.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,
-            &["depth/stencil", "multisample"],
+            &["depth/stencil", "multisample", "ds formats"],
         ),
         (
             |d| d.gpl.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT,
-            &["multisample", "color blend", "formats"],
+            &["multisample", "color blend", "color formats", "ds formats"],
         ),
     ];
     for (subset, (setup, owned)) in subsets.into_iter().enumerate() {
@@ -2336,4 +2337,81 @@ fn gpl_disabled_sample_locations_ignores_dangling_ptr_and_omitted_rendering_mark
     assert_eq!(part.dyn_color_format_mask, 0);
     assert!(!part.dyn_has_depth_format);
     assert!(!part.dyn_has_stencil_format);
+}
+
+#[test]
+fn gpl_fs_depth_stencil_rendering_formats_survive_omitted_fo_link_and_affect_key() {
+    let dev = device();
+    let gpl_fs = VkGraphicsPipelineLibraryCreateInfoEXT {
+        sType: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+        pNext: core::ptr::null(),
+        flags: FS,
+    };
+    let rend_fs = VkPipelineRenderingCreateInfo {
+        sType: VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        pNext: (&gpl_fs as *const VkGraphicsPipelineLibraryCreateInfoEXT).cast(),
+        viewMask: 0,
+        colorAttachmentCount: 1,
+        pColorAttachmentFormats: dangling(), // ignored for FS-only libraries
+        depthAttachmentFormat: VK_FORMAT_D32_SFLOAT,
+        stencilAttachmentFormat: VK_FORMAT_S8_UINT,
+    };
+    let rend_fs_none = VkPipelineRenderingCreateInfo {
+        depthAttachmentFormat: VK_FORMAT_UNDEFINED,
+        stencilAttachmentFormat: VK_FORMAT_UNDEFINED,
+        ..rend_fs
+    };
+    let ci_fs = VkGraphicsPipelineCreateInfo {
+        sType: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        pNext: (&rend_fs as *const VkPipelineRenderingCreateInfo).cast(),
+        flags: VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+        ..Default::default()
+    };
+    let ci_fs_none = VkGraphicsPipelineCreateInfo {
+        pNext: (&rend_fs_none as *const VkPipelineRenderingCreateInfo).cast(),
+        ..ci_fs
+    };
+    let k1 = unsafe { hash_graphics_pipeline_key(dev, &ci_fs, &[]) };
+    let k2 = unsafe { hash_graphics_pipeline_key(dev, &ci_fs_none, &[]) };
+    assert_ne!(
+        k1, k2,
+        "FS library depth/stencil rendering formats must affect pipeline cache key"
+    );
+
+    let (part_fs, _) = unsafe { extract_graphics_part_uncompiled(dev, &ci_fs, true) }.unwrap();
+    assert!(part_fs.is_dynamic_rendering);
+    assert!(part_fs.fs_dyn_has_depth_format);
+    assert!(part_fs.fs_dyn_has_stencil_format);
+
+    // Fragment-output library omitting VkPipelineRenderingCreateInfo.
+    let gpl_fo = VkGraphicsPipelineLibraryCreateInfoEXT {
+        sType: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+        pNext: core::ptr::null(),
+        flags: FO,
+    };
+    let ci_fo = VkGraphicsPipelineCreateInfo {
+        sType: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        pNext: (&gpl_fo as *const VkGraphicsPipelineLibraryCreateInfoEXT).cast(),
+        flags: VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+        ..Default::default()
+    };
+    let (part_fo, _) = unsafe { extract_graphics_part_uncompiled(dev, &ci_fo, true) }.unwrap();
+    assert!(!part_fo.dyn_has_depth_format);
+    assert!(!part_fo.dyn_has_stencil_format);
+
+    // Linking in either order preserves FS depth/stencil formats.
+    for (first, second) in [(&part_fs, &part_fo), (&part_fo, &part_fs)] {
+        let mut linked = GraphicsPipelineLibraryPart::default();
+        linked.merge_from(first);
+        linked.merge_from(second);
+        assert!(linked.is_dynamic_rendering);
+        assert!(linked.dyn_has_depth_format || linked.fs_dyn_has_depth_format);
+        assert!(linked.dyn_has_stencil_format || linked.fs_dyn_has_stencil_format);
+    }
+
+    // Pipeline binary round-trip preserves fs_dyn_has_* flags.
+    let bin = crate::pipeline_bin::serialize_graphics_binary(&part_fs);
+    let dec = crate::pipeline_bin::deserialize_graphics_binary(&bin).expect("valid binary");
+    assert!(dec.fs_dyn_has_depth_format);
+    assert!(dec.fs_dyn_has_stencil_format);
 }

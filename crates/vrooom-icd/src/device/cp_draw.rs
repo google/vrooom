@@ -676,7 +676,7 @@ impl CpTokenSink<'_> {
                 let mut vp = if (dm & DYN_VIEWPORT) != 0 {
                     self.state.dynamic_viewports[i]
                 } else {
-                    pipe.static_viewports[i].or(self.state.dynamic_viewports[i])
+                    pipe.static_viewports[i]
                 }
                 .unwrap_or(default_vp);
                 vp.negative_one_to_one = eff_neg1_to_1;
@@ -684,7 +684,7 @@ impl CpTokenSink<'_> {
                 let sc = if (dm & DYN_SCISSOR) != 0 {
                     self.state.dynamic_scissors[si]
                 } else {
-                    pipe.static_scissors[si].or(self.state.dynamic_scissors[si])
+                    pipe.static_scissors[si]
                 }
                 .unwrap_or(render_area);
                 vps[i] = vp;
@@ -973,9 +973,7 @@ impl CpTokenSink<'_> {
                 let eff_blend_constants = if (dm & DYN_BLEND_CONSTANTS) != 0 {
                     self.state.dynamic_blend_constants.unwrap_or([0.0; 4])
                 } else {
-                    pipe.static_blend_constants
-                        .or(self.state.dynamic_blend_constants)
-                        .unwrap_or([0.0; 4])
+                    pipe.static_blend_constants.unwrap_or([0.0; 4])
                 };
                 let eff_logic_op = if (dm & DYN_LOGIC_OP_EXT) != 0 {
                     self.state.dynamic_logic_op.unwrap_or(pipe.logic_op)

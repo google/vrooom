@@ -2896,6 +2896,14 @@ impl VrooomDriver {
             *p_image_format_properties = sys::VkImageFormatProperties::default();
             return sys::VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
+        // VUID-VkImageCreateInfo-usage-07619: ATTACHMENT_FEEDBACK_LOOP_BIT_EXT is incompatible
+        // with TRANSIENT_ATTACHMENT_BIT.
+        if (usage & sys::VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0
+            && (usage & sys::VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0
+        {
+            *p_image_format_properties = sys::VkImageFormatProperties::default();
+            return sys::VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
         // YCbCr formats only support 2D non-cube images (and multi-plane is 2D only),
         // and never advertise VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT (applies even
         // when VK_IMAGE_CREATE_EXTENDED_USAGE_BIT is set per VUID 09048).
@@ -2928,7 +2936,10 @@ impl VrooomDriver {
             if (usage & sys::VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0 {
                 req |= sys::VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
             }
-            if (usage & sys::VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0
+            if (usage
+                & (sys::VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT
+                    | sys::VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT))
+                != 0
                 && (feat
                     & (sys::VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT
                         | sys::VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))

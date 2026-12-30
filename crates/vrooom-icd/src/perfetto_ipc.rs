@@ -1265,8 +1265,12 @@ impl TracedClient {
             }
             let frame_bytes = self.rx_buf[consumed + 4..consumed + 4 + payload_len].to_vec();
             consumed += 4 + payload_len;
+            let had_active = !self.instances.is_empty();
             self.handle_ipc_frame(&frame_bytes, events);
             if self.fd < 0 {
+                if had_active {
+                    events.push(IpcEvent::StateChanged);
+                }
                 return;
             }
         }

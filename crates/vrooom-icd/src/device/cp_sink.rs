@@ -673,8 +673,52 @@ impl CpState {
             self.comp_db_embedded = core::array::from_fn(|_| None);
             self.comp_state_dirty = true;
         }
-        // EDS3 dynamic state is command-buffer scoped: a fresh primary CB
+        // Core, EDS1, EDS2, and EDS3 dynamic state is command-buffer scoped: a fresh primary CB
         // that never sets it falls back to the static pipeline state.
+        self.dynamic_vb_strides = [None; 16];
+        self.dynamic_vertex_bindings = [None; 16];
+        self.dynamic_vertex_attrs = [None; 16];
+        self.dynamic_vertex_attr_count = 0;
+        self.dynamic_viewports = [None; MAX_VIEWPORTS];
+        self.dynamic_viewport_count = 0;
+        self.dynamic_scissors = [None; MAX_VIEWPORTS];
+        self.dynamic_scissor_count = 0;
+        self.dynamic_cull_mode = None;
+        self.dynamic_front_face = None;
+        if self.dynamic_blend_constants.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
+        self.dynamic_line_width = None;
+        if self.dynamic_line_stipple.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
+        if self.dynamic_color_att_locations.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
+        self.dynamic_depth_bias = None;
+        self.dynamic_topology = None;
+        if self.dynamic_depth_test_enable.take().is_some()
+            || self.dynamic_depth_write_enable.take().is_some()
+            || self.dynamic_depth_compare_op.take().is_some()
+            || self.dynamic_stencil_test_enable.take().is_some()
+            || self.dynamic_stencil_cmp_mask_front.take().is_some()
+            || self.dynamic_stencil_cmp_mask_back.take().is_some()
+            || self.dynamic_stencil_write_mask_front.take().is_some()
+            || self.dynamic_stencil_write_mask_back.take().is_some()
+            || self.dynamic_stencil_ref_front.take().is_some()
+            || self.dynamic_stencil_ref_back.take().is_some()
+            || self.dynamic_stencil_op_front.take().is_some()
+            || self.dynamic_stencil_op_back.take().is_some()
+            || self.dynamic_logic_op.take().is_some()
+            || self.dynamic_depth_bounds_test_enable.take().is_some()
+            || self.dynamic_depth_bounds.take().is_some()
+            || self.dynamic_sample_locations.take().is_some()
+        {
+            self.gfx_state_dirty = true;
+        }
+        self.dynamic_rasterizer_discard_enable = None;
+        self.dynamic_depth_bias_enable = None;
+        self.dynamic_primitive_restart_enable = None;
         self.dynamic_depth_clamp_enable = None;
         self.dynamic_depth_clip_enable = None;
         if self.dynamic_rasterization_samples.take().is_some() {
@@ -1126,9 +1170,11 @@ impl CpTokenSink<'_> {
         }
         self.state.bound_db_count = cnt;
         // Vulkan §14.2.5: binding descriptor buffers invalidates previously set descriptor buffer
-        // offsets for both graphics and compute bind points.
+        // offsets and embedded immutable sampler bindings for both graphics and compute bind points.
         self.state.gfx_db_sets = [DescriptorBufferSetBinding::default(); MAX_DESCRIPTOR_SETS];
         self.state.comp_db_sets = [DescriptorBufferSetBinding::default(); MAX_DESCRIPTOR_SETS];
+        self.state.gfx_db_embedded = core::array::from_fn(|_| None);
+        self.state.comp_db_embedded = core::array::from_fn(|_| None);
         self.state.gfx_state_dirty = true;
         self.state.comp_state_dirty = true;
     }
@@ -3607,6 +3653,10 @@ impl TokenSink for CpTokenSink<'_> {
                         self.state.next_gfx_state_slot = 0;
                         self.state.cached_desc_epoch = 0;
                         self.state.cached_buf_epoch = 0;
+                        self.state.comp_state_dirty = true;
+                        self.state.last_comp_state_slot = None;
+                        self.state.cached_comp_desc_epoch = 0;
+                        self.state.cached_comp_buf_epoch = 0;
                         let cur_mfe = self.shared.mem_free_epoch.load(Ordering::Acquire);
                         if cur_mfe != self.state.cached_mem_free_epoch {
                             self.state.invalidate_cached_raw_ptrs(cur_mfe);

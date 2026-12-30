@@ -26,6 +26,9 @@ use crate::*;
 /// `maxPerSetDescriptors` guarantee follows the same bound.
 const MAX_DESC_SET_SLOTS: u64 = 1_048_576;
 
+/// Matches `VkPhysicalDeviceDescriptorBufferPropertiesEXT::maxEmbeddedImmutableSamplers`.
+const MAX_DB_EMBEDDED_IMM_SAMPLERS: usize = 4096;
+
 /// What a list of bindings asks `create_descriptor_set_layout` to record.
 #[derive(Copy, Clone, Default)]
 struct LayoutDemand {
@@ -89,33 +92,32 @@ const fn db_single_descriptor_size(ty: sys::VkDescriptorType) -> u32 {
 }
 
 /// Resolve the per-element byte stride for a `VK_EXT_descriptor_buffer` layout binding.
+/// Returns `None` if an invalid `pDescriptorTypes` pointer is supplied for a non-zero
+/// `descriptorTypeCount`.
 unsafe fn resolve_db_binding_stride(
     ty: sys::VkDescriptorType,
     binding_idx: usize,
     mutable_lists: Option<&[sys::VkMutableDescriptorTypeListEXT]>,
-) -> u32 {
+) -> Option<u32> {
     if ty != sys::VK_DESCRIPTOR_TYPE_MUTABLE_EXT {
-        return db_single_descriptor_size(ty);
+        return Some(db_single_descriptor_size(ty));
     }
     let Some(list) = mutable_lists.and_then(|ls| ls.get(binding_idx)) else {
-        return vrooom_jit::DB_DESC_SIZE_COMBINED as u32;
+        return Some(vrooom_jit::DB_DESC_SIZE_COMBINED as u32);
     };
     if list.descriptorTypeCount == 0 {
-        return vrooom_jit::DB_DESC_SIZE_COMBINED as u32;
+        return Some(vrooom_jit::DB_DESC_SIZE_COMBINED as u32);
     }
-    let Some(types) = checked_raw_slice(list.pDescriptorTypes, list.descriptorTypeCount as usize)
-    else {
-        return vrooom_jit::DB_DESC_SIZE_COMBINED as u32;
-    };
+    let types = checked_raw_slice(list.pDescriptorTypes, list.descriptorTypeCount as usize)?;
     let mut max_sz = 0u32;
     for &dt in types {
         max_sz = max_sz.max(db_single_descriptor_size(dt));
     }
-    if max_sz == 0 {
+    Some(if max_sz == 0 {
         vrooom_jit::DB_DESC_SIZE_COMBINED as u32
     } else {
         max_sz
-    }
+    })
 }
 
 impl LayoutDemand {
@@ -515,7 +517,11 @@ impl VrooomDriver {
                     if b.descriptorType == sys::VK_DESCRIPTOR_TYPE_MUTABLE_EXT {
                         state.has_mutable_bindings = true;
                     }
-                    let stride = resolve_db_binding_stride(b.descriptorType, i, mutable_lists);
+                    let Some(stride) =
+                        resolve_db_binding_stride(b.descriptorType, i, mutable_lists)
+                    else {
+                        return sys::VK_ERROR_INITIALIZATION_FAILED;
+                    };
                     sorted_db.push((b, stride));
                 }
                 sorted_db.sort_by_key(|(b, _)| b.binding);
@@ -523,6 +529,7 @@ impl VrooomDriver {
                     return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
                 }
                 let samplers_guard = dev.pools.samplers.lock().unpoisoned();
+                let mut total_emb_slots = 0usize;
                 for &(b, stride) in &sorted_db {
                     let is_inline =
                         b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
@@ -530,16 +537,35 @@ impl VrooomDriver {
                         b.descriptorType == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                     let is_accel =
                         b.descriptorType == sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+                    if is_inline && b.descriptorCount > MAX_INLINE_UNIFORM_BLOCK_SIZE {
+                        return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
+                    if is_embedded_samplers {
+                        let Some(next_emb) =
+                            total_emb_slots.checked_add(b.descriptorCount as usize)
+                        else {
+                            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                        };
+                        if next_emb > MAX_DB_EMBEDDED_IMM_SAMPLERS {
+                            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                        }
+                        total_emb_slots = next_emb;
+                    }
                     let has_imm = !b.pImmutableSamplers.is_null()
                         && b.descriptorCount > 0
                         && (b.descriptorType == sys::VK_DESCRIPTOR_TYPE_SAMPLER || is_combined);
                     let imm_base = if has_imm { db_emb.len() as u32 } else { 0 };
                     if has_imm {
                         let cnt = b.descriptorCount as usize;
+                        let max_imm = if is_embedded_samplers {
+                            MAX_DB_EMBEDDED_IMM_SAMPLERS
+                        } else {
+                            MAX_DESC_SET_SLOTS as usize
+                        };
                         if db_emb
                             .len()
                             .checked_add(cnt)
-                            .is_none_or(|tot| tot > MAX_DESC_SET_SLOTS as usize)
+                            .is_none_or(|tot| tot > max_imm)
                         {
                             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
                         }
@@ -651,8 +677,10 @@ impl VrooomDriver {
                 if b.descriptorType == sys::VK_DESCRIPTOR_TYPE_MUTABLE_EXT {
                     state.has_mutable_bindings = true;
                 }
-                let kind = resolve_binding_kind_mask(b.descriptorType, i, mutable_lists)
-                    .unwrap_or(DESC_KIND_ALL);
+                let Some(kind) = resolve_binding_kind_mask(b.descriptorType, i, mutable_lists)
+                else {
+                    return sys::VK_ERROR_INITIALIZATION_FAILED;
+                };
                 sorted_bindings.push((b, fl, kind));
             }
             sorted_bindings.sort_by_key(|(b, _, _)| b.binding);
@@ -1121,14 +1149,18 @@ impl VrooomDriver {
             {
                 let align = vrooom_jit::DB_OFFSET_ALIGNMENT;
                 let max_range = u32::MAX as u64;
-                const MAX_EMBEDDED_IMM_SAMPLERS: u64 = 4096;
+                let max_emb = MAX_DB_EMBEDDED_IMM_SAMPLERS as u64;
                 let mut total_bytes = 0u64;
                 let mut total_emb_samplers = 0u64;
                 let mut var_binding: Option<(sys::VkDescriptorSetLayoutBinding, u32)> = None;
                 for (i, &b) in bindings.iter().enumerate() {
                     let fl = flags.get(i).copied().unwrap_or(0);
-                    let stride =
-                        resolve_db_binding_stride(b.descriptorType, i, Some(mutable_lists));
+                    let Some(stride) =
+                        resolve_db_binding_stride(b.descriptorType, i, Some(mutable_lists))
+                    else {
+                        db_supported = false;
+                        continue;
+                    };
                     let is_var =
                         (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0;
                     if is_var {
@@ -1141,6 +1173,9 @@ impl VrooomDriver {
                                 let sz = if prev.descriptorType
                                     == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
                                 {
+                                    if prev.descriptorCount > MAX_INLINE_UNIFORM_BLOCK_SIZE {
+                                        db_supported = false;
+                                    }
                                     prev.descriptorCount as u64
                                 } else {
                                     (prev.descriptorCount as u64).saturating_mul(prev_stride as u64)
@@ -1190,14 +1225,14 @@ impl VrooomDriver {
                             db_max_var = (rem / var_stride as u64).min(u32::MAX as u64) as u32;
                         }
                     } else {
-                        let rem = MAX_EMBEDDED_IMM_SAMPLERS.saturating_sub(total_emb_samplers);
+                        let rem = max_emb.saturating_sub(total_emb_samplers);
                         if (req as u64) > rem {
                             db_supported = false;
                         }
                         db_max_var = rem as u32;
                     }
                 } else if is_embedded_samplers {
-                    if total_emb_samplers > MAX_EMBEDDED_IMM_SAMPLERS {
+                    if total_emb_samplers > max_emb {
                         db_supported = false;
                     }
                 } else {

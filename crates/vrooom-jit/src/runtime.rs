@@ -1683,7 +1683,7 @@ pub unsafe extern "C" fn vrooom_image_texel_ptr_db(
     }
     #[cfg(not(feature = "hardened"))]
     {
-        crate::texture::vrooom_image_texel_ptr_raw(img, x, y, z_or_layer, sample, flags)
+        crate::texture::vrooom_image_texel_ptr_db_checked(img, x, y, z_or_layer, sample, flags)
     }
 }
 

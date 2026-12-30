@@ -1109,6 +1109,8 @@ pub struct GraphicsPipelineLibraryPart {
     pub fs_sample_locations_enable: bool,
     pub fs_static_sample_locations: Option<SampleLocations>,
     pub frag_view_index_from_device_index: bool,
+    pub fs_dyn_has_depth_format: bool,
+    pub fs_dyn_has_stencil_format: bool,
     // Fragment output interface subset
     pub color_blend_count: usize,
     /// Bit `i` set: static `pColorWriteEnables[i]` is `VK_FALSE`.
@@ -1204,6 +1206,8 @@ impl Default for GraphicsPipelineLibraryPart {
             fs_sample_locations_enable: false,
             fs_static_sample_locations: None,
             frag_view_index_from_device_index: false,
+            fs_dyn_has_depth_format: false,
+            fs_dyn_has_stencil_format: false,
             color_blend_count: 0,
             color_write_disable: 0,
             blends: [ColorBlendState::default(); MAX_COLOR_ATTACHMENTS],
@@ -1333,6 +1337,11 @@ impl GraphicsPipelineLibraryPart {
                 self.fs_sample_mask = other.fs_sample_mask;
                 self.fs_sample_locations_enable = other.fs_sample_locations_enable;
                 self.fs_static_sample_locations = other.fs_static_sample_locations;
+            }
+            self.fs_dyn_has_depth_format = other.fs_dyn_has_depth_format;
+            self.fs_dyn_has_stencil_format = other.fs_dyn_has_stencil_format;
+            if other.is_dynamic_rendering {
+                self.is_dynamic_rendering = true;
             }
         }
         if (other.flags & sys::VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) != 0

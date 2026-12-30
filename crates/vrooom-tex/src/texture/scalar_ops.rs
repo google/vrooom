@@ -3316,6 +3316,41 @@ pub unsafe extern "C" fn vrooom_image_texel_ptr_raw(
     image_texel_ptr_resolved(&*img, x, y, z_or_layer, sample, flags)
 }
 
+/// Always-on validated `OpImageTexelPointer` helper for `VK_EXT_descriptor_buffer` bindings:
+/// copies the POD image descriptor onto the stack and verifies `layout == IMG_LAYOUT_LINEAR`,
+/// format metadata, `bpp`, and `fmt_codec_id` before computing the bounded texel pointer.
+pub unsafe fn vrooom_image_texel_ptr_db_checked(
+    img: *const DescriptorImageBinding,
+    x: i32,
+    y: i32,
+    z_or_layer: i32,
+    sample: i32,
+    flags: u32,
+) -> *mut u8 {
+    if img.is_null() {
+        return core::ptr::null_mut();
+    }
+    let img_c = core::ptr::read_unaligned(img);
+    if img_c.ptr.is_null() || img_c.layout_kind != IMG_LAYOUT_LINEAR {
+        return core::ptr::null_mut();
+    }
+    let Some(info) = vrooom_vk::formats::format_info(img_c.format) else {
+        return core::ptr::null_mut();
+    };
+    if info.block_extent != [1, 1, 1] {
+        return core::ptr::null_mut();
+    }
+    let expected_bpp = vrooom_vk::depth_stencil_bpp(img_c.format)
+        .map_or(info.block_size, |b| b as u8)
+        .max(1);
+    if img_c.bpp != expected_bpp
+        || img_c.fmt_codec_id != resolve_fmt_codec_id(img_c.format, img_c.aspect_mask as u32)
+    {
+        return core::ptr::null_mut();
+    }
+    image_texel_ptr_resolved(&img_c, x, y, z_or_layer, sample, flags)
+}
+
 #[inline]
 pub(super) fn image_texel_ptr_resolved(
     img: &DescriptorImageBinding,

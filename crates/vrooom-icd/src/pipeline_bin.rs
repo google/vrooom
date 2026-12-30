@@ -27,12 +27,12 @@ use crate::graphics::{
 /// Global key encoding target architecture and serialization format version so cached
 /// binaries never silently mismatch across ISA/ABI/format upgrades.
 pub const GLOBAL_PIPELINE_BINARY_KEY: [u8; 32] = if cfg!(target_arch = "aarch64") {
-    *b"VROOOM-PIPEBIN-AARCH64-CL136-V11"
+    *b"VROOOM-PIPEBIN-AARCH64-CL136-V12"
 } else {
-    *b"VROOOM-PIPEBIN-X86_64--CL136-V11"
+    *b"VROOOM-PIPEBIN-X86_64--CL136-V12"
 };
 pub(crate) const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC5";
-pub(crate) const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBGA";
+pub(crate) const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBGB";
 
 pub fn hash_256(tag: &[u8], payload: &[u8]) -> [u8; 32] {
     vrooom_jit::sha256_tagged(tag, payload)
@@ -669,6 +669,8 @@ pub fn serialize_graphics_binary(part: &GraphicsPipelineLibraryPart) -> Vec<u8> 
     w.u8(part.dyn_color_format_mask);
     w.bool(part.dyn_has_depth_format);
     w.bool(part.dyn_has_stencil_format);
+    w.bool(part.fs_dyn_has_depth_format);
+    w.bool(part.fs_dyn_has_stencil_format);
     w.u32(part.feedback_loop_aspects);
     w.u64(part.dynamic_state_mask);
     w.bool(part.is_descriptor_buffer);
@@ -841,6 +843,8 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     part.dyn_color_format_mask = r.u8()?;
     part.dyn_has_depth_format = r.bool()?;
     part.dyn_has_stencil_format = r.bool()?;
+    part.fs_dyn_has_depth_format = r.bool()?;
+    part.fs_dyn_has_stencil_format = r.bool()?;
     part.feedback_loop_aspects = r.u32()?
         & (sys::VK_IMAGE_ASPECT_COLOR_BIT
             | sys::VK_IMAGE_ASPECT_DEPTH_BIT

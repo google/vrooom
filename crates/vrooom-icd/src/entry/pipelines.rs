@@ -733,6 +733,17 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
 
     if has_fs {
         part.frag_view_index_from_device_index = view_index_from_device;
+        if !rast_discard_static && ci.renderPass.is_null() {
+            part.is_dynamic_rendering = true;
+            if let Some(ri) = rendering {
+                part.fs_dyn_has_depth_format = ri.depthAttachmentFormat != sys::VK_FORMAT_UNDEFINED;
+                part.fs_dyn_has_stencil_format =
+                    ri.stencilAttachmentFormat != sys::VK_FORMAT_UNDEFINED;
+            } else {
+                part.fs_dyn_has_depth_format = false;
+                part.fs_dyn_has_stencil_format = false;
+            }
+        }
         if !rast_discard_static && uses_depth_stencil && !ci.pDepthStencilState.is_null() {
             let dss = &*ci.pDepthStencilState;
             part.depth_test_enable = dss.depthTestEnable != 0;
@@ -1121,16 +1132,23 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
         if let Some(ri) = rendering {
             fnv1a_update(&mut h, b"RNDR");
             fnv1a_update(&mut h, &ri.viewMask.to_le_bytes());
-            // Formats are ignored (and may dangle) without fragment output state.
-            if fragment_output && !discard {
-                fnv1a_update(&mut h, &ri.colorAttachmentCount.to_le_bytes());
-                let formats =
-                    checked_raw_slice(ri.pColorAttachmentFormats, ri.colorAttachmentCount as usize);
-                for &format in formats.unwrap_or_default() {
-                    fnv1a_update(&mut h, &format.to_le_bytes());
+            // Color attachment formats are ignored (and may dangle) without fragment output state;
+            // depth/stencil attachment formats may be supplied by either FS or FO GPL libraries.
+            if !discard {
+                if fragment_output {
+                    fnv1a_update(&mut h, &ri.colorAttachmentCount.to_le_bytes());
+                    let formats = checked_raw_slice(
+                        ri.pColorAttachmentFormats,
+                        ri.colorAttachmentCount as usize,
+                    );
+                    for &format in formats.unwrap_or_default() {
+                        fnv1a_update(&mut h, &format.to_le_bytes());
+                    }
                 }
-                fnv1a_update(&mut h, &ri.depthAttachmentFormat.to_le_bytes());
-                fnv1a_update(&mut h, &ri.stencilAttachmentFormat.to_le_bytes());
+                if fragment || fragment_output {
+                    fnv1a_update(&mut h, &ri.depthAttachmentFormat.to_le_bytes());
+                    fnv1a_update(&mut h, &ri.stencilAttachmentFormat.to_le_bytes());
+                }
             }
         }
     } else if pre_raster || fragment || fragment_output {
@@ -2381,8 +2399,9 @@ impl VrooomDriver {
                     static_sample_locations,
                     is_dynamic_rendering: part.is_dynamic_rendering,
                     dyn_color_format_mask: part.dyn_color_format_mask,
-                    dyn_has_depth_format: part.dyn_has_depth_format,
-                    dyn_has_stencil_format: part.dyn_has_stencil_format,
+                    dyn_has_depth_format: part.dyn_has_depth_format || part.fs_dyn_has_depth_format,
+                    dyn_has_stencil_format: part.dyn_has_stencil_format
+                        || part.fs_dyn_has_stencil_format,
                     feedback_loop_aspects: part.feedback_loop_aspects,
                     is_descriptor_buffer: part.is_descriptor_buffer,
                     db_immutable_samplers: part.db_immutable_samplers.clone(),
