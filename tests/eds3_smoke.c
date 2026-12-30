@@ -171,6 +171,7 @@ static PFN_vkCmdSetSampleLocationsEnableEXT pfn_set_sl_enable;
 static PFN_vkCmdSetProvokingVertexModeEXT pfn_set_provoking;
 static PFN_vkCmdSetLineRasterizationModeEXT pfn_set_line_mode;
 static PFN_vkCmdSetLineStippleEnableEXT pfn_set_line_stipple_en;
+static PFN_vkCmdSetLineStippleEXT pfn_set_line_stipple;
 
 // One cleared draw. set_polygon/set_clamp < 0 means: do not set the dynamic
 // state in this command buffer at all.
@@ -1987,7 +1988,8 @@ int main(int argc, char** argv) {
     VK_CHECK(vkEnumerateDeviceExtensionProperties(pd, NULL, &ext_count, NULL));
     VkExtensionProperties* exts = calloc(ext_count, sizeof(*exts));
     VK_CHECK(vkEnumerateDeviceExtensionProperties(pd, NULL, &ext_count, exts));
-    int found_ext = 0, found_cwe = 0, found_dce = 0, found_dcc = 0, found_pv = 0, found_sl = 0;
+    int found_ext = 0, found_cwe = 0, found_dce = 0, found_dcc = 0, found_pv = 0, found_sl = 0,
+        found_lr = 0;
     for (uint32_t i = 0; i < ext_count; i++) {
         if (strcmp(exts[i].extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) == 0) {
             found_ext = 1;
@@ -1997,6 +1999,7 @@ int main(int argc, char** argv) {
         found_dcc |= !strcmp(exts[i].extensionName, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
         found_pv |= !strcmp(exts[i].extensionName, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
         found_sl |= !strcmp(exts[i].extensionName, VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
+        found_lr |= !strcmp(exts[i].extensionName, VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME);
     }
     free(exts);
     if (!found_ext) {
@@ -2099,9 +2102,11 @@ int main(int argc, char** argv) {
     };
     feats2.pNext = &dce_feat;
     vkGetPhysicalDeviceFeatures2(pd, &feats2);
-    if (!found_dce || dce_feat.depthClipEnable != VK_TRUE || !found_dcc || !found_pv || !found_sl) {
-        fprintf(stderr, "FAIL: required EDS3 companion extensions missing (dce=%d/%u dcc=%d pv=%d sl=%d)\n",
-                found_dce, dce_feat.depthClipEnable, found_dcc, found_pv, found_sl);
+    if (!found_dce || dce_feat.depthClipEnable != VK_TRUE || !found_dcc || !found_pv || !found_sl ||
+        !found_lr) {
+        fprintf(stderr,
+                "FAIL: required EDS3 companion extensions missing (dce=%d/%u dcc=%d pv=%d sl=%d lr=%d)\n",
+                found_dce, dce_feat.depthClipEnable, found_dcc, found_pv, found_sl, found_lr);
         return 1;
     }
 
@@ -2190,6 +2195,7 @@ int main(int argc, char** argv) {
                               VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
                               VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME,
                               VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
+                              VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME,
                               VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME};
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -2222,6 +2228,8 @@ int main(int argc, char** argv) {
         dev, "vkCmdSetLineRasterizationModeEXT");
     pfn_set_line_stipple_en = (PFN_vkCmdSetLineStippleEnableEXT)vkGetDeviceProcAddr(
         dev, "vkCmdSetLineStippleEnableEXT");
+    pfn_set_line_stipple =
+        (PFN_vkCmdSetLineStippleEXT)vkGetDeviceProcAddr(dev, "vkCmdSetLineStippleEXT");
     pfn_set_write_mask =
         (PFN_vkCmdSetColorWriteMaskEXT)vkGetDeviceProcAddr(dev, "vkCmdSetColorWriteMaskEXT");
     pfn_set_write_enable =
@@ -2243,9 +2251,9 @@ int main(int argc, char** argv) {
     if (!pfn_set_polygon_mode || !pfn_set_depth_clamp || !pfn_set_depth_clip ||
         !pfn_set_neg_one || !pfn_set_rast_samples || !pfn_set_rast_stream || !pfn_set_sl_enable ||
         !pfn_set_provoking || !pfn_set_line_mode || !pfn_set_line_stipple_en ||
-        !pfn_set_write_mask || !pfn_set_write_enable || !pfn_set_sample_mask || !pfn_set_a2c ||
-        !pfn_set_a2o || !pfn_set_logic_enable || !pfn_set_blend_enable ||
-        !pfn_set_blend_equation || !pfn_set_locations) {
+        !pfn_set_line_stipple || !pfn_set_write_mask || !pfn_set_write_enable ||
+        !pfn_set_sample_mask || !pfn_set_a2c || !pfn_set_a2o || !pfn_set_logic_enable ||
+        !pfn_set_blend_enable || !pfn_set_blend_equation || !pfn_set_locations) {
         fprintf(stderr, "FAIL: EDS3 entry points not resolved\n");
         return 1;
     }
@@ -2559,7 +2567,7 @@ int main(int argc, char** argv) {
             pfn_set_provoking(cb, VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
             pfn_set_line_mode(cb, VK_LINE_RASTERIZATION_MODE_BRESENHAM);
             pfn_set_line_stipple_en(cb, ext_cases[ci_idx].stipple_en);
-            vkCmdSetLineStipple(cb, 1, ext_cases[ci_idx].stipple_pat);
+            pfn_set_line_stipple(cb, 1, ext_cases[ci_idx].stipple_pat);
             vkCmdBindVertexBuffers(cb, 0, 1, &vb.buf, &vb_off);
             vkCmdPushConstants(cb, pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(float),
                                &ext_cases[ci_idx].z);
