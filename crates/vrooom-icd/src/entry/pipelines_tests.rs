@@ -1066,6 +1066,25 @@ const DYNAMIC_STATE_VALUES: &[(VkDynamicState, &str, Edit)] = &[
         "LOGIC_OP_ENABLE_EXT",
         |d| d.cb.logicOpEnable = VK_FALSE,
     ),
+    (
+        VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT,
+        "COLOR_BLEND_ENABLE_EXT",
+        |d| d.blends[0].blendEnable = VK_FALSE,
+    ),
+    // All six fields at once: any one still hashed splits the key.
+    (
+        VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
+        "COLOR_BLEND_EQUATION_EXT",
+        |d| {
+            let a = &mut d.blends[0];
+            a.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            a.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+            a.colorBlendOp = VK_BLEND_OP_SUBTRACT;
+            a.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            a.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            a.alphaBlendOp = VK_BLEND_OP_MAX;
+        },
+    ),
 ];
 
 #[test]
@@ -2019,6 +2038,25 @@ fn pipeline_key_follows_create_flags2() {
     assert_eq!((off.1, on.1), (false, true));
     assert_eq!(view_index(0, Some(VIEW_INDEX.into())), on, "set by flags2");
     assert_eq!(view_index(VIEW_INDEX, Some(0)), off, "cleared by flags2");
+}
+
+/// With blend enable, equation and write mask all dynamic, `pAttachments` is ignored.
+#[test]
+fn pipeline_ignores_attachments_when_all_blend_state_is_dynamic() {
+    let dev = device();
+    let mut d = Desc::baseline();
+    d.dyn_states.extend([
+        VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT,
+        VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
+        VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT,
+    ]);
+    d.blends.clear();
+    d.cb.attachmentCount = 1;
+    d.cb.pAttachments = dangling();
+    let one = d.key(dev);
+    d.cb.attachmentCount = 2;
+    assert_eq!(d.key(dev), one, "the unread attachmentCount splits the key");
+    d.with_ci(|ci| unsafe { assert!(extract_graphics_part_uncompiled(dev, ci, false).is_ok()) });
 }
 
 /// The dynamic states are a set, limited to those the driver tracks.

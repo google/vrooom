@@ -24,12 +24,45 @@ pub(crate) fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
     }
 }
 
+fn fnv1a_db_layout(h: &mut u64, dl: &vrooom_jit::DbPipelineLayoutDesc) {
+    fnv1a_update(h, b"DBLY");
+    for (s, set_opt) in dl.sets.iter().enumerate() {
+        fnv1a_update(h, &(s as u32).to_le_bytes());
+        if let Some(ds) = set_opt {
+            fnv1a_update(
+                h,
+                &[
+                    1,
+                    u8::from(ds.is_push_descriptor),
+                    u8::from(ds.is_embedded_samplers),
+                ],
+            );
+            fnv1a_update(h, &(ds.bindings.len() as u32).to_le_bytes());
+            for b in &ds.bindings {
+                fnv1a_update(h, &b.vk_binding.to_le_bytes());
+                fnv1a_update(h, &b.byte_offset.to_le_bytes());
+                fnv1a_update(h, &b.stride.to_le_bytes());
+                fnv1a_update(h, &b.count.to_le_bytes());
+                let fl = u8::from(b.is_inline_ubo)
+                    | (u8::from(b.is_combined) << 1)
+                    | (u8::from(b.is_accel_struct) << 2)
+                    | (u8::from(b.has_imm_samplers) << 3);
+                fnv1a_update(h, &[fl]);
+                fnv1a_update(h, &b.imm_sampler_base.to_le_bytes());
+            }
+        } else {
+            fnv1a_update(h, &[0]);
+        }
+    }
+}
+
 pub(crate) fn hash_compute_pipeline_key(
     words: &[u32],
     entry_name: &str,
     spec_key: &[(u32, u64)],
     binding_remap: &[(u32, u32, u32)],
     subgroup_size: u32,
+    db_layout: Option<&vrooom_jit::DbPipelineLayoutDesc>,
 ) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1a_update(&mut h, b"COMP");
@@ -46,6 +79,9 @@ pub(crate) fn hash_compute_pipeline_key(
         fnv1a_update(&mut h, &s.to_le_bytes());
         fnv1a_update(&mut h, &b.to_le_bytes());
         fnv1a_update(&mut h, &d.to_le_bytes());
+    }
+    if let Some(dl) = db_layout {
+        fnv1a_db_layout(&mut h, dl);
     }
     h
 }
@@ -199,6 +235,8 @@ fn dynamic_state_bits(state: sys::VkDynamicState) -> u64 {
         sys::VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT => DYN_ALPHA_TO_COVERAGE_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT => DYN_ALPHA_TO_ONE_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT => DYN_COLOR_WRITE_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT => DYN_COLOR_BLEND_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT => DYN_COLOR_BLEND_EQUATION_EXT,
         sys::VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT => DYN_VIEWPORT | DYN_VIEWPORT_WITH_COUNT,
         sys::VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT => DYN_SCISSOR | DYN_SCISSOR_WITH_COUNT,
         _ => 0,
@@ -332,6 +370,10 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
 
     let own_flags = own_library_subsets(is_library, gpl_flags, !lib_handles.is_empty(), part.flags);
     part.flags |= own_flags;
+    let pipe_flags2 = extract_pipeline_create_flags2(ci.flags, ci.pNext);
+    if (pipe_flags2 & sys::VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT) != 0 {
+        part.is_descriptor_buffer = true;
+    }
 
     if !ci.layout.is_null() {
         let pl_h = GenHandle::from_raw_handle(ci.layout);
@@ -340,6 +382,23 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
             for &entry in &pl.binding_remap {
                 if !part.binding_remap.contains(&entry) {
                     part.binding_remap.push(entry);
+                }
+            }
+            if part.is_descriptor_buffer {
+                let (pl_db, pl_imm) = pl.build_db_layout_and_samplers();
+                let dst =
+                    Arc::make_mut(part.db_layout.get_or_insert_with(|| {
+                        Arc::new(vrooom_jit::DbPipelineLayoutDesc::default())
+                    }));
+                for (s, src_opt) in pl_db.sets.into_iter().enumerate() {
+                    if src_opt.is_some() && dst.sets[s].is_none() {
+                        dst.sets[s] = src_opt;
+                    }
+                }
+                for (s, imm_opt) in pl_imm.into_iter().enumerate() {
+                    if imm_opt.is_some() && part.db_immutable_samplers[s].is_none() {
+                        part.db_immutable_samplers[s] = imm_opt;
+                    }
                 }
             }
         }
@@ -682,7 +741,9 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
             if !dyn_blend_constants {
                 part.static_blend_constants = Some(cbs.blendConstants);
             }
-            if cbs.attachmentCount > 0 && !cbs.pAttachments.is_null() {
+            let ignored = (part.dynamic_state_mask & DYN_BLEND_ATTACHMENT_STATE)
+                == DYN_BLEND_ATTACHMENT_STATE;
+            if !ignored && cbs.attachmentCount > 0 && !cbs.pAttachments.is_null() {
                 part.color_blend_count = (cbs.attachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
                 for bi in 0..part.color_blend_count {
                     let att = &*cbs.pAttachments.add(bi);
@@ -747,12 +808,29 @@ pub(crate) unsafe fn compute_pipeline_key_from_create_info(
                 let mut spec_key: Vec<(u32, u64)> =
                     spec_map.iter().map(|(&k, &v)| (k, v)).collect();
                 spec_key.sort_unstable_by_key(|&(k, _)| k);
-                let binding_remap: Vec<(u32, u32, u32)> = {
+                let pipe_flags = extract_pipeline_create_flags2(ci.flags, ci.pNext);
+                let is_db = (pipe_flags & sys::VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT) != 0;
+                let (binding_remap, db_layout, db_imm) = {
                     let pl_h = GenHandle::from_raw_handle(ci.layout);
                     let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
-                    pls.get(pl_h.slot(), pl_h.generation())
-                        .map(|pl| pl.binding_remap.clone())
-                        .unwrap_or_default()
+                    if pl_h.matches_kind(HandleKind::PipelineLayout) {
+                        if let Some(pl) = pls.get(pl_h.slot(), pl_h.generation()) {
+                            if is_db {
+                                let (dl, imm) = pl.build_db_layout_and_samplers();
+                                (pl.binding_remap.clone(), Some(Arc::new(dl)), imm)
+                            } else {
+                                (
+                                    pl.binding_remap.clone(),
+                                    None,
+                                    core::array::from_fn(|_| None),
+                                )
+                            }
+                        } else {
+                            (Vec::new(), None, core::array::from_fn(|_| None))
+                        }
+                    } else {
+                        (Vec::new(), None, core::array::from_fn(|_| None))
+                    }
                 };
                 let subgroup_size = extract_compute_subgroup_size(&ci.stage).unwrap_or(4);
                 let data = pipeline_bin::serialize_compute_binary(
@@ -761,6 +839,9 @@ pub(crate) unsafe fn compute_pipeline_key_from_create_info(
                     &spec_key,
                     &binding_remap,
                     subgroup_size,
+                    is_db,
+                    db_layout.as_deref(),
+                    &db_imm,
                 );
                 key_out = Some(pipeline_bin::hash_256(b"CMP", &data));
             }
@@ -876,10 +957,20 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
     // must not change the key.
     let pipe_flags = extract_pipeline_create_flags2(ci.flags, ci.pNext);
     let is_library = (pipe_flags & sys::VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
+    let is_db = (pipe_flags & sys::VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT) != 0;
     let view_index_from_device =
         (pipe_flags & sys::VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT) != 0;
     fnv1a_update(&mut h, &[u8::from(is_library)]);
+    fnv1a_update(&mut h, &[u8::from(is_db)]);
     fnv1a_update(&mut h, &[u8::from(view_index_from_device)]);
+    if is_db && !ci.layout.is_null() {
+        let pl_h = GenHandle::from_raw_handle(ci.layout);
+        let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
+        if let Some(pl) = pls.get(pl_h.slot(), pl_h.generation()) {
+            let (dl, _) = pl.build_db_layout_and_samplers();
+            fnv1a_db_layout(&mut h, &dl);
+        }
+    }
     let own = own_library_subsets(
         is_library,
         gpl_flags,
@@ -1271,20 +1362,30 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
                 fnv1a_update(&mut h, &c.to_le_bytes());
             }
         }
-        // Extraction reads at most MAX_COLOR_ATTACHMENTS attachments.
-        let count = (cb.attachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
+        // Extraction reads at most MAX_COLOR_ATTACHMENTS attachments, and neither the count nor
+        // the array when all per-attachment state is dynamic.
+        let ignored = (effective_dyn & DYN_BLEND_ATTACHMENT_STATE) == DYN_BLEND_ATTACHMENT_STATE;
+        let count = if ignored {
+            0
+        } else {
+            (cb.attachmentCount as usize).min(MAX_COLOR_ATTACHMENTS)
+        };
         fnv1a_update(&mut h, &(count as u32).to_le_bytes());
         if !dynamic(DYN_COLOR_WRITE_ENABLE_EXT) {
             fnv1a_update(&mut h, &[static_color_write_disable(cb)]);
         }
         for a in checked_raw_slice(cb.pAttachments, count).unwrap_or_default() {
-            fnv1a_update(&mut h, &a.blendEnable.to_le_bytes());
-            fnv1a_update(&mut h, &(a.srcColorBlendFactor as u32).to_le_bytes());
-            fnv1a_update(&mut h, &(a.dstColorBlendFactor as u32).to_le_bytes());
-            fnv1a_update(&mut h, &a.colorBlendOp.to_le_bytes());
-            fnv1a_update(&mut h, &a.srcAlphaBlendFactor.to_le_bytes());
-            fnv1a_update(&mut h, &a.dstAlphaBlendFactor.to_le_bytes());
-            fnv1a_update(&mut h, &a.alphaBlendOp.to_le_bytes());
+            if !dynamic(DYN_COLOR_BLEND_ENABLE_EXT) {
+                fnv1a_update(&mut h, &a.blendEnable.to_le_bytes());
+            }
+            if !dynamic(DYN_COLOR_BLEND_EQUATION_EXT) {
+                fnv1a_update(&mut h, &(a.srcColorBlendFactor as u32).to_le_bytes());
+                fnv1a_update(&mut h, &(a.dstColorBlendFactor as u32).to_le_bytes());
+                fnv1a_update(&mut h, &a.colorBlendOp.to_le_bytes());
+                fnv1a_update(&mut h, &a.srcAlphaBlendFactor.to_le_bytes());
+                fnv1a_update(&mut h, &a.dstAlphaBlendFactor.to_le_bytes());
+                fnv1a_update(&mut h, &a.alphaBlendOp.to_le_bytes());
+            }
             if !dynamic(DYN_COLOR_WRITE_MASK_EXT) {
                 fnv1a_update(&mut h, &a.colorWriteMask.to_le_bytes());
             }
@@ -1561,6 +1662,9 @@ impl VrooomDriver {
                 spec_overrides,
                 binding_remap,
                 subgroup_size,
+                is_db,
+                db_layout,
+                db_imm_samplers,
                 from_binary,
             ) = if let Some(bh) = first_bin {
                 let data = {
@@ -1570,13 +1674,15 @@ impl VrooomDriver {
                 let Some(bytes) = data else {
                     return sys::VK_ERROR_INITIALIZATION_FAILED;
                 };
-                let Some((w, en, sk, remap, sg_sz)) =
+                let Some((w, en, sk, remap, sg_sz, is_db, db_l, db_imm)) =
                     pipeline_bin::deserialize_compute_binary(&bytes)
                 else {
                     return sys::VK_ERROR_INITIALIZATION_FAILED;
                 };
                 let smap: HashMap<u32, u64> = sk.iter().copied().collect();
-                (None, w, en, sk, smap, remap, sg_sz, true)
+                (
+                    None, w, en, sk, smap, remap, sg_sz, is_db, db_l, db_imm, true,
+                )
             } else {
                 let Some(sg_sz) = extract_compute_subgroup_size(&ci.stage) else {
                     return sys::VK_ERROR_INITIALIZATION_FAILED;
@@ -1596,12 +1702,28 @@ impl VrooomDriver {
                 let mut spec_key: Vec<(u32, u64)> =
                     spec_overrides.iter().map(|(&k, &v)| (k, v)).collect();
                 spec_key.sort_unstable_by_key(|&(k, _)| k);
-                let binding_remap: Vec<(u32, u32, u32)> = {
+                let is_db = (pipe_flags & sys::VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT) != 0;
+                let (binding_remap, db_layout, db_imm) = {
                     let pl_h = GenHandle::from_raw_handle(ci.layout);
                     let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
-                    pls.get(pl_h.slot(), pl_h.generation())
-                        .map(|pl| pl.binding_remap.clone())
-                        .unwrap_or_default()
+                    if pl_h.matches_kind(HandleKind::PipelineLayout) {
+                        if let Some(pl) = pls.get(pl_h.slot(), pl_h.generation()) {
+                            if is_db {
+                                let (dl, imm) = pl.build_db_layout_and_samplers();
+                                (pl.binding_remap.clone(), Some(Arc::new(dl)), imm)
+                            } else {
+                                (
+                                    pl.binding_remap.clone(),
+                                    None,
+                                    core::array::from_fn(|_| None),
+                                )
+                            }
+                        } else {
+                            (Vec::new(), None, core::array::from_fn(|_| None))
+                        }
+                    } else {
+                        (Vec::new(), None, core::array::from_fn(|_| None))
+                    }
                 };
                 (
                     sm_h_opt,
@@ -1611,6 +1733,9 @@ impl VrooomDriver {
                     spec_overrides,
                     binding_remap,
                     sg_sz,
+                    is_db,
+                    db_layout,
+                    db_imm,
                     false,
                 )
             };
@@ -1621,6 +1746,7 @@ impl VrooomDriver {
                 &spec_key,
                 &binding_remap,
                 subgroup_size,
+                db_layout.as_deref(),
             );
             let cache_arc = if !pipeline_cache.is_null() {
                 let ch = GenHandle::from_raw_handle(pipeline_cache);
@@ -1660,6 +1786,7 @@ impl VrooomDriver {
                 spec_key.clone(),
                 binding_remap.clone(),
                 subgroup_size,
+                db_layout.clone(),
             );
             let cached_cs = sm_h_opt.and_then(|sm_h| {
                 let sms = dev.pools.shader_modules.lock().unpoisoned();
@@ -1669,13 +1796,14 @@ impl VrooomDriver {
             let compiled = if let Some(c) = cached_cs {
                 c
             } else {
-                match compile_compute_shader_in_arena(
+                match vrooom_jit::compile_compute_shader_in_arena_with_db(
                     &dev.cp_shared.jit_arena,
                     &words,
                     &entry_name,
                     &spec_overrides,
                     &binding_remap,
                     subgroup_size,
+                    db_layout.as_deref(),
                 ) {
                     Ok(arc) => {
                         if let Some(sm_h) = sm_h_opt {
@@ -1707,6 +1835,9 @@ impl VrooomDriver {
                     &spec_key,
                     &binding_remap,
                     subgroup_size,
+                    is_db,
+                    db_layout.as_deref(),
+                    &db_imm_samplers,
                 );
                 let key = pipeline_bin::hash_256(b"CMP", &data);
                 if !dev.disable_pipeline_binary_internal_cache {
@@ -1730,6 +1861,8 @@ impl VrooomDriver {
             let mut pipes = dev.pools.pipelines.lock().unpoisoned();
             let Some((slot, gen)) = pipes.insert(PipelineState {
                 compute: Some(compiled),
+                compute_is_descriptor_buffer: is_db,
+                compute_db_immutable_samplers: db_imm_samplers,
                 graphics: None,
                 graphics_library: None,
                 captured_binary: Mutex::new(captured_bin),
@@ -1853,12 +1986,17 @@ impl VrooomDriver {
             }
 
             // Compile any uncompiled shader stage present in `part`.
+            let part_db_opt = part
+                .is_descriptor_buffer
+                .then(|| part.db_layout.clone())
+                .flatten();
             if part.vs.is_none() {
                 if let Some(ref raw) = part.vs_raw {
                     let cache_key = (
                         raw.entry_name.clone(),
                         raw.spec_overrides.clone(),
                         part.binding_remap.clone(),
+                        part_db_opt.clone(),
                     );
                     let cached = stage_sm_handles[0].and_then(|sm_h| {
                         let sms = dev.pools.shader_modules.lock().unpoisoned();
@@ -1870,12 +2008,13 @@ impl VrooomDriver {
                     } else {
                         let spec_map: HashMap<u32, u64> =
                             raw.spec_overrides.iter().copied().collect();
-                        match compile_vertex_shader_in_arena(
+                        match vrooom_jit::compile_vertex_shader_in_arena_with_db(
                             &dev.cp_shared.jit_arena,
                             &raw.words,
                             &raw.entry_name,
                             &spec_map,
                             &part.binding_remap,
+                            part_db_opt.as_deref(),
                         ) {
                             Ok(arc) => {
                                 if let Some(sm_h) = stage_sm_handles[0] {
@@ -1907,6 +2046,7 @@ impl VrooomDriver {
                         raw.entry_name.clone(),
                         raw.spec_overrides.clone(),
                         part.binding_remap.clone(),
+                        part_db_opt.clone(),
                     );
                     let cached = stage_sm_handles[1].and_then(|sm_h| {
                         let sms = dev.pools.shader_modules.lock().unpoisoned();
@@ -1918,12 +2058,13 @@ impl VrooomDriver {
                     } else {
                         let spec_map: HashMap<u32, u64> =
                             raw.spec_overrides.iter().copied().collect();
-                        match compile_geometry_shader_in_arena(
+                        match vrooom_jit::compile_geometry_shader_in_arena_with_db(
                             &dev.cp_shared.jit_arena,
                             &raw.words,
                             &raw.entry_name,
                             &spec_map,
                             &part.binding_remap,
+                            part_db_opt.as_deref(),
                         ) {
                             Ok(arc) => {
                                 if let Some(sm_h) = stage_sm_handles[1] {
@@ -1955,6 +2096,7 @@ impl VrooomDriver {
                         raw.entry_name.clone(),
                         raw.spec_overrides.clone(),
                         part.binding_remap.clone(),
+                        part_db_opt.clone(),
                     );
                     let cached = stage_sm_handles[2].and_then(|sm_h| {
                         let sms = dev.pools.shader_modules.lock().unpoisoned();
@@ -1966,12 +2108,13 @@ impl VrooomDriver {
                     } else {
                         let spec_map: HashMap<u32, u64> =
                             raw.spec_overrides.iter().copied().collect();
-                        match compile_fragment_shader_in_arena(
+                        match vrooom_jit::compile_fragment_shader_in_arena_with_db(
                             &dev.cp_shared.jit_arena,
                             &raw.words,
                             &raw.entry_name,
                             &spec_map,
                             &part.binding_remap,
+                            part_db_opt.as_deref(),
                         ) {
                             Ok(arc) => {
                                 if let Some(sm_h) = stage_sm_handles[2] {
@@ -2021,6 +2164,8 @@ impl VrooomDriver {
             let pipe_state = if is_library {
                 PipelineState {
                     compute: None,
+                    compute_is_descriptor_buffer: false,
+                    compute_db_immutable_samplers: core::array::from_fn(|_| None),
                     graphics: None,
                     graphics_library: Some(Arc::new(part)),
                     captured_binary: Mutex::new(captured_bin),
@@ -2115,9 +2260,13 @@ impl VrooomDriver {
                     alpha_to_one_enable: part.alpha_to_one_enable,
                     sample_locations_enable,
                     static_sample_locations,
+                    is_descriptor_buffer: part.is_descriptor_buffer,
+                    db_immutable_samplers: part.db_immutable_samplers.clone(),
                 });
                 PipelineState {
                     compute: None,
+                    compute_is_descriptor_buffer: false,
+                    compute_db_immutable_samplers: core::array::from_fn(|_| None),
                     graphics: Some(gfx_pipe),
                     graphics_library: Some(Arc::new(part)),
                     captured_binary: Mutex::new(captured_bin),
@@ -2250,6 +2399,10 @@ impl VrooomDriver {
             };
         } else if !ci.pipeline.is_null() {
             let ph = GenHandle::from_raw_handle(ci.pipeline);
+            if !ph.matches_kind(HandleKind::Pipeline) {
+                out.pipelineBinaryCount = 0;
+                return sys::VK_PIPELINE_BINARY_MISSING_KHR;
+            }
             let pipes = dev.pools.pipelines.lock().unpoisoned();
             let Some(ps) = pipes.get(ph.slot(), ph.generation()) else {
                 out.pipelineBinaryCount = 0;
