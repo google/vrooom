@@ -24,10 +24,36 @@
 use super::*;
 
 impl<'a> WaveLowerer<'a> {
-    pub(super) fn resolve_resource(&self, id: u32) -> Result<ResourceVal, CompileError> {
-        self.resources.get(&id).copied().ok_or_else(|| {
+    pub(super) fn resolve_resource(&mut self, id: u32) -> Result<ResourceVal, CompileError> {
+        let res = self.resources.get(&id).copied().ok_or_else(|| {
             CompileError::Unsupported(format!("unresolved image/sampler resource %{id}"))
-        })
+        })?;
+        match res {
+            ResourceVal::Image {
+                dyn_binding: Some(dv),
+                ..
+            }
+            | ResourceVal::Sampler {
+                dyn_binding: Some(dv),
+                ..
+            } => {
+                self.record_var_use(dv);
+            }
+            ResourceVal::SampledImage {
+                img_dyn_binding,
+                samp_dyn_binding,
+                ..
+            } => {
+                if let Some(dv) = img_dyn_binding {
+                    self.record_var_use(dv);
+                }
+                if let Some(dv) = samp_dyn_binding {
+                    self.record_var_use(dv);
+                }
+            }
+            _ => {}
+        }
+        Ok(res)
     }
 
     pub(super) fn is_image_arrayed(&self, image_ty: u32) -> bool {

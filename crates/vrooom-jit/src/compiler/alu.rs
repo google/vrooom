@@ -150,6 +150,10 @@ impl<'a> WaveLowerer<'a> {
             .fb
             .ins()
             .bitcast(types::F32X4, MemFlagsData::new(), sin_res_i);
+        // Preserve `sin(-0.0) == -0.0` (since `fma(0.0, -pi/2, -0.0)` returns `+0.0`).
+        let zero_f = self.splat_f32(0.0);
+        let is_zero = self.fb.ins().fcmp(FloatCC::Equal, x, zero_f);
+        let sin_res = self.masked_select(is_zero, x, sin_res);
 
         let q_cos = self.fb.ins().iadd(k_i, one_i);
         let cos_mag = self.masked_select(use_cos, s_val, c_val);
@@ -282,17 +286,36 @@ impl<'a> WaveLowerer<'a> {
         res = self.masked_select(under, zero, res);
         let over = self.fb.ins().fcmp(FloatCC::GreaterThanOrEqual, x, hi_lim);
         let inf = self.splat_f32(f32::INFINITY);
-        self.masked_select(over, inf, res)
+        res = self.masked_select(over, inf, res);
+        let is_nan = self.fb.ins().fcmp(FloatCC::Unordered, x, x);
+        self.masked_select(is_nan, x, res)
     }
 
     /// Inline 4-lane SIMD `log2(x)` in Cranelift IR (zero FFI calls, < 1e-7 accuracy for x > 0).
     pub(super) fn emit_simd_log2(&mut self, x: Value) -> Value {
-        let bits = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), x);
+        // Normalize positive subnormals (`0 < x < 2^-126`) by multiplying by `2^24` and
+        // subtracting 24 from the extracted exponent.
+        let zero_f = self.splat_f32(0.0);
+        let min_norm_f = self.splat_f32(f32::MIN_POSITIVE);
+        let scale_24 = self.splat_f32(16_777_216.0); // 2^24
+        let is_pos = self.fb.ins().fcmp(FloatCC::GreaterThan, x, zero_f);
+        let is_lt_norm = self.fb.ins().fcmp(FloatCC::LessThan, x, min_norm_f);
+        let is_sub = self.fb.ins().band(is_pos, is_lt_norm);
+        let x_scaled = self.fb.ins().fmul(x, scale_24);
+        let x_norm = self.masked_select(is_sub, x_scaled, x);
+
+        let bits = self
+            .fb
+            .ins()
+            .bitcast(types::I32X4, MemFlagsData::new(), x_norm);
         let sh23 = self.fb.ins().iconst(types::I32, 23);
         let exp_raw = self.fb.ins().ushr(bits, sh23);
         let bias = self.splat_i32(127);
         let exp_i = self.fb.ins().isub(exp_raw, bias);
-        let exp_f = self.fb.ins().fcvt_from_sint(types::F32X4, exp_i);
+        let exp_f0 = self.fb.ins().fcvt_from_sint(types::F32X4, exp_i);
+        let exp_sub_adj = self.splat_f32(-24.0);
+        let exp_f_sub = self.fb.ins().fadd(exp_f0, exp_sub_adj);
+        let exp_f = self.masked_select(is_sub, exp_f_sub, exp_f0);
 
         let mant_mask = self.splat_i32(0x007F_FFFF);
         let exp_one = self.splat_i32(0x3F80_0000);
@@ -333,10 +356,18 @@ impl<'a> WaveLowerer<'a> {
         let p = self.fast_fma(u, p, c2);
         let p = self.fast_fma(u, p, c1);
         let p = self.fast_fma(u, p, c0);
-        let res = self.fast_fma(u, p, e);
+        let mut res = self.fast_fma(u, p, e);
         let inf = self.splat_f32(f32::INFINITY);
+        let neg_inf = self.splat_f32(f32::NEG_INFINITY);
+        let qnan = self.splat_f32(f32::NAN);
         let is_inf = self.fb.ins().fcmp(FloatCC::Equal, x, inf);
-        self.masked_select(is_inf, inf, res)
+        let is_zero = self.fb.ins().fcmp(FloatCC::Equal, x, zero_f);
+        let is_neg = self.fb.ins().fcmp(FloatCC::LessThan, x, zero_f);
+        let is_nan = self.fb.ins().fcmp(FloatCC::Unordered, x, x);
+        res = self.masked_select(is_inf, inf, res);
+        res = self.masked_select(is_zero, neg_inf, res);
+        res = self.masked_select(is_neg, qnan, res);
+        self.masked_select(is_nan, x, res)
     }
 
     /// Inline 4-lane SIMD `pow(x, y)` using binary exponentiation for small constant integer
@@ -1082,18 +1113,38 @@ impl<'a> WaveLowerer<'a> {
                     self.eval_val(args[1])?.as_components(),
                     self.eval_val(args[2])?.as_components(),
                 );
+                let exact_f16_rtz = self.spv.uses_float_controls
+                    && self.rounding_mode_rtz_16
+                    && self.float_scalar_width(res_ty) == Some(16);
                 let vs: Vec<Value> = a
                     .iter()
                     .zip(b.iter())
                     .zip(c.iter())
-                    .map(|((&x, &y), &z)| self.fb.ins().fma(x, y, z))
+                    .map(|((&x, &y), &z)| {
+                        if exact_f16_rtz {
+                            let mut out = self.zero_vec(types::F32X4);
+                            for lane in 0..4u8 {
+                                let lx = self.fb.ins().extractlane(x, lane);
+                                let ly = self.fb.ins().extractlane(y, lane);
+                                let lz = self.fb.ins().extractlane(z, lane);
+                                let dx = self.fb.ins().fpromote(types::F64, lx);
+                                let dy = self.fb.ins().fpromote(types::F64, ly);
+                                let dz = self.fb.ins().fpromote(types::F64, lz);
+                                let df = self.fb.ins().fma(dx, dy, dz);
+                                let r32 = self.emit_f64_quantize_f16_rtz_to_f32(df);
+                                out = self.fb.ins().insertlane(out, r32, lane);
+                            }
+                            out
+                        } else {
+                            self.fb.ins().fma(x, y, z)
+                        }
+                    })
                     .collect();
-                let r = if vs.len() == 1 {
+                if vs.len() == 1 {
                     SimdVal::Scalar(vs[0])
                 } else {
                     SimdVal::Vector(vs)
-                };
-                self.maybe_round_f16(r, res_ty)
+                }
             }
             GlslStd450Op::FMix => {
                 let (x, y, a) = (
@@ -1126,11 +1177,19 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::Sin => {
                 let a = self.eval_val(args[0])?;
-                self.map_unary(&a, |s, v| s.emit_simd_sin_cos(v, false))
+                if self.spv.uses_float_controls {
+                    self.map_unary(&a, |s, v| s.emit_lane_unary_f32("vrooom_sin_f32", v))
+                } else {
+                    self.map_unary(&a, |s, v| s.emit_simd_sin_cos(v, false))
+                }
             }
             GlslStd450Op::Cos => {
                 let a = self.eval_val(args[0])?;
-                self.map_unary(&a, |s, v| s.emit_simd_sin_cos(v, true))
+                if self.spv.uses_float_controls {
+                    self.map_unary(&a, |s, v| s.emit_lane_unary_f32("vrooom_cos_f32", v))
+                } else {
+                    self.map_unary(&a, |s, v| s.emit_simd_sin_cos(v, true))
+                }
             }
             GlslStd450Op::Tan => {
                 let a = self.eval_val(args[0])?;
@@ -2054,6 +2113,7 @@ impl<'a> WaveLowerer<'a> {
                 )));
             }
         };
+        let out = self.maybe_round_f16(out, res_ty);
         self.define_ssa(res_id, res_ty, out);
         Ok(())
     }
@@ -2928,6 +2988,7 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
                 let r = self.map_unary(&a, |s, v| s.emit_quad_deriv(v, false));
+                let r = self.maybe_round_f16(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
@@ -2935,6 +2996,7 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
                 let r = self.map_unary(&a, |s, v| s.emit_quad_deriv(v, true));
+                let r = self.maybe_round_f16(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
@@ -2948,6 +3010,7 @@ impl<'a> WaveLowerer<'a> {
                     let ady = s.fb.ins().fabs(dy);
                     s.fb.ins().fadd(adx, ady)
                 });
+                let r = self.maybe_round_f16(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
@@ -2977,16 +3040,54 @@ impl<'a> WaveLowerer<'a> {
             Op::FAdd => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
-                let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().fadd(x, y));
-                let r = self.maybe_round_f16(r, rt);
+                let exact_f16_rtz = self.spv.uses_float_controls
+                    && self.rounding_mode_rtz_16
+                    && self.float_scalar_width(rt) == Some(16);
+                let r = if exact_f16_rtz {
+                    self.map_binary(&a, &b, |s, x, y| {
+                        let mut out = s.zero_vec(types::F32X4);
+                        for lane in 0..4u8 {
+                            let lx = s.fb.ins().extractlane(x, lane);
+                            let ly = s.fb.ins().extractlane(y, lane);
+                            let dx = s.fb.ins().fpromote(types::F64, lx);
+                            let dy = s.fb.ins().fpromote(types::F64, ly);
+                            let df = s.fb.ins().fadd(dx, dy);
+                            let r32 = s.emit_f64_quantize_f16_rtz_to_f32(df);
+                            out = s.fb.ins().insertlane(out, r32, lane);
+                        }
+                        out
+                    })
+                } else {
+                    let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().fadd(x, y));
+                    self.maybe_round_f16(r, rt)
+                };
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::FSub => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
-                let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().fsub(x, y));
-                let r = self.maybe_round_f16(r, rt);
+                let exact_f16_rtz = self.spv.uses_float_controls
+                    && self.rounding_mode_rtz_16
+                    && self.float_scalar_width(rt) == Some(16);
+                let r = if exact_f16_rtz {
+                    self.map_binary(&a, &b, |s, x, y| {
+                        let mut out = s.zero_vec(types::F32X4);
+                        for lane in 0..4u8 {
+                            let lx = s.fb.ins().extractlane(x, lane);
+                            let ly = s.fb.ins().extractlane(y, lane);
+                            let dx = s.fb.ins().fpromote(types::F64, lx);
+                            let dy = s.fb.ins().fpromote(types::F64, ly);
+                            let df = s.fb.ins().fsub(dx, dy);
+                            let r32 = s.emit_f64_quantize_f16_rtz_to_f32(df);
+                            out = s.fb.ins().insertlane(out, r32, lane);
+                        }
+                        out
+                    })
+                } else {
+                    let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().fsub(x, y));
+                    self.maybe_round_f16(r, rt)
+                };
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
@@ -3130,17 +3231,9 @@ impl<'a> WaveLowerer<'a> {
                     .is_some_and(|&v| self.fb.func.dfg.value_type(v) == types::F32X4);
                 let r = if !self.spv.uses_float_controls
                     && is_f32x4
-                    && const_div.is_some_and(|c| c != 0.0 && c.is_finite() && (1.0 / c).is_finite())
+                    && const_div.is_some_and(|c| c.is_normal() && (1.0 / c).is_normal())
                 {
                     let inv = self.splat_f32(1.0 / const_div.unwrap());
-                    self.map_unary(&a, |s, x| s.fb.ins().fmul(x, inv))
-                } else if !self.spv.uses_float_controls
-                    && is_f32x4
-                    && bs.len() >= 2
-                    && bs[1..].iter().all(|&v| v == bs[0])
-                {
-                    let one = self.splat_f32(1.0);
-                    let inv = self.fb.ins().fdiv(one, bs[0]);
                     self.map_unary(&a, |s, x| s.fb.ins().fmul(x, inv))
                 } else {
                     self.map_binary(&a, &b, |s, x, y| s.fb.ins().fdiv(x, y))
