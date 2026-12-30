@@ -336,27 +336,54 @@ pub(crate) fn scrub_freed_memory_range(
 /// Post-`wait_cp_idle()` hardened finalizer called right before dropping/unmapping a
 /// `DeviceMemoryState`. Acquires `hardened_host_read_lock.write()` to drain any concurrent host
 /// reader, re-scrubs `pools.accel_structs` in case a lazy-bind CP job cached `a.ptr` during
-/// `wait_cp_idle()`, and sweeps `AS_RANGES` one final time so unmapped memory can never remain
-/// whitelisted or dangling in `accel_structs`.
+/// `wait_cp_idle()` #1, sweeps `AS_RANGES` one final time, releases `_host_w`, and then drains
+/// CP unconditionally (`wait_cp_idle()` #2) so any submission (e.g., ray-query dispatch or AS
+/// copy/query) that started between `wait_cp_idle()` #1 and the re-scrub finishes before `munmap`.
 #[cfg(feature = "hardened")]
 fn finalize_freed_memory_after_cp_idle(dev: &VrooomDevice, mem_ptr: u64, mem_size: u64) {
     if mem_ptr == 0 || mem_size == 0 {
         return;
     }
     let mem_end = mem_ptr.saturating_add(mem_size);
-    let _host_w = dev.pools.hardened_host_read_lock.write().unpoisoned();
-    dev.pools
-        .accel_structs
-        .lock()
-        .unpoisoned()
-        .for_each_live_mut(|a| {
-            let addr = a.ptr as u64;
-            if addr >= mem_ptr && addr < mem_end {
-                a.ptr = core::ptr::null_mut();
-                a.size = 0;
-            }
-        });
-    vrooom_jit::unregister_as_ranges_in(mem_ptr, mem_size);
+    {
+        let _host_w = dev.pools.hardened_host_read_lock.write().unpoisoned();
+        dev.pools
+            .accel_structs
+            .lock()
+            .unpoisoned()
+            .for_each_live_mut(|a| {
+                let addr = a.ptr as u64;
+                if addr >= mem_ptr && addr < mem_end {
+                    a.ptr = core::ptr::null_mut();
+                    a.size = 0;
+                }
+            });
+        vrooom_jit::unregister_as_ranges_in(mem_ptr, mem_size);
+    }
+    // Drain any CP submission that observed a re-cached `a.ptr` / `AS_RANGES` entry between
+    // `wait_cp_idle()` #1 and the re-scrub above. No further re-insertion is possible because
+    // `unregister_range_once()` and `scrub_freed_memory_range()` completed before `wait_cp_idle()` #1.
+    dev.cp_shared.wait_cp_idle();
+}
+
+/// Safely tear down a `DeviceMemoryState` already removed from `dev.pools.memories`: unregisters
+/// its VA range, scrubs any references + drains CP/host readers under `--features hardened`,
+/// invalidates texture caches, and drops (`munmap`s) the backing memory.
+/// Caller must NOT hold `dev.pools.memories` or any other pool lock.
+fn release_removed_memory(dev: &VrooomDevice, mem: DeviceMemoryState, mh_opt: Option<GenHandle>) {
+    mem.unregister_range_once();
+    #[cfg(feature = "hardened")]
+    scrub_freed_memory_range(dev, mem.ptr as u64, mem.size as u64, mh_opt);
+    #[cfg(not(feature = "hardened"))]
+    {
+        let _ = mh_opt;
+        dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
+    }
+    dev.cp_shared.wait_cp_idle();
+    #[cfg(feature = "hardened")]
+    finalize_freed_memory_after_cp_idle(dev, mem.ptr as u64, mem.size as u64);
+    vrooom_jit::SharedCachePool::invalidate_textures_if_init();
+    drop(mem);
 }
 
 pub(crate) fn apply_drm_modifier_explicit_layout(
@@ -1639,8 +1666,15 @@ impl VrooomDriver {
         let Some((slot, gen)) = guard.insert(img) else {
             drop(guard);
             if let Some(mh) = native_mem_h {
-                let mut mguard = dev.pools.memories.lock().unpoisoned();
-                mguard.remove(mh.slot(), mh.generation());
+                let removed = dev
+                    .pools
+                    .memories
+                    .lock()
+                    .unpoisoned()
+                    .remove(mh.slot(), mh.generation());
+                if let Some(m) = removed {
+                    release_removed_memory(dev, m, Some(mh));
+                }
             }
             stats::STATS.pool_errors.fetch_add(1, Ordering::Relaxed);
             stats::log_anomaly("pool", "images pool exhausted!");
@@ -2698,9 +2732,9 @@ impl VrooomDriver {
             if let Some(nb) = native_buf {
                 if !info.image.is_null() && !nb.handle.is_null() {
                     let img_h = GenHandle::from_raw_handle(info.image);
-                    let alloc_sz = {
+                    let alloc_sz_opt = if img_h.matches_kind(HandleKind::Image) {
                         let mut imgs = dev.pools.images.lock().unpoisoned();
-                        if let Some(im) = imgs.get_mut(img_h.slot(), img_h.generation()) {
+                        imgs.get_mut(img_h.slot(), img_h.generation()).map(|im| {
                             if nb.stride > 0 && im.plane_count <= 1 {
                                 let stride_bytes = (nb.stride as u32).saturating_mul(im.bpp.max(1));
                                 im.mip_strides[0] = stride_bytes;
@@ -2709,75 +2743,64 @@ impl VrooomDriver {
                                 im.layer_stride = im.alloc_size;
                             }
                             im.alloc_size as usize
-                        } else {
-                            crate::device::os_page_size()
-                        }
+                        })
+                    } else {
+                        None
                     };
-                    if let Some(mem) = android::import_native_buffer_handle(nb.handle, alloc_sz) {
-                        let ptr = mem.ptr;
-                        let sz = mem.size as u64;
-                        let uncached_ext = mem.is_uncached_external;
-                        // Maintain strict single-pool lock discipline: insert into `memories`,
-                        // release `memories`, swap `native_buffer_mem` under `images`, release
-                        // `images`, then remove any old memory from `memories`.
-                        let new_mh_opt = {
-                            let mut mguard = dev.pools.memories.lock().unpoisoned();
-                            mguard.insert(mem).map(|(mslot, mgen)| {
-                                GenHandle::pack(HandleKind::DeviceMemory, mslot, mgen)
-                            })
-                        };
-                        let mut old_mh_opt: Option<GenHandle> = None;
-                        let mut bound_ok = false;
-                        if let Some(new_mh) = new_mh_opt {
-                            {
-                                let mut imgs = dev.pools.images.lock().unpoisoned();
-                                if let Some(img) = imgs.get_mut(img_h.slot(), img_h.generation()) {
-                                    old_mh_opt = img.native_buffer_mem.replace(new_mh);
-                                    img.bound_ptr = ptr;
-                                    img.bound_size = sz;
-                                    img.bound_mem = Some(new_mh);
-                                    img.is_uncached_external = uncached_ext;
-                                    dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
-                                    bound_ok = true;
+                    if let Some(alloc_sz) = alloc_sz_opt {
+                        if let Some(mem) = android::import_native_buffer_handle(nb.handle, alloc_sz)
+                        {
+                            let ptr = mem.ptr;
+                            let sz = mem.size as u64;
+                            let uncached_ext = mem.is_uncached_external;
+                            // Maintain strict single-pool lock discipline: insert into `memories`,
+                            // release `memories`, swap `native_buffer_mem` under `images`, release
+                            // `images`, then remove any old memory from `memories`.
+                            let new_mh_opt = {
+                                let mut mguard = dev.pools.memories.lock().unpoisoned();
+                                mguard.insert(mem).map(|(mslot, mgen)| {
+                                    GenHandle::pack(HandleKind::DeviceMemory, mslot, mgen)
+                                })
+                            };
+                            let mut old_mh_opt: Option<GenHandle> = None;
+                            let mut bound_ok = false;
+                            if let Some(new_mh) = new_mh_opt {
+                                {
+                                    let mut imgs = dev.pools.images.lock().unpoisoned();
+                                    if let Some(img) =
+                                        imgs.get_mut(img_h.slot(), img_h.generation())
+                                    {
+                                        old_mh_opt = img.native_buffer_mem.replace(new_mh);
+                                        img.bound_ptr = ptr;
+                                        img.bound_size = sz;
+                                        img.bound_mem = Some(new_mh);
+                                        img.is_uncached_external = uncached_ext;
+                                        dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                                        bound_ok = true;
+                                    }
+                                }
+                                if !bound_ok {
+                                    let removed_new = dev
+                                        .pools
+                                        .memories
+                                        .lock()
+                                        .unpoisoned()
+                                        .remove(new_mh.slot(), new_mh.generation());
+                                    if let Some(new_m) = removed_new {
+                                        release_removed_memory(dev, new_m, Some(new_mh));
+                                    }
                                 }
                             }
-                            if !bound_ok {
-                                let _ = dev
+                            if let Some(old_mh) = old_mh_opt {
+                                let removed_old = dev
                                     .pools
                                     .memories
                                     .lock()
                                     .unpoisoned()
-                                    .remove(new_mh.slot(), new_mh.generation());
-                            }
-                        }
-                        if let Some(old_mh) = old_mh_opt {
-                            let removed_old = dev
-                                .pools
-                                .memories
-                                .lock()
-                                .unpoisoned()
-                                .remove(old_mh.slot(), old_mh.generation());
-                            if let Some(old_m) = removed_old {
-                                // Unregister range BEFORE scrub + waiting for CP idle, then drop (`munmap`).
-                                old_m.unregister_range_once();
-                                #[cfg(feature = "hardened")]
-                                scrub_freed_memory_range(
-                                    dev,
-                                    old_m.ptr as u64,
-                                    old_m.size as u64,
-                                    Some(old_mh),
-                                );
-                                #[cfg(not(feature = "hardened"))]
-                                dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
-                                dev.cp_shared.wait_cp_idle();
-                                #[cfg(feature = "hardened")]
-                                finalize_freed_memory_after_cp_idle(
-                                    dev,
-                                    old_m.ptr as u64,
-                                    old_m.size as u64,
-                                );
-                                vrooom_jit::SharedCachePool::invalidate_textures_if_init();
-                                drop(old_m);
+                                    .remove(old_mh.slot(), old_mh.generation());
+                                if let Some(old_m) = removed_old {
+                                    release_removed_memory(dev, old_m, Some(old_mh));
+                                }
                             }
                         }
                     }
