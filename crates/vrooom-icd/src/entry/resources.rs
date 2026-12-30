@@ -539,6 +539,7 @@ impl VrooomDriver {
                     }
                 }
             }
+            dev.pipeline_binary_enabled = dev.enabled_extensions.contains("VK_KHR_pipeline_binary");
             walk_pnext(ci.pNext, |node| match (*node).sType {
                 sys::VK_STRUCTURE_TYPE_DEVICE_DEVICE_MEMORY_REPORT_CREATE_INFO_EXT => {
                     let info = &*(node as *const sys::VkDeviceDeviceMemoryReportCreateInfoEXT);

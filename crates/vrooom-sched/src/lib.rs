@@ -1516,7 +1516,9 @@ pub struct StageJob {
 
 pub const QUEUE_CAP: usize = 4096;
 /// Default worker/CP spin iterations before parking on futex/condvar (overridable via `VROOOM_SPIN_ITERS`).
-pub const DEFAULT_SPIN_ITERS: u32 = 32768;
+/// Tuned to 4096 (down from 32768) to cut idle spin power on intermittent UI/compositor frames
+/// while staying hot across back-to-back submits.
+pub const DEFAULT_SPIN_ITERS: u32 = 4096;
 
 /// Callback invoked by worker threads to execute a popped `StageJob`, receiving `(worker_id, job)`.
 pub type JobExecutor = Arc<dyn Fn(usize, StageJob) + Send + Sync>;

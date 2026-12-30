@@ -574,19 +574,60 @@ pub unsafe extern "C" fn vrooom_sample_2d_quad_uniform_dyn(
     sample_2d_quad_fast_resolved(img, samp, u4, v4, extra4, flags, out_rgba4);
 }
 
-/// Select the fastest portable `fearless_simd` 64-lane `WaveSampleFn` for a live
-/// `(img, samp, flags)` descriptor pair without hitting `SamplerHelperCache`.
+/// Canonicalize a `VkComponentMapping` so explicit `R/G/B/A` in its own slot becomes `IDENTITY`.
+#[inline(always)]
+fn canonical_swizzle_u8(swiz: [u8; 4]) -> [u8; 4] {
+    core::array::from_fn(|i| {
+        if usize::from(swiz[i]) == i + 3 {
+            0
+        } else {
+            swiz[i]
+        }
+    })
+}
+
+/// Apply an arbitrary non-identity `VkComponentMapping` in place across active quads of a wave.
 #[inline]
-pub fn select_wave_sampler_for_binding(
+fn apply_wave_swizzle_in_place(r: &mut TexWaveRequest, swiz: [u8; 4]) {
+    if is_identity_swizzle(swiz) {
+        return;
+    }
+    let n_quads = ((r.lane_count as usize).min(64)) >> 2;
+    let mut qmask = r.active_quad_mask;
+    let src_map: [SwizzleSource; 4] = core::array::from_fn(|i| swizzle_source(swiz[i], i));
+    for q in 0..n_quads {
+        if (qmask & 1) != 0 {
+            let base = q * 4;
+            let orig: [[f32; 4]; 4] = core::array::from_fn(|c| {
+                [
+                    r.data[c][base],
+                    r.data[c][base + 1],
+                    r.data[c][base + 2],
+                    r.data[c][base + 3],
+                ]
+            });
+            for c in 0..4 {
+                let dst = &mut r.data[c][base..base + 4];
+                match src_map[c] {
+                    SwizzleSource::Zero => dst.fill(0.0),
+                    SwizzleSource::One => dst.fill(1.0),
+                    SwizzleSource::Channel(s) => dst.copy_from_slice(&orig[s]),
+                }
+            }
+        }
+        qmask >>= 1;
+    }
+}
+
+/// Select the unswizzled portable `fearless_simd` 64-lane `WaveSampleFn` for `(img, samp, flags)`,
+/// returning `None` when the binding requires the scalar fallback.
+#[inline]
+fn select_wave_sampler_inner(
     img: &DescriptorImageBinding,
     samp: &DescriptorSamplerBinding,
     flags: u32,
-) -> WaveSampleFn {
-    if kill_tex_enabled() {
-        return vrooom_sample_wave_kill;
-    }
+) -> Option<WaveSampleFn> {
     const UNSUP_FLAGS: u32 = SAMPLE_FLAG_DREF
-        | SAMPLE_FLAG_ARRAYED
         | SAMPLE_FLAG_CONST_OFFSET
         | SAMPLE_FLAG_DYN_OFFSET
         | SAMPLE_FLAG_HAS_GRAD
@@ -600,17 +641,28 @@ pub fn select_wave_sampler_for_binding(
         || (img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) != 0
         || samp.ycbcr_enable != 0
         || samp.reduction_mode != 0
-        || samp.unnormalized != 0
-        || !is_identity_swizzle(img.swizzle)
     {
-        return vrooom_sample_wave_fallback;
+        return None;
     }
     let is_cube = (flags & SAMPLE_FLAG_DIM_CUBE) != 0;
+    let is_arrayed = (flags & SAMPLE_FLAG_ARRAYED) != 0;
     let is_explicit = (flags & SAMPLE_FLAG_EXPLICIT_LOD) != 0;
     let has_border = samp.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
         || samp.address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-    if has_border && samp.border_swizzle_enable != 0 && !is_identity_swizzle(samp.border_swizzle) {
-        return vrooom_sample_wave_fallback;
+    if has_border
+        && samp.border_swizzle_enable != 0
+        && canonical_swizzle_u8(samp.border_swizzle) != canonical_swizzle_u8(img.swizzle)
+    {
+        return None;
+    }
+    if is_arrayed {
+        if is_cube || img.view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY || samp.unnormalized != 0 {
+            return None;
+        }
+        let mut slice_img = *img;
+        slice_img.view_type = VK_IMAGE_VIEW_TYPE_2D;
+        return select_wave_sampler_inner(&slice_img, samp, flags & !SAMPLE_FLAG_ARRAYED)
+            .map(|_| vrooom_sample_wave_2d_array as WaveSampleFn);
     }
     let aniso_eff = samp.anisotropy_enable != 0 && samp.max_anisotropy > 1.0 && !is_explicit;
     let single_mip_noop = img.mip_count <= 1 && !aniso_eff && samp.mag_filter == samp.min_filter;
@@ -629,29 +681,69 @@ pub fn select_wave_sampler_for_binding(
     } else {
         None
     };
+
+    if samp.unnormalized != 0 {
+        let addr_ok = matches!(
+            samp.address_u,
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE | VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
+        ) && matches!(
+            samp.address_v,
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE | VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
+        );
+        if !addr_ok
+            || !single_mip_noop
+            || is_cube
+            || img.view_type != VK_IMAGE_VIEW_TYPE_2D
+            || img.layout_kind != IMG_LAYOUT_LINEAR
+            || is_uncached_ro
+            || aniso_eff
+        {
+            return None;
+        }
+        let mag_lin = samp.mag_filter == VK_FILTER_LINEAR;
+        if let Some((bgra, srgb)) = rgba8_opt {
+            if has_border && !matches!(samp.border_color, 0 | 2 | 4) {
+                return None;
+            }
+            return Some(select_wave_2d_single_unnorm(
+                bgra, srgb, mag_lin, has_border,
+            ));
+        }
+        if !has_border
+            && (img.format == VK_FORMAT_R8_UNORM || img.format == VK_FORMAT_A8_UNORM)
+            && img.bpp == 1
+        {
+            return Some(select_wave_2d_single_r8_unnorm(
+                img.format == VK_FORMAT_A8_UNORM,
+                mag_lin,
+            ));
+        }
+        return None;
+    }
+
     if has_border {
         if !matches!(samp.border_color, 0 | 2 | 4)
             || is_cube
-            || img.view_type != 1
+            || img.view_type != VK_IMAGE_VIEW_TYPE_2D
             || img.layout_kind != IMG_LAYOUT_LINEAR
             || is_uncached_ro
             || aniso_eff
             || rgba8_opt.is_none()
         {
-            return vrooom_sample_wave_fallback;
+            return None;
         }
     }
-    if !aniso_eff && !is_explicit && !is_cube && img.view_type == 1 {
+    if !aniso_eff && !is_cube && img.view_type == VK_IMAGE_VIEW_TYPE_2D {
         if img.layout_kind == IMG_LAYOUT_ASTC_LDR
             && img.bpp == 16
             && crate::astc::astc_ldr_info(img.format)
                 .is_some_and(|(bw, bh, _)| img.block_w == bw as u8 && img.block_h == bh as u8)
         {
             if crate::astc::is_astc_srgb_format(img.format) {
-                return select_wave_compressed_8bit(true, true);
+                return Some(select_wave_compressed_8bit(true, true));
             }
             if crate::astc::is_astc_unorm_format(img.format) {
-                return select_wave_compressed_8bit(true, false);
+                return Some(select_wave_compressed_8bit(true, false));
             }
         }
         if img.layout_kind == IMG_LAYOUT_ETC2_EAC
@@ -660,10 +752,10 @@ pub fn select_wave_sampler_for_binding(
             && img.block_w == 4
             && img.block_h == 4
         {
-            return select_wave_compressed_8bit(
+            return Some(select_wave_compressed_8bit(
                 false,
                 crate::etc2::is_etc2_srgb_format(img.format),
-            );
+            ));
         }
         if img.layout_kind == IMG_LAYOUT_BC
             && crate::bc::is_bc_8bit_format(img.format)
@@ -671,11 +763,13 @@ pub fn select_wave_sampler_for_binding(
             && img.block_w == 4
             && img.block_h == 4
         {
-            return select_wave_compressed_bc_8bit(crate::bc::is_bc_srgb_format(img.format));
+            return Some(select_wave_compressed_bc_8bit(
+                crate::bc::is_bc_srgb_format(img.format),
+            ));
         }
     }
     if img.layout_kind != IMG_LAYOUT_LINEAR {
-        return vrooom_sample_wave_fallback;
+        return None;
     }
     let addr_mode = if has_border {
         3u8
@@ -694,66 +788,208 @@ pub fn select_wave_sampler_for_binding(
     let mip_lin = samp.mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR;
 
     if is_uncached_ro {
-        if single_mip_noop && !is_cube && img.view_type == 1 {
+        if single_mip_noop && !is_cube && img.view_type == VK_IMAGE_VIEW_TYPE_2D {
             if let Some((bgra, srgb)) = rgba8_opt {
-                return select_wave_cached_rgba8(bgra, srgb, mag_lin, addr_mode);
+                return Some(select_wave_cached_rgba8(bgra, srgb, mag_lin, addr_mode));
             }
         }
-        return vrooom_sample_wave_fallback;
+        return None;
     }
     if aniso_eff {
-        if !is_cube && img.view_type == 1 {
+        if !is_cube && img.view_type == VK_IMAGE_VIEW_TYPE_2D {
             if let Some((bgra, srgb)) = rgba8_opt {
-                return select_wave_rgba8_aniso(bgra, srgb);
+                return Some(select_wave_rgba8_aniso(bgra, srgb));
             }
         }
-        return vrooom_sample_wave_fallback;
+        return None;
     }
     if (img.format == VK_FORMAT_R8_UNORM || img.format == VK_FORMAT_A8_UNORM)
         && img.bpp == 1
         && !is_cube
-        && img.view_type == 1
+        && img.view_type == VK_IMAGE_VIEW_TYPE_2D
     {
         let is_alpha = img.format == VK_FORMAT_A8_UNORM;
-        return if single_mip_noop {
+        return Some(if single_mip_noop {
             select_wave_2d_single_r8(is_alpha, mag_lin, addr_mode)
         } else {
             select_wave_2d_mip_r8(is_alpha, mip_lin, addr_mode)
-        };
+        });
     }
     if img.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
         && img.bpp == 4
         && !is_cube
-        && img.view_type == 1
+        && img.view_type == VK_IMAGE_VIEW_TYPE_2D
     {
-        return if single_mip_noop {
+        return Some(if single_mip_noop {
             select_wave_2d_single_a2b10g10r10(mag_lin, addr_mode)
         } else {
             select_wave_2d_mip_a2b10g10r10(mip_lin, addr_mode)
-        };
+        });
     }
     if let Some((bgra, srgb)) = rgba8_opt {
-        if !is_cube && img.view_type == 1 {
-            return if single_mip_noop {
+        if !is_cube && img.view_type == VK_IMAGE_VIEW_TYPE_2D {
+            return Some(if single_mip_noop {
                 select_wave_2d_single(bgra, srgb, mag_lin, addr_mode)
             } else {
                 select_wave_2d_mip(bgra, srgb, mip_lin, addr_mode)
-            };
+            });
         }
         if is_cube && img.view_type == VK_IMAGE_VIEW_TYPE_CUBE {
-            return select_wave_cube(bgra, srgb, mip_lin);
+            return Some(select_wave_cube(bgra, srgb, mip_lin));
         }
-    } else if !is_cube && img.view_type == 1 {
+    } else if !is_cube && img.view_type == VK_IMAGE_VIEW_TYPE_2D {
         let expected_bpp = vrooom_vk::depth_stencil_bpp(img.format)
             .map(|b| b as u8)
             .or_else(|| vrooom_vk::formats::format_info(img.format).map(|fi| fi.block_size));
         if expected_bpp == Some(img.bpp) {
             if let Some(f) = select_wave_2d_generic_fmt(img.format, false) {
-                return f;
+                return Some(f);
             }
         }
     }
-    vrooom_sample_wave_fallback
+    None
+}
+
+/// Select the fastest portable `fearless_simd` 64-lane `WaveSampleFn` for a live
+/// `(img, samp, flags)` descriptor pair without hitting `SamplerHelperCache`.
+#[inline]
+pub fn select_wave_sampler_for_binding(
+    img: &DescriptorImageBinding,
+    samp: &DescriptorSamplerBinding,
+    flags: u32,
+) -> WaveSampleFn {
+    if kill_tex_enabled() {
+        return vrooom_sample_wave_kill;
+    }
+    if !img.swizzle.iter().all(|&s| s <= 6) {
+        return vrooom_sample_wave_fallback;
+    }
+    let Some(inner) = select_wave_sampler_inner(img, samp, flags) else {
+        return vrooom_sample_wave_fallback;
+    };
+    if !is_identity_swizzle(img.swizzle) {
+        return vrooom_sample_wave_swizzled;
+    }
+    inner
+}
+
+/// Wave sampler wrapper for non-identity `VkComponentMapping` swizzles (e.g. `R8_UNORM`
+/// `[R,R,R,1]` glyph masks or BGRA swizzles): strips both `img.swizzle` and
+/// `samp.border_swizzle_enable` on stack copies, runs the unswizzled SIMD inner kernel,
+/// restores the original pointers, and applies the view swizzle ONCE across active lanes
+/// (preventing double-swizzle on OOB/border/nonuniform-fallback texels).
+pub unsafe extern "C" fn vrooom_sample_wave_swizzled(req: *mut TexWaveRequest) {
+    if req.is_null() {
+        return;
+    }
+    if kill_tex_enabled() {
+        vrooom_sample_wave_kill(req);
+        return;
+    }
+    let r = &mut *req;
+    if r.img.is_null() || r.samp.is_null() || (*r.img).ptr.is_null() {
+        fill_wave_default(req);
+        return;
+    }
+    let orig_img_ptr = r.img;
+    let orig_samp_ptr = r.samp;
+    let img = &*orig_img_ptr;
+    let samp = &*orig_samp_ptr;
+    let swiz = img.swizzle;
+    if !swiz.iter().all(|&s| s <= 6) {
+        vrooom_sample_wave_fallback(req);
+        return;
+    }
+    let Some(inner) = select_wave_sampler_inner(img, samp, r.flags) else {
+        vrooom_sample_wave_fallback(req);
+        return;
+    };
+    let mut unswizzled_img = *img;
+    unswizzled_img.swizzle = [0; 4];
+    let mut unswizzled_samp = *samp;
+    unswizzled_samp.border_swizzle_enable = 0;
+    unswizzled_samp.border_swizzle = [0; 4];
+    r.img = &unswizzled_img as *const DescriptorImageBinding;
+    r.samp = &unswizzled_samp as *const DescriptorSamplerBinding;
+    inner(req);
+    let r = &mut *req;
+    r.img = orig_img_ptr;
+    r.samp = orig_samp_ptr;
+    apply_wave_swizzle_in_place(r, swiz);
+}
+
+/// Uniform-layer wave sampler for `VK_IMAGE_VIEW_TYPE_2D_ARRAY`: checks whether all active lanes
+/// in the wave round/clamp to the same array layer, folds that layer's byte offset into a stack
+/// 2D slice view, and dispatches directly to the inner 2D SIMD wave kernel. Divergent layers
+/// fall back cleanly to `sample_wave_fallback_nonuniform`.
+pub unsafe extern "C" fn vrooom_sample_wave_2d_array(req: *mut TexWaveRequest) {
+    if req.is_null() {
+        return;
+    }
+    if kill_tex_enabled() {
+        vrooom_sample_wave_kill(req);
+        return;
+    }
+    let r = &mut *req;
+    if r.img.is_null() || r.samp.is_null() || (*r.img).ptr.is_null() {
+        fill_wave_default(req);
+        return;
+    }
+    let orig_img_ptr = r.img;
+    let orig_flags = r.flags;
+    let img = &*orig_img_ptr;
+    let samp = &*r.samp;
+    let n_quads = ((r.lane_count as usize).min(64)) >> 2;
+    let valid_qmask = if n_quads >= 16 {
+        r.active_quad_mask
+    } else {
+        r.active_quad_mask & (((1u32 << n_quads) - 1) as u16)
+    };
+    if valid_qmask == 0 {
+        return;
+    }
+    let max_layer_f = ((img.layer_count as u32).max(1) - 1) as f32;
+    let first_q = valid_qmask.trailing_zeros() as usize;
+    let first_layer = r.data[2][first_q * 4].round().clamp(0.0, max_layer_f) as u32;
+    let mut rem = valid_qmask;
+    while rem != 0 {
+        let q = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let base = q * 4;
+        for l in 0..4 {
+            let lyr = r.data[2][base + l].round().clamp(0.0, max_layer_f) as u32;
+            if lyr != first_layer {
+                sample_wave_fallback_nonuniform(req);
+                return;
+            }
+        }
+    }
+    let total_layer = (img.base_layer as u64).saturating_add(first_layer as u64);
+    let Some(layer_byte_off) = total_layer.checked_mul(img.layer_stride) else {
+        sample_wave_fallback_nonuniform(req);
+        return;
+    };
+    if layer_byte_off > img.size {
+        sample_wave_fallback_nonuniform(req);
+        return;
+    }
+    let mut slice_img = *img;
+    slice_img.ptr = img.ptr.add(layer_byte_off as usize);
+    slice_img.size = img.size - layer_byte_off;
+    slice_img.base_layer = 0;
+    slice_img.layer_count = 1;
+    slice_img.view_type = VK_IMAGE_VIEW_TYPE_2D;
+    let slice_flags = orig_flags & !SAMPLE_FLAG_ARRAYED;
+    let Some(inner) = select_wave_sampler_inner(&slice_img, samp, slice_flags) else {
+        vrooom_sample_wave_fallback(req);
+        return;
+    };
+    r.img = &slice_img as *const DescriptorImageBinding;
+    r.flags = slice_flags;
+    inner(req);
+    let r = &mut *req;
+    r.img = orig_img_ptr;
+    r.flags = orig_flags;
 }
 
 /// Dynamic 64-lane wave sampler (`WaveSampleFn` ABI): inspects `req.img`/`req.samp` once per
@@ -2544,18 +2780,19 @@ unsafe fn sample_wave_compressed_impl(
         return;
     }
     let flags = r.flags;
+    let is_explicit = (flags & SAMPLE_FLAG_EXPLICIT_LOD) != 0;
     let has_bias = (flags & SAMPLE_FLAG_BIAS) != 0;
     let uniform_lod = (flags & SAMPLE_FLAG_UNIFORM_LOD_OFFSET) != 0;
     let n_quads = ((r.lane_count as usize).min(64)) >> 2;
     // The compressed path picks one mip pair per quad. Check the entire wave
     // before replacing any input coordinates with sampled colors.
-    if has_bias && !uniform_lod {
+    if (has_bias || is_explicit) && !uniform_lod {
         for q in 0..n_quads {
             let base = q * 4;
             if r.active_quad_mask & (1 << q) != 0
                 && r.data[3][base + 1..base + 4]
                     .iter()
-                    .any(|&bias| bias != r.data[3][base])
+                    .any(|&v| v.to_bits() != r.data[3][base].to_bits())
             {
                 return sample_wave_fallback_nonuniform(req);
             }
@@ -2588,8 +2825,25 @@ unsafe fn sample_wave_compressed_impl(
                 r.data[1][base + 2],
                 r.data[1][base + 3],
             ];
-            let (lod, use_linear) = if max_mip_idx == 0 && mag_lin == min_lin && !has_bias {
+            let (lod, use_linear) = if max_mip_idx == 0 && mag_lin == min_lin {
                 (0.0f32, mag_lin)
+            } else if is_explicit {
+                // Vulkan §16.7.1: explicit Lod sets lambda_base = Lod, then adds clamped mipLodBias.
+                let raw_lod = if uniform_lod {
+                    r.lod_offset
+                } else {
+                    r.data[3][base]
+                };
+                let lambda_prime = (raw_lod + clamp_lod_bias(samp.mip_lod_bias, 0.0))
+                    .clamp(samp_min_lod, samp_max_lod);
+                (
+                    lambda_prime.clamp(0.0, max_mip_f),
+                    if lambda_prime <= 0.0 {
+                        mag_lin
+                    } else {
+                        min_lin
+                    },
+                )
             } else {
                 let dudx = (u[1] - u[0]) * base_w;
                 let dvdx = (v[1] - v[0]) * base_h;

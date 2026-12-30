@@ -53,8 +53,9 @@ pub use quad_fast::{
     vrooom_sample_2d_mip_rgba8_swizzled, vrooom_sample_2d_quad_fast_ptr,
     vrooom_sample_2d_quad_uniform_dyn, vrooom_sample_2d_single_mip_cached,
     vrooom_sample_2d_single_mip_fast, vrooom_sample_2d_single_mip_swizzled,
-    vrooom_sample_wave_astc, vrooom_sample_wave_compressed_8bit, vrooom_sample_wave_dynamic,
-    vrooom_sample_wave_fallback, vrooom_sample_wave_kill, vrooom_sample_wave_rgba8_aniso,
+    vrooom_sample_wave_2d_array, vrooom_sample_wave_astc, vrooom_sample_wave_compressed_8bit,
+    vrooom_sample_wave_dynamic, vrooom_sample_wave_fallback, vrooom_sample_wave_kill,
+    vrooom_sample_wave_rgba8_aniso, vrooom_sample_wave_swizzled,
 };
 pub use scalar_ops::{
     kill_tex_enabled, sanitize_db_image_copy, sanitize_db_sampler_copy,
@@ -75,8 +76,8 @@ pub use scalar_ops::{
 pub use wave_simd::{
     select_sample_2d_single_mip_fast, select_wave_2d_generic_fmt, select_wave_2d_mip,
     select_wave_2d_mip_a2b10g10r10, select_wave_2d_mip_r8, select_wave_2d_single,
-    select_wave_2d_single_a2b10g10r10, select_wave_2d_single_r8, select_wave_cached_rgba8,
-    select_wave_cube,
+    select_wave_2d_single_a2b10g10r10, select_wave_2d_single_r8, select_wave_2d_single_r8_unnorm,
+    select_wave_2d_single_unnorm, select_wave_cached_rgba8, select_wave_cube,
 };
 
 // VkFormat numeric constants matching vulkan_core.h

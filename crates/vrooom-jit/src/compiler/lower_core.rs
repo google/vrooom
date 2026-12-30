@@ -1868,6 +1868,118 @@ impl<'a> WaveLowerer<'a> {
         self.fb.ins().fdemote(types::F32, final_f64)
     }
 
+    /// Exact IEEE-754 branchless scalar `f32 -> f16 (RTE) -> f32` quantization (zero FFI calls,
+    /// zero 4-lane splat/extract). Bit-exact with `emit_f32x4_quantize_f16_rte`.
+    pub(super) fn emit_f32_quantize_f16_rte_scalar(&mut self, v_f32: Value) -> Value {
+        let bits = self
+            .fb
+            .ins()
+            .bitcast(types::I32, MemFlagsData::new(), v_f32);
+        let sign_m = self.fb.ins().iconst(types::I32, 0x8000_0000u32 as i64);
+        let abs_m = self.fb.ins().iconst(types::I32, 0x7FFF_FFFFu32 as i64);
+        let sign = self.fb.ins().band(bits, sign_m);
+        let abs_b = self.fb.ins().band(bits, abs_m);
+
+        let min_norm = self.fb.ins().iconst(types::I32, 0x3880_0000u32 as i64);
+        let max_ovf = self.fb.ins().iconst(types::I32, 0x4780_0000u32 as i64);
+        let inf_bits = self.fb.ins().iconst(types::I32, 0x7F80_0000u32 as i64);
+        let is_sub = self.fb.ins().icmp(IntCC::SignedLessThan, abs_b, min_norm);
+        let is_nan = self
+            .fb
+            .ins()
+            .icmp(IntCC::SignedGreaterThan, abs_b, inf_bits);
+
+        // Subnormal RTE: `(|x| + 0.5) - 0.5` rounds to nearest multiple of `2^-24` (ties-to-even).
+        let abs_f = self
+            .fb
+            .ins()
+            .bitcast(types::F32, MemFlagsData::new(), abs_b);
+        let half_f = self.fb.ins().f32const(0.5);
+        let sub_sum = self.fb.ins().fadd(abs_f, half_f);
+        let sub_f = self.fb.ins().fsub(sub_sum, half_f);
+        let sub_b = self
+            .fb
+            .ins()
+            .bitcast(types::I32, MemFlagsData::new(), sub_f);
+
+        // Normal RTE: add `0x0FFF + ((abs_b >> 13) & 1)` and clear low 13 bits.
+        let r_base = self.fb.ins().iconst(types::I32, 0x0FFFi64);
+        let one_i = self.fb.ins().iconst(types::I32, 1);
+        let mant_clr = self.fb.ins().iconst(types::I32, (!0x1FFFu32) as i64);
+        let shr13 = self.fb.ins().ushr_imm_u(abs_b, 13);
+        let lsb = self.fb.ins().band(shr13, one_i);
+        let r_bias = self.fb.ins().iadd(r_base, lsb);
+        let norm_rounded = self.fb.ins().iadd(abs_b, r_bias);
+        let norm_b = self.fb.ins().band(norm_rounded, mant_clr);
+
+        let is_ovf = self
+            .fb
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, norm_b, max_ovf);
+        let qnan_bit = self.fb.ins().iconst(types::I32, 0x0040_0000u32 as i64);
+        let qnan_b = self.fb.ins().bor(abs_b, qnan_bit);
+
+        let ovf_or_norm = self.fb.ins().select(is_ovf, inf_bits, norm_b);
+        let non_sub = self.fb.ins().select(is_nan, qnan_b, ovf_or_norm);
+        let mag = self.fb.ins().select(is_sub, sub_b, non_sub);
+        let final_bits = self.fb.ins().bor(sign, mag);
+        self.fb
+            .ins()
+            .bitcast(types::F32, MemFlagsData::new(), final_bits)
+    }
+
+    /// Exact IEEE-754 branchless scalar `f32 -> f16 (RTZ) -> f32` quantization (zero FFI calls,
+    /// zero 4-lane splat/extract). Bit-exact with `emit_f32x4_quantize_f16_rtz`.
+    pub(super) fn emit_f32_quantize_f16_rtz_scalar(&mut self, v_f32: Value) -> Value {
+        let bits = self
+            .fb
+            .ins()
+            .bitcast(types::I32, MemFlagsData::new(), v_f32);
+        let sign_m = self.fb.ins().iconst(types::I32, 0x8000_0000u32 as i64);
+        let abs_m = self.fb.ins().iconst(types::I32, 0x7FFF_FFFFu32 as i64);
+        let sign = self.fb.ins().band(bits, sign_m);
+        let abs_b = self.fb.ins().band(bits, abs_m);
+
+        let min_norm = self.fb.ins().iconst(types::I32, 0x3880_0000u32 as i64);
+        let max_fin = self.fb.ins().iconst(types::I32, 0x477F_E000u32 as i64);
+        let inf_bits = self.fb.ins().iconst(types::I32, 0x7F80_0000u32 as i64);
+        let is_sub = self.fb.ins().icmp(IntCC::SignedLessThan, abs_b, min_norm);
+        let is_inf = self.fb.ins().icmp(IntCC::Equal, abs_b, inf_bits);
+        let is_nan = self
+            .fb
+            .ins()
+            .icmp(IntCC::SignedGreaterThan, abs_b, inf_bits);
+        let is_ovf = self.fb.ins().icmp(IntCC::SignedGreaterThan, abs_b, max_fin);
+
+        let abs_f = self
+            .fb
+            .ins()
+            .bitcast(types::F32, MemFlagsData::new(), abs_b);
+        let scale_up = self.fb.ins().f32const(16_777_216.0);
+        let scale_dn = self.fb.ins().f32const(f32::from_bits(0x3380_0000));
+        let sub_scaled = self.fb.ins().fmul(abs_f, scale_up);
+        let sub_trunc = self.fb.ins().trunc(sub_scaled);
+        let sub_f = self.fb.ins().fmul(sub_trunc, scale_dn);
+        let sub_b = self
+            .fb
+            .ins()
+            .bitcast(types::I32, MemFlagsData::new(), sub_f);
+
+        let mant_clr = self.fb.ins().iconst(types::I32, (!0x1FFFu32) as i64);
+        let norm_b = self.fb.ins().band(abs_b, mant_clr);
+        let qnan_bit = self.fb.ins().iconst(types::I32, 0x0040_0000u32 as i64);
+        let qnan_b = self.fb.ins().bor(norm_b, qnan_bit);
+
+        let fin_b = self.fb.ins().select(is_ovf, max_fin, norm_b);
+        let inf_or_fin = self.fb.ins().select(is_inf, inf_bits, fin_b);
+        let non_sub = self.fb.ins().select(is_nan, qnan_b, inf_or_fin);
+        let mag = self.fb.ins().select(is_sub, sub_b, non_sub);
+        let final_bits = self.fb.ins().bor(sign, mag);
+        self.fb
+            .ins()
+            .bitcast(types::F32, MemFlagsData::new(), final_bits)
+    }
+
     pub(super) fn maybe_round_f16(&mut self, val: SimdVal, ty_id: u32) -> SimdVal {
         if !self.spv.uses_float_controls || self.float_scalar_width(ty_id) != Some(16) {
             return val;

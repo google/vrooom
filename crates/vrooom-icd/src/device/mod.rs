@@ -215,6 +215,7 @@ pub struct VrooomDeviceBody {
     pub pools: Arc<DevicePools>,
     pub memory_report_callbacks: Vec<DeviceMemoryReportCallback>,
     pub disable_pipeline_binary_internal_cache: bool,
+    pub pipeline_binary_enabled: bool,
     pub enabled_extensions: std::collections::HashSet<String>,
 }
 
@@ -953,6 +954,7 @@ impl VrooomDevice {
                 pools,
                 memory_report_callbacks: Vec::new(),
                 disable_pipeline_binary_internal_cache: false,
+                pipeline_binary_enabled: false,
                 enabled_extensions: std::collections::HashSet::new(),
             }),
             body_dropped: false,

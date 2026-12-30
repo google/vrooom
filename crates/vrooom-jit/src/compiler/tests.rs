@@ -15044,3 +15044,150 @@ fn uniform_constant_dyn_binding_spills_across_workgroup_barrier() {
         assert!((v - 1.0).abs() < 1e-3, "lid {lid} got {v}, expected 1.0");
     }
 }
+
+#[test]
+fn f16_subgroup_add_mul_inline_scalar_rounding_rte_and_rtz_exact() {
+    // Perf #6: verify branchless scalar `emit_f32_quantize_f16_{rte,rtz}_scalar` used by
+    // `maybe_round_f16_lane` on `float16_t` subgroupAdd/subgroupMul matches reference
+    // `f32_to_f16_bits` / `f32_to_f16_rtz_bits` across ties, overflow (65504h vs +Inf),
+    // subnormals, and negative zero.
+    let glsl = r#"#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_subgroup_extended_types_float16 : require
+layout(local_size_x = 4) in;
+layout(std430, set = 0, binding = 0) buffer Buf {
+    float16_t in_add[4];
+    float16_t in_mul[4];
+    float16_t out_add[4];
+    float16_t out_mul[4];
+};
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    out_add[lid] = subgroupAdd(in_add[lid]);
+    out_mul[lid] = subgroupMul(in_mul[lid]);
+}
+"#;
+    let spv_base = compile_glsl("comp", glsl);
+    let patch_exec_mode = |mode: vrooom_spirv::ExecutionMode| -> Vec<u32> {
+        let mut ep_id = 0u32;
+        let mut wi = 5usize;
+        while wi < spv_base.len() {
+            let len = (spv_base[wi] >> 16) as usize;
+            let op = spv_base[wi] & 0xFFFF;
+            if op == Op::EntryPoint as u32 {
+                ep_id = spv_base[wi + 2];
+                break;
+            }
+            wi += len;
+        }
+        assert_ne!(ep_id, 0);
+        let mut out = Vec::with_capacity(spv_base.len() + 8);
+        out.extend_from_slice(&spv_base[..5]);
+        let mut injected = false;
+        wi = 5;
+        while wi < spv_base.len() {
+            let len = (spv_base[wi] >> 16) as usize;
+            let op = spv_base[wi] & 0xFFFF;
+            out.extend_from_slice(&spv_base[wi..wi + len]);
+            if op == Op::EntryPoint as u32 && !injected {
+                out.push((4u32 << 16) | (Op::ExecutionMode as u32));
+                out.push(ep_id);
+                out.push(mode as u32);
+                out.push(16);
+                injected = true;
+            }
+            wi += len;
+        }
+        out
+    };
+    let cs_rte = compile_compute_shader(
+        &patch_exec_mode(vrooom_spirv::ExecutionMode::RoundingModeRTE),
+        "main",
+    )
+    .unwrap();
+    let cs_rtz = compile_compute_shader(
+        &patch_exec_mode(vrooom_spirv::ExecutionMode::RoundingModeRTZ),
+        "main",
+    )
+    .unwrap();
+
+    #[repr(C)]
+    struct SgBuf {
+        in_add: [u16; 4],
+        in_mul: [u16; 4],
+        out_add: [u16; 4],
+        out_mul: [u16; 4],
+    }
+    let cases: [([u16; 4], [u16; 4]); 4] = [
+        // Overflow: 4 * 32768.0h (0x7800) = 131072 -> RTE +Inf (0x7C00), RTZ 65504 (0x7BFF)
+        ([0x7800; 4], [0x5C00; 4]), // 256^4 overflows f16 too
+        // Tie/subnormal: 1.0h + 0.00048828125h (2^-11 = half-ULP of 1.0h) -> RTE 1.0h (0x3C00), RTZ 1.0h (0x3C00)
+        // vs 1.0009765625h (0x3C01) + 2^-11 (0x1000) -> RTE 0x3C02 (ties-to-even), RTZ 0x3C01 (truncates)!
+        (
+            [0x3C01, 0x1000, 0x0000, 0x0000],
+            [0x3C01, 0x3C00, 0x3C00, 0x3C00],
+        ),
+        // Negative zero preservation: (-0.0) + (-0.0) + (-0.0) + (-0.0) = -0.0 (0x8000)
+        ([0x8000; 4], [0x8000, 0x3C00, 0x3C00, 0x3C00]),
+        // Subnormal accumulation: 4 * min_subnormal (0x0001) = 4 * 2^-24 = 0x0004
+        ([0x0001; 4], [0x0400, 0x0400, 0x3C00, 0x3C00]),
+    ];
+
+    for (in_add, in_mul) in cases {
+        for (is_rtz, cs) in [(false, &cs_rte), (true, &cs_rtz)] {
+            let mut buf = SgBuf {
+                in_add,
+                in_mul,
+                out_add: [0; 4],
+                out_mul: [0; 4],
+            };
+            let mut desc = Box::new(DescriptorTable::default());
+            desc.buffers[0][0] = DescriptorBufferBinding {
+                ptr: (&mut buf as *mut SgBuf).cast(),
+                size: std::mem::size_of::<SgBuf>() as u64,
+            };
+            let mut ctx = ComputeWaveContext {
+                wave_width: 4,
+                exec_mask: 0xF,
+                local_size: [4, 1, 1],
+                num_workgroups: [1, 1, 1],
+                descriptors: &*desc,
+                ..unsafe { core::mem::zeroed() }
+            };
+            assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+            let round = |v: f32| -> u16 {
+                if is_rtz {
+                    crate::texture::f32_to_f16_rtz_bits(v)
+                } else {
+                    crate::texture::f32_to_f16_bits(v)
+                }
+            };
+            // Reference sequential combine matching subgroupAdd/subgroupMul lane order.
+            let mut acc_add = crate::texture::f16_to_f32_bits(in_add[0]);
+            let mut acc_mul = crate::texture::f16_to_f32_bits(in_mul[0]);
+            for i in 1..4 {
+                acc_add = crate::texture::f16_to_f32_bits(round(
+                    acc_add + crate::texture::f16_to_f32_bits(in_add[i]),
+                ));
+                acc_mul = crate::texture::f16_to_f32_bits(round(
+                    acc_mul * crate::texture::f16_to_f32_bits(in_mul[i]),
+                ));
+            }
+            let exp_add = round(acc_add);
+            let exp_mul = round(acc_mul);
+            for l in 0..4 {
+                assert_eq!(
+                    buf.out_add[l], exp_add,
+                    "subgroupAdd mismatch is_rtz={is_rtz} in={in_add:04x?} lane={l}"
+                );
+                assert_eq!(
+                    buf.out_mul[l], exp_mul,
+                    "subgroupMul mismatch is_rtz={is_rtz} in={in_mul:04x?} lane={l}"
+                );
+            }
+        }
+    }
+}

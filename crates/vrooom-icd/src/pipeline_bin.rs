@@ -78,7 +78,7 @@ impl BinWriter {
                 self.bool(true);
                 self.str(&s.entry_name);
                 self.u32(s.words.len() as u32);
-                for &w in &s.words {
+                for &w in s.words.iter() {
                     self.u32(w);
                 }
                 self.u32(s.spec_overrides.len() as u32);
@@ -250,7 +250,7 @@ impl<'a> BinReader<'a> {
             spec_overrides.push((self.u32()?, self.u64()?));
         }
         Some(Some(RawStageDesc {
-            words,
+            words: std::sync::Arc::from(words),
             entry_name,
             spec_overrides,
         }))

@@ -1035,7 +1035,7 @@ pub const DYN_BLEND_ATTACHMENT_STATE: u64 =
 
 #[derive(Clone)]
 pub struct RawStageDesc {
-    pub words: Vec<u32>,
+    pub words: Arc<[u32]>,
     pub entry_name: String,
     pub spec_overrides: Vec<(u32, u64)>,
 }

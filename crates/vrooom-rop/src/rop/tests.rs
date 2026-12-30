@@ -755,19 +755,27 @@ fn simd_rop_blend_and_resolve_match_scalar() {
         let mut t_part_ao = init;
         unsafe {
             if is_bgra {
-                rt_tile_alpha_over_fast::<true, false, true>(&mut t_ao, u64::MAX, &soa);
-                rt_tile_alpha_over_fast::<true, true, true>(&mut t_aos, u64::MAX, &soa);
+                rt_tile_alpha_over_fast::<true, false, false, true>(&mut t_ao, u64::MAX, &soa);
+                rt_tile_alpha_over_fast::<true, true, false, true>(&mut t_aos, u64::MAX, &soa);
                 rt_tile_premul_over_fast::<true, true>(&mut t_pm, u64::MAX, &soa);
                 rt_tile_additive_fast::<true, true>(&mut t_add, u64::MAX, &soa);
                 rt_tile_opaque_fast::<true, false, false>(&mut t_part_op, part_mask, &soa, 0);
-                rt_tile_alpha_over_fast::<true, false, false>(&mut t_part_ao, part_mask, &soa);
+                rt_tile_alpha_over_fast::<true, false, false, false>(
+                    &mut t_part_ao,
+                    part_mask,
+                    &soa,
+                );
             } else {
-                rt_tile_alpha_over_fast::<false, false, true>(&mut t_ao, u64::MAX, &soa);
-                rt_tile_alpha_over_fast::<false, true, true>(&mut t_aos, u64::MAX, &soa);
+                rt_tile_alpha_over_fast::<false, false, false, true>(&mut t_ao, u64::MAX, &soa);
+                rt_tile_alpha_over_fast::<false, true, false, true>(&mut t_aos, u64::MAX, &soa);
                 rt_tile_premul_over_fast::<false, true>(&mut t_pm, u64::MAX, &soa);
                 rt_tile_additive_fast::<false, true>(&mut t_add, u64::MAX, &soa);
                 rt_tile_opaque_fast::<false, false, false>(&mut t_part_op, part_mask, &soa, 0);
-                rt_tile_alpha_over_fast::<false, false, false>(&mut t_part_ao, part_mask, &soa);
+                rt_tile_alpha_over_fast::<false, false, false, false>(
+                    &mut t_part_ao,
+                    part_mask,
+                    &soa,
+                );
             }
         }
         for i in 0..64 {
@@ -2331,6 +2339,234 @@ fn msaa_packed_reset_area_partial_tiles_and_replicate_clear() {
         for p in 0..64usize {
             let off = s * plane_bytes + p * 4;
             assert_eq!(&mem[off..off + 4], &[11, 22, 33, 44]);
+        }
+    }
+}
+
+#[test]
+fn unorm8_alpha_over_rgb_and_srgb_tile_simd_match_scalar() {
+    // Deterministic tricky inputs covering exact sRGB low-threshold (0.0031308), P1-8 half-step
+    // predecessors (0x391F_22B3, 0x3b00_8080), out-of-range, qNaN, sNaN, and full alpha range.
+    let mut soa = [0.0f32; 256];
+    let specials = [
+        0.0f32,
+        1.0,
+        0.5,
+        0.0031308,
+        0.0031309,
+        f32::from_bits(0x391F_22B3),
+        f32::from_bits(0x3B00_8080),
+        -0.25,
+        1.75,
+        f32::NAN,
+        f32::from_bits(0x7FA0_0001), // sNaN
+        0.001,
+        0.125,
+        0.375,
+        0.73,
+        0.999,
+    ];
+    let mut init_tile = TileU32([0u32; 64]);
+    for l in 0..64 {
+        soa[l] = specials[l % specials.len()];
+        soa[64 + l] = specials[(l * 3 + 1) % specials.len()];
+        soa[128 + l] = specials[(l * 5 + 2) % specials.len()];
+        soa[192 + l] = specials[(l * 7 + 3) % specials.len()];
+        let r = ((l * 13 + 7) & 0xFF) as u32;
+        let g = ((l * 29 + 19) & 0xFF) as u32;
+        let b = ((l * 47 + 53) & 0xFF) as u32;
+        let a = ((l * 61 + 11) & 0xFF) as u32;
+        init_tile.0[l] = r | (g << 8) | (b << 16) | (a << 24);
+    }
+
+    let masks: [u64; 3] = [u64::MAX, 0xA55A_0F0F_33CC_1234, 0x0000_0001_0000_0001];
+
+    // 1. Perf #2: UNORM8 `MODE_ALPHA_OVER_RGB` (`write_mask = 0x7`) SIMD vs scalar.
+    let blend_aor = ColorBlendState {
+        enable: true,
+        src_color: sys::VK_BLEND_FACTOR_SRC_ALPHA,
+        dst_color: sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        color_op: sys::VK_BLEND_OP_ADD,
+        src_alpha: sys::VK_BLEND_FACTOR_ONE,
+        dst_alpha: sys::VK_BLEND_FACTOR_ZERO,
+        alpha_op: sys::VK_BLEND_OP_ADD,
+        write_mask: 0x7,
+    };
+    for fmt in [sys::VK_FORMAT_R8G8B8A8_UNORM, sys::VK_FORMAT_B8G8R8A8_UNORM] {
+        let rt_fn = resolve_rt_tile_fn(fmt, &blend_aor, false).expect("tile fn");
+        for &mask in &masks {
+            let mut tile_fast = init_tile;
+            let mut tile_ref = init_tile;
+            unsafe {
+                // interior=true, quad_base=0 hits SIMD path.
+                rt_fn(
+                    (&mut tile_fast as *mut TileU32).cast(),
+                    0,
+                    0,
+                    64,
+                    64,
+                    true,
+                    0,
+                    mask,
+                    &soa,
+                    core::ptr::null(),
+                    &blend_aor,
+                    [0.0; 4],
+                    0,
+                );
+                // interior=false hits scalar path while keeping all 64 pixels inside [0, 64).
+                rt_fn(
+                    (&mut tile_ref as *mut TileU32).cast(),
+                    0,
+                    0,
+                    64,
+                    64,
+                    false,
+                    0,
+                    mask,
+                    &soa,
+                    core::ptr::null(),
+                    &blend_aor,
+                    [0.0; 4],
+                    0,
+                );
+            }
+            for l in 0..64 {
+                // Alpha byte MUST be preserved verbatim on MODE_ALPHA_OVER_RGB.
+                assert_eq!(
+                    tile_fast.0[l] >> 24,
+                    init_tile.0[l] >> 24,
+                    "UNORM8 MODE_ALPHA_OVER_RGB altered alpha at fmt={fmt} lane={l}"
+                );
+                // RGB channels: SIMD uses f32-FMA vs scalar fx16 (allow <= 1 LSB, identical to MODE_ALPHA_OVER).
+                for sh in [0u32, 8, 16] {
+                    let f = ((tile_fast.0[l] >> sh) & 0xFF) as i32;
+                    let r = ((tile_ref.0[l] >> sh) & 0xFF) as i32;
+                    assert!(
+                        (f - r).abs() <= 1,
+                        "UNORM8 MODE_ALPHA_OVER_RGB diff > 1 at fmt={fmt} mask={mask:#x} lane={l} sh={sh}: fast={f} ref={r}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Perf #3: sRGB (`RGBA8_SRGB` & `BGRA8_SRGB`) all 7 fast modes SIMD vs scalar (BIT-EXACT!).
+    let srgb_blends: [(&str, ColorBlendState); 7] = [
+        (
+            "opaque_full",
+            ColorBlendState {
+                enable: false,
+                write_mask: 0xF,
+                ..Default::default()
+            },
+        ),
+        (
+            "opaque_masked_0xB",
+            ColorBlendState {
+                enable: false,
+                write_mask: 0xB,
+                ..Default::default()
+            },
+        ),
+        (
+            "alpha_over",
+            ColorBlendState {
+                enable: true,
+                src_color: sys::VK_BLEND_FACTOR_SRC_ALPHA,
+                dst_color: sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                color_op: sys::VK_BLEND_OP_ADD,
+                src_alpha: sys::VK_BLEND_FACTOR_ONE,
+                dst_alpha: sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                alpha_op: sys::VK_BLEND_OP_ADD,
+                write_mask: 0xF,
+            },
+        ),
+        (
+            "alpha_over_same",
+            ColorBlendState {
+                enable: true,
+                src_color: sys::VK_BLEND_FACTOR_SRC_ALPHA,
+                dst_color: sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                color_op: sys::VK_BLEND_OP_ADD,
+                src_alpha: sys::VK_BLEND_FACTOR_SRC_ALPHA,
+                dst_alpha: sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                alpha_op: sys::VK_BLEND_OP_ADD,
+                write_mask: 0xF,
+            },
+        ),
+        ("alpha_over_rgb", blend_aor),
+        (
+            "premul_over",
+            ColorBlendState {
+                enable: true,
+                src_color: sys::VK_BLEND_FACTOR_ONE,
+                dst_color: sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                color_op: sys::VK_BLEND_OP_ADD,
+                src_alpha: sys::VK_BLEND_FACTOR_ONE,
+                dst_alpha: sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                alpha_op: sys::VK_BLEND_OP_ADD,
+                write_mask: 0xF,
+            },
+        ),
+        (
+            "additive",
+            ColorBlendState {
+                enable: true,
+                src_color: sys::VK_BLEND_FACTOR_ONE,
+                dst_color: sys::VK_BLEND_FACTOR_ONE,
+                color_op: sys::VK_BLEND_OP_ADD,
+                src_alpha: sys::VK_BLEND_FACTOR_ONE,
+                dst_alpha: sys::VK_BLEND_FACTOR_ONE,
+                alpha_op: sys::VK_BLEND_OP_ADD,
+                write_mask: 0xF,
+            },
+        ),
+    ];
+
+    for fmt in [sys::VK_FORMAT_R8G8B8A8_SRGB, sys::VK_FORMAT_B8G8R8A8_SRGB] {
+        for (name, blend) in &srgb_blends {
+            let rt_fn = resolve_rt_tile_fn(fmt, blend, false).expect("srgb tile fn");
+            for &mask in &masks {
+                let mut tile_fast = init_tile;
+                let mut tile_ref = init_tile;
+                unsafe {
+                    rt_fn(
+                        (&mut tile_fast as *mut TileU32).cast(),
+                        0,
+                        0,
+                        64,
+                        64,
+                        true,
+                        0,
+                        mask,
+                        &soa,
+                        core::ptr::null(),
+                        blend,
+                        [0.0; 4],
+                        0,
+                    );
+                    rt_fn(
+                        (&mut tile_ref as *mut TileU32).cast(),
+                        0,
+                        0,
+                        64,
+                        64,
+                        false,
+                        0,
+                        mask,
+                        &soa,
+                        core::ptr::null(),
+                        blend,
+                        [0.0; 4],
+                        0,
+                    );
+                }
+                assert_eq!(
+                    tile_fast.0, tile_ref.0,
+                    "sRGB SIMD vs scalar mismatch for fmt={fmt} mode={name} mask={mask:#x}"
+                );
+            }
         }
     }
 }

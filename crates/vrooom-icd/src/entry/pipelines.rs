@@ -24,6 +24,39 @@ pub(crate) fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
     }
 }
 
+/// Deterministic FNV-1a 64-bit hash of a SPIR-V word stream (length-prefixed so two modules
+/// cannot collide by concatenation, and identical between `VkShaderModule` and inline
+/// `VK_KHR_maintenance5` `VkShaderModuleCreateInfo`).
+#[inline]
+pub(crate) fn fnv1a_words(words: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_update(&mut h, &(words.len() as u64).to_le_bytes());
+    for &w in words {
+        fnv1a_update(&mut h, &w.to_le_bytes());
+    }
+    h
+}
+
+#[inline]
+unsafe fn fnv1a_words_from_raw(p_code: *const u32, n: usize) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_update(&mut h, &(n as u64).to_le_bytes());
+    if (p_code as usize).is_multiple_of(core::mem::align_of::<u32>()) {
+        if let Some(s) = checked_raw_slice(p_code, n) {
+            for &w in s {
+                fnv1a_update(&mut h, &w.to_le_bytes());
+            }
+        }
+    } else {
+        let bytes = p_code as *const u8;
+        for i in 0..n {
+            let w = core::ptr::read_unaligned(bytes.add(i * 4) as *const u32);
+            fnv1a_update(&mut h, &w.to_le_bytes());
+        }
+    }
+    h
+}
+
 fn fnv1a_db_layout(h: &mut u64, dl: &vrooom_jit::DbPipelineLayoutDesc) {
     fnv1a_update(h, b"DBLY");
     for (s, set_opt) in dl.sets.iter().enumerate() {
@@ -57,7 +90,7 @@ fn fnv1a_db_layout(h: &mut u64, dl: &vrooom_jit::DbPipelineLayoutDesc) {
 }
 
 pub(crate) fn hash_compute_pipeline_key(
-    words: &[u32],
+    spirv_hash: u64,
     entry_name: &str,
     spec_key: &[(u32, u64)],
     binding_remap: &[(u32, u32, u32)],
@@ -67,9 +100,7 @@ pub(crate) fn hash_compute_pipeline_key(
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1a_update(&mut h, b"COMP");
     fnv1a_update(&mut h, &subgroup_size.to_le_bytes());
-    for &w in words {
-        fnv1a_update(&mut h, &w.to_le_bytes());
-    }
+    fnv1a_update(&mut h, &spirv_hash.to_le_bytes());
     fnv1a_update(&mut h, entry_name.as_bytes());
     for &(k, v) in spec_key {
         fnv1a_update(&mut h, &k.to_le_bytes());
@@ -123,13 +154,13 @@ pub(crate) unsafe fn extract_compute_subgroup_size(
     Some(4)
 }
 
-/// Extract SPIR-V words for a pipeline shader stage, supporting both an explicit
-/// `VkShaderModule` handle and a `VK_KHR_maintenance5` inline `VkShaderModuleCreateInfo`
-/// chained in `st.pNext` when `st.module == VK_NULL_HANDLE`.
-pub(crate) unsafe fn extract_stage_spirv_words(
+/// Extract the precomputed FNV-1a SPIR-V hash for a pipeline shader stage without cloning the
+/// SPIR-V word buffer. Handles both `VkShaderModule` (O(1) lookup) and inline
+/// `VK_KHR_maintenance5` `VkShaderModuleCreateInfo` (zero-allocation direct hash).
+pub(crate) unsafe fn extract_stage_spirv_hash(
     dev: &VrooomDevice,
     st: &sys::VkPipelineShaderStageCreateInfo,
-) -> Option<(Option<GenHandle>, Vec<u32>)> {
+) -> Option<u64> {
     if !st.module.is_null() {
         let sm_h = GenHandle::from_raw_handle(st.module);
         if !sm_h.matches_kind(HandleKind::ShaderModule) {
@@ -137,7 +168,47 @@ pub(crate) unsafe fn extract_stage_spirv_words(
         }
         let sms = dev.pools.shader_modules.lock().unpoisoned();
         let sm = sms.get(sm_h.slot(), sm_h.generation())?;
-        return Some((Some(sm_h), sm.words.clone()));
+        return Some(sm.fnv1a_hash);
+    }
+    let mut inline_hash: Option<u64> = None;
+    walk_pnext(st.pNext, |node| {
+        if (*node).sType == sys::VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO {
+            let ci = &*(node as *const sys::VkShaderModuleCreateInfo);
+            if !ci.pCode.is_null()
+                && ci.codeSize >= 4
+                && ci.codeSize <= 64 * 1024 * 1024
+                && ci.codeSize.is_multiple_of(4)
+            {
+                let n = ci.codeSize / 4;
+                if (ci.pCode as usize).is_multiple_of(core::mem::align_of::<u32>()) {
+                    if checked_raw_slice(ci.pCode, n).is_some() {
+                        inline_hash = Some(fnv1a_words_from_raw(ci.pCode, n));
+                    }
+                } else {
+                    inline_hash = Some(fnv1a_words_from_raw(ci.pCode, n));
+                }
+            }
+        }
+    });
+    inline_hash
+}
+
+/// Extract SPIR-V words and precomputed FNV-1a hash for a pipeline shader stage, supporting both
+/// an explicit `VkShaderModule` handle (O(1) `Arc` refcount bump, zero copy) and a
+/// `VK_KHR_maintenance5` inline `VkShaderModuleCreateInfo` chained in `st.pNext` when
+/// `st.module == VK_NULL_HANDLE`.
+pub(crate) unsafe fn extract_stage_spirv_words(
+    dev: &VrooomDevice,
+    st: &sys::VkPipelineShaderStageCreateInfo,
+) -> Option<(Option<GenHandle>, Arc<[u32]>, u64)> {
+    if !st.module.is_null() {
+        let sm_h = GenHandle::from_raw_handle(st.module);
+        if !sm_h.matches_kind(HandleKind::ShaderModule) {
+            return None;
+        }
+        let sms = dev.pools.shader_modules.lock().unpoisoned();
+        let sm = sms.get(sm_h.slot(), sm_h.generation())?;
+        return Some((Some(sm_h), Arc::clone(&sm.words), sm.fnv1a_hash));
     }
     let mut inline_words: Option<Vec<u32>> = None;
     walk_pnext(st.pNext, |node| {
@@ -164,7 +235,10 @@ pub(crate) unsafe fn extract_stage_spirv_words(
             }
         }
     });
-    inline_words.map(|w| (None, w))
+    inline_words.map(|w| {
+        let h = fnv1a_words(&w);
+        (None, Arc::from(w), h)
+    })
 }
 
 pub(crate) unsafe fn extract_pipeline_create_flags2(
@@ -454,7 +528,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         }
         for s in 0..ci.stageCount as usize {
             let st = &*ci.pStages.add(s);
-            let Some((sm_h_opt, words)) = extract_stage_spirv_words(dev, st) else {
+            let Some((sm_h_opt, words, _)) = extract_stage_spirv_words(dev, st) else {
                 return Err(sys::VK_ERROR_INITIALIZATION_FAILED);
             };
             let entry_name = if st.pName.is_null() {
@@ -875,7 +949,7 @@ pub(crate) unsafe fn compute_pipeline_key_from_create_info(
         }
         if (*node).sType == sys::VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO {
             let ci = &*(node as *const sys::VkComputePipelineCreateInfo);
-            if let Some((_, words)) = extract_stage_spirv_words(dev, &ci.stage) {
+            if let Some((_, words, _)) = extract_stage_spirv_words(dev, &ci.stage) {
                 let entry_name = if ci.stage.pName.is_null() {
                     "main"
                 } else {
@@ -1102,10 +1176,8 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
                 continue;
             }
             fnv1a_update(&mut h, &(st.stage as u32).to_le_bytes());
-            if let Some((_, words)) = extract_stage_spirv_words(dev, st) {
-                for &w in &words {
-                    fnv1a_update(&mut h, &w.to_le_bytes());
-                }
+            if let Some(spirv_hash) = extract_stage_spirv_hash(dev, st) {
+                fnv1a_update(&mut h, &spirv_hash.to_le_bytes());
             }
             if !st.pName.is_null() {
                 fnv1a_update(&mut h, CStr::from_ptr(st.pName).to_bytes());
@@ -1792,6 +1864,7 @@ impl VrooomDriver {
             let (
                 sm_h_opt,
                 words,
+                spirv_hash,
                 entry_name,
                 spec_key,
                 spec_overrides,
@@ -1814,15 +1887,28 @@ impl VrooomDriver {
                 else {
                     return sys::VK_ERROR_INITIALIZATION_FAILED;
                 };
+                let spirv_hash = fnv1a_words(&w);
                 let smap: HashMap<u32, u64> = sk.iter().copied().collect();
                 (
-                    None, w, en, sk, smap, remap, sg_sz, is_db, db_l, db_imm, true,
+                    None,
+                    Arc::from(w),
+                    spirv_hash,
+                    en,
+                    sk,
+                    smap,
+                    remap,
+                    sg_sz,
+                    is_db,
+                    db_l,
+                    db_imm,
+                    true,
                 )
             } else {
                 let Some(sg_sz) = extract_compute_subgroup_size(&ci.stage) else {
                     return sys::VK_ERROR_INITIALIZATION_FAILED;
                 };
-                let Some((sm_h_opt, words)) = extract_stage_spirv_words(dev, &ci.stage) else {
+                let Some((sm_h_opt, words, spirv_hash)) = extract_stage_spirv_words(dev, &ci.stage)
+                else {
                     return sys::VK_ERROR_INITIALIZATION_FAILED;
                 };
                 let entry_name = if ci.stage.pName.is_null() {
@@ -1863,6 +1949,7 @@ impl VrooomDriver {
                 (
                     sm_h_opt,
                     words,
+                    spirv_hash,
                     entry_name,
                     spec_key,
                     spec_overrides,
@@ -1876,7 +1963,7 @@ impl VrooomDriver {
             };
 
             let pipe_hash = hash_compute_pipeline_key(
-                &words,
+                spirv_hash,
                 &entry_name,
                 &spec_key,
                 &binding_remap,
@@ -1963,7 +2050,9 @@ impl VrooomDriver {
                 }
             };
             let capture_data = (pipe_flags & sys::VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR) != 0;
-            let captured_bin = if capture_data || !dev.disable_pipeline_binary_internal_cache {
+            let want_internal_bin_cache =
+                dev.pipeline_binary_enabled && !dev.disable_pipeline_binary_internal_cache;
+            let captured_bin = if capture_data || want_internal_bin_cache {
                 let data = pipeline_bin::serialize_compute_binary(
                     &words,
                     &entry_name,
@@ -1975,7 +2064,7 @@ impl VrooomDriver {
                     &db_imm_samplers,
                 );
                 let key = pipeline_bin::hash_256(b"CMP", &data);
-                if !dev.disable_pipeline_binary_internal_cache {
+                if want_internal_bin_cache {
                     let mut pbc = dev.pools.pipeline_binary_cache.lock().unpoisoned();
                     if pbc.len() >= 512 {
                         pbc.clear();
@@ -2277,10 +2366,12 @@ impl VrooomDriver {
             }
 
             let capture_data = (pipe_flags & sys::VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR) != 0;
-            let captured_bin = if capture_data || !dev.disable_pipeline_binary_internal_cache {
+            let want_internal_bin_cache =
+                dev.pipeline_binary_enabled && !dev.disable_pipeline_binary_internal_cache;
+            let captured_bin = if capture_data || want_internal_bin_cache {
                 let data = pipeline_bin::serialize_graphics_binary(&part);
                 let key = pipeline_bin::hash_256(b"GFX", &data);
-                if !dev.disable_pipeline_binary_internal_cache {
+                if want_internal_bin_cache {
                     let mut pbc = dev.pools.pipeline_binary_cache.lock().unpoisoned();
                     if pbc.len() >= 512 {
                         pbc.clear();
@@ -2560,7 +2651,7 @@ impl VrooomDriver {
                 }
             }
         } else if !ci.pPipelineCreateInfo.is_null() {
-            if dev.disable_pipeline_binary_internal_cache {
+            if !dev.pipeline_binary_enabled || dev.disable_pipeline_binary_internal_cache {
                 out.pipelineBinaryCount = 0;
                 return sys::VK_PIPELINE_BINARY_MISSING_KHR;
             }

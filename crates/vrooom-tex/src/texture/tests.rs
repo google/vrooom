@@ -3701,3 +3701,401 @@ fn v12_tex_write_alias_oob_nan_lod_and_compressed_oob_alpha_parity() {
         "truncated ASTC scalar fallback must match robust OOB alpha=0"
     );
 }
+
+#[test]
+fn wave_srgb_quad4_swizzle_2d_array_compressed_lod_and_unnorm_match_scalar() {
+    use crate::abi::TexWaveRequest;
+
+    fn assert_wave_parity(
+        label: &str,
+        img: &DescriptorImageBinding,
+        samp: &DescriptorSamplerBinding,
+        flags: u32,
+        req_template: &TexWaveRequest,
+        tol: f32,
+        expect_non_fallback: bool,
+    ) {
+        let fast_fn = super::select_wave_sampler_for_binding(img, samp, flags);
+        let fb_addr = quad_fast::vrooom_sample_wave_fallback as *const () as usize;
+        if expect_non_fallback {
+            assert_ne!(
+                fast_fn as usize, fb_addr,
+                "{label}: expected fast wave path, got fallback"
+            );
+        } else {
+            assert_eq!(
+                fast_fn as usize, fb_addr,
+                "{label}: expected fallback, got fast wave path"
+            );
+        }
+        let mut req_fast = unsafe { core::ptr::read(req_template) };
+        let mut req_ref = unsafe { core::ptr::read(req_template) };
+        req_fast.img = img;
+        req_fast.samp = samp;
+        req_fast.flags = flags;
+        req_ref.img = img;
+        req_ref.samp = samp;
+        req_ref.flags = flags;
+        unsafe {
+            fast_fn(&mut req_fast);
+            quad_fast::vrooom_sample_wave_fallback(&mut req_ref);
+        }
+        let n_quads = ((req_template.lane_count as usize).min(64)) >> 2;
+        for q in 0..n_quads {
+            if (req_template.active_quad_mask & (1 << q)) == 0 {
+                continue;
+            }
+            for l in 0..4 {
+                let idx = q * 4 + l;
+                for c in 0..4 {
+                    let f = req_fast.data[c][idx];
+                    let r = req_ref.data[c][idx];
+                    assert!(
+                        (f - r).abs() <= tol,
+                        "{label}: mismatch q={q} l={l} ch={c}: fast={f} ref={r}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Build a 16x16 mipmapped RGBA8/BGRA8 texture with 3 mip levels (16x16, 8x8, 4x4) and 3 layers.
+    // Note: DescriptorImageBinding::mip_stride aligns rel_mip >= 1 rows to 64 bytes.
+    let mip0_bytes = 16 * 64;
+    let mip1_bytes = 8 * 64;
+    let mip2_bytes = 4 * 64;
+    let layer_bytes = mip0_bytes + mip1_bytes + mip2_bytes;
+    let mut mem = vec![0u8; layer_bytes * 3];
+    for lyr in 0..3usize {
+        let base = lyr * layer_bytes;
+        for i in 0..(layer_bytes / 4) {
+            let p = base + i * 4;
+            mem[p] = ((i * 17 + lyr * 53 + 11) & 0xFF) as u8;
+            mem[p + 1] = ((i * 31 + lyr * 71 + 29) & 0xFF) as u8;
+            mem[p + 2] = ((i * 43 + lyr * 97 + 61) & 0xFF) as u8;
+            mem[p + 3] = ((i * 13 + lyr * 37 + 127) & 0xFF) as u8;
+        }
+    }
+    let mut base_img = DescriptorImageBinding {
+        ptr: mem.as_mut_ptr(),
+        size: mem.len() as u64,
+        width: 16,
+        height: 16,
+        depth: 1,
+        mip0_stride: 64,
+        layer_stride: layer_bytes as u64,
+        format: VK_FORMAT_R8G8B8A8_SRGB,
+        bpp: 4,
+        layout_kind: crate::IMG_LAYOUT_LINEAR,
+        mip_count: 3,
+        layer_count: 1,
+        samples: 1,
+        view_type: 1, // 2D
+        aspect_mask: 1,
+        ..Default::default()
+    };
+    base_img.set_mip_offset(0, 0);
+    base_img.set_mip_offset(1, mip0_bytes as u64);
+    base_img.set_mip_offset(2, (mip0_bytes + mip1_bytes) as u64);
+
+    // 1. Perf #4: FmtRgba8Srgb HAS_QUAD4_FAST (partial single-quad chunks & divergent-mip quads).
+    let mut req_div: TexWaveRequest = unsafe { core::mem::zeroed() };
+    req_div.lane_count = 64;
+    req_div.active_quad_mask = 0x0015; // sparse single quads (q0, q2, q4) hitting HAS_QUAD4_FAST
+                                       // q0 -> mip 0 (small footprint), q2 -> mip 1, q4 -> mip 2 (large footprint)
+    for (q, step) in [(0usize, 0.03f32), (2, 0.14), (4, 0.45)] {
+        let b = q * 4;
+        req_div.data[0][b..b + 4].copy_from_slice(&[0.12, 0.12 + step, 0.12, 0.12 + step]);
+        req_div.data[1][b..b + 4].copy_from_slice(&[0.21, 0.21, 0.21 + step, 0.21 + step]);
+    }
+    for fmt in [VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB] {
+        let mut img = base_img;
+        img.format = fmt;
+        for lin in [0u8, 1] {
+            for mip_lin in [0u8, 1] {
+                for addr in [0u8, 1, 3] {
+                    let samp = DescriptorSamplerBinding {
+                        mag_filter: lin,
+                        min_filter: lin,
+                        mipmap_mode: mip_lin,
+                        address_u: addr,
+                        address_v: addr,
+                        border_color: 2, // OPAQUE_BLACK
+                        max_lod: 10.0,
+                        ..Default::default()
+                    };
+                    assert_wave_parity(
+                        &format!("srgb_quad4 fmt={fmt} lin={lin} mip={mip_lin} addr={addr}"),
+                        &img,
+                        &samp,
+                        0,
+                        &req_div,
+                        4e-4,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Perf #5a: Non-identity swizzles (R8 [R,R,R,1], RGBA8 [B,G,R,1], border matching vs mismatch,
+    //    and truncated OOB verifying zero double-swizzle).
+    let mut r8_img = base_img;
+    r8_img.format = VK_FORMAT_R8_UNORM;
+    r8_img.bpp = 1;
+    r8_img.mip_count = 1;
+    r8_img.mip0_stride = 16;
+    r8_img.swizzle = [3, 3, 3, 2]; // [R, R, R, ONE]
+    let samp_clamp = DescriptorSamplerBinding {
+        mag_filter: 1,
+        min_filter: 1,
+        address_u: 2, // CLAMP_TO_EDGE
+        address_v: 2,
+        max_lod: 10.0,
+        ..Default::default()
+    };
+    assert_wave_parity(
+        "swizzle_r8_rrr1",
+        &r8_img,
+        &samp_clamp,
+        0,
+        &req_div,
+        1e-5,
+        true,
+    );
+
+    let mut swiz_rgba = base_img;
+    swiz_rgba.format = VK_FORMAT_R8G8B8A8_UNORM;
+    swiz_rgba.mip_count = 1;
+    swiz_rgba.swizzle = [5, 4, 3, 2]; // [B, G, R, ONE]
+    let mut samp_border = DescriptorSamplerBinding {
+        mag_filter: 1,
+        min_filter: 1,
+        address_u: 3, // CLAMP_TO_BORDER
+        address_v: 3,
+        border_color: 2, // OPAQUE_BLACK [0,0,0,1] -> swizzled to [0,0,0,1]
+        border_swizzle_enable: 1,
+        border_swizzle: [5, 4, 3, 2], // matches img.swizzle
+        max_lod: 10.0,
+        ..Default::default()
+    };
+    let mut req_oob_uv = unsafe { core::ptr::read(&req_div) };
+    req_oob_uv.data[0][0..4].copy_from_slice(&[-0.25, 0.5, 1.25, 0.25]);
+    req_oob_uv.data[1][0..4].copy_from_slice(&[0.5, -0.25, 0.5, 1.25]);
+    assert_wave_parity(
+        "swizzle_border_match",
+        &swiz_rgba,
+        &samp_border,
+        0,
+        &req_oob_uv,
+        1e-5,
+        true,
+    );
+    // Mismatched border swizzle must fall back cleanly.
+    samp_border.border_swizzle = [6, 1, 1, 1]; // [A, 0, 0, 0] != [B, G, R, ONE]
+    assert_wave_parity(
+        "swizzle_border_mismatch",
+        &swiz_rgba,
+        &samp_border,
+        0,
+        &req_oob_uv,
+        1e-5,
+        false,
+    );
+    // Truncated swizzled image: single swizzle applied once (no double-swizzle on OOB).
+    let mut swiz_trunc = swiz_rgba;
+    swiz_trunc.size = 4; // too small for 16x16x4
+    swiz_trunc.swizzle = [2, 1, 6, 3]; // [ONE, ZERO, A, R]
+    assert_wave_parity(
+        "swizzle_truncated_oob",
+        &swiz_trunc,
+        &samp_clamp,
+        0,
+        &req_div,
+        1e-5,
+        true,
+    );
+
+    // 3. Perf #5b: 2D_ARRAY uniform-layer (with base_layer > 0, rounding/clamping, combined swizzle)
+    //    and divergent-layer fallback.
+    let mut arr_img = base_img;
+    arr_img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    arr_img.view_type = 5; // VK_IMAGE_VIEW_TYPE_2D_ARRAY
+    arr_img.base_layer = 1;
+    arr_img.layer_count = 2; // valid layers 0..=1 -> physical layers 1..=2
+    for (tag, lyr_vals) in [
+        ("arr_uniform_1", [1.4f32, 0.6, 1.0, 99.0]), // all round/clamp to layer 1
+        ("arr_uniform_0_neg_nan", [-3.0, 0.0, 0.4, f32::NAN]), // all round/clamp to layer 0
+        ("arr_divergent", [0.0, 1.0, 0.0, 1.0]),     // divergent -> fallback
+    ] {
+        let mut req_arr = unsafe { core::ptr::read(&req_div) };
+        for q in [0usize, 2, 4] {
+            req_arr.data[2][q * 4..q * 4 + 4].copy_from_slice(&lyr_vals);
+        }
+        assert_wave_parity(
+            tag,
+            &arr_img,
+            &samp_clamp,
+            SAMPLE_FLAG_ARRAYED,
+            &req_arr,
+            1e-5,
+            true,
+        );
+        // Combined 2D_ARRAY + non-identity swizzle!
+        let mut arr_swiz = arr_img;
+        arr_swiz.swizzle = [5, 4, 3, 2];
+        assert_wave_parity(
+            &format!("{tag}_swiz"),
+            &arr_swiz,
+            &samp_clamp,
+            SAMPLE_FLAG_ARRAYED,
+            &req_arr,
+            1e-5,
+            true,
+        );
+    }
+
+    // 4. Perf #5c: Compressed BC1 explicit LOD (uniform, per-quad varying, per-lane varying fallback,
+    //    and mip_lod_bias != 0 ignored per Vulkan §16.7.1).
+    // rel_mip >= 1 row strides are 64-byte aligned (mip1: 2*64=128, mip2: 1*64=64).
+    let bc1_m0 = 4 * 32;
+    let bc1_m1 = 2 * 64;
+    let bc1_m2 = 64;
+    let bc1_bytes = bc1_m0 + bc1_m1 + bc1_m2;
+    let mut bc1_mem = vec![0u8; bc1_bytes];
+    for (i, b) in bc1_mem.iter_mut().enumerate() {
+        *b = ((i * 59 + 17) & 0xFF) as u8;
+    }
+    let mut bc1_img = DescriptorImageBinding {
+        ptr: bc1_mem.as_mut_ptr(),
+        size: bc1_mem.len() as u64,
+        width: 16,
+        height: 16,
+        depth: 1,
+        mip0_stride: 4 * 8,
+        layer_stride: bc1_mem.len() as u64,
+        format: 133, // VK_FORMAT_BC1_RGBA_UNORM_BLOCK
+        bpp: 8,
+        block_w: 4,
+        block_h: 4,
+        layout_kind: crate::IMG_LAYOUT_BC,
+        mip_count: 3,
+        layer_count: 1,
+        samples: 1,
+        view_type: 1,
+        aspect_mask: 1,
+        ..Default::default()
+    };
+    bc1_img.set_mip_offset(0, 0);
+    bc1_img.set_mip_offset(1, bc1_m0 as u64);
+    bc1_img.set_mip_offset(2, (bc1_m0 + bc1_m1) as u64);
+
+    let samp_bc_bias = DescriptorSamplerBinding {
+        mag_filter: 1,
+        min_filter: 1,
+        mipmap_mode: 1, // trilinear
+        address_u: 2,
+        address_v: 2,
+        mip_lod_bias: 0.5, // Vulkan §16.7.1: clamped mipLodBias applies to explicit Lod too.
+        min_lod: 0.0,
+        max_lod: 10.0,
+        ..Default::default()
+    };
+    let mut req_bc_uni = unsafe { core::ptr::read(&req_div) };
+    req_bc_uni.lod_offset = 1.25;
+    assert_wave_parity(
+        "bc1_explicit_uniform_lod_with_bias",
+        &bc1_img,
+        &samp_bc_bias,
+        SAMPLE_FLAG_EXPLICIT_LOD | SAMPLE_FLAG_UNIFORM_LOD_OFFSET,
+        &req_bc_uni,
+        1e-5,
+        true,
+    );
+    let mut req_bc_quad = unsafe { core::ptr::read(&req_div) };
+    req_bc_quad.data[3][0..4].copy_from_slice(&[0.0; 4]);
+    req_bc_quad.data[3][8..12].copy_from_slice(&[1.5; 4]);
+    req_bc_quad.data[3][16..20].copy_from_slice(&[2.0; 4]);
+    assert_wave_parity(
+        "bc1_explicit_per_quad_lod",
+        &bc1_img,
+        &samp_bc_bias,
+        SAMPLE_FLAG_EXPLICIT_LOD,
+        &req_bc_quad,
+        1e-5,
+        true,
+    );
+    // Per-lane varying LOD within quad 0 -> internal fallback to scalar, still exact!
+    let mut req_bc_div = unsafe { core::ptr::read(&req_bc_quad) };
+    req_bc_div.data[3][0..4].copy_from_slice(&[0.0, 0.75, 1.5, 2.0]);
+    assert_wave_parity(
+        "bc1_explicit_per_lane_lod_fallback",
+        &bc1_img,
+        &samp_bc_bias,
+        SAMPLE_FLAG_EXPLICIT_LOD,
+        &req_bc_div,
+        1e-5,
+        true,
+    );
+
+    // 5. Perf #5d: Unnormalized coordinates (RGBA8, BGRA8_SRGB, R8, A8; nearest/bilinear;
+    //    CLAMP_TO_EDGE & CLAMP_TO_BORDER; full & partial waves; exact pixel boundaries).
+    let mut req_unnorm: TexWaveRequest = unsafe { core::mem::zeroed() };
+    req_unnorm.lane_count = 64;
+    req_unnorm.active_quad_mask = 0x0013; // full chunk q0..q1 + single quad q4
+    let u_px = [
+        -1.5f32, 0.0, 0.5, 1.0, 3.25, 7.5, 15.0, 15.5, 16.0, 17.5, 2.0, 2.5, 8.0, 8.5, 12.75, 14.5,
+    ];
+    let v_px = [
+        0.5f32, -0.5, 1.0, 1.5, 4.0, 6.25, 15.5, 16.5, 0.0, 15.0, 3.5, 9.5, 11.25, 7.0, 13.5, 2.5,
+    ];
+    for q in [0usize, 1, 4] {
+        let b = q * 4;
+        for l in 0..4 {
+            req_unnorm.data[0][b + l] = u_px[(b + l) % u_px.len()];
+            req_unnorm.data[1][b + l] = v_px[(b + l) % v_px.len()];
+        }
+    }
+    for (fmt, bpp, stride) in [
+        (VK_FORMAT_R8G8B8A8_UNORM, 4u8, 16 * 4u32),
+        (VK_FORMAT_B8G8R8A8_SRGB, 4, 16 * 4),
+        (VK_FORMAT_R8_UNORM, 1, 16),
+        (VK_FORMAT_A8_UNORM, 1, 16),
+    ] {
+        let mut img = base_img;
+        img.format = fmt;
+        img.bpp = bpp;
+        img.mip_count = 1;
+        img.mip0_stride = stride;
+        for lin in [0u8, 1] {
+            for addr in [2u8, 3] {
+                let samp = DescriptorSamplerBinding {
+                    mag_filter: lin,
+                    min_filter: lin,
+                    address_u: addr,
+                    address_v: addr,
+                    border_color: 4, // OPAQUE_WHITE
+                    unnormalized: 1,
+                    max_lod: 0.0,
+                    ..Default::default()
+                };
+                // R8/A8 with CLAMP_TO_BORDER falls back (channel expansion differs from RGBA8 border).
+                let expect_fast = !(addr == 3 && bpp == 1);
+                let tol = if fmt == VK_FORMAT_B8G8R8A8_SRGB {
+                    4e-4
+                } else {
+                    3.5e-5
+                };
+                assert_wave_parity(
+                    &format!("unnorm fmt={fmt} lin={lin} addr={addr}"),
+                    &img,
+                    &samp,
+                    0,
+                    &req_unnorm,
+                    tol,
+                    expect_fast,
+                );
+            }
+        }
+    }
+}

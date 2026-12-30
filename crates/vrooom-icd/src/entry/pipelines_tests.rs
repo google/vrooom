@@ -2415,3 +2415,82 @@ fn gpl_fs_depth_stencil_rendering_formats_survive_omitted_fo_link_and_affect_key
     assert!(dec.fs_dyn_has_depth_format);
     assert!(dec.fs_dyn_has_stencil_format);
 }
+
+#[test]
+fn precomputed_spirv_hash_matches_inline_module_and_gates_pipeline_binary_cache() {
+    let dev = device();
+    // 1. ShaderModule precomputed FNV-1a hash matches inline maintenance5 module (aligned + unaligned).
+    let spv_words: [u32; 7] = [0x0723_0203, 0x0001_0500, 0, 1, 0, (2 << 16) | 17, 1];
+    let sm_ci = VkShaderModuleCreateInfo {
+        sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        pNext: core::ptr::null(),
+        flags: 0,
+        codeSize: core::mem::size_of_val(&spv_words),
+        pCode: spv_words.as_ptr(),
+    };
+    let mut sm: VkShaderModule = core::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            VrooomDriver::create_shader_module(raw_device(dev), &sm_ci, core::ptr::null(), &mut sm)
+        },
+        VK_SUCCESS
+    );
+
+    let stage_sm = VkPipelineShaderStageCreateInfo {
+        sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        stage: VK_SHADER_STAGE_VERTEX_BIT,
+        module: sm,
+        pName: c"main".as_ptr(),
+        ..Default::default()
+    };
+    let stage_inline = VkPipelineShaderStageCreateInfo {
+        sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        pNext: (&sm_ci as *const VkShaderModuleCreateInfo).cast(),
+        stage: VK_SHADER_STAGE_VERTEX_BIT,
+        module: core::ptr::null_mut(),
+        pName: c"main".as_ptr(),
+        ..Default::default()
+    };
+    // Unaligned copy of the exact same SPIR-V bytes.
+    let mut unaligned_buf = vec![0u8; core::mem::size_of_val(&spv_words) + 1];
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            spv_words.as_ptr() as *const u8,
+            unaligned_buf.as_mut_ptr().add(1),
+            core::mem::size_of_val(&spv_words),
+        );
+    }
+    let sm_ci_unaligned = VkShaderModuleCreateInfo {
+        pCode: unsafe { unaligned_buf.as_ptr().add(1) as *const u32 },
+        ..sm_ci
+    };
+    let stage_inline_unaligned = VkPipelineShaderStageCreateInfo {
+        pNext: (&sm_ci_unaligned as *const VkShaderModuleCreateInfo).cast(),
+        ..stage_inline
+    };
+    let h_sm = unsafe { extract_stage_spirv_hash(dev, &stage_sm) }.expect("sm hash");
+    let h_in = unsafe { extract_stage_spirv_hash(dev, &stage_inline) }.expect("inline hash");
+    let h_un =
+        unsafe { extract_stage_spirv_hash(dev, &stage_inline_unaligned) }.expect("unaligned hash");
+    assert_eq!(h_sm, h_in);
+    assert_eq!(h_sm, h_un);
+    assert_eq!(h_sm, fnv1a_words(&spv_words));
+
+    unsafe {
+        VrooomDriver::destroy_shader_module(raw_device(dev), sm, core::ptr::null());
+    }
+
+    // 2. When `VK_KHR_pipeline_binary` is NOT enabled on the device, creating a pipeline without
+    //    CAPTURE_DATA_BIT_KHR does not populate `pipeline_binary_cache` (avoids serialize + SHA-256).
+    dev.pools.pipeline_binary_cache.lock().unpoisoned().clear();
+    assert!(!dev.pipeline_binary_enabled);
+    let _lib = library(dev, VI, |_| {});
+    assert!(
+        dev.pools
+            .pipeline_binary_cache
+            .lock()
+            .unpoisoned()
+            .is_empty(),
+        "pipeline_binary_cache must stay empty when VK_KHR_pipeline_binary is not enabled"
+    );
+}
