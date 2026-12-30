@@ -668,6 +668,25 @@ pub fn expand_point_vulkan(
     clip_dist_count: usize,
     cull_dist_count: usize,
 ) -> Option<ExpandedQuadVerts> {
+    expand_point_vulkan_clip(
+        v,
+        viewport,
+        depth_clamp,
+        !depth_clamp,
+        clip_dist_count,
+        cull_dist_count,
+    )
+}
+
+/// Clip a single point with independent `depth_clamp` and `depth_clip` (`VK_EXT_depth_clip_enable`).
+pub fn expand_point_vulkan_clip(
+    v: &ClipVertex,
+    viewport: &Viewport,
+    depth_clamp: bool,
+    depth_clip: bool,
+    clip_dist_count: usize,
+    cull_dist_count: usize,
+) -> Option<ExpandedQuadVerts> {
     if !v.pos[0].is_finite()
         || !v.pos[1].is_finite()
         || !v.pos[2].is_finite()
@@ -687,7 +706,7 @@ pub fn expand_point_vulkan(
         || v.pos[0] > w
         || v.pos[1] < -w
         || v.pos[1] > w
-        || (!depth_clamp && (v.pos[2] < z_min || v.pos[2] > w))
+        || (depth_clip && (v.pos[2] < z_min || v.pos[2] > w))
     {
         return None;
     }

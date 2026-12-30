@@ -2003,4 +2003,26 @@ mod tests {
         )
         .is_none());
     }
+
+    #[test]
+    fn independent_depth_clip_and_depth_clamp_combinations() {
+        let vp = Viewport::new(64, 64);
+        let pt = ClipVertex {
+            pos: [0.0, 0.0, 1.5, 1.0],
+            point_size: 4.0,
+            ..Default::default()
+        };
+        // depth_clip=true, depth_clamp=false -> clipped out.
+        assert!(expand_point_vulkan_clip(&pt, &vp, false, true, 0, 0).is_none());
+        // depth_clip=true, depth_clamp=true -> still clipped out by Z plane!
+        assert!(expand_point_vulkan_clip(&pt, &vp, true, true, 0, 0).is_none());
+        // depth_clip=false, depth_clamp=false -> survives with unclamped z = 1.5.
+        let q_unclamped =
+            expand_point_vulkan_clip(&pt, &vp, false, false, 0, 0).expect("no-clip survives");
+        assert!((q_unclamped.corners[0][2] - 1.5).abs() < 1e-5);
+        // depth_clip=false, depth_clamp=true -> survives with clamped z = 1.0.
+        let q_clamped =
+            expand_point_vulkan_clip(&pt, &vp, true, false, 0, 0).expect("clamp survives");
+        assert!((q_clamped.corners[0][2] - 1.0).abs() < 1e-5);
+    }
 }

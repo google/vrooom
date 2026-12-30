@@ -27,12 +27,12 @@ use crate::graphics::{
 /// Global key encoding target architecture and serialization format version so cached
 /// binaries never silently mismatch across ISA/ABI/format upgrades.
 pub const GLOBAL_PIPELINE_BINARY_KEY: [u8; 32] = if cfg!(target_arch = "aarch64") {
-    *b"VROOOM-PIPEBIN-AARCH64-CL136-V09"
+    *b"VROOOM-PIPEBIN-AARCH64-CL136-V10"
 } else {
-    *b"VROOOM-PIPEBIN-X86_64--CL136-V09"
+    *b"VROOOM-PIPEBIN-X86_64--CL136-V10"
 };
 pub(crate) const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC5";
-pub(crate) const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG8";
+pub(crate) const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG9";
 
 pub fn hash_256(tag: &[u8], payload: &[u8]) -> [u8; 32] {
     vrooom_jit::sha256_tagged(tag, payload)
@@ -553,6 +553,8 @@ pub fn serialize_graphics_binary(part: &GraphicsPipelineLibraryPart) -> Vec<u8> 
     w.u32(part.polygon_mode as u32);
     w.bool(part.rasterizer_discard_enable);
     w.bool(part.depth_clamp_enable);
+    w.bool(part.has_explicit_depth_clip);
+    w.bool(part.depth_clip_enable);
     w.bool(part.negative_one_to_one);
     w.bool(part.depth_bias_enable);
     w.f32(part.depth_bias_constant);
@@ -714,6 +716,8 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     part.polygon_mode = r.u32()? as sys::VkPolygonMode;
     part.rasterizer_discard_enable = r.bool()?;
     part.depth_clamp_enable = r.bool()?;
+    part.has_explicit_depth_clip = r.bool()?;
+    part.depth_clip_enable = r.bool()?;
     part.negative_one_to_one = r.bool()?;
     part.depth_bias_enable = r.bool()?;
     part.depth_bias_constant = r.f32()?;
@@ -900,7 +904,7 @@ mod tests {
     fn dynamic_state_mask_bit_meanings_and_high_bits_round_trip() {
         use crate::graphics::*;
         // Snapshot: widening the mask must not renumber any existing state.
-        let bits: [u64; 40] = [
+        let bits: [u64; 47] = [
             DYN_VIEWPORT,
             DYN_SCISSOR,
             DYN_LINE_WIDTH,
@@ -941,6 +945,13 @@ mod tests {
             DYN_LOGIC_OP_ENABLE_EXT,
             DYN_COLOR_BLEND_ENABLE_EXT,
             DYN_COLOR_BLEND_EQUATION_EXT,
+            DYN_DEPTH_CLIP_ENABLE_EXT,
+            DYN_RASTERIZATION_SAMPLES_EXT,
+            DYN_RASTERIZATION_STREAM_EXT,
+            DYN_SAMPLE_LOCATIONS_ENABLE_EXT,
+            DYN_PROVOKING_VERTEX_MODE_EXT,
+            DYN_LINE_RASTERIZATION_MODE_EXT,
+            DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT,
         ];
         for (i, bit) in bits.iter().enumerate() {
             assert_eq!(*bit, 1u64 << i, "bit {i} renumbered");

@@ -237,6 +237,15 @@ fn dynamic_state_bits(state: sys::VkDynamicState) -> u64 {
         sys::VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT => DYN_COLOR_WRITE_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT => DYN_COLOR_BLEND_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT => DYN_COLOR_BLEND_EQUATION_EXT,
+        sys::VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT => DYN_DEPTH_CLIP_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT => DYN_RASTERIZATION_SAMPLES_EXT,
+        sys::VK_DYNAMIC_STATE_RASTERIZATION_STREAM_EXT => DYN_RASTERIZATION_STREAM_EXT,
+        sys::VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE_EXT => DYN_SAMPLE_LOCATIONS_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT => DYN_PROVOKING_VERTEX_MODE_EXT,
+        sys::VK_DYNAMIC_STATE_LINE_RASTERIZATION_MODE_EXT => DYN_LINE_RASTERIZATION_MODE_EXT,
+        sys::VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT => {
+            DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT
+        }
         sys::VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT => DYN_VIEWPORT | DYN_VIEWPORT_WITH_COUNT,
         sys::VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT => DYN_SCISSOR | DYN_SCISSOR_WITH_COUNT,
         _ => 0,
@@ -297,8 +306,11 @@ unsafe fn used_attachment_states(
 }
 
 /// First word of `pSampleMask`, the only one the driver uses. NULL means all samples.
-unsafe fn static_sample_mask(ms: &sys::VkPipelineMultisampleStateCreateInfo) -> u32 {
-    let words = usize::from(ms.rasterizationSamples != 0);
+unsafe fn static_sample_mask(
+    ms: &sys::VkPipelineMultisampleStateCreateInfo,
+    dynamic_samples: bool,
+) -> u32 {
+    let words = usize::from(dynamic_samples || ms.rasterizationSamples != 0);
     checked_raw_slice(ms.pSampleMask, words)
         .and_then(|mask| mask.first().copied())
         .unwrap_or(u32::MAX)
@@ -537,6 +549,8 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
             let mut l_stip_en = false;
             let mut l_stip_fac = 1u32;
             let mut l_stip_pat = 0xFFFFu16;
+            let mut has_explicit_dc = false;
+            let mut dc_enable = rs.depthClampEnable == 0;
             walk_pnext(rs.pNext, |node| {
                 if (*node).sType
                     == sys::VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT
@@ -559,6 +573,13 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
                     l_stip_en = ls.stippledLineEnable != 0;
                     l_stip_fac = ls.lineStippleFactor.max(1);
                     l_stip_pat = ls.lineStipplePattern;
+                } else if (*node).sType
+                    == sys::VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT
+                {
+                    let dc = &*(node
+                        as *const sys::VkPipelineRasterizationDepthClipStateCreateInfoEXT);
+                    has_explicit_dc = true;
+                    dc_enable = dc.depthClipEnable != 0;
                 }
             });
             part.cull_mode = vk_cull_mode_to_rast(rs.cullMode);
@@ -566,6 +587,8 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
             part.polygon_mode = rs.polygonMode;
             part.rasterizer_discard_enable = rs.rasterizerDiscardEnable != 0;
             part.depth_clamp_enable = rs.depthClampEnable != 0;
+            part.has_explicit_depth_clip = has_explicit_dc;
+            part.depth_clip_enable = dc_enable;
             part.depth_bias_enable = rs.depthBiasEnable != 0;
             part.depth_bias_constant = rs.depthBiasConstantFactor;
             part.depth_bias_clamp = rs.depthBiasClamp;
@@ -639,7 +662,11 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
 
     let parse_multisample = |ms: &sys::VkPipelineMultisampleStateCreateInfo, dynamic: u64| {
         let dyn_sl = (dynamic & DYN_SAMPLE_LOCATIONS_EXT) != 0;
-        let rsamp = if ms.rasterizationSamples >= sys::VK_SAMPLE_COUNT_4_BIT {
+        let dyn_sl_en = (dynamic & DYN_SAMPLE_LOCATIONS_ENABLE_EXT) != 0;
+        let dyn_samples = (dynamic & DYN_RASTERIZATION_SAMPLES_EXT) != 0;
+        let rsamp = if dyn_samples {
+            1u32
+        } else if ms.rasterizationSamples >= sys::VK_SAMPLE_COUNT_4_BIT {
             4u32
         } else {
             1u32
@@ -647,7 +674,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         let smask = if (dynamic & DYN_SAMPLE_MASK_EXT) != 0 {
             u32::MAX
         } else {
-            static_sample_mask(ms)
+            static_sample_mask(ms, dyn_samples)
         };
         let mut sl_enable = false;
         let mut sl_static = None;
@@ -657,7 +684,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
             {
                 let psl = &*(node as *const sys::VkPipelineSampleLocationsStateCreateInfoEXT);
                 sl_enable = psl.sampleLocationsEnable != 0;
-                if sl_enable && !dyn_sl {
+                if (sl_enable || dyn_sl_en) && !dyn_sl {
                     let sli = &psl.sampleLocationsInfo;
                     let n = sli.sampleLocationsPerPixel.clamp(1, 4) as u8;
                     if !sli.pSampleLocations.is_null() && sli.sampleLocationsCount > 0 {
@@ -1182,6 +1209,7 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
         let mut stipple_enable = 0u32;
         let mut stipple_factor = 1u32;
         let mut stipple_pattern = 0xFFFFu16;
+        let mut explicit_depth_clip: Option<u32> = None;
         walk_pnext(rs.pNext, |node| {
             if (*node).sType
                 == sys::VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT
@@ -1202,11 +1230,38 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
                 stipple_enable = ls.stippledLineEnable;
                 stipple_factor = ls.lineStippleFactor.max(1);
                 stipple_pattern = ls.lineStipplePattern;
+            } else if (*node).sType
+                == sys::VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT
+            {
+                let dc =
+                    &*(node as *const sys::VkPipelineRasterizationDepthClipStateCreateInfoEXT);
+                explicit_depth_clip = Some(dc.depthClipEnable);
             }
         });
-        fnv1a_update(&mut h, &provoking_vertex.to_le_bytes());
-        fnv1a_update(&mut h, &stream.to_le_bytes());
-        fnv1a_update(&mut h, &line_mode.to_le_bytes());
+        if !dynamic(DYN_DEPTH_CLIP_ENABLE_EXT) {
+            match explicit_depth_clip {
+                Some(v) => {
+                    fnv1a_update(&mut h, &[1u8]);
+                    fnv1a_update(&mut h, &u32::from(v != 0).to_le_bytes());
+                }
+                None if !dynamic(DYN_DEPTH_CLAMP_ENABLE_EXT) => {
+                    fnv1a_update(&mut h, &[1u8]);
+                    fnv1a_update(&mut h, &u32::from(rs.depthClampEnable == 0).to_le_bytes());
+                }
+                None => {
+                    fnv1a_update(&mut h, &[0u8]);
+                }
+            }
+        }
+        if !dynamic(DYN_PROVOKING_VERTEX_MODE_EXT) {
+            fnv1a_update(&mut h, &provoking_vertex.to_le_bytes());
+        }
+        if !dynamic(DYN_RASTERIZATION_STREAM_EXT) {
+            fnv1a_update(&mut h, &stream.to_le_bytes());
+        }
+        if !dynamic(DYN_LINE_RASTERIZATION_MODE_EXT) {
+            fnv1a_update(&mut h, &line_mode.to_le_bytes());
+        }
         if !dynamic(DYN_LINE_STIPPLE_ENABLE_EXT) {
             fnv1a_update(&mut h, &stipple_enable.to_le_bytes());
         }
@@ -1226,7 +1281,9 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
                 negative_one_to_one = dcc.negativeOneToOne;
             }
         });
-        fnv1a_update(&mut h, &negative_one_to_one.to_le_bytes());
+        if !dynamic(DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT) {
+            fnv1a_update(&mut h, &negative_one_to_one.to_le_bytes());
+        }
         // WITH_COUNT makes the count and the values dynamic.
         if !dynamic(DYN_VIEWPORT_WITH_COUNT) {
             fnv1a_update(&mut h, &vp.viewportCount.to_le_bytes());
@@ -1257,7 +1314,9 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
     }
     if (fragment || fragment_output) && !discard && !ci.pMultisampleState.is_null() {
         let ms = &*ci.pMultisampleState;
-        fnv1a_update(&mut h, &(ms.rasterizationSamples as u32).to_le_bytes());
+        if !dynamic(DYN_RASTERIZATION_SAMPLES_EXT) {
+            fnv1a_update(&mut h, &(ms.rasterizationSamples as u32).to_le_bytes());
+        }
         // One value covers the enable too: minSampleShading is ignored when it is off.
         let min_shading = if ms.sampleShadingEnable != 0 {
             ms.minSampleShading
@@ -1266,7 +1325,10 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
         };
         fnv1a_update(&mut h, &min_shading.to_le_bytes());
         if !dynamic(DYN_SAMPLE_MASK_EXT) {
-            fnv1a_update(&mut h, &static_sample_mask(ms).to_le_bytes());
+            fnv1a_update(
+                &mut h,
+                &static_sample_mask(ms, dynamic(DYN_RASTERIZATION_SAMPLES_EXT)).to_le_bytes(),
+            );
         }
         if !dynamic(DYN_ALPHA_TO_COVERAGE_ENABLE_EXT) {
             fnv1a_update(&mut h, &ms.alphaToCoverageEnable.to_le_bytes());
@@ -1283,10 +1345,14 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
                     Some(&*(node as *const sys::VkPipelineSampleLocationsStateCreateInfoEXT));
             }
         });
-        let locations = locations.filter(|sl| sl.sampleLocationsEnable != 0);
-        fnv1a_update(&mut h, &[u8::from(locations.is_some())]);
-        if let Some(sl) = locations {
-            if !dynamic(DYN_SAMPLE_LOCATIONS_EXT) {
+        let sl_enable = locations.is_some_and(|sl| sl.sampleLocationsEnable != 0);
+        if !dynamic(DYN_SAMPLE_LOCATIONS_ENABLE_EXT) {
+            fnv1a_update(&mut h, &[u8::from(sl_enable)]);
+        }
+        if !dynamic(DYN_SAMPLE_LOCATIONS_EXT)
+            && may_enable(u32::from(sl_enable), DYN_SAMPLE_LOCATIONS_ENABLE_EXT)
+        {
+            if let Some(sl) = locations {
                 let info = &sl.sampleLocationsInfo;
                 fnv1a_update(&mut h, &info.sampleLocationsPerPixel.to_le_bytes());
                 let count = (info.sampleLocationsCount as usize).min(4);
@@ -2216,6 +2282,8 @@ impl VrooomDriver {
                     primitive_restart_enable: part.primitive_restart_enable,
                     rasterizer_discard_enable: part.rasterizer_discard_enable,
                     depth_clamp_enable: part.depth_clamp_enable,
+                    has_explicit_depth_clip: part.has_explicit_depth_clip,
+                    depth_clip_enable: part.depth_clip_enable,
                     negative_one_to_one: part.negative_one_to_one,
                     depth_bias_enable: part.depth_bias_enable,
                     depth_bias_constant: part.depth_bias_constant,

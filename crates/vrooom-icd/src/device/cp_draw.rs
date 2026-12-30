@@ -643,6 +643,10 @@ impl CpTokenSink<'_> {
 
         // Resolve static vs dynamic pipeline state (up to MAX_VIEWPORTS = 16).
         let dm = pipe.dynamic_state_mask;
+        let eff_neg1_to_1 = self.effective_negative_one_to_one(&pipe);
+        let eff_rasterization_samples = self.effective_rasterization_samples(&pipe);
+        let eff_provoking_vertex_last = self.effective_provoking_vertex_last(&pipe);
+        let eff_line_rasterization_mode = self.effective_line_rasterization_mode(&pipe);
         let render_area = self.state.render_area;
         let active_vps = {
             let vp_count = if (dm & DYN_VIEWPORT_WITH_COUNT) != 0 {
@@ -664,7 +668,7 @@ impl CpTokenSink<'_> {
                 height: (render_area.max_y - render_area.min_y).max(0) as f32,
                 min_depth: 0.0,
                 max_depth: 1.0,
-                negative_one_to_one: pipe.negative_one_to_one,
+                negative_one_to_one: eff_neg1_to_1,
             };
             let mut vps = [default_vp; MAX_VIEWPORTS];
             let mut crs = [PixelRect::default(); MAX_VIEWPORTS];
@@ -675,7 +679,7 @@ impl CpTokenSink<'_> {
                     pipe.static_viewports[i].or(self.state.dynamic_viewports[i])
                 }
                 .unwrap_or(default_vp);
-                vp.negative_one_to_one = pipe.negative_one_to_one;
+                vp.negative_one_to_one = eff_neg1_to_1;
                 let si = i.min(sc_count - 1);
                 let sc = if (dm & DYN_SCISSOR) != 0 {
                     self.state.dynamic_scissors[si]
@@ -693,7 +697,7 @@ impl CpTokenSink<'_> {
             }
         };
         let viewport = active_vps.viewports[0];
-        let neg1_to_1 = pipe.negative_one_to_one;
+        let neg1_to_1 = eff_neg1_to_1;
         let clip_rect = active_vps.clip_rects[0];
 
         let cull_mode = if (dm & DYN_CULL_MODE) != 0 {
@@ -732,6 +736,8 @@ impl CpTokenSink<'_> {
         } else {
             pipe.depth_clamp_enable
         };
+        let eff_depth_clip_enable = self.effective_depth_clip_enable(&pipe, eff_depth_clamp_enable);
+        let disable_z_clip = !eff_depth_clip_enable;
         let eff_polygon_mode = if (dm & DYN_POLYGON_MODE_EXT) != 0 {
             self.state.dynamic_polygon_mode.unwrap_or(pipe.polygon_mode)
         } else {
@@ -1261,8 +1267,8 @@ impl CpTokenSink<'_> {
                     let (mut eff_sample_locs, mut sample_locs_custom) =
                         self.resolve_draw_sample_locations(&pipe);
                     if is_line_draw
-                        && pipe.line_rasterization_mode == 2
-                        && pipe.rasterization_samples == 4
+                        && eff_line_rasterization_mode == 2
+                        && eff_rasterization_samples == 4
                     {
                         // Vulkan §25.5.1.2: Bresenham lines are rasterized without multisample AA.
                         eff_sample_locs = SampleLocations::from_f32(4, &[(0.5, 0.5); 4]);
@@ -1273,7 +1279,7 @@ impl CpTokenSink<'_> {
                     dst_state.viewport_count = active_vps.count as u8;
                     dst_state.wave_width = wave_width;
                     dst_state.disable_hiz = self.state.active_fb_layers > 1;
-                    dst_state.rasterization_samples = pipe.rasterization_samples;
+                    dst_state.rasterization_samples = eff_rasterization_samples;
                     dst_state.sample_locations = eff_sample_locs;
                     dst_state.sample_locations_custom = sample_locs_custom;
                     dst_state.sample_shading_enable = pipe.sample_shading_enable;
@@ -1423,7 +1429,7 @@ impl CpTokenSink<'_> {
         };
         if crate::stats::profile_enabled() {
             let p = &crate::stats::PROF;
-            if pipe.rasterization_samples > 1 {
+            if eff_rasterization_samples > 1 {
                 p.draw_msaa4.fetch_add(1, Ordering::Relaxed);
             }
             if eff_stencil_test {
@@ -1692,12 +1698,13 @@ impl CpTokenSink<'_> {
                         front_face,
                         active_varyings,
                         depth_clamp: eff_depth_clamp_enable,
+                        depth_clip: eff_depth_clip_enable,
                         depth_bias_enable: eff_depth_bias_enable,
                         depth_bias_constant: eff_bias_const,
                         depth_bias_slope: eff_bias_slope,
                         depth_bias_clamp: eff_bias_clamp,
                         depth_res_r,
-                        provoking_vertex_last: pipe.provoking_vertex_last,
+                        provoking_vertex_last: eff_provoking_vertex_last,
                         kill_after_vs,
                         kill_after_setup,
                     };
@@ -2008,7 +2015,7 @@ impl CpTokenSink<'_> {
                     &self.state.vs_scratch.out_pos.0,
                     lanes,
                     &viewport,
-                    eff_depth_clamp_enable,
+                    disable_z_clip,
                     neg1_to_1,
                     &mut self.state.vs_scratch.pre_wave,
                 );
@@ -2020,19 +2027,19 @@ impl CpTokenSink<'_> {
                             let b = base_l + t + 1;
                             let c = base_l + t + 2;
                             if (t & 1) == 0 {
-                                if pipe.provoking_vertex_last {
+                                if eff_provoking_vertex_last {
                                     (c, a, b)
                                 } else {
                                     (a, b, c)
                                 }
-                            } else if pipe.provoking_vertex_last {
+                            } else if eff_provoking_vertex_last {
                                 (c, b, a)
                             } else {
                                 (a, c, b)
                             }
                         } else {
                             let a = base_l + t * 3;
-                            if pipe.provoking_vertex_last {
+                            if eff_provoking_vertex_last {
                                 (a + 2, a, a + 1)
                             } else {
                                 (a, a + 1, a + 2)
@@ -2054,7 +2061,7 @@ impl CpTokenSink<'_> {
                             l1,
                             l2,
                             active_varyings,
-                            eff_depth_clamp_enable,
+                            disable_z_clip,
                             neg1_to_1,
                             flat_mask,
                             nopersp_mask,
@@ -2229,7 +2236,7 @@ impl CpTokenSink<'_> {
                                         self.state.vs_scratch.out_attrs.0[c * 64 + l];
                                 }
                             }
-                            let (a, b, c_idx) = if pipe.provoking_vertex_last {
+                            let (a, b, c_idx) = if eff_provoking_vertex_last {
                                 (2, 0, 1)
                             } else {
                                 (0, 1, 2)
@@ -2253,7 +2260,7 @@ impl CpTokenSink<'_> {
                                 &cvs[b],
                                 &cvs[c_idx],
                                 active_varyings,
-                                eff_depth_clamp_enable,
+                                disable_z_clip,
                                 neg1_to_1,
                                 flat_mask,
                                 nopersp_mask,
@@ -2310,7 +2317,7 @@ impl CpTokenSink<'_> {
                                 miss_count += 1;
                             }
                         }
-                        chunk_tris[chunk_tri_count] = if pipe.provoking_vertex_last {
+                        chunk_tris[chunk_tri_count] = if eff_provoking_vertex_last {
                             (s2 as u16, s0 as u16, s1 as u16)
                         } else {
                             (s0 as u16, s1 as u16, s2 as u16)
@@ -2356,7 +2363,7 @@ impl CpTokenSink<'_> {
                             &self.state.vs_scratch.out_pos.0,
                             miss_count,
                             &viewport,
-                            eff_depth_clamp_enable,
+                            disable_z_clip,
                             neg1_to_1,
                             &mut self.state.vs_scratch.pre_wave,
                         );
@@ -2506,7 +2513,7 @@ impl CpTokenSink<'_> {
                             &ring_v[1],
                             &ring_v[2],
                             active_varyings,
-                            eff_depth_clamp_enable,
+                            disable_z_clip,
                             neg1_to_1,
                             flat_mask,
                             nopersp_mask,
@@ -2653,7 +2660,7 @@ impl CpTokenSink<'_> {
                             &self.state.vs_scratch.out_pos.0,
                             lanes,
                             &viewport,
-                            eff_depth_clamp_enable,
+                            disable_z_clip,
                             neg1_to_1,
                             &mut self.state.vs_scratch.pre_wave,
                         );
@@ -2664,19 +2671,19 @@ impl CpTokenSink<'_> {
                                 let b = ti + 1;
                                 let c = ti + 2;
                                 if (t_idx & 1) == 0 {
-                                    if pipe.provoking_vertex_last {
+                                    if eff_provoking_vertex_last {
                                         (c, a, b)
                                     } else {
                                         (a, b, c)
                                     }
-                                } else if pipe.provoking_vertex_last {
+                                } else if eff_provoking_vertex_last {
                                     (c, b, a)
                                 } else {
                                     (a, c, b)
                                 }
                             } else {
                                 let b = ti * 3;
-                                if pipe.provoking_vertex_last {
+                                if eff_provoking_vertex_last {
                                     (b + 2, b, b + 1)
                                 } else {
                                     (b, b + 1, b + 2)
@@ -2698,7 +2705,7 @@ impl CpTokenSink<'_> {
                                 l1,
                                 l2,
                                 active_varyings,
-                                eff_depth_clamp_enable,
+                                disable_z_clip,
                                 neg1_to_1,
                                 flat_mask,
                                 nopersp_mask,
@@ -2998,10 +3005,11 @@ impl CpTokenSink<'_> {
                                             layer: cv_tmp.layer,
                                             viewport_index: cv_tmp.viewport_index,
                                         };
-                                        if let Some(q) = expand_point_vulkan(
+                                        if let Some(q) = expand_point_vulkan_clip(
                                             cv_tmp,
                                             p_vp,
                                             eff_depth_clamp_enable,
+                                            eff_depth_clip_enable,
                                             clip_dist_count,
                                             cull_dist_count,
                                         ) {
@@ -3125,7 +3133,7 @@ impl CpTokenSink<'_> {
                                     // Keep `(v0, v1)` in draw order so line stipple always marches
                                     // from first to second endpoint; apply `provoking_vertex_last`
                                     // by sourcing viewport + flat varyings from `ring_verts[1]`.
-                                    let prov = if pipe.provoking_vertex_last {
+                                    let prov = if eff_provoking_vertex_last {
                                         &ring_verts[1]
                                     } else {
                                         &ring_verts[0]
@@ -3169,7 +3177,7 @@ impl CpTokenSink<'_> {
                                                 })
                                                 .unwrap_or((0, 0));
                                             let v0_prov;
-                                            let la = if pipe.provoking_vertex_last && flat_mask != 0
+                                            let la = if eff_provoking_vertex_last && flat_mask != 0
                                             {
                                                 let mut c0 = ring_verts[0];
                                                 let n_user =
@@ -3195,10 +3203,10 @@ impl CpTokenSink<'_> {
                                                     active_varyings,
                                                     l_vp,
                                                     eff_line_width,
-                                                    eff_depth_clamp_enable,
+                                                    disable_z_clip,
                                                     clip_dist_count,
                                                     cull_dist_count,
-                                                    pipe.line_rasterization_mode,
+                                                    eff_line_rasterization_mode,
                                                     cur_stipple,
                                                     flat_mask,
                                                     nopersp_mask,
@@ -3270,12 +3278,12 @@ impl CpTokenSink<'_> {
                                         let s0 = (k % 3) as usize;
                                         let s1 = ((k + 1) % 3) as usize;
                                         if (k & 1) == 0 {
-                                            if pipe.provoking_vertex_last {
+                                            if eff_provoking_vertex_last {
                                                 Some((slot, s0, s1))
                                             } else {
                                                 Some((s0, s1, slot))
                                             }
-                                        } else if pipe.provoking_vertex_last {
+                                        } else if eff_provoking_vertex_last {
                                             Some((slot, s1, s0))
                                         } else {
                                             Some((s0, slot, s1))
@@ -3305,7 +3313,7 @@ impl CpTokenSink<'_> {
                                         );
                                         if idx == 1 {
                                             None
-                                        } else if pipe.provoking_vertex_last {
+                                        } else if eff_provoking_vertex_last {
                                             // Vulkan §23.1.5: triangle k=(v0, v_{k+1}, v_{k+2})
                                             // provoking vertex is v_{k+2} (`slot`); cyclic shift
                                             // preserves winding.
@@ -3330,7 +3338,7 @@ impl CpTokenSink<'_> {
                                         );
                                         None
                                     } else if m == 5 {
-                                        if pipe.provoking_vertex_last {
+                                        if eff_provoking_vertex_last {
                                             Some((2, 0, 1))
                                         } else {
                                             Some((0, 1, 2))
@@ -3358,12 +3366,12 @@ impl CpTokenSink<'_> {
                                         let s1 = ((k + 1) % 3) as usize;
                                         let s2 = ((k + 2) % 3) as usize;
                                         if (k & 1) == 0 {
-                                            if pipe.provoking_vertex_last {
+                                            if eff_provoking_vertex_last {
                                                 Some((s2, s0, s1))
                                             } else {
                                                 Some((s0, s1, s2))
                                             }
-                                        } else if pipe.provoking_vertex_last {
+                                        } else if eff_provoking_vertex_last {
                                             Some((s2, s1, s0))
                                         } else {
                                             Some((s0, s2, s1))
@@ -3383,7 +3391,7 @@ impl CpTokenSink<'_> {
                                         cull_dist_count,
                                     );
                                     if slot == 2 {
-                                        if pipe.provoking_vertex_last {
+                                        if eff_provoking_vertex_last {
                                             Some((2, 0, 1))
                                         } else {
                                             Some((0, 1, 2))
@@ -3408,8 +3416,7 @@ impl CpTokenSink<'_> {
                                 let cur_prim_id = prim_id;
                                 prim_id = prim_id.wrapping_add(1);
                                 if xfb_or_query_active {
-                                    let xfb_verts: [&ClipVertex; 3] = if pipe.provoking_vertex_last
-                                    {
+                                    let xfb_verts: [&ClipVertex; 3] = if eff_provoking_vertex_last {
                                         [tv1, tv2, tv0]
                                     } else {
                                         [tv0, tv1, tv2]
@@ -3477,7 +3484,7 @@ impl CpTokenSink<'_> {
                                     clip_poly,
                                     stats_on,
                                     eff_polygon_mode,
-                                    eff_depth_clamp_enable,
+                                    disable_z_clip,
                                 );
                             }
                         }

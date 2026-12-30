@@ -539,6 +539,13 @@ pub(super) struct CpState {
     )>,
     pub(super) dynamic_rasterizer_discard_enable: Option<bool>,
     pub(super) dynamic_depth_clamp_enable: Option<bool>,
+    pub(super) dynamic_depth_clip_enable: Option<bool>,
+    pub(super) dynamic_rasterization_samples: Option<u32>,
+    pub(super) dynamic_rasterization_stream: Option<u32>,
+    pub(super) dynamic_sample_locations_enable: Option<bool>,
+    pub(super) dynamic_provoking_vertex_last: Option<bool>,
+    pub(super) dynamic_line_rasterization_mode: Option<u32>,
+    pub(super) dynamic_negative_one_to_one: Option<bool>,
     pub(super) dynamic_polygon_mode: Option<sys::VkPolygonMode>,
     /// Indexed by color attachment; `None` falls back to the pipeline value.
     pub(super) dynamic_color_write_masks: [Option<u8>; MAX_COLOR_ATTACHMENTS],
@@ -668,6 +675,22 @@ impl CpState {
         // EDS3 dynamic state is command-buffer scoped: a fresh primary CB
         // that never sets it falls back to the static pipeline state.
         self.dynamic_depth_clamp_enable = None;
+        self.dynamic_depth_clip_enable = None;
+        if self.dynamic_rasterization_samples.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
+        self.dynamic_rasterization_stream = None;
+        if self.dynamic_sample_locations_enable.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
+        self.dynamic_provoking_vertex_last = None;
+        if self.dynamic_line_rasterization_mode.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
+        if self.dynamic_line_stipple_enable.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
+        self.dynamic_negative_one_to_one = None;
         if self.dynamic_polygon_mode.take().is_some() {
             self.gfx_state_dirty = true;
         }
@@ -886,6 +909,97 @@ impl CpTokenSink<'_> {
             a2c.unwrap_or(pipe.alpha_to_coverage_enable),
             a2o.unwrap_or(pipe.alpha_to_one_enable),
         )
+    }
+
+    #[inline]
+    pub(super) fn effective_depth_clip_enable(
+        &self,
+        pipe: &crate::graphics::GraphicsPipelineState,
+        eff_depth_clamp_enable: bool,
+    ) -> bool {
+        if (pipe.dynamic_state_mask & DYN_DEPTH_CLIP_ENABLE_EXT) != 0 {
+            self.state
+                .dynamic_depth_clip_enable
+                .unwrap_or(if pipe.has_explicit_depth_clip {
+                    pipe.depth_clip_enable
+                } else {
+                    !eff_depth_clamp_enable
+                })
+        } else if pipe.has_explicit_depth_clip {
+            pipe.depth_clip_enable
+        } else {
+            !eff_depth_clamp_enable
+        }
+    }
+
+    #[inline]
+    pub(super) fn effective_rasterization_samples(
+        &self,
+        pipe: &crate::graphics::GraphicsPipelineState,
+    ) -> u32 {
+        if (pipe.dynamic_state_mask & DYN_RASTERIZATION_SAMPLES_EXT) != 0 {
+            self.state
+                .dynamic_rasterization_samples
+                .unwrap_or(pipe.rasterization_samples)
+        } else {
+            pipe.rasterization_samples
+        }
+    }
+
+    #[inline]
+    pub(super) fn effective_rasterization_stream(
+        &self,
+        pipe: &crate::graphics::GraphicsPipelineState,
+    ) -> u32 {
+        if (pipe.dynamic_state_mask & DYN_RASTERIZATION_STREAM_EXT) != 0 {
+            self.state
+                .dynamic_rasterization_stream
+                .unwrap_or(pipe.rasterization_stream)
+        } else {
+            pipe.rasterization_stream
+        }
+    }
+
+    #[inline]
+    pub(super) fn effective_provoking_vertex_last(
+        &self,
+        pipe: &crate::graphics::GraphicsPipelineState,
+    ) -> bool {
+        if (pipe.dynamic_state_mask & DYN_PROVOKING_VERTEX_MODE_EXT) != 0 {
+            self.state
+                .dynamic_provoking_vertex_last
+                .unwrap_or(pipe.provoking_vertex_last)
+        } else {
+            pipe.provoking_vertex_last
+        }
+    }
+
+    #[inline]
+    pub(super) fn effective_line_rasterization_mode(
+        &self,
+        pipe: &crate::graphics::GraphicsPipelineState,
+    ) -> u32 {
+        if (pipe.dynamic_state_mask & DYN_LINE_RASTERIZATION_MODE_EXT) != 0 {
+            self.state
+                .dynamic_line_rasterization_mode
+                .unwrap_or(pipe.line_rasterization_mode)
+        } else {
+            pipe.line_rasterization_mode
+        }
+    }
+
+    #[inline]
+    pub(super) fn effective_negative_one_to_one(
+        &self,
+        pipe: &crate::graphics::GraphicsPipelineState,
+    ) -> bool {
+        if (pipe.dynamic_state_mask & DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT) != 0 {
+            self.state
+                .dynamic_negative_one_to_one
+                .unwrap_or(pipe.negative_one_to_one)
+        } else {
+            pipe.negative_one_to_one
+        }
     }
 
     #[inline(always)]
@@ -1380,6 +1494,38 @@ impl CpTokenSink<'_> {
         let nv = Some(raw != 0);
         if self.state.dynamic_line_stipple_enable != nv {
             self.state.dynamic_line_stipple_enable = nv;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_rasterization_samples_ext(&mut self, raw: u32) {
+        let samples = if raw >= sys::VK_SAMPLE_COUNT_4_BIT as u32 {
+            4u32
+        } else {
+            1u32
+        };
+        let nv = Some(samples);
+        if self.state.dynamic_rasterization_samples != nv {
+            self.state.dynamic_rasterization_samples = nv;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_sample_locations_enable_ext(&mut self, raw: u32) {
+        let nv = Some(raw != 0);
+        if self.state.dynamic_sample_locations_enable != nv {
+            self.state.dynamic_sample_locations_enable = nv;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_line_rasterization_mode_ext(&mut self, raw: u32) {
+        let nv = Some(raw);
+        if self.state.dynamic_line_rasterization_mode != nv {
+            self.state.dynamic_line_rasterization_mode = nv;
             self.state.gfx_state_dirty = true;
         }
     }
@@ -2555,6 +2701,42 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::SetDepthClampEnableEXT => {
                 if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
                     self.state.dynamic_depth_clamp_enable = Some(raw != 0);
+                }
+            }
+            CmdOpcode::SetDepthClipEnableEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.state.dynamic_depth_clip_enable = Some(raw != 0);
+                }
+            }
+            CmdOpcode::SetRasterizationSamplesEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.exec_set_rasterization_samples_ext(raw);
+                }
+            }
+            CmdOpcode::SetRasterizationStreamEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.state.dynamic_rasterization_stream = Some(raw);
+                }
+            }
+            CmdOpcode::SetSampleLocationsEnableEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.exec_set_sample_locations_enable_ext(raw);
+                }
+            }
+            CmdOpcode::SetProvokingVertexModeEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.state.dynamic_provoking_vertex_last =
+                        Some(raw == sys::VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT as u32);
+                }
+            }
+            CmdOpcode::SetLineRasterizationModeEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.exec_set_line_rasterization_mode_ext(raw);
+                }
+            }
+            CmdOpcode::SetDepthClipNegativeOneToOneEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.state.dynamic_negative_one_to_one = Some(raw != 0);
                 }
             }
             CmdOpcode::SetPolygonModeEXT => {

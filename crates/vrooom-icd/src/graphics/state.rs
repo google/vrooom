@@ -1021,6 +1021,13 @@ pub const DYN_COLOR_WRITE_ENABLE_EXT: u64 = 1 << 36;
 pub const DYN_LOGIC_OP_ENABLE_EXT: u64 = 1 << 37;
 pub const DYN_COLOR_BLEND_ENABLE_EXT: u64 = 1 << 38;
 pub const DYN_COLOR_BLEND_EQUATION_EXT: u64 = 1 << 39;
+pub const DYN_DEPTH_CLIP_ENABLE_EXT: u64 = 1 << 40;
+pub const DYN_RASTERIZATION_SAMPLES_EXT: u64 = 1 << 41;
+pub const DYN_RASTERIZATION_STREAM_EXT: u64 = 1 << 42;
+pub const DYN_SAMPLE_LOCATIONS_ENABLE_EXT: u64 = 1 << 43;
+pub const DYN_PROVOKING_VERTEX_MODE_EXT: u64 = 1 << 44;
+pub const DYN_LINE_RASTERIZATION_MODE_EXT: u64 = 1 << 45;
+pub const DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT: u64 = 1 << 46;
 /// With all of these dynamic, `pAttachments` is ignored and may dangle.
 pub const DYN_BLEND_ATTACHMENT_STATE: u64 =
     DYN_COLOR_BLEND_ENABLE_EXT | DYN_COLOR_BLEND_EQUATION_EXT | DYN_COLOR_WRITE_MASK_EXT;
@@ -1056,6 +1063,8 @@ pub struct GraphicsPipelineLibraryPart {
     pub polygon_mode: sys::VkPolygonMode,
     pub rasterizer_discard_enable: bool,
     pub depth_clamp_enable: bool,
+    pub has_explicit_depth_clip: bool,
+    pub depth_clip_enable: bool,
     pub negative_one_to_one: bool,
     pub depth_bias_enable: bool,
     pub depth_bias_constant: f32,
@@ -1138,6 +1147,8 @@ impl Default for GraphicsPipelineLibraryPart {
             polygon_mode: sys::VK_POLYGON_MODE_FILL,
             rasterizer_discard_enable: false,
             depth_clamp_enable: false,
+            has_explicit_depth_clip: false,
+            depth_clip_enable: true,
             negative_one_to_one: false,
             depth_bias_enable: false,
             depth_bias_constant: 0.0,
@@ -1253,6 +1264,8 @@ impl GraphicsPipelineLibraryPart {
             self.polygon_mode = other.polygon_mode;
             self.rasterizer_discard_enable = other.rasterizer_discard_enable;
             self.depth_clamp_enable = other.depth_clamp_enable;
+            self.has_explicit_depth_clip = other.has_explicit_depth_clip;
+            self.depth_clip_enable = other.depth_clip_enable;
             self.negative_one_to_one = other.negative_one_to_one;
             self.depth_bias_enable = other.depth_bias_enable;
             self.depth_bias_constant = other.depth_bias_constant;
@@ -1340,6 +1353,8 @@ pub struct GraphicsPipelineState {
     pub primitive_restart_enable: bool,
     pub rasterizer_discard_enable: bool,
     pub depth_clamp_enable: bool,
+    pub has_explicit_depth_clip: bool,
+    pub depth_clip_enable: bool,
     pub negative_one_to_one: bool,
     pub depth_bias_enable: bool,
     pub depth_bias_constant: f32,
@@ -1891,6 +1906,7 @@ pub struct GeomBatchParams {
     pub front_face: FrontFace,
     pub active_varyings: usize,
     pub depth_clamp: bool,
+    pub depth_clip: bool,
     pub depth_bias_enable: bool,
     pub depth_bias_constant: f32,
     pub depth_bias_slope: f32,
@@ -1937,6 +1953,7 @@ impl Default for GeomBatchParams {
             front_face: FrontFace::CounterClockwise,
             active_varyings: 0,
             depth_clamp: false,
+            depth_clip: true,
             depth_bias_enable: false,
             depth_bias_constant: 0.0,
             depth_bias_slope: 0.0,

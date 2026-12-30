@@ -76,6 +76,7 @@ struct Desc {
     provoking: VkPipelineRasterizationProvokingVertexStateCreateInfoEXT,
     stream: VkPipelineRasterizationStateStreamCreateInfoEXT,
     line: VkPipelineRasterizationLineStateCreateInfo,
+    depth_clip_state: VkPipelineRasterizationDepthClipStateCreateInfoEXT,
     rs: VkPipelineRasterizationStateCreateInfo,
     viewports: Vec<VkViewport>,
     scissors: Vec<VkRect2D>,
@@ -198,6 +199,11 @@ impl Desc {
                 lineStipplePattern: 0x0F0F,
                 ..Default::default()
             },
+            depth_clip_state: VkPipelineRasterizationDepthClipStateCreateInfoEXT {
+                sType: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT,
+                depthClipEnable: VK_TRUE,
+                ..Default::default()
+            },
             rs: VkPipelineRasterizationStateCreateInfo {
                 sType: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
                 polygonMode: VK_POLYGON_MODE_FILL,
@@ -318,6 +324,7 @@ impl Desc {
             chain(&mut rs_next, &mut self.provoking, |s| &mut s.pNext);
             chain(&mut rs_next, &mut self.stream, |s| &mut s.pNext);
             chain(&mut rs_next, &mut self.line, |s| &mut s.pNext);
+            chain(&mut rs_next, &mut self.depth_clip_state, |s| &mut s.pNext);
             chain(&mut vp_next, &mut self.depth_clip, |s| &mut s.pNext);
             self.sample_locations
                 .sampleLocationsInfo
@@ -1084,6 +1091,41 @@ const DYNAMIC_STATE_VALUES: &[(VkDynamicState, &str, Edit)] = &[
             a.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             a.alphaBlendOp = VK_BLEND_OP_MAX;
         },
+    ),
+    (
+        VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT,
+        "DEPTH_CLIP_ENABLE_EXT",
+        |d| d.depth_clip_state.depthClipEnable = VK_FALSE,
+    ),
+    (
+        VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT,
+        "RASTERIZATION_SAMPLES_EXT",
+        |d| d.ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+    ),
+    (
+        VK_DYNAMIC_STATE_RASTERIZATION_STREAM_EXT,
+        "RASTERIZATION_STREAM_EXT",
+        |d| d.stream.rasterizationStream = 1,
+    ),
+    (
+        VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE_EXT,
+        "SAMPLE_LOCATIONS_ENABLE_EXT",
+        |d| d.sample_locations.sampleLocationsEnable = VK_FALSE,
+    ),
+    (
+        VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT,
+        "PROVOKING_VERTEX_MODE_EXT",
+        |d| d.provoking.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT,
+    ),
+    (
+        VK_DYNAMIC_STATE_LINE_RASTERIZATION_MODE_EXT,
+        "LINE_RASTERIZATION_MODE_EXT",
+        |d| d.line.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_BRESENHAM,
+    ),
+    (
+        VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT,
+        "DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT",
+        |d| d.depth_clip.negativeOneToOne = VK_TRUE,
     ),
 ];
 

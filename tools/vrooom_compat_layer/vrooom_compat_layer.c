@@ -132,6 +132,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_EXT_primitive_topology_list_restart",
     "VK_EXT_4444_formats",
     "VK_EXT_depth_clip_control",
+    "VK_EXT_depth_clip_enable",
     "VK_EXT_custom_border_color",
     "VK_EXT_border_color_swizzle",
     "VK_EXT_extended_dynamic_state",
@@ -366,18 +367,24 @@ static void clamp_features_pnext(void* pNext) {
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT: {
                 VkPhysicalDeviceExtendedDynamicState3FeaturesEXT* f =
                     (VkPhysicalDeviceExtendedDynamicState3FeaturesEXT*)s;
-                /* VROOOM wires only depthClampEnable, polygonMode, colorWriteMask,
-                 * colorBlendEnable, colorBlendEquation, sampleMask, alphaToCoverageEnable,
-                 * alphaToOneEnable and logicOpEnable. */
+                /* VROOOM wires all 17 non-tessellation / non-conservative / non-NV EDS3 bits. */
                 VkBool32 keep_clamp = f->extendedDynamicState3DepthClampEnable;
                 VkBool32 keep_poly = f->extendedDynamicState3PolygonMode;
-                VkBool32 keep_write_mask = f->extendedDynamicState3ColorWriteMask;
+                VkBool32 keep_samples = f->extendedDynamicState3RasterizationSamples;
                 VkBool32 keep_sample_mask = f->extendedDynamicState3SampleMask;
                 VkBool32 keep_a2c = f->extendedDynamicState3AlphaToCoverageEnable;
                 VkBool32 keep_a2o = f->extendedDynamicState3AlphaToOneEnable;
                 VkBool32 keep_logic = f->extendedDynamicState3LogicOpEnable;
                 VkBool32 keep_blend = f->extendedDynamicState3ColorBlendEnable;
                 VkBool32 keep_equation = f->extendedDynamicState3ColorBlendEquation;
+                VkBool32 keep_write_mask = f->extendedDynamicState3ColorWriteMask;
+                VkBool32 keep_stream = f->extendedDynamicState3RasterizationStream;
+                VkBool32 keep_depth_clip = f->extendedDynamicState3DepthClipEnable;
+                VkBool32 keep_sl_enable = f->extendedDynamicState3SampleLocationsEnable;
+                VkBool32 keep_pv = f->extendedDynamicState3ProvokingVertexMode;
+                VkBool32 keep_line_mode = f->extendedDynamicState3LineRasterizationMode;
+                VkBool32 keep_line_stipple = f->extendedDynamicState3LineStippleEnable;
+                VkBool32 keep_neg_one = f->extendedDynamicState3DepthClipNegativeOneToOne;
                 VkBool32* bits = (VkBool32*)((char*)f + offsetof(
                     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
                     extendedDynamicState3TessellationDomainOrigin));
@@ -390,13 +397,21 @@ static void clamp_features_pnext(void* pNext) {
                 for (size_t i = 0; i < nbits; i++) bits[i] = VK_FALSE;
                 f->extendedDynamicState3DepthClampEnable = keep_clamp;
                 f->extendedDynamicState3PolygonMode = keep_poly;
-                f->extendedDynamicState3ColorWriteMask = keep_write_mask;
+                f->extendedDynamicState3RasterizationSamples = keep_samples;
                 f->extendedDynamicState3SampleMask = keep_sample_mask;
                 f->extendedDynamicState3AlphaToCoverageEnable = keep_a2c;
                 f->extendedDynamicState3AlphaToOneEnable = keep_a2o;
                 f->extendedDynamicState3LogicOpEnable = keep_logic;
                 f->extendedDynamicState3ColorBlendEnable = keep_blend;
                 f->extendedDynamicState3ColorBlendEquation = keep_equation;
+                f->extendedDynamicState3ColorWriteMask = keep_write_mask;
+                f->extendedDynamicState3RasterizationStream = keep_stream;
+                f->extendedDynamicState3DepthClipEnable = keep_depth_clip;
+                f->extendedDynamicState3SampleLocationsEnable = keep_sl_enable;
+                f->extendedDynamicState3ProvokingVertexMode = keep_pv;
+                f->extendedDynamicState3LineRasterizationMode = keep_line_mode;
+                f->extendedDynamicState3LineStippleEnable = keep_line_stipple;
+                f->extendedDynamicState3DepthClipNegativeOneToOne = keep_neg_one;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT: {

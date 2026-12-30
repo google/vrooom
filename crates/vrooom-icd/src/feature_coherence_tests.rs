@@ -121,6 +121,7 @@ const FEATURE_STRUCTS: &[FeatureStruct] = &[
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT, &["VK_EXT_primitive_topology_list_restart"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT, &["VK_EXT_4444_formats"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT, &["VK_EXT_depth_clip_control"]),
+    ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT, &["VK_EXT_depth_clip_enable"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT, &["VK_EXT_custom_border_color"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT, &["VK_EXT_border_color_swizzle"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, &["VK_EXT_extended_dynamic_state"]),

@@ -650,19 +650,35 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
         }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceExtendedDynamicState3FeaturesEXT>(node);
-            // Only the wired subset is advertised; every other EDS3 bit stays FALSE.
+            // Every non-tessellation, non-conservative-raster, non-advanced-blend, non-NV bit.
             f.extendedDynamicState3DepthClampEnable = sys::VK_TRUE;
             f.extendedDynamicState3PolygonMode = sys::VK_TRUE;
-            f.extendedDynamicState3ColorWriteMask = sys::VK_TRUE;
+            f.extendedDynamicState3RasterizationSamples = sys::VK_TRUE;
             f.extendedDynamicState3SampleMask = sys::VK_TRUE;
             f.extendedDynamicState3AlphaToCoverageEnable = sys::VK_TRUE;
             f.extendedDynamicState3AlphaToOneEnable = sys::VK_TRUE;
             f.extendedDynamicState3LogicOpEnable = sys::VK_TRUE;
             f.extendedDynamicState3ColorBlendEnable = sys::VK_TRUE;
             f.extendedDynamicState3ColorBlendEquation = sys::VK_TRUE;
+            f.extendedDynamicState3ColorWriteMask = sys::VK_TRUE;
+            f.extendedDynamicState3RasterizationStream = sys::VK_TRUE;
+            f.extendedDynamicState3DepthClipEnable = sys::VK_TRUE;
+            f.extendedDynamicState3SampleLocationsEnable = sys::VK_TRUE;
+            f.extendedDynamicState3ProvokingVertexMode = sys::VK_TRUE;
+            f.extendedDynamicState3LineRasterizationMode = sys::VK_TRUE;
+            f.extendedDynamicState3LineStippleEnable = sys::VK_TRUE;
+            f.extendedDynamicState3DepthClipNegativeOneToOne = sys::VK_TRUE;
             feat_end!(
                 sys::VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
                 extendedDynamicState3ShadingRateImageEnable
+            )
+        }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceDepthClipEnableFeaturesEXT>(node);
+            f.depthClipEnable = sys::VK_TRUE;
+            feat_end!(
+                sys::VkPhysicalDeviceDepthClipEnableFeaturesEXT,
+                depthClipEnable
             )
         }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT => {
