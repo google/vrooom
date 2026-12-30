@@ -1024,6 +1024,9 @@ impl CpTokenSink<'_> {
                 let has_feedback_loop = color_feedback || ds_feedback;
                 if non_identity_locs || has_feedback_loop {
                     if self.state.gpu_work_dirty
+                        || self.state.cp_dirty_count > 0
+                        || self.state.cp_published_since_wake > 0
+                        || self.shared.graphics_arena.screen_cache.has_dirty()
                         || self.shared.graphics_arena.fast_clear.color.is_active()
                         || (ds_feedback && self.shared.graphics_arena.fast_clear.depth.is_active())
                     {
@@ -1091,314 +1094,32 @@ impl CpTokenSink<'_> {
                 // Populate GraphicsDrawState IN-PLACE inside the pre-allocated arena slot (0 stack copy!).
                 let t_desc = if stats_on { Some(Instant::now()) } else { None };
                 let dp: *const DescriptorTable = unsafe {
+                    self.populate_graphics_draw_state_slot(
+                        state_slot,
+                        self.state.current_view_index,
+                        &pipe,
+                        non_identity_locs,
+                        eff_color_locs,
+                        eff_blend_constants,
+                        eff_stipple_enable,
+                        eff_stipple_factor,
+                        eff_stipple_pattern,
+                        eff_logic_op,
+                        eff_depth_test,
+                        eff_depth_write,
+                        eff_depth_cmp,
+                        eff_stencil_test,
+                        eff_stencil_front,
+                        eff_stencil_back,
+                        &active_vps,
+                        wave_width,
+                        is_line_draw,
+                        eff_line_rasterization_mode,
+                        eff_rasterization_samples,
+                        color_feedback,
+                        ds_feedback,
+                    );
                     let dst_state = self.shared.graphics_arena.state_mut(state_slot);
-                    dst_state.pipeline = Some(Arc::clone(&pipe));
-                    let has_refs = if pipe.is_descriptor_buffer {
-                        let db_refs = self.populate_db_descriptor_table(
-                            &self.state.gfx_db_sets,
-                            &self.state.gfx_db_embedded,
-                            &pipe.db_immutable_samplers,
-                            &mut dst_state.descriptors,
-                            &mut dst_state.db_embedded_refs,
-                        );
-                        let push_refs = if self.state.push_desc_mask_gfx != 0 {
-                            const EMPTY_SETS: [GenHandle; MAX_DESCRIPTOR_SETS] =
-                                [GenHandle::NULL; MAX_DESCRIPTOR_SETS];
-                            self.populate_descriptor_table(
-                                &EMPTY_SETS,
-                                &self.state.bound_graphics_dyn_offsets,
-                                self.state.push_desc_mask_gfx,
-                                &self.state.push_desc_gfx,
-                                &mut dst_state.descriptors,
-                                &mut dst_state.populated_buf_masks,
-                                &mut dst_state.populated_img_masks,
-                                &mut dst_state.populated_samp_masks,
-                                &mut dst_state.ext_desc_refs,
-                                &mut dst_state.ext_dyn_page0,
-                                &mut dst_state.inline_ubo_refs,
-                            )
-                        } else {
-                            clear_populated_traditional_descriptors(
-                                &mut dst_state.descriptors,
-                                &mut dst_state.populated_buf_masks,
-                                &mut dst_state.populated_img_masks,
-                                &mut dst_state.populated_samp_masks,
-                                &mut dst_state.ext_desc_refs,
-                                &mut dst_state.inline_ubo_refs,
-                            );
-                            false
-                        };
-                        db_refs || push_refs
-                    } else {
-                        clear_db_descriptors(
-                            &mut dst_state.descriptors,
-                            &mut dst_state.db_embedded_refs,
-                        );
-                        self.populate_descriptor_table(
-                            &self.state.bound_graphics_sets,
-                            &self.state.bound_graphics_dyn_offsets,
-                            self.state.push_desc_mask_gfx,
-                            &self.state.push_desc_gfx,
-                            &mut dst_state.descriptors,
-                            &mut dst_state.populated_buf_masks,
-                            &mut dst_state.populated_img_masks,
-                            &mut dst_state.populated_samp_masks,
-                            &mut dst_state.ext_desc_refs,
-                            &mut dst_state.ext_dyn_page0,
-                            &mut dst_state.inline_ubo_refs,
-                        )
-                    };
-                    if has_refs {
-                        self.state.gfx_has_desc_refs = true;
-                        self.state.gfx_desc_ref_hwm =
-                            self.state.gfx_desc_ref_hwm.max(state_slot + 1);
-                    }
-                    let view_idx = self.state.current_view_index;
-                    let view_ord = self.state.current_view_ord;
-                    dst_state.view_index = view_idx;
-                    dst_state.push_constants = self.state.push_constants;
-                    dst_state.push_constants_size = self.state.push_constants_size;
-                    let eff_active_depth_enabled = self.state.active_depth_enabled
-                        && (!pipe.is_dynamic_rendering || pipe.dyn_has_depth_format);
-                    let eff_active_stencil_enabled = self.state.active_stencil_enabled
-                        && (!pipe.is_dynamic_rendering || pipe.dyn_has_stencil_format);
-                    let eff_has_ds = eff_active_depth_enabled || eff_active_stencil_enabled;
-                    dst_state.depth_target = if !eff_has_ds {
-                        ActiveAttachment::default()
-                    } else if view_idx == 0 {
-                        self.state.active_depth
-                    } else {
-                        offset_attachment_layer(&self.state.active_depth, view_idx)
-                    };
-                    dst_state.blend_constants = eff_blend_constants;
-                    dst_state.line_stipple_enable = eff_stipple_enable;
-                    dst_state.line_stipple_factor = eff_stipple_factor.max(1);
-                    dst_state.line_stipple_pattern = eff_stipple_pattern;
-                    dst_state.logic_op_enable = self.effective_logic_op_enable(&pipe);
-                    dst_state.logic_op = eff_logic_op;
-                    dst_state.depth_test_enable = eff_depth_test && eff_active_depth_enabled;
-                    dst_state.depth_write_enable = eff_depth_write && eff_active_depth_enabled;
-                    dst_state.depth_compare_op = eff_depth_cmp;
-                    dst_state.depth_bounds = if eff_active_depth_enabled {
-                        self.effective_depth_bounds(pipe.as_ref())
-                    } else {
-                        DepthBounds::DISABLED
-                    };
-                    dst_state.stencil_test_enable = eff_stencil_test && eff_active_stencil_enabled;
-                    dst_state.stencil_front = eff_stencil_front;
-                    dst_state.stencil_back = eff_stencil_back;
-                    (
-                        dst_state.occlusion_query_counter,
-                        dst_state.occlusion_query_pool,
-                    ) = if let Some((ref qp, qidx)) = self.state.active_occlusion_query {
-                        let qi = (qidx + view_ord) as usize;
-                        if qi < qp.values.len() {
-                            (&qp.values[qi] as *const AtomicU64, Some(Arc::clone(qp)))
-                        } else {
-                            (core::ptr::null(), None)
-                        }
-                    } else {
-                        (core::ptr::null(), None)
-                    };
-                    (
-                        dst_state.fs_invocations_counter,
-                        dst_state.fs_invocations_pool,
-                    ) = if let Some((ref qp, qidx)) = self.state.active_pipe_stats_query {
-                        match qp.stat_counter(
-                            qidx + view_ord,
-                            sys::VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT,
-                        ) {
-                            Some(c) => (c as *const AtomicU64, Some(Arc::clone(qp))),
-                            None => (core::ptr::null(), None),
-                        }
-                    } else {
-                        (core::ptr::null(), None)
-                    };
-                    dst_state.early_z_fn =
-                        if !dst_state.depth_target.ptr.is_null() && eff_active_depth_enabled {
-                            Some(resolve_early_z_fn(
-                                dst_state.depth_target.format,
-                                eff_depth_cmp,
-                            ))
-                        } else {
-                            None
-                        };
-                    dst_state.ds_wave_fn = if !dst_state.depth_target.ptr.is_null() {
-                        resolve_ds_wave_fn(
-                            dst_state.depth_target.format,
-                            dst_state.depth_test_enable,
-                            dst_state.depth_write_enable,
-                            eff_depth_cmp,
-                            dst_state.stencil_test_enable,
-                        )
-                    } else {
-                        None
-                    };
-                    dst_state.rt_wave_fns = [None; MAX_COLOR_ATTACHMENTS];
-                    dst_state.rt_tile_fns = [None; MAX_COLOR_ATTACHMENTS];
-                    dst_state.depth_cache_disabled =
-                        self.state.active_depth_cache_disabled || ds_feedback;
-                    let eff_blends = self.effective_color_blends(&pipe);
-                    let eff_multisample = self.effective_multisample(&pipe);
-                    let color_att_used = |att_i: usize| -> bool {
-                        !pipe.is_dynamic_rendering
-                            || (pipe.dyn_color_format_mask & (1u8 << att_i)) != 0
-                    };
-                    if non_identity_locs {
-                        let locs = eff_color_locs.unwrap();
-                        dst_state.color_targets =
-                            [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
-                        dst_state.color_blends =
-                            [crate::graphics::ColorBlendState::default(); MAX_COLOR_ATTACHMENTS];
-                        dst_state.color_cache_plans =
-                            [ColorCachePlan::UNCACHED; MAX_COLOR_ATTACHMENTS];
-                        let att_cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
-                        let mut max_loc = 0usize;
-                        for att_i in 0..att_cnt {
-                            if !color_att_used(att_i) {
-                                continue;
-                            }
-                            let loc = locs[att_i];
-                            if loc != sys::VK_ATTACHMENT_UNUSED as u32
-                                && (loc as usize) < MAX_COLOR_ATTACHMENTS
-                            {
-                                let dst_rt = loc as usize;
-                                dst_state.color_targets[dst_rt] = if view_idx == 0 {
-                                    self.state.active_colors[att_i]
-                                } else {
-                                    offset_attachment_layer(
-                                        &self.state.active_colors[att_i],
-                                        view_idx,
-                                    )
-                                };
-                                dst_state.color_blends[dst_rt] = eff_blends[att_i];
-                                max_loc = max_loc.max(dst_rt + 1);
-                            }
-                        }
-                        dst_state.color_target_count = max_loc;
-                        for rt in 0..max_loc {
-                            if !dst_state.color_targets[rt].ptr.is_null() {
-                                dst_state.rt_wave_fns[rt] = Some(resolve_rt_wave_fn(
-                                    dst_state.color_targets[rt].format,
-                                    &dst_state.color_blends[rt],
-                                    dst_state.logic_op_enable,
-                                ));
-                            }
-                        }
-                    } else {
-                        let rt_cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
-                        dst_state.color_targets =
-                            [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
-                        dst_state.color_blends = eff_blends;
-                        dst_state.color_target_count = self.state.active_color_count;
-                        dst_state.color_cache_plans =
-                            [ColorCachePlan::UNCACHED; MAX_COLOR_ATTACHMENTS];
-                        for rt in 0..rt_cnt {
-                            if !color_att_used(rt) {
-                                continue;
-                            }
-                            dst_state.color_targets[rt] = if view_idx == 0 {
-                                self.state.active_colors[rt]
-                            } else {
-                                offset_attachment_layer(&self.state.active_colors[rt], view_idx)
-                            };
-                            if !color_feedback {
-                                dst_state.color_cache_plans[rt] =
-                                    self.state.active_color_cache_plans[rt];
-                            }
-                            if !dst_state.color_targets[rt].ptr.is_null() {
-                                dst_state.rt_wave_fns[rt] = Some(resolve_rt_wave_fn(
-                                    dst_state.color_targets[rt].format,
-                                    &dst_state.color_blends[rt],
-                                    dst_state.logic_op_enable,
-                                ));
-                                if dst_state.color_cache_plans[rt].is_cached()
-                                    && !dst_state.color_cache_plans[rt].is_msaa
-                                {
-                                    dst_state.rt_tile_fns[rt] = resolve_rt_tile_fn(
-                                        dst_state.color_targets[rt].format,
-                                        &dst_state.color_blends[rt],
-                                        dst_state.logic_op_enable,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    let (mut eff_sample_locs, mut sample_locs_custom) =
-                        self.resolve_draw_sample_locations(&pipe);
-                    if is_line_draw
-                        && eff_line_rasterization_mode == 2
-                        && eff_rasterization_samples == 4
-                    {
-                        // Vulkan §25.5.1.2: Bresenham lines are rasterized without multisample AA.
-                        eff_sample_locs = SampleLocations::from_f32(4, &[(0.5, 0.5); 4]);
-                        sample_locs_custom = true;
-                    }
-                    dst_state.clip_rect = active_vps.clip_rects[0];
-                    dst_state.clip_rects = active_vps.clip_rects;
-                    dst_state.viewport_count = active_vps.count as u8;
-                    dst_state.wave_width = wave_width;
-                    dst_state.disable_hiz = self.state.active_fb_layers > 1 || ds_feedback;
-                    dst_state.rasterization_samples = eff_rasterization_samples;
-                    dst_state.sample_locations = eff_sample_locs;
-                    dst_state.sample_locations_custom = sample_locs_custom;
-                    dst_state.sample_shading_enable = pipe.sample_shading_enable;
-                    dst_state.min_sample_shading = pipe.min_sample_shading;
-                    (
-                        dst_state.sample_mask,
-                        dst_state.alpha_to_coverage_enable,
-                        dst_state.alpha_to_one_enable,
-                    ) = eff_multisample;
-                    dst_state.color0_replicate_packed =
-                        !self.state.active_color0_discard_on_end || self.state.active_fb_layers > 1;
-                    dst_state.depth_replicate_packed = !self.state.active_depth_discard_on_end
-                        || !self.state.active_depth_resolve.ptr.is_null()
-                        || !self.state.active_stencil_resolve.ptr.is_null()
-                        || self.state.active_fb_layers > 1;
-                    let (c0_aliased, ds_aliased) = self.packed_attachment_aliasing();
-                    dst_state.disable_packed_table = self.state.active_fb_layers > 1
-                        || non_identity_locs
-                        || has_feedback_loop
-                        || c0_aliased
-                        || ds_aliased;
-                    let mut any_tracked_rt = false;
-                    for rt in 0..dst_state.color_target_count.min(MAX_COLOR_ATTACHMENTS) {
-                        let p = dst_state.color_targets[rt].ptr;
-                        if self.shared.graphics_arena.subpass_dirty.has_tracked_ptr(p) {
-                            if self.state.active_fb_layers == 1 && self.state.active_view_mask == 0
-                            {
-                                any_tracked_rt = true;
-                            } else {
-                                self.shared.graphics_arena.subpass_dirty.invalidate_ptr(p);
-                            }
-                        }
-                    }
-                    dst_state.track_subpass_dirty = any_tracked_rt;
-                    let ds_p = dst_state.depth_target.ptr;
-                    let stencil_may_write = dst_state.stencil_test_enable
-                        && ((dst_state.stencil_front.write_mask & 0xFF) != 0
-                            || (dst_state.stencil_back.write_mask & 0xFF) != 0);
-                    let mut track_s_dirty = false;
-                    if stencil_may_write
-                        && self
-                            .shared
-                            .graphics_arena
-                            .stencil_dirty
-                            .has_tracked_ptr(ds_p)
-                    {
-                        if self.state.active_fb_layers == 1 && self.state.active_view_mask == 0 {
-                            track_s_dirty = true;
-                        } else {
-                            self.shared
-                                .graphics_arena
-                                .stencil_dirty
-                                .invalidate_ptr(ds_p);
-                        }
-                    }
-                    dst_state.track_stencil_dirty = track_s_dirty;
-                    dst_state.subpass_inputs_use_dirty_mask =
-                        self.state.active_subpass_inputs_use_dirty_mask;
-
                     if let Some(ref gs) = pipe.gs {
                         // Keep independent VS & GS descriptor copies and retained Arcs in
                         // `vs_scratch` so multi-layer state-ring wraps can never invalidate

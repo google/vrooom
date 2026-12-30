@@ -698,14 +698,15 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
                 if (sl_enable || dyn_sl_en) && !dyn_sl {
                     let sli = &psl.sampleLocationsInfo;
                     let n = sli.sampleLocationsPerPixel.clamp(1, 4) as u8;
-                    if !sli.pSampleLocations.is_null() && sli.sampleLocationsCount > 0 {
-                        let cnt = (sli.sampleLocationsCount as usize).min(4);
+                    let cnt = (sli.sampleLocationsCount as usize).min(4);
+                    if let Some(locs) =
+                        checked_raw_slice(sli.pSampleLocations, cnt).filter(|s| !s.is_empty())
+                    {
                         let mut coords = [(0.5f32, 0.5f32); 4];
-                        for k in 0..cnt {
-                            let loc = &*sli.pSampleLocations.add(k);
-                            coords[k] = (loc.x, loc.y);
+                        for (dst, loc) in coords.iter_mut().zip(locs) {
+                            *dst = (loc.x, loc.y);
                         }
-                        sl_static = Some(SampleLocations::from_f32(n, &coords[..cnt]));
+                        sl_static = Some(SampleLocations::from_f32(n, &coords[..locs.len()]));
                     }
                 }
             }
@@ -813,7 +814,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         if color_att_locs_ci.is_some() {
             part.color_attachment_locations = color_att_locs_ci;
         }
-        if !rast_discard_static && ci.renderPass.is_null() && (!is_library || rendering.is_some()) {
+        if !rast_discard_static && ci.renderPass.is_null() {
             part.is_dynamic_rendering = true;
             if let Some(ri) = rendering {
                 let mut mask = 0u8;
@@ -1400,7 +1401,7 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
             fnv1a_update(&mut h, &[u8::from(sl_enable)]);
         }
         if !dynamic(DYN_SAMPLE_LOCATIONS_EXT)
-            && may_enable(u32::from(sl_enable), DYN_SAMPLE_LOCATIONS_ENABLE_EXT)
+            && (sl_enable || dynamic(DYN_SAMPLE_LOCATIONS_ENABLE_EXT))
         {
             if let Some(sl) = locations {
                 let info = &sl.sampleLocationsInfo;

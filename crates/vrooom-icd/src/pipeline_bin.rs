@@ -373,25 +373,9 @@ impl<'a> BinReader<'a> {
                         SAMP_SZ,
                     );
                 }
-                // Sanitize float fields so crafted pipeline binaries can never trigger NaN
-                // clamp panics on sampler LOD or anisotropy bounds.
-                sb.max_anisotropy = if sb.max_anisotropy.is_finite() {
-                    sb.max_anisotropy.clamp(1.0, 16.0)
-                } else {
-                    1.0
-                };
-                if !sb.mip_lod_bias.is_finite() {
-                    sb.mip_lod_bias = 0.0;
-                }
-                if !sb.min_lod.is_finite() {
-                    sb.min_lod = 0.0;
-                }
-                if !sb.max_lod.is_finite() {
-                    sb.max_lod = 1000.0;
-                }
-                if sb.max_lod < sb.min_lod {
-                    sb.max_lod = sb.min_lod;
-                }
+                // Sanitize POD fields so crafted pipeline binaries can never inject NaN
+                // LOD/anisotropy bounds or out-of-range reduction_mode values.
+                vrooom_jit::texture::sanitize_sampler_binding_fields(&mut sb);
                 v.push(sb);
             }
             *slot = Some(std::sync::Arc::from(v));
@@ -857,7 +841,10 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     part.dyn_color_format_mask = r.u8()?;
     part.dyn_has_depth_format = r.bool()?;
     part.dyn_has_stencil_format = r.bool()?;
-    part.feedback_loop_aspects = r.u32()?;
+    part.feedback_loop_aspects = r.u32()?
+        & (sys::VK_IMAGE_ASPECT_COLOR_BIT
+            | sys::VK_IMAGE_ASPECT_DEPTH_BIT
+            | sys::VK_IMAGE_ASPECT_STENCIL_BIT);
     part.dynamic_state_mask = r.u64()?;
     part.is_descriptor_buffer = r.bool()?;
     part.db_layout = r.db_layout()?;
@@ -998,5 +985,52 @@ mod tests {
         assert!(linked.is_dynamic_rendering);
         assert_eq!(linked.dyn_color_format_mask, 0x05);
         assert_eq!(linked.feedback_loop_aspects, sys::VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+
+    #[test]
+    fn graphics_binary_round_trips_depth_clip_and_sanitizes_crafted_fields() {
+        // Non-default explicit depth-clip state round-trips and merges from pre-raster GPL.
+        let mut pre = GraphicsPipelineLibraryPart::default();
+        pre.flags = sys::VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+        pre.has_explicit_depth_clip = true;
+        pre.depth_clip_enable = false;
+        // Crafted invalid aspect bits and crafted DB immutable sampler fields must be sanitized
+        // on deserialize.
+        pre.feedback_loop_aspects =
+            sys::VK_IMAGE_ASPECT_COLOR_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT | 0xFFFF_0000;
+        let mut bad_samp = vrooom_jit::DescriptorSamplerBinding::default();
+        bad_samp.reduction_mode = 99;
+        bad_samp.max_anisotropy = f32::NAN;
+        bad_samp.mip_lod_bias = f32::INFINITY;
+        bad_samp.min_lod = 5.0;
+        bad_samp.max_lod = 2.0;
+        pre.db_immutable_samplers[0] = Some(std::sync::Arc::from([bad_samp]));
+
+        let encoded = serialize_graphics_binary(&pre);
+        let decoded = deserialize_graphics_binary(&encoded).expect("valid graphics binary");
+        assert!(decoded.has_explicit_depth_clip);
+        assert!(!decoded.depth_clip_enable);
+        assert_eq!(
+            decoded.feedback_loop_aspects,
+            sys::VK_IMAGE_ASPECT_COLOR_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT
+        );
+        let s = decoded.db_immutable_samplers[0]
+            .as_ref()
+            .expect("db immutable sampler")[0];
+        assert_eq!(
+            s.reduction_mode,
+            vrooom_jit::SAMPLER_REDUCTION_WEIGHTED_AVERAGE
+        );
+        assert_eq!(s.max_anisotropy, 1.0);
+        assert_eq!(s.mip_lod_bias, 0.0);
+        assert_eq!(s.min_lod, 5.0);
+        assert_eq!(s.max_lod, 5.0);
+
+        let mut linked = GraphicsPipelineLibraryPart::default();
+        assert!(!linked.has_explicit_depth_clip);
+        assert!(linked.depth_clip_enable);
+        linked.merge_from(&decoded);
+        assert!(linked.has_explicit_depth_clip);
+        assert!(!linked.depth_clip_enable);
     }
 }

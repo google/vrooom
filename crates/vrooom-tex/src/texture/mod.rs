@@ -57,11 +57,11 @@ pub use quad_fast::{
     vrooom_sample_wave_fallback, vrooom_sample_wave_kill, vrooom_sample_wave_rgba8_aniso,
 };
 pub use scalar_ops::{
-    kill_tex_enabled, sanitize_db_image_copy, sanitize_db_sampler_copy, vrooom_atomic_u32,
-    vrooom_atomic_u64, vrooom_image_fetch_quad, vrooom_image_fetch_quad_nu,
-    vrooom_image_fetch_quad_nu_ptr, vrooom_image_fetch_quad_ptr, vrooom_image_gather_quad,
-    vrooom_image_gather_quad_nu, vrooom_image_gather_quad_nu_ptr, vrooom_image_gather_quad_ptr,
-    vrooom_image_query_lod_quad, vrooom_image_query_lod_quad_nu,
+    kill_tex_enabled, sanitize_db_image_copy, sanitize_db_sampler_copy,
+    sanitize_sampler_binding_fields, vrooom_atomic_u32, vrooom_atomic_u64, vrooom_image_fetch_quad,
+    vrooom_image_fetch_quad_nu, vrooom_image_fetch_quad_nu_ptr, vrooom_image_fetch_quad_ptr,
+    vrooom_image_gather_quad, vrooom_image_gather_quad_nu, vrooom_image_gather_quad_nu_ptr,
+    vrooom_image_gather_quad_ptr, vrooom_image_query_lod_quad, vrooom_image_query_lod_quad_nu,
     vrooom_image_query_lod_quad_nu_ptr, vrooom_image_query_lod_quad_ptr,
     vrooom_image_query_samples, vrooom_image_query_samples_ptr, vrooom_image_query_size,
     vrooom_image_query_size_ptr, vrooom_image_texel_ptr, vrooom_image_texel_ptr_raw,

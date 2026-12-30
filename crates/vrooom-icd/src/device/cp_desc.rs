@@ -1106,13 +1106,7 @@ impl CpTokenSink<'_> {
         &self,
         pipe: &GraphicsPipelineState,
     ) -> (SampleLocations, bool) {
-        let eff_samples = if (pipe.dynamic_state_mask & DYN_RASTERIZATION_SAMPLES_EXT) != 0 {
-            self.state
-                .dynamic_rasterization_samples
-                .unwrap_or(pipe.rasterization_samples)
-        } else {
-            pipe.rasterization_samples
-        };
+        let eff_samples = self.effective_rasterization_samples(pipe);
         let eff_sl_enable = if (pipe.dynamic_state_mask & DYN_SAMPLE_LOCATIONS_ENABLE_EXT) != 0 {
             self.state
                 .dynamic_sample_locations_enable

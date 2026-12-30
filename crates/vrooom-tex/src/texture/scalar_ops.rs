@@ -56,9 +56,7 @@ pub(super) fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 fn min_nan_safe(a: f32, b: f32) -> f32 {
     if a.is_nan() {
         b
-    } else if b.is_nan() {
-        a
-    } else if a < b {
+    } else if b.is_nan() || a < b {
         a
     } else {
         b
@@ -71,9 +69,7 @@ fn min_nan_safe(a: f32, b: f32) -> f32 {
 fn max_nan_safe(a: f32, b: f32) -> f32 {
     if a.is_nan() {
         b
-    } else if b.is_nan() {
-        a
-    } else if a > b {
+    } else if b.is_nan() || a > b {
         a
     } else {
         b
@@ -3954,15 +3950,11 @@ pub unsafe fn sanitize_db_image_copy(
     Some(img)
 }
 
-/// Hardened TOCTOU-safe stack copy + sanitization of a 64 B `VK_EXT_descriptor_buffer` sampler.
+/// Sanitize untrusted POD [`DescriptorSamplerBinding`] fields in-place so crafted descriptor
+/// buffers or `VK_KHR_pipeline_binary` payloads can never inject NaN LOD/anisotropy bounds
+/// or out-of-range `reduction_mode` values.
 #[inline]
-pub unsafe fn sanitize_db_sampler_copy(
-    raw: *const DescriptorSamplerBinding,
-) -> DescriptorSamplerBinding {
-    if raw.is_null() {
-        return DescriptorSamplerBinding::default();
-    }
-    let mut s = atomic_copy_pod(raw);
+pub fn sanitize_sampler_binding_fields(s: &mut DescriptorSamplerBinding) {
     if !s.max_anisotropy.is_finite() {
         s.max_anisotropy = 1.0;
     } else {
@@ -3983,5 +3975,17 @@ pub unsafe fn sanitize_db_sampler_copy(
     if s.reduction_mode > SAMPLER_REDUCTION_MAX {
         s.reduction_mode = SAMPLER_REDUCTION_WEIGHTED_AVERAGE;
     }
+}
+
+/// Hardened TOCTOU-safe stack copy + sanitization of a 64 B `VK_EXT_descriptor_buffer` sampler.
+#[inline]
+pub unsafe fn sanitize_db_sampler_copy(
+    raw: *const DescriptorSamplerBinding,
+) -> DescriptorSamplerBinding {
+    if raw.is_null() {
+        return DescriptorSamplerBinding::default();
+    }
+    let mut s = atomic_copy_pod(raw);
+    sanitize_sampler_binding_fields(&mut s);
     s
 }

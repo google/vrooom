@@ -2113,8 +2113,8 @@ impl<'a> WaveLowerer<'a> {
         let sm = self.fb.use_var(stay_mask_var);
         self.fb.def_var(self.exec_mask_var, sm);
         self.update_target_phis(from_label, stay_blk)?;
-        if stay_blk == lc.header_label {
-            // Conditional back-edge from continue block (e.g. do-while loop):
+        if stay_blk == lc.header_label && lc.continue_label != lc.header_label {
+            // Conditional back-edge from a separate continue block (e.g. do-while loop):
             // header phis are already updated above; clif_cont_exec jumps to clif_hdr.
         } else {
             self.emit_branch_arm(stay_blk, stop_label, Some(lc), switch_ctx)?;

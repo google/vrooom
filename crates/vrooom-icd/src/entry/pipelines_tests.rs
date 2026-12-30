@@ -2300,3 +2300,40 @@ fn color_write_disable_bits_stops_at_the_attachment_limit() {
     enables[MAX_COLOR_ATTACHMENTS] = VK_FALSE;
     assert_eq!(color_write_disable_bits(&enables), 0);
 }
+
+#[test]
+fn gpl_disabled_sample_locations_ignores_dangling_ptr_and_omitted_rendering_marks_unused() {
+    let dev = device();
+    // 1. GPL fragment-output library with sampleLocationsEnable = VK_FALSE and dangling
+    //    pSampleLocations must not dereference pSampleLocations in either key hashing or extraction.
+    let mut d = Desc::baseline();
+    d.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+    d.gpl.flags = FO;
+    d.sample_locations.sampleLocationsEnable = VK_FALSE;
+    d.sample_locations
+        .sampleLocationsInfo
+        .sampleLocationsPerPixel = VK_SAMPLE_COUNT_4_BIT;
+    d.sample_locations.sampleLocationsInfo.sampleLocationsCount = 4;
+    d.sample_points.clear();
+    let mut ms = d.ms;
+    let mut sl = d.sample_locations;
+    sl.sampleLocationsInfo.pSampleLocations = dangling();
+    ms.pNext = (&sl as *const VkPipelineSampleLocationsStateCreateInfoEXT).cast();
+    let ci = VkGraphicsPipelineCreateInfo {
+        sType: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        pNext: (&d.gpl as *const VkGraphicsPipelineLibraryCreateInfoEXT).cast(),
+        flags: VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+        pMultisampleState: &ms,
+        ..Default::default()
+    };
+    let _k = unsafe { hash_graphics_pipeline_key(dev, &ci, &[]) };
+    let (part, _) = unsafe { extract_graphics_part_uncompiled(dev, &ci, true) }.unwrap();
+    assert!(!part.sample_locations_enable);
+    assert!(part.static_sample_locations.is_none());
+    // 2. GPL fragment-output library with renderPass == NULL and omitted
+    //    VkPipelineRenderingCreateInfo must mark dynamic rendering with all attachments unused.
+    assert!(part.is_dynamic_rendering);
+    assert_eq!(part.dyn_color_format_mask, 0);
+    assert!(!part.dyn_has_depth_format);
+    assert!(!part.dyn_has_stencil_format);
+}

@@ -4243,7 +4243,7 @@ pub(super) fn classify_func_ssa(
             }
             self.path.push((from_label, 1));
             self.record_target_phi_uses(from_label, stay_blk);
-            if stay_blk != lc.header_label {
+            if stay_blk != lc.header_label || lc.continue_label == lc.header_label {
                 self.walk_branch_arm(stay_blk, stop_label, Some(lc), switch_ctx);
             }
             self.path.pop();

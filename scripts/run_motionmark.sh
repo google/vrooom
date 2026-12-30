@@ -722,7 +722,10 @@ def run_driver(drv):
         post_c2d = post_fs.get("2d_canvas")
         post_comp = post_fs.get("gpu_compositing")
         expected_substr = "VROOOM" if drv == "vrooom" else "llvmpipe"
-        if (post_vk != "enabled_on" or post_c2d != "enabled" or post_comp != "enabled"
+        post_vk_ok = (post_vk == "enabled_on") or (
+            enable_graphite and "GraphiteDawnVulkan" in post_skia
+        )
+        if (not post_vk_ok or post_c2d != "enabled" or post_comp != "enabled"
                 or expected_substr not in post_renderer or gpu_restarts > 0):
             gpu_fallback = True
             print(f"  [{drv:<8}] *** GPU CRASH / FALLBACK DETECTED (restarts={gpu_restarts}, first_at={first_crash_test}) ***", flush=True)
