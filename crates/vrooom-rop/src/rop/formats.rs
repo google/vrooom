@@ -1788,9 +1788,7 @@ fn min_nan_safe(a: f32, b: f32) -> f32 {
         } else {
             b
         }
-    } else if b.is_nan() {
-        a
-    } else if a < b {
+    } else if b.is_nan() || a < b {
         a
     } else {
         b
@@ -1805,9 +1803,7 @@ fn max_nan_safe(a: f32, b: f32) -> f32 {
         } else {
             b
         }
-    } else if b.is_nan() {
-        a
-    } else if a > b {
+    } else if b.is_nan() || a > b {
         a
     } else {
         b

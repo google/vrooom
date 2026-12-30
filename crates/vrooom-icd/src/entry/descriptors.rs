@@ -6729,7 +6729,7 @@ mod descriptor_layout_support_tests {
             pQueuePriorities: &prio,
             ..unsafe { core::mem::zeroed() }
         };
-        let db_ext = b"VK_EXT_descriptor_buffer\0".as_ptr().cast();
+        let db_ext = c"VK_EXT_descriptor_buffer".as_ptr();
         let dci_ext = sys::VkDeviceCreateInfo {
             sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             queueCreateInfoCount: 1,
@@ -6772,9 +6772,8 @@ mod descriptor_layout_support_tests {
             unsafe { VrooomDriver::create_device(pdev, &dci_ok, null(), &mut dev) },
             sys::VK_SUCCESS
         );
-        let pfn = unsafe {
-            VrooomDriver::get_device_proc_addr(dev, b"vkGetDescriptorEXT\0".as_ptr().cast())
-        };
+        let pfn =
+            unsafe { VrooomDriver::get_device_proc_addr(dev, c"vkGetDescriptorEXT".as_ptr()) };
         assert!(pfn.is_none());
 
         unsafe {

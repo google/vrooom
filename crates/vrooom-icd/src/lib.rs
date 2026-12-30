@@ -82,9 +82,10 @@ pub mod fuzz_probes {
             debug_assert!(count <= hdr.draw_count as usize);
         }
 
-        // Build up to 8 descriptor-set layout bindings (including INLINE_UNIFORM_BLOCK and
-        // variable descriptor count flags) and query `get_descriptor_set_layout_support`.
-        const DESC_TYPES: [sys::VkDescriptorType; 8] = [
+        // Build up to 8 descriptor-set layout bindings (including INLINE_UNIFORM_BLOCK,
+        // MUTABLE_EXT, descriptor-buffer flags, and variable descriptor count flags) and query
+        // `get_descriptor_set_layout_support`.
+        const DESC_TYPES: [sys::VkDescriptorType; 9] = [
             sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK,
             sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -93,10 +94,13 @@ pub mod fuzz_probes {
             sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
             sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+            sys::VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
         ];
         let n = (data.len() / 6).min(8);
         let mut bindings = [sys::VkDescriptorSetLayoutBinding::default(); 8];
         let mut flags = [0u32; 8];
+        let mut mut_type_backing = [[sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; 4]; 8];
+        let mut mut_lists = [sys::VkMutableDescriptorTypeListEXT::default(); 8];
         for i in 0..n {
             let b = &data[i * 6..i * 6 + 6];
             let dtype = DESC_TYPES[(b[0] as usize) % DESC_TYPES.len()];
@@ -114,17 +118,46 @@ pub mod fuzz_probes {
             if (b[5] & 2) != 0 {
                 flags[i] |= sys::VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
             }
+            if dtype == sys::VK_DESCRIPTOR_TYPE_MUTABLE_EXT {
+                let mcnt = ((b[5] >> 2) & 3) as usize;
+                for k in 0..mcnt {
+                    mut_type_backing[i][k] = DESC_TYPES[(b[0] as usize + k + 1) % 8];
+                }
+                mut_lists[i] = sys::VkMutableDescriptorTypeListEXT {
+                    descriptorTypeCount: mcnt as u32,
+                    pDescriptorTypes: if mcnt == 0 {
+                        core::ptr::null()
+                    } else {
+                        mut_type_backing[i].as_ptr()
+                    },
+                };
+            }
         }
+        let mut_ci = sys::VkMutableDescriptorTypeCreateInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+            pNext: core::ptr::null(),
+            mutableDescriptorTypeListCount: n as u32,
+            pMutableDescriptorTypeLists: mut_lists.as_ptr(),
+        };
         let bf_ci = sys::VkDescriptorSetLayoutBindingFlagsCreateInfo {
             sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-            pNext: core::ptr::null(),
+            pNext: (&mut_ci as *const sys::VkMutableDescriptorTypeCreateInfoEXT).cast(),
             bindingCount: n as u32,
             pBindingFlags: flags.as_ptr(),
         };
+        let mut dsl_flags = 0u32;
+        if let Some(&b0) = data.first() {
+            if (b0 & 0x20) != 0 {
+                dsl_flags |= sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+            }
+            if (b0 & 0x40) != 0 {
+                dsl_flags |= sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_HOST_ONLY_POOL_BIT_EXT;
+            }
+        }
         let dsl_ci = sys::VkDescriptorSetLayoutCreateInfo {
             sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             pNext: (&bf_ci as *const sys::VkDescriptorSetLayoutBindingFlagsCreateInfo).cast(),
-            flags: 0,
+            flags: dsl_flags,
             bindingCount: n as u32,
             pBindings: bindings.as_ptr(),
         };
@@ -149,6 +182,14 @@ pub mod fuzz_probes {
             );
         }
         core::hint::black_box((sup.supported, var_sup.maxVariableDescriptorCount));
+
+        // Exercise VK_EXT_extended_dynamic_state3 / VK_EXT_color_write_enable helpers on fuzz bytes.
+        let mut enables = [0u32; 12];
+        for (i, slot) in enables.iter_mut().enumerate() {
+            *slot = data.get(i).map_or(0, |&b| u32::from((b & 1) != 0));
+        }
+        let cwe_bits = crate::entry::color_write_disable_bits(&enables);
+        core::hint::black_box(cwe_bits);
     }
 }
 

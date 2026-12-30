@@ -14717,7 +14717,7 @@ fn f16_rtz_exact_f64_add_sub_fma_and_fast_math_subnormal_nan_parity() {
         f32::NEG_INFINITY,            // -> 0xFC00
         f32::NAN,                     // -> qNaN
         -1.9999999,                   // -> -1.9990234375 (0xBFFF)
-        3.1415927,                    // -> RTZ pi
+        core::f32::consts::PI,        // -> RTZ pi
     ];
     let mut buf = RtzBuf {
         in_h: [0x4000, 0x8001, 0x7BFF, 0x4000, 0x4A00, 0, 0, 0],
