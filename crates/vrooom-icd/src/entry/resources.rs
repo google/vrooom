@@ -745,18 +745,25 @@ impl VrooomDriver {
         {
             let (w, h, layers, fmt, usage) = if !dedicated_image.is_null() {
                 let ih = GenHandle::from_raw_handle(dedicated_image);
-                let imgs = dev.pools.images.lock().unpoisoned();
-                imgs.get(ih.slot(), ih.generation())
-                    .map(|img| {
-                        (
-                            img.width,
-                            img.height,
-                            img.array_layers,
-                            img.format,
-                            android::ahb_usage_from_vk_image_usage(0, img.usage),
-                        )
-                    })
-                    .unwrap_or((0, 0, 1, sys::VK_FORMAT_UNDEFINED, 0))
+                if ih.matches_kind(HandleKind::Image) {
+                    let imgs = dev.pools.images.lock().unpoisoned();
+                    imgs.get(ih.slot(), ih.generation())
+                        .map(|img| {
+                            (
+                                img.width,
+                                img.height,
+                                img.array_layers,
+                                img.format,
+                                android::ahb_usage_from_vk_image_usage(
+                                    0,
+                                    img.usage as sys::VkImageUsageFlags,
+                                ),
+                            )
+                        })
+                        .unwrap_or((0, 0, 1, sys::VK_FORMAT_UNDEFINED, 0))
+                } else {
+                    (0, 0, 1, sys::VK_FORMAT_UNDEFINED, 0)
+                }
             } else {
                 (0, 0, 1, sys::VK_FORMAT_UNDEFINED, 0)
             };
