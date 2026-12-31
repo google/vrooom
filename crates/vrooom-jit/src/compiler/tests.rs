@@ -21,14 +21,9 @@ use std::process::Command;
 use vrooom_rast::{ClipVertex, CullMode, FrontFace, Viewport};
 
 fn compile_glsl(ext: &str, src: &str) -> Vec<u32> {
-    let unique = format!(
-        "/tmp/vrooom_jit_test_{}_{}.{ext}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let unique = format!("/tmp/vrooom_jit_test_{}_{seq}.{ext}", std::process::id());
     let spv_path = format!("{unique}.spv");
     std::fs::write(&unique, src).unwrap();
     let status = Command::new("glslangValidator")
@@ -4154,8 +4149,13 @@ fn subgroup_16_spirv_opt_divergent_loop_and_temp_array() {
     let raw_spv = compile_glsl("comp", glsl);
     let mut variants: Vec<(&str, Vec<u32>)> = vec![("raw", raw_spv.clone())];
     if Command::new("spirv-opt").arg("--version").output().is_ok() {
-        let tmp_in = format!("/tmp/vrooom_sg_opt_in_{}.spv", std::process::id());
-        let tmp_out = format!("/tmp/vrooom_sg_opt_out_{}.spv", std::process::id());
+        static OPT_NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let opt_seq = OPT_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_in = format!("/tmp/vrooom_sg_opt_in_{}_{opt_seq}.spv", std::process::id());
+        let tmp_out = format!(
+            "/tmp/vrooom_sg_opt_out_{}_{opt_seq}.spv",
+            std::process::id()
+        );
         let bytes_in: Vec<u8> = raw_spv.iter().flat_map(|w| w.to_le_bytes()).collect();
         std::fs::write(&tmp_in, &bytes_in).unwrap();
         let st = Command::new("spirv-opt")
