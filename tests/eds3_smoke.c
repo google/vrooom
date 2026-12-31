@@ -2481,6 +2481,7 @@ int main(int argc, char** argv) {
             VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT,
             VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT,
             VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT,
+            VK_DYNAMIC_STATE_RASTERIZATION_STREAM_EXT,
             VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE_EXT,
             VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT,
             VK_DYNAMIC_STATE_LINE_RASTERIZATION_MODE_EXT,
@@ -2505,19 +2506,23 @@ int main(int argc, char** argv) {
             VkBool32 neg1;
             VkBool32 stipple_en;
             uint16_t stipple_pat;
+            uint32_t rast_stream;
             float z;
             int expect_lit;
         } ext_cases[] = {
             // Independent depthClip=FALSE with depthClamp=FALSE draws z=1.5!
-            {"eds3_depth_clip_off_clamp_off", VK_POLYGON_MODE_FILL, VK_FALSE, VK_FALSE, VK_FALSE, VK_FALSE, 0xFFFF, 1.5f, 1},
+            {"eds3_depth_clip_off_clamp_off", VK_POLYGON_MODE_FILL, VK_FALSE, VK_FALSE, VK_FALSE, VK_FALSE, 0xFFFF, 0, 1.5f, 1},
             // Independent depthClip=TRUE with depthClamp=TRUE clips out z=1.5!
-            {"eds3_depth_clip_on_clamp_on", VK_POLYGON_MODE_FILL, VK_TRUE, VK_TRUE, VK_FALSE, VK_FALSE, 0xFFFF, 1.5f, 0},
+            {"eds3_depth_clip_on_clamp_on", VK_POLYGON_MODE_FILL, VK_TRUE, VK_TRUE, VK_FALSE, VK_FALSE, 0xFFFF, 0, 1.5f, 0},
             // negativeOneToOne=FALSE clips z=-0.5; TRUE draws z=-0.5!
-            {"eds3_neg1_off_z_neg0.5", VK_POLYGON_MODE_FILL, VK_FALSE, VK_TRUE, VK_FALSE, VK_FALSE, 0xFFFF, -0.5f, 0},
-            {"eds3_neg1_on_z_neg0.5", VK_POLYGON_MODE_FILL, VK_FALSE, VK_TRUE, VK_TRUE, VK_FALSE, 0xFFFF, -0.5f, 1},
+            {"eds3_neg1_off_z_neg0.5", VK_POLYGON_MODE_FILL, VK_FALSE, VK_TRUE, VK_FALSE, VK_FALSE, 0xFFFF, 0, -0.5f, 0},
+            {"eds3_neg1_on_z_neg0.5", VK_POLYGON_MODE_FILL, VK_FALSE, VK_TRUE, VK_TRUE, VK_FALSE, 0xFFFF, 0, -0.5f, 1},
             // lineStippleEnable=TRUE with pattern 0 draws 0 pixels; FALSE draws outline!
-            {"eds3_line_stipple_on_zero", VK_POLYGON_MODE_LINE, VK_FALSE, VK_TRUE, VK_FALSE, VK_TRUE, 0x0000, 0.5f, 0},
-            {"eds3_line_stipple_off", VK_POLYGON_MODE_LINE, VK_FALSE, VK_TRUE, VK_FALSE, VK_FALSE, 0x0000, 0.5f, 1},
+            {"eds3_line_stipple_on_zero", VK_POLYGON_MODE_LINE, VK_FALSE, VK_TRUE, VK_FALSE, VK_TRUE, 0x0000, 0, 0.5f, 0},
+            {"eds3_line_stipple_off", VK_POLYGON_MODE_LINE, VK_FALSE, VK_TRUE, VK_FALSE, VK_FALSE, 0x0000, 0, 0.5f, 1},
+            // Non-GS implicit stream 0 discarded when dynamic rasterizationStream != 0!
+            {"eds3_rast_stream_1_mismatch", VK_POLYGON_MODE_FILL, VK_FALSE, VK_TRUE, VK_FALSE, VK_FALSE, 0xFFFF, 1, 0.5f, 0},
+            {"eds3_rast_stream_0_match", VK_POLYGON_MODE_FILL, VK_FALSE, VK_TRUE, VK_FALSE, VK_FALSE, 0xFFFF, 0, 0.5f, 1},
         };
         VkRenderingAttachmentInfo c_att = {
             .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -2563,6 +2568,7 @@ int main(int argc, char** argv) {
             pfn_set_depth_clip(cb, ext_cases[ci_idx].clip);
             pfn_set_neg_one(cb, ext_cases[ci_idx].neg1);
             pfn_set_rast_samples(cb, VK_SAMPLE_COUNT_1_BIT);
+            pfn_set_rast_stream(cb, ext_cases[ci_idx].rast_stream);
             pfn_set_sl_enable(cb, VK_FALSE);
             pfn_set_provoking(cb, VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
             pfn_set_line_mode(cb, VK_LINE_RASTERIZATION_MODE_BRESENHAM);

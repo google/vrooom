@@ -2389,15 +2389,19 @@ impl VrooomDriver {
         }
 
         #[inline]
+        fn declared_inline(ds: &DescriptorSetState, slot: usize, kind: u8) -> bool {
+            (kind & DESC_KIND_INLINE) != 0
+                || ((kind & DESC_KIND_BUF) != 0
+                    && slot < MAX_BINDINGS_PER_SET
+                    && (ds.inline_declared_mask & (1u16 << slot)) != 0)
+        }
+
+        #[inline]
         fn apply_desc_copy(
             src_ref: &DescriptorSetState,
             dst: &mut DescriptorSetState,
             c: &sys::VkCopyDescriptorSet,
         ) {
-            #[inline]
-            fn declared_inline(ds: &DescriptorSetState, slot: usize) -> bool {
-                slot < MAX_BINDINGS_PER_SET && (ds.inline_declared_mask & (1u16 << slot)) != 0
-            }
             let fast_linear = src_ref.ext.is_none()
                 && dst.ext.is_none()
                 && src_ref.ext_bindings.is_none()
@@ -2423,8 +2427,8 @@ impl VrooomDriver {
             }
             let (s0, s0_kind) = src_ref.map_binding_with_kind(c.srcBinding, 0);
             let (d0, d0_kind) = dst.map_binding_with_kind(c.dstBinding, 0);
-            let s_inline = (s0_kind & DESC_KIND_INLINE) != 0 || declared_inline(src_ref, s0);
-            let d_inline = (d0_kind & DESC_KIND_INLINE) != 0 || declared_inline(dst, d0);
+            let s_inline = declared_inline(src_ref, s0, s0_kind);
+            let d_inline = declared_inline(dst, d0, d0_kind);
             if s_inline || d_inline {
                 // Inline uniform block contents are owned bytes, not a raw buffer pointer.
                 if !(s_inline && d_inline) {
@@ -2483,11 +2487,7 @@ impl VrooomDriver {
                 if s_idx >= src_cap || d_idx >= dst_cap {
                     break;
                 }
-                if (s_kind & DESC_KIND_INLINE) != 0
-                    || (d_kind & DESC_KIND_INLINE) != 0
-                    || ((eff_kind & DESC_KIND_BUF) != 0
-                        && (declared_inline(src_ref, s_idx) || declared_inline(dst, d_idx)))
-                {
+                if declared_inline(src_ref, s_idx, s_kind) || declared_inline(dst, d_idx, d_kind) {
                     continue;
                 }
                 dst.copy_slot_from_kind(d_idx, src_ref, s_idx, eff_kind);
@@ -2536,12 +2536,8 @@ impl VrooomDriver {
                 let mut dst_mut = dst_slot.inner.write().unpoisoned();
                 let (d0, d0_kind) = dst_mut.map_binding_with_kind(c.dstBinding, 0);
                 let (s0, s0_kind) = dst_mut.map_binding_with_kind(c.srcBinding, 0);
-                let dst_is_inline = (d0_kind & DESC_KIND_INLINE) != 0
-                    || (d0 < MAX_BINDINGS_PER_SET
-                        && (dst_mut.inline_declared_mask & (1u16 << d0)) != 0);
-                let src_is_inline = (s0_kind & DESC_KIND_INLINE) != 0
-                    || (s0 < MAX_BINDINGS_PER_SET
-                        && (dst_mut.inline_declared_mask & (1u16 << s0)) != 0);
+                let dst_is_inline = declared_inline(&dst_mut, d0, d0_kind);
+                let src_is_inline = declared_inline(&dst_mut, s0, s0_kind);
                 if dst_is_inline || src_is_inline {
                     if dst_is_inline
                         && src_is_inline
@@ -2580,14 +2576,8 @@ impl VrooomDriver {
                             if s_idx >= cap || d_idx >= cap {
                                 break;
                             }
-                            if (s_kind & DESC_KIND_INLINE) != 0
-                                || (d_kind & DESC_KIND_INLINE) != 0
-                                || ((eff_kind & DESC_KIND_BUF) != 0
-                                    && ((s_idx < MAX_BINDINGS_PER_SET
-                                        && (dst_mut.inline_declared_mask & (1u16 << s_idx)) != 0)
-                                        || (d_idx < MAX_BINDINGS_PER_SET
-                                            && (dst_mut.inline_declared_mask & (1u16 << d_idx))
-                                                != 0)))
+                            if declared_inline(&dst_mut, s_idx, s_kind)
+                                || declared_inline(&dst_mut, d_idx, d_kind)
                             {
                                 continue;
                             }
@@ -6809,5 +6799,241 @@ mod descriptor_layout_support_tests {
             VrooomDriver::destroy_device(dev, null());
             VrooomDriver::destroy_instance(inst, null());
         }
+    }
+
+    #[test]
+    fn device_group_wsi_procs_require_swapchain_or_device_group() {
+        let v14 = vrooom_vk::vk_make_api_version(0, 1, 4, 0);
+        let wsi_group_procs = [
+            "vkGetDeviceGroupPresentCapabilitiesKHR",
+            "vkGetDeviceGroupSurfacePresentModesKHR",
+            "vkAcquireNextImage2KHR",
+        ];
+        // Vulkan 1.4 + VK_KHR_surface alone (e.g. implicitly enabled by a loader layer)
+        // must NOT expose device-group WSI procs when neither VK_KHR_swapchain nor
+        // VK_KHR_device_group is enabled on the device.
+        for name in wsi_group_procs {
+            assert!(
+                dispatch::lookup_device_proc::<VrooomDriver>(name, v14, |e| e == "VK_KHR_surface")
+                    .is_none(),
+                "{name} must not resolve with VK_KHR_surface alone on Vulkan 1.4"
+            );
+            assert!(
+                dispatch::lookup_device_proc::<VrooomDriver>(name, v14, |e| e
+                    == "VK_KHR_swapchain")
+                .is_some(),
+                "{name} must resolve with VK_KHR_swapchain on Vulkan 1.4"
+            );
+        }
+        assert!(dispatch::lookup_device_proc::<VrooomDriver>(
+            "vkGetDeviceGroupPresentCapabilitiesKHR",
+            v14,
+            |e| e == "VK_KHR_device_group" || e == "VK_KHR_surface"
+        )
+        .is_some());
+        // Vulkan 1.4 + VK_EXT_descriptor_buffer still exposes maintenance6 *2EXT procs.
+        assert!(dispatch::lookup_device_proc::<VrooomDriver>(
+            "vkCmdSetDescriptorBufferOffsets2EXT",
+            v14,
+            |e| e == "VK_EXT_descriptor_buffer"
+        )
+        .is_some());
+        // End-to-end via VrooomDriver::get_device_proc_addr with VK_KHR_surface on instance.
+        #[cfg(feature = "wsi")]
+        {
+            use core::ptr::{null, null_mut};
+            let surf_ext = c"VK_KHR_surface".as_ptr();
+            let app = sys::VkApplicationInfo {
+                sType: sys::VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                apiVersion: v14,
+                ..unsafe { core::mem::zeroed() }
+            };
+            let ici = sys::VkInstanceCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                pApplicationInfo: &app,
+                enabledExtensionCount: 1,
+                ppEnabledExtensionNames: &surf_ext,
+                ..unsafe { core::mem::zeroed() }
+            };
+            let mut inst = null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_instance(&ici, null(), &mut inst) },
+                sys::VK_SUCCESS
+            );
+            let mut pd = null_mut();
+            let mut n = 1u32;
+            assert_eq!(
+                unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut n, &mut pd) },
+                sys::VK_SUCCESS
+            );
+            let prio = 1.0f32;
+            let qci = sys::VkDeviceQueueCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                queueCount: 1,
+                pQueuePriorities: &prio,
+                ..unsafe { core::mem::zeroed() }
+            };
+            let dci = sys::VkDeviceCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                queueCreateInfoCount: 1,
+                pQueueCreateInfos: &qci,
+                ..unsafe { core::mem::zeroed() }
+            };
+            let mut dev = null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_device(pd, &dci, null(), &mut dev) },
+                sys::VK_SUCCESS
+            );
+            for cname in [
+                c"vkGetDeviceGroupPresentCapabilitiesKHR",
+                c"vkGetDeviceGroupSurfacePresentModesKHR",
+                c"vkAcquireNextImage2KHR",
+            ] {
+                assert!(
+                    unsafe { VrooomDriver::get_device_proc_addr(dev, cname.as_ptr()) }.is_none(),
+                    "{cname:?} must return NULL when VK_KHR_swapchain is not enabled"
+                );
+            }
+            unsafe {
+                VrooomDriver::destroy_device(dev, null());
+                VrooomDriver::destroy_instance(inst, null());
+            }
+        }
+    }
+
+    #[test]
+    fn descriptor_copy_image_at_slot0_does_not_collide_with_inline_ubo_slot0() {
+        use core::ptr::{null, null_mut};
+        let dev = Device::new();
+        let raw_dev = unsafe { &*(dev.device as *const VrooomDevice) };
+
+        // Binding 0 is an inline UBO (buffer plane slot 0 -> inline_declared_mask bit 0).
+        // Total slots > 16 triggers split per-plane `ext_bindings` (matching CTS `mix_array1`):
+        // Binding 1 is a combined image sampler array (image/sampler plane slots 0..3 -> ALSO slot 0!).
+        // Binding 2 is a second combined image sampler array (image/sampler plane slots 3..17).
+        let (layout, _) = dev.layout(
+            &[
+                (INLINE, 16),
+                (sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3),
+                (sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 14),
+            ],
+            false,
+        );
+        let (_, set0) = dev.allocate_set(layout, None);
+        let (_, set1) = dev.allocate_set(layout, None);
+        dev.write_inline(set0, [0x11, 0x22, 0x33, 0x44]);
+        dev.write_inline(set1, [0x55, 0x66, 0x77, 0x88]);
+
+        // Create a real VkSampler and write it into set0 binding 1 element 1.
+        let sci = sys::VkSamplerCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            magFilter: sys::VK_FILTER_LINEAR,
+            minFilter: sys::VK_FILTER_LINEAR,
+            addressModeU: sys::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let mut sampler = null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_sampler(dev.device, &sci, null(), &mut sampler) },
+            sys::VK_SUCCESS
+        );
+        let ii = sys::VkDescriptorImageInfo {
+            sampler,
+            imageView: null_mut(),
+            imageLayout: sys::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        let w = sys::VkWriteDescriptorSet {
+            sType: sys::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            dstSet: set0,
+            dstBinding: 1,
+            dstArrayElement: 1,
+            descriptorCount: 1,
+            descriptorType: sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            pImageInfo: &ii,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { VrooomDriver::update_descriptor_sets(dev.device, 1, &w, 0, null()) };
+
+        // 1. Self-copy: set0 binding 1[1] -> set0 binding 2[2] (src base slot == 0).
+        // 2. Cross-set copy: set0 binding 1[1] -> set1 binding 1[0] (src & dst base slot == 0).
+        let copies = [
+            sys::VkCopyDescriptorSet {
+                sType: sys::VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+                srcSet: set0,
+                srcBinding: 1,
+                srcArrayElement: 1,
+                dstSet: set0,
+                dstBinding: 2,
+                dstArrayElement: 2,
+                descriptorCount: 1,
+                ..unsafe { core::mem::zeroed() }
+            },
+            sys::VkCopyDescriptorSet {
+                sType: sys::VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+                srcSet: set0,
+                srcBinding: 1,
+                srcArrayElement: 1,
+                dstSet: set1,
+                dstBinding: 1,
+                dstArrayElement: 0,
+                descriptorCount: 1,
+                ..unsafe { core::mem::zeroed() }
+            },
+        ];
+        unsafe {
+            VrooomDriver::update_descriptor_sets(
+                dev.device,
+                0,
+                null(),
+                copies.len() as u32,
+                copies.as_ptr(),
+            );
+        }
+
+        let check_sampler = |set_raw: sys::VkDescriptorSet, slot_idx: usize, label: &str| {
+            let h = GenHandle::from_raw_handle(set_raw);
+            let slot = unsafe {
+                raw_dev
+                    .pools
+                    .desc_sets
+                    .get_ref_lockfree(h.slot(), h.generation())
+                    .unwrap()
+            };
+            let guard = slot.inner.read().unpoisoned();
+            assert_eq!(guard.inline_declared_mask, 1);
+            assert_eq!(guard.map_binding(1, 0), 0);
+            let samp = if let Some(ref ext) = guard.ext {
+                ext.samplers.get(slot_idx).copied().unwrap_or_default()
+            } else {
+                guard.samplers[slot_idx]
+            };
+            assert_eq!(samp.mag_filter, 1, "{label}: mag_filter must be LINEAR (1)");
+            assert_eq!(
+                samp.address_u,
+                sys::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE as u8,
+                "{label}: address_u must be CLAMP_TO_EDGE"
+            );
+        };
+        check_sampler(set0, 5, "self-copy set0 binding 2[2] (slot 5)");
+        check_sampler(set1, 0, "cross-set copy set1 binding 1[0] (slot 0)");
+
+        // Inline UBO bytes in both sets must remain untouched.
+        for (set_raw, want) in [
+            (set0, [0x11, 0x22, 0x33, 0x44]),
+            (set1, [0x55, 0x66, 0x77, 0x88]),
+        ] {
+            let h = GenHandle::from_raw_handle(set_raw);
+            let slot = unsafe {
+                raw_dev
+                    .pools
+                    .desc_sets
+                    .get_ref_lockfree(h.slot(), h.generation())
+                    .unwrap()
+            };
+            let guard = slot.inner.read().unpoisoned();
+            assert_eq!(&guard.inline_ubo.as_ref().unwrap()[0..4], &want);
+        }
+
+        unsafe { VrooomDriver::destroy_sampler(dev.device, sampler, null()) };
     }
 }

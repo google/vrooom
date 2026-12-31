@@ -859,7 +859,9 @@ impl CpTokenSink<'_> {
             }
             return;
         }
-        let skip_rast = eff_rasterizer_discard || all_clips_empty;
+        let non_gs_stream_discard =
+            pipe.gs.is_none() && self.effective_rasterization_stream(&pipe) != 0;
+        let skip_rast = eff_rasterizer_discard || non_gs_stream_discard || all_clips_empty;
 
         let depth_res_r = match self.state.active_depth.format {
             sys::VK_FORMAT_D16_UNORM | sys::VK_FORMAT_D16_UNORM_S8_UINT => 1.0 / 65_535.0,
@@ -1308,7 +1310,7 @@ impl CpTokenSink<'_> {
                     sys::VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT,
                     ia_verts,
                 );
-                if pipe.gs.is_none() && !eff_rasterizer_discard {
+                if pipe.gs.is_none() && !eff_rasterizer_discard && !non_gs_stream_discard {
                     qp.add_stat(
                         qi,
                         sys::VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT,
