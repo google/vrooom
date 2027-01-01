@@ -2803,7 +2803,7 @@ impl<'a> WaveLowerer<'a> {
             let empty_ptr = self
                 .fb
                 .ins()
-                .iconst(self.ptr_ty, EMPTY_BUF_PAGE.as_ptr() as usize as i64);
+                .symbol_value(self.ptr_ty, self.math.empty_buf_page);
             let safe_ptr = self.fb.ins().select(ok, elem_addr, empty_ptr);
             let raw_as = self
                 .fb
@@ -2901,7 +2901,7 @@ impl<'a> WaveLowerer<'a> {
             let empty_ptr = self
                 .fb
                 .ins()
-                .iconst(self.ptr_ty, EMPTY_BUF_PAGE.as_ptr() as usize as i64);
+                .symbol_value(self.ptr_ty, self.math.empty_buf_page);
             let safe_ptr = self.fb.ins().select(ok, elem_addr, empty_ptr);
             let ro_db = MemFlagsData::new()
                 .with_notrap()
@@ -3019,7 +3019,7 @@ impl<'a> WaveLowerer<'a> {
         let empty_dir = self
             .fb
             .ins()
-            .iconst(self.ptr_ty, empty_buf_dir_ptr() as usize as i64);
+            .symbol_value(self.ptr_ty, self.math.empty_buf_dir);
         let safe_dir = self.fb.ins().select(has_ext, ext_dir, empty_dir);
         let safe_page_idx = self.fb.ins().select(has_ext, page_idx, zero_i);
         let page_ptr_idx = if self.ptr_ty == types::I64 {
@@ -3330,7 +3330,7 @@ impl<'a> WaveLowerer<'a> {
         let zero_page_ptr = self
             .fb
             .ins()
-            .iconst(self.ptr_ty, ZERO_UBO_PAGE.0.as_ptr() as usize as i64);
+            .symbol_value(self.ptr_ty, self.math.zero_ubo_page);
 
         for lane in 0..4u8 {
             let off_i32 = self.fb.ins().extractlane(byte_offset_v, lane);
@@ -3577,7 +3577,7 @@ impl<'a> WaveLowerer<'a> {
                 let zero_page_ptr = self
                     .fb
                     .ins()
-                    .iconst(self.ptr_ty, ZERO_UBO_PAGE.0.as_ptr() as usize as i64);
+                    .symbol_value(self.ptr_ty, self.math.zero_ubo_page);
                 let u_addr = self.fb.ins().iadd(base_ptr, o0_eff);
                 let safe_u_ptr = self.fb.ins().select(u_in_b, u_addr, zero_page_ptr);
                 let u_scalar = self.emit_mem_load_at(safe_u_ptr, kind);
@@ -3679,7 +3679,7 @@ impl<'a> WaveLowerer<'a> {
                 let zero_page_ptr = self
                     .fb
                     .ins()
-                    .iconst(self.ptr_ty, ZERO_UBO_PAGE.0.as_ptr() as usize as i64);
+                    .symbol_value(self.ptr_ty, self.math.zero_ubo_page);
                 let u_addr = self.fb.ins().iadd(base_ptr, o0_eff);
                 let safe_u_ptr = self.fb.ins().select(u_in_b, u_addr, zero_page_ptr);
                 let u_scalar = self.emit_mem_load_at(safe_u_ptr, kind);
@@ -3866,7 +3866,7 @@ impl<'a> WaveLowerer<'a> {
                 let zero_page_ptr = self
                     .fb
                     .ins()
-                    .iconst(self.ptr_ty, ZERO_UBO_PAGE.0.as_ptr() as usize as i64);
+                    .symbol_value(self.ptr_ty, self.math.zero_ubo_page);
                 let u_addr = self.fb.ins().iadd(base_ptr, o0_eff);
                 let safe_u_ptr = self.fb.ins().select(u_in_b, u_addr, zero_page_ptr);
                 let u_scalar = self.emit_mem_load_at(safe_u_ptr, kind);
@@ -4699,7 +4699,7 @@ impl<'a> WaveLowerer<'a> {
         let zero_page_ptr = self
             .fb
             .ins()
-            .iconst(self.ptr_ty, ZERO_UBO_PAGE.0.as_ptr() as usize as i64);
+            .symbol_value(self.ptr_ty, self.math.zero_ubo_page);
 
         for lane in 0..4u8 {
             let m_lane = self.fb.ins().extractlane(mask, lane);

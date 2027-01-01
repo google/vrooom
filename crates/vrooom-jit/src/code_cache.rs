@@ -64,7 +64,7 @@ use crate::sampler_jit::SampleSiteDesc;
 /// Binary format version for [`SerializedCompiledStage`].
 pub const CODE_CACHE_FORMAT_VERSION: u32 = 1;
 /// ABI version bumped whenever JIT calling convention or runtime ABI changes incompatibly.
-pub const CODE_CACHE_ABI_VERSION: u32 = 1;
+pub const CODE_CACHE_ABI_VERSION: u32 = 2;
 
 /// Hard bounds enforced while decoding untrusted or corrupted stage blobs.
 pub const MAX_STAGE_RO_DATA: usize = 64;
@@ -741,11 +741,20 @@ impl StageCapture {
                         }
                     } else {
                         let did = DataId::from_name(&rel.name);
-                        let Some(&didx) = self.local_data_map.get(&did) else {
-                            self.failed = true;
-                            return;
-                        };
-                        SerializedRelocTarget::LocalData(didx)
+                        if let Some(&didx) = self.local_data_map.get(&did) {
+                            SerializedRelocTarget::LocalData(didx)
+                        } else {
+                            let ddecl = decls.get_data_decl(did);
+                            let Some(sym_name) = ddecl.name.as_deref() else {
+                                self.failed = true;
+                                return;
+                            };
+                            let Some(sidx) = runtime_sym_index_by_name(sym_name) else {
+                                self.failed = true;
+                                return;
+                            };
+                            SerializedRelocTarget::RuntimeSym(sidx)
+                        }
                     }
                 }
                 ModuleRelocTarget::FunctionOffset(fid, off) => {
@@ -2555,6 +2564,44 @@ mod tests {
             rel_fs.fast_persp_nodepth_fn.is_some()
         );
         assert_eq!(compiled_fs.fast_color_source, rel_fs.fast_color_source);
+
+        // Regression test: serialized machine code must NEVER embed raw process-local ASLR
+        // addresses of static sentinel pages/directories (ZERO_UBO_PAGE, EMPTY_*_PAGE/DIR).
+        // Every reference must go through `SerializedRelocTarget::RuntimeSym` so cached
+        // VkPipelineCache blobs relink cleanly in subsequent processes under ASLR.
+        let sentinel_addrs: [usize; 7] = [
+            crate::compiler::ZERO_UBO_PAGE.0.as_ptr() as usize,
+            vrooom_tex::abi::EMPTY_BUF_PAGE.as_ptr() as usize,
+            vrooom_tex::abi::EMPTY_BUF_DIR.as_ptr() as usize,
+            vrooom_tex::abi::EMPTY_IMG_PAGE.as_ptr() as usize,
+            vrooom_tex::abi::EMPTY_IMG_DIR.as_ptr() as usize,
+            vrooom_tex::abi::EMPTY_SAMP_PAGE.as_ptr() as usize,
+            vrooom_tex::abi::EMPTY_SAMP_DIR.as_ptr() as usize,
+        ];
+        let mut saw_runtime_data_reloc = false;
+        for f in &decoded.funcs {
+            for &addr in &sentinel_addrs {
+                let needle = (addr as u64).to_le_bytes();
+                assert!(
+                    !f.code.windows(8).any(|w| w == needle),
+                    "raw process address 0x{addr:x} leaked into serialized JIT machine code!"
+                );
+            }
+            for r in &f.relocs {
+                if let SerializedRelocTarget::RuntimeSym(idx) = r.target {
+                    let sym_name = all_runtime_symbols()[idx as usize].0;
+                    if sym_name.starts_with("vrooom_zero_ubo_")
+                        || sym_name.starts_with("vrooom_empty_")
+                    {
+                        saw_runtime_data_reloc = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_runtime_data_reloc,
+            "expected at least one RuntimeSym data relocation for sentinel page/dir"
+        );
     }
 
     #[cfg(feature = "hardened")]

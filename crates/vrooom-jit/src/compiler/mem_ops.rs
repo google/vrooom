@@ -2429,7 +2429,7 @@ impl<'a> WaveLowerer<'a> {
         let zero_page_ptr = self
             .fb
             .ins()
-            .iconst(self.ptr_ty, ZERO_UBO_PAGE.0.as_ptr() as usize as i64);
+            .symbol_value(self.ptr_ty, self.math.zero_ubo_page);
         let mut out = Vec::new();
         self.emit_uniform_ro_load_typed(
             base_ptr,
@@ -2671,7 +2671,7 @@ impl<'a> WaveLowerer<'a> {
         let zero_page_ptr = self
             .fb
             .ins()
-            .iconst(self.ptr_ty, ZERO_UBO_PAGE.0.as_ptr() as usize as i64);
+            .symbol_value(self.ptr_ty, self.math.zero_ubo_page);
         let mut out = Vec::new();
         self.emit_wave_dyn_ro_load_typed(
             base_ptr,
@@ -2903,7 +2903,7 @@ impl<'a> WaveLowerer<'a> {
         let zero_page_ptr = self
             .fb
             .ins()
-            .iconst(self.ptr_ty, ZERO_UBO_PAGE.0.as_ptr() as usize as i64);
+            .symbol_value(self.ptr_ty, self.math.zero_ubo_page);
         let mut out = Vec::new();
         self.emit_uniform_ssbo_load_typed(
             base_ptr,

@@ -1501,10 +1501,14 @@ pub(crate) fn is_supported_vertex_format(format: sys::VkFormat) -> bool {
             | sys::VK_FORMAT_A8B8G8R8_SINT_PACK32
             | sys::VK_FORMAT_A2R10G10B10_UNORM_PACK32
             | sys::VK_FORMAT_A2R10G10B10_SNORM_PACK32
+            | sys::VK_FORMAT_A2R10G10B10_USCALED_PACK32
+            | sys::VK_FORMAT_A2R10G10B10_SSCALED_PACK32
             | sys::VK_FORMAT_A2R10G10B10_UINT_PACK32
             | sys::VK_FORMAT_A2R10G10B10_SINT_PACK32
             | sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32
             | sys::VK_FORMAT_A2B10G10R10_SNORM_PACK32
+            | sys::VK_FORMAT_A2B10G10R10_USCALED_PACK32
+            | sys::VK_FORMAT_A2B10G10R10_SSCALED_PACK32
             | sys::VK_FORMAT_A2B10G10R10_UINT_PACK32
             | sys::VK_FORMAT_A2B10G10R10_SINT_PACK32
             | sys::VK_FORMAT_R16_UNORM

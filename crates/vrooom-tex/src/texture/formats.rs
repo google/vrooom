@@ -1226,7 +1226,8 @@ unsafe fn write_texel_fmt<const FMT: u32>(p: *mut u8, rgba: [f32; 4]) {
     match FMT {
         VK_FORMAT_R8_UNORM => *p = f32_to_u8(rgba[0]),
         VK_FORMAT_R8_SNORM => *p = f32_to_snorm8(rgba[0]),
-        VK_FORMAT_R8_UINT => *p = rgba[0].to_bits() as u8,
+        VK_FORMAT_R8_UINT => *p = rgba[0].to_bits().min(255) as u8,
+        VK_FORMAT_R8_SINT => *p = (rgba[0].to_bits() as i32).clamp(-128, 127) as i8 as u8,
         VK_FORMAT_R8_SRGB => *p = linear_to_srgb_u8(rgba[0]),
         VK_FORMAT_R8G8_UNORM => {
             *p = f32_to_u8(rgba[0]);
@@ -1237,8 +1238,12 @@ unsafe fn write_texel_fmt<const FMT: u32>(p: *mut u8, rgba: [f32; 4]) {
             *p.add(1) = f32_to_snorm8(rgba[1]);
         }
         VK_FORMAT_R8G8_UINT => {
-            *p = rgba[0].to_bits() as u8;
-            *p.add(1) = rgba[1].to_bits() as u8;
+            *p = rgba[0].to_bits().min(255) as u8;
+            *p.add(1) = rgba[1].to_bits().min(255) as u8;
+        }
+        VK_FORMAT_R8G8_SINT => {
+            *p = (rgba[0].to_bits() as i32).clamp(-128, 127) as i8 as u8;
+            *p.add(1) = (rgba[1].to_bits() as i32).clamp(-128, 127) as i8 as u8;
         }
         VK_FORMAT_R8G8_SRGB => {
             *p = linear_to_srgb_u8(rgba[0]);
@@ -1346,17 +1351,17 @@ unsafe fn write_texel_fmt<const FMT: u32>(p: *mut u8, rgba: [f32; 4]) {
             *p = f32_to_u8(rgba[3]);
         }
         VK_FORMAT_A2R10G10B10_UINT_PACK32 => {
-            let r = rgba[0].to_bits() & 0x3FF;
-            let g = rgba[1].to_bits() & 0x3FF;
-            let b = rgba[2].to_bits() & 0x3FF;
-            let a = rgba[3].to_bits() & 0x3;
+            let r = rgba[0].to_bits().min(0x3FF);
+            let g = rgba[1].to_bits().min(0x3FF);
+            let b = rgba[2].to_bits().min(0x3FF);
+            let a = rgba[3].to_bits().min(0x3);
             core::ptr::write_unaligned(p as *mut u32, b | (g << 10) | (r << 20) | (a << 30));
         }
         VK_FORMAT_A2B10G10R10_UINT_PACK32 => {
-            let r = rgba[0].to_bits() & 0x3FF;
-            let g = rgba[1].to_bits() & 0x3FF;
-            let b = rgba[2].to_bits() & 0x3FF;
-            let a = rgba[3].to_bits() & 0x3;
+            let r = rgba[0].to_bits().min(0x3FF);
+            let g = rgba[1].to_bits().min(0x3FF);
+            let b = rgba[2].to_bits().min(0x3FF);
+            let a = rgba[3].to_bits().min(0x3);
             core::ptr::write_unaligned(p as *mut u32, r | (g << 10) | (b << 20) | (a << 30));
         }
         VK_FORMAT_B8G8R8A8_SRGB => {
@@ -1366,10 +1371,16 @@ unsafe fn write_texel_fmt<const FMT: u32>(p: *mut u8, rgba: [f32; 4]) {
             *p.add(3) = f32_to_u8(rgba[3]);
         }
         VK_FORMAT_R8G8B8A8_UINT => {
-            *p = rgba[0].to_bits() as u8;
-            *p.add(1) = rgba[1].to_bits() as u8;
-            *p.add(2) = rgba[2].to_bits() as u8;
-            *p.add(3) = rgba[3].to_bits() as u8;
+            *p = rgba[0].to_bits().min(255) as u8;
+            *p.add(1) = rgba[1].to_bits().min(255) as u8;
+            *p.add(2) = rgba[2].to_bits().min(255) as u8;
+            *p.add(3) = rgba[3].to_bits().min(255) as u8;
+        }
+        VK_FORMAT_R8G8B8A8_SINT => {
+            *p = (rgba[0].to_bits() as i32).clamp(-128, 127) as i8 as u8;
+            *p.add(1) = (rgba[1].to_bits() as i32).clamp(-128, 127) as i8 as u8;
+            *p.add(2) = (rgba[2].to_bits() as i32).clamp(-128, 127) as i8 as u8;
+            *p.add(3) = (rgba[3].to_bits() as i32).clamp(-128, 127) as i8 as u8;
         }
         VK_FORMAT_A2B10G10R10_UNORM_PACK32 => {
             let r = (rgba[0].clamp(0.0, 1.0) * 1023.0).round() as u32 & 0x3FF;
@@ -1396,7 +1407,13 @@ unsafe fn write_texel_fmt<const FMT: u32>(p: *mut u8, rgba: [f32; 4]) {
         }
         VK_FORMAT_R16_UNORM => core::ptr::write_unaligned(p as *mut u16, f32_to_u16(rgba[0])),
         VK_FORMAT_R16_SNORM => core::ptr::write_unaligned(p as *mut u16, f32_to_snorm16(rgba[0])),
-        VK_FORMAT_R16_UINT => core::ptr::write_unaligned(p as *mut u16, rgba[0].to_bits() as u16),
+        VK_FORMAT_R16_UINT => {
+            core::ptr::write_unaligned(p as *mut u16, rgba[0].to_bits().min(65_535) as u16)
+        }
+        VK_FORMAT_R16_SINT => core::ptr::write_unaligned(
+            p as *mut u16,
+            (rgba[0].to_bits() as i32).clamp(-32_768, 32_767) as i16 as u16,
+        ),
         VK_FORMAT_R16_SFLOAT => core::ptr::write_unaligned(p as *mut u16, f32_to_f16_bits(rgba[0])),
         VK_FORMAT_R16G16_UNORM => {
             let q = p as *mut u16;
@@ -1433,8 +1450,19 @@ unsafe fn write_texel_fmt<const FMT: u32>(p: *mut u8, rgba: [f32; 4]) {
         }
         VK_FORMAT_R16G16_UINT => {
             let q = p as *mut u16;
-            core::ptr::write_unaligned(q, rgba[0].to_bits() as u16);
-            core::ptr::write_unaligned(q.add(1), rgba[1].to_bits() as u16);
+            core::ptr::write_unaligned(q, rgba[0].to_bits().min(65_535) as u16);
+            core::ptr::write_unaligned(q.add(1), rgba[1].to_bits().min(65_535) as u16);
+        }
+        VK_FORMAT_R16G16_SINT => {
+            let q = p as *mut u16;
+            core::ptr::write_unaligned(
+                q,
+                (rgba[0].to_bits() as i32).clamp(-32_768, 32_767) as i16 as u16,
+            );
+            core::ptr::write_unaligned(
+                q.add(1),
+                (rgba[1].to_bits() as i32).clamp(-32_768, 32_767) as i16 as u16,
+            );
         }
         VK_FORMAT_R16G16_SFLOAT => {
             let q = p as *mut u16;
@@ -1456,7 +1484,16 @@ unsafe fn write_texel_fmt<const FMT: u32>(p: *mut u8, rgba: [f32; 4]) {
         VK_FORMAT_R16G16B16A16_UINT => {
             let q = p as *mut u16;
             for c in 0..4 {
-                core::ptr::write_unaligned(q.add(c), rgba[c].to_bits() as u16);
+                core::ptr::write_unaligned(q.add(c), rgba[c].to_bits().min(65_535) as u16);
+            }
+        }
+        VK_FORMAT_R16G16B16A16_SINT => {
+            let q = p as *mut u16;
+            for c in 0..4 {
+                core::ptr::write_unaligned(
+                    q.add(c),
+                    (rgba[c].to_bits() as i32).clamp(-32_768, 32_767) as i16 as u16,
+                );
             }
         }
         VK_FORMAT_R16G16B16A16_SFLOAT => {
@@ -1488,11 +1525,13 @@ pub fn resolve_texel_write_fn(fmt: u32) -> TexelWriteFn {
     match fmt {
         VK_FORMAT_R8_UNORM => write_texel_fmt::<VK_FORMAT_R8_UNORM>,
         VK_FORMAT_R8_SNORM => write_texel_fmt::<VK_FORMAT_R8_SNORM>,
-        VK_FORMAT_R8_UINT | VK_FORMAT_R8_SINT => write_texel_fmt::<VK_FORMAT_R8_UINT>,
+        VK_FORMAT_R8_UINT => write_texel_fmt::<VK_FORMAT_R8_UINT>,
+        VK_FORMAT_R8_SINT => write_texel_fmt::<VK_FORMAT_R8_SINT>,
         VK_FORMAT_R8_SRGB => write_texel_fmt::<VK_FORMAT_R8_SRGB>,
         VK_FORMAT_R8G8_UNORM => write_texel_fmt::<VK_FORMAT_R8G8_UNORM>,
         VK_FORMAT_R8G8_SNORM => write_texel_fmt::<VK_FORMAT_R8G8_SNORM>,
-        VK_FORMAT_R8G8_UINT | VK_FORMAT_R8G8_SINT => write_texel_fmt::<VK_FORMAT_R8G8_UINT>,
+        VK_FORMAT_R8G8_UINT => write_texel_fmt::<VK_FORMAT_R8G8_UINT>,
+        VK_FORMAT_R8G8_SINT => write_texel_fmt::<VK_FORMAT_R8G8_SINT>,
         VK_FORMAT_R8G8_SRGB => write_texel_fmt::<VK_FORMAT_R8G8_SRGB>,
         VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_A8B8G8R8_UNORM_PACK32 => {
             write_texel_fmt::<VK_FORMAT_R8G8B8A8_UNORM>
@@ -1506,10 +1545,12 @@ pub fn resolve_texel_write_fn(fmt: u32) -> TexelWriteFn {
         VK_FORMAT_B8G8R8A8_UNORM => write_texel_fmt::<VK_FORMAT_B8G8R8A8_UNORM>,
         VK_FORMAT_B8G8R8A8_SNORM => write_texel_fmt::<VK_FORMAT_B8G8R8A8_SNORM>,
         VK_FORMAT_B8G8R8A8_SRGB => write_texel_fmt::<VK_FORMAT_B8G8R8A8_SRGB>,
-        VK_FORMAT_R8G8B8A8_UINT
-        | VK_FORMAT_R8G8B8A8_SINT
-        | VK_FORMAT_A8B8G8R8_UINT_PACK32
-        | VK_FORMAT_A8B8G8R8_SINT_PACK32 => write_texel_fmt::<VK_FORMAT_R8G8B8A8_UINT>,
+        VK_FORMAT_R8G8B8A8_UINT | VK_FORMAT_A8B8G8R8_UINT_PACK32 => {
+            write_texel_fmt::<VK_FORMAT_R8G8B8A8_UINT>
+        }
+        VK_FORMAT_R8G8B8A8_SINT | VK_FORMAT_A8B8G8R8_SINT_PACK32 => {
+            write_texel_fmt::<VK_FORMAT_R8G8B8A8_SINT>
+        }
         VK_FORMAT_R4G4B4A4_UNORM_PACK16 => write_texel_fmt::<VK_FORMAT_R4G4B4A4_UNORM_PACK16>,
         VK_FORMAT_B4G4R4A4_UNORM_PACK16 => write_texel_fmt::<VK_FORMAT_B4G4R4A4_UNORM_PACK16>,
         VK_FORMAT_A4R4G4B4_UNORM_PACK16 => write_texel_fmt::<VK_FORMAT_A4R4G4B4_UNORM_PACK16>,
@@ -1531,17 +1572,18 @@ pub fn resolve_texel_write_fn(fmt: u32) -> TexelWriteFn {
         VK_FORMAT_R10X6_UNORM_PACK16 => write_texel_fmt::<VK_FORMAT_R10X6_UNORM_PACK16>,
         VK_FORMAT_R10X6G10X6_UNORM_2PACK16 => write_texel_fmt::<VK_FORMAT_R10X6G10X6_UNORM_2PACK16>,
         VK_FORMAT_R16_SNORM => write_texel_fmt::<VK_FORMAT_R16_SNORM>,
-        VK_FORMAT_R16_UINT | VK_FORMAT_R16_SINT => write_texel_fmt::<VK_FORMAT_R16_UINT>,
+        VK_FORMAT_R16_UINT => write_texel_fmt::<VK_FORMAT_R16_UINT>,
+        VK_FORMAT_R16_SINT => write_texel_fmt::<VK_FORMAT_R16_SINT>,
         VK_FORMAT_R16_SFLOAT => write_texel_fmt::<VK_FORMAT_R16_SFLOAT>,
         VK_FORMAT_R16G16_UNORM => write_texel_fmt::<VK_FORMAT_R16G16_UNORM>,
         VK_FORMAT_R16G16_SNORM => write_texel_fmt::<VK_FORMAT_R16G16_SNORM>,
-        VK_FORMAT_R16G16_UINT | VK_FORMAT_R16G16_SINT => write_texel_fmt::<VK_FORMAT_R16G16_UINT>,
+        VK_FORMAT_R16G16_UINT => write_texel_fmt::<VK_FORMAT_R16G16_UINT>,
+        VK_FORMAT_R16G16_SINT => write_texel_fmt::<VK_FORMAT_R16G16_SINT>,
         VK_FORMAT_R16G16_SFLOAT => write_texel_fmt::<VK_FORMAT_R16G16_SFLOAT>,
         VK_FORMAT_R16G16B16A16_UNORM => write_texel_fmt::<VK_FORMAT_R16G16B16A16_UNORM>,
         VK_FORMAT_R16G16B16A16_SNORM => write_texel_fmt::<VK_FORMAT_R16G16B16A16_SNORM>,
-        VK_FORMAT_R16G16B16A16_UINT | VK_FORMAT_R16G16B16A16_SINT => {
-            write_texel_fmt::<VK_FORMAT_R16G16B16A16_UINT>
-        }
+        VK_FORMAT_R16G16B16A16_UINT => write_texel_fmt::<VK_FORMAT_R16G16B16A16_UINT>,
+        VK_FORMAT_R16G16B16A16_SINT => write_texel_fmt::<VK_FORMAT_R16G16B16A16_SINT>,
         VK_FORMAT_R16G16B16A16_SFLOAT => write_texel_fmt::<VK_FORMAT_R16G16B16A16_SFLOAT>,
         VK_FORMAT_R32_SFLOAT | VK_FORMAT_R32_UINT | VK_FORMAT_R32_SINT => {
             write_texel_fmt::<VK_FORMAT_R32_UINT>
@@ -1613,7 +1655,7 @@ const fn build_codec_table() -> [TexelCodecEntry; 256] {
     );
     t[5] = rw(
         read_texel_fmt::<VK_FORMAT_R8_SINT>,
-        write_texel_fmt::<VK_FORMAT_R8_UINT>,
+        write_texel_fmt::<VK_FORMAT_R8_SINT>,
         1,
     );
     t[6] = rw(
@@ -1638,7 +1680,7 @@ const fn build_codec_table() -> [TexelCodecEntry; 256] {
     );
     t[10] = rw(
         read_texel_fmt::<VK_FORMAT_R8G8_SINT>,
-        write_texel_fmt::<VK_FORMAT_R8G8_UINT>,
+        write_texel_fmt::<VK_FORMAT_R8G8_SINT>,
         2,
     );
     t[11] = rw(
@@ -1668,7 +1710,7 @@ const fn build_codec_table() -> [TexelCodecEntry; 256] {
     );
     t[16] = rw(
         read_texel_fmt::<VK_FORMAT_R8G8B8A8_SINT>,
-        write_texel_fmt::<VK_FORMAT_R8G8B8A8_UINT>,
+        write_texel_fmt::<VK_FORMAT_R8G8B8A8_SINT>,
         4,
     );
     t[17] = rw(
@@ -1801,7 +1843,7 @@ const fn build_codec_table() -> [TexelCodecEntry; 256] {
     );
     t[42] = rw(
         read_texel_fmt::<VK_FORMAT_R16_SINT>,
-        write_texel_fmt::<VK_FORMAT_R16_UINT>,
+        write_texel_fmt::<VK_FORMAT_R16_SINT>,
         2,
     );
     t[43] = rw(
@@ -1826,7 +1868,7 @@ const fn build_codec_table() -> [TexelCodecEntry; 256] {
     );
     t[47] = rw(
         read_texel_fmt::<VK_FORMAT_R16G16_SINT>,
-        write_texel_fmt::<VK_FORMAT_R16G16_UINT>,
+        write_texel_fmt::<VK_FORMAT_R16G16_SINT>,
         4,
     );
     t[48] = rw(
@@ -1851,7 +1893,7 @@ const fn build_codec_table() -> [TexelCodecEntry; 256] {
     );
     t[52] = rw(
         read_texel_fmt::<VK_FORMAT_R16G16B16A16_SINT>,
-        write_texel_fmt::<VK_FORMAT_R16G16B16A16_UINT>,
+        write_texel_fmt::<VK_FORMAT_R16G16B16A16_SINT>,
         8,
     );
     t[53] = rw(

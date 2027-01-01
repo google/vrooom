@@ -95,6 +95,13 @@ pub(super) struct MathHelperIds {
     pub(super) sample_2d_sig: Signature,
     pub(super) sample_wave_sig: Signature,
     pub(super) resolved_quad_sample_sig: Signature,
+    pub(super) zero_ubo_page: DataId,
+    pub(super) empty_buf_page: DataId,
+    pub(super) empty_buf_dir: DataId,
+    pub(super) empty_img_page: DataId,
+    pub(super) empty_img_dir: DataId,
+    pub(super) empty_samp_page: DataId,
+    pub(super) empty_samp_dir: DataId,
 }
 
 pub(super) struct MathHelperRefs {
@@ -172,6 +179,14 @@ pub(super) struct MathHelperRefs {
     pub(super) sample_2d_sig: SigRef,
     pub(super) sample_wave_sig: SigRef,
     pub(super) resolved_quad_sample_sig: SigRef,
+    pub(super) zero_ubo_page: cranelift_codegen::ir::GlobalValue,
+    #[allow(dead_code)]
+    pub(super) empty_buf_page: cranelift_codegen::ir::GlobalValue,
+    pub(super) empty_buf_dir: cranelift_codegen::ir::GlobalValue,
+    pub(super) empty_img_page: cranelift_codegen::ir::GlobalValue,
+    pub(super) empty_img_dir: cranelift_codegen::ir::GlobalValue,
+    pub(super) empty_samp_page: cranelift_codegen::ir::GlobalValue,
+    pub(super) empty_samp_dir: cranelift_codegen::ir::GlobalValue,
 }
 
 pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperIds, CompileError> {
@@ -856,6 +871,28 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         .declare_function("vrooom_coopmat_ewise_binop", Linkage::Import, &cm_binop_sig)
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
 
+    let zero_ubo_page = module
+        .declare_data("vrooom_zero_ubo_page", Linkage::Import, false, false)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let empty_buf_page = module
+        .declare_data("vrooom_empty_buf_page", Linkage::Import, false, false)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let empty_buf_dir = module
+        .declare_data("vrooom_empty_buf_dir", Linkage::Import, false, false)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let empty_img_page = module
+        .declare_data("vrooom_empty_img_page", Linkage::Import, false, false)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let empty_img_dir = module
+        .declare_data("vrooom_empty_img_dir", Linkage::Import, false, false)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let empty_samp_page = module
+        .declare_data("vrooom_empty_samp_page", Linkage::Import, false, false)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let empty_samp_dir = module
+        .declare_data("vrooom_empty_samp_dir", Linkage::Import, false, false)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+
     Ok(MathHelperIds {
         unary,
         binary,
@@ -931,6 +968,13 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         sample_2d_sig,
         sample_wave_sig,
         resolved_quad_sample_sig,
+        zero_ubo_page,
+        empty_buf_page,
+        empty_buf_dir,
+        empty_img_page,
+        empty_img_dir,
+        empty_samp_page,
+        empty_samp_dir,
     })
 }
 
@@ -1021,6 +1065,13 @@ pub(super) fn import_math_helpers(
     let sample_2d_sig = func.import_signature(ids.sample_2d_sig.clone());
     let sample_wave_sig = func.import_signature(ids.sample_wave_sig.clone());
     let resolved_quad_sample_sig = func.import_signature(ids.resolved_quad_sample_sig.clone());
+    let zero_ubo_page = module.declare_data_in_func(ids.zero_ubo_page, func);
+    let empty_buf_page = module.declare_data_in_func(ids.empty_buf_page, func);
+    let empty_buf_dir = module.declare_data_in_func(ids.empty_buf_dir, func);
+    let empty_img_page = module.declare_data_in_func(ids.empty_img_page, func);
+    let empty_img_dir = module.declare_data_in_func(ids.empty_img_dir, func);
+    let empty_samp_page = module.declare_data_in_func(ids.empty_samp_page, func);
+    let empty_samp_dir = module.declare_data_in_func(ids.empty_samp_dir, func);
     MathHelperRefs {
         unary,
         binary,
@@ -1096,5 +1147,12 @@ pub(super) fn import_math_helpers(
         sample_2d_sig,
         sample_wave_sig,
         resolved_quad_sample_sig,
+        zero_ubo_page,
+        empty_buf_page,
+        empty_buf_dir,
+        empty_img_page,
+        empty_img_dir,
+        empty_samp_page,
+        empty_samp_dir,
     }
 }

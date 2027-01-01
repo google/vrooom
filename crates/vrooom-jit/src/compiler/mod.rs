@@ -88,7 +88,9 @@ use cranelift_codegen::ir::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{DataDescription, FuncId, Linkage, Module, ModuleError, ModuleReloc};
+use cranelift_module::{
+    DataDescription, DataId, FuncId, Linkage, Module, ModuleError, ModuleReloc,
+};
 
 #[cfg(not(feature = "hardened"))]
 use crate::code_cache::{
@@ -112,17 +114,15 @@ use vrooom_spirv::{
     SpirvType, SpirvValidationError, StorageClass,
 };
 
-#[cfg(not(feature = "hardened"))]
-use crate::runtime::EMPTY_BUF_PAGE;
 use crate::runtime::{
-    empty_buf_dir_ptr, empty_img_dir_ptr, empty_samp_dir_ptr, ComputeWaveContext, ComputeWaveFn,
-    DbBindingDesc, DbPipelineLayoutDesc, DbSetLayoutDesc, DescriptorBufferBinding,
-    DescriptorBufferSetBinding, DescriptorImageBinding, DescriptorSamplerBinding, DescriptorSetExt,
-    DescriptorTable, FragmentWaveContext, FragmentWaveFn, GeometryWaveContext, GeometryWaveFn,
-    GsInVertex, SubgroupScratch, TexWaveRequest, VertexWaveContext, VertexWaveFn, DB_DESC_SIZE_AS,
-    DB_DESC_SIZE_BUFFER, DB_DESC_SIZE_COMBINED, DB_DESC_SIZE_IMAGE, DB_DESC_SIZE_SAMPLER,
-    DESC_PAGE_MASK, DESC_PAGE_SHIFT, EMPTY_IMG_PAGE, EMPTY_SAMP_PAGE, FS_FLAG_SKIP_DEPTH,
-    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_SAMPLE_SITES, RUNTIME_SYMBOLS, SG_PHASE_BIT,
+    ComputeWaveContext, ComputeWaveFn, DbBindingDesc, DbPipelineLayoutDesc, DbSetLayoutDesc,
+    DescriptorBufferBinding, DescriptorBufferSetBinding, DescriptorImageBinding,
+    DescriptorSamplerBinding, DescriptorSetExt, DescriptorTable, FragmentWaveContext,
+    FragmentWaveFn, GeometryWaveContext, GeometryWaveFn, GsInVertex, SubgroupScratch,
+    TexWaveRequest, VertexWaveContext, VertexWaveFn, DB_DESC_SIZE_AS, DB_DESC_SIZE_BUFFER,
+    DB_DESC_SIZE_COMBINED, DB_DESC_SIZE_IMAGE, DB_DESC_SIZE_SAMPLER, DESC_PAGE_MASK,
+    DESC_PAGE_SHIFT, FS_FLAG_SKIP_DEPTH, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS,
+    MAX_SAMPLE_SITES, RUNTIME_SYMBOLS, SG_PHASE_BIT,
 };
 use crate::sampler_jit::{
     CompiledSamplerHelper, SampleSiteDesc, SamplerCacheKey, SamplerHelperCache,
@@ -1078,8 +1078,8 @@ fn extract_xfb_layout(spv: &SpirvModule, ep: &vrooom_spirv::EntryPoint) -> XfbLa
 /// 64-byte-aligned read-only zero page used as the branchless OOB/null fallback target
 /// for uniform read-only UBO and PushConstant loads (robustBufferAccess zero-fill semantics).
 #[repr(align(64))]
-struct AlignedZeroPage([u8; 4096]);
-static ZERO_UBO_PAGE: AlignedZeroPage = AlignedZeroPage([0u8; 4096]);
+pub(crate) struct AlignedZeroPage(pub(crate) [u8; 4096]);
+pub(crate) static ZERO_UBO_PAGE: AlignedZeroPage = AlignedZeroPage([0u8; 4096]);
 
 /// Maximum Cranelift SSA value count for which we keep a `(Context, FunctionBuilderContext)`
 /// cached in thread-local storage; compilations exceeding this drop their buffers afterward so

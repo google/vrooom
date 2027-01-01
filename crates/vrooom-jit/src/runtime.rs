@@ -973,6 +973,36 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
         "vrooom_ray_query_get_quad",
         crate::rt::vrooom_ray_query_get_quad as *const u8,
     ),
+    // Read-only sentinel pages/directories referenced via Cranelift imported DataId symbols
+    // so cached VkPipelineCache machine code relinks cleanly across ASLR process layouts.
+    (
+        "vrooom_zero_ubo_page",
+        crate::compiler::ZERO_UBO_PAGE.0.as_ptr(),
+    ),
+    (
+        "vrooom_empty_buf_page",
+        vrooom_tex::abi::EMPTY_BUF_PAGE.as_ptr() as *const u8,
+    ),
+    (
+        "vrooom_empty_buf_dir",
+        vrooom_tex::abi::EMPTY_BUF_DIR.as_ptr() as *const u8,
+    ),
+    (
+        "vrooom_empty_img_page",
+        vrooom_tex::abi::EMPTY_IMG_PAGE.as_ptr() as *const u8,
+    ),
+    (
+        "vrooom_empty_img_dir",
+        vrooom_tex::abi::EMPTY_IMG_DIR.as_ptr() as *const u8,
+    ),
+    (
+        "vrooom_empty_samp_page",
+        vrooom_tex::abi::EMPTY_SAMP_PAGE.as_ptr() as *const u8,
+    ),
+    (
+        "vrooom_empty_samp_dir",
+        vrooom_tex::abi::EMPTY_SAMP_DIR.as_ptr() as *const u8,
+    ),
 ];
 
 // ============================================================================

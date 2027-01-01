@@ -3232,6 +3232,10 @@ impl SpirvModule {
 
         // 4. Bounded Workgroup, Private, Buffer, and ConstantNull/Undef byte/scalar budgets.
         const MAX_BUFFER_SCALARS: u64 = 262_144;
+        // StorageBuffer blocks are never materialized by value on the stack (element-wise
+        // OpAccessChain access is bounded per-instruction by MAX_LOCAL_SCALARS on OpLoad/OpStore),
+        // while still rejecting pathological diamond-struct blowups (e.g. 2^40 scalars).
+        const MAX_SSBO_SCALARS: u64 = 64 * 1024 * 1024;
         let mut size_memo = HashMap::with_capacity(self.types.len());
         let mut align_memo = HashMap::with_capacity(self.types.len());
         let mut scalar_memo = HashMap::with_capacity(self.types.len());
@@ -3542,7 +3546,12 @@ impl SpirvModule {
                     let mut sc_trunc = TypeTrunc::default();
                     let sc =
                         self.type_scalar_count_memo(block_ty, 0, &mut scalar_memo, &mut sc_trunc);
-                    if sc_trunc.any() || sc > MAX_BUFFER_SCALARS {
+                    let limit = if gv.storage_class == StorageClass::StorageBuffer {
+                        MAX_SSBO_SCALARS
+                    } else {
+                        MAX_BUFFER_SCALARS
+                    };
+                    if sc_trunc.any() || sc > limit {
                         return Err(SpirvValidationError::LocalMemoryTooLarge(sc));
                     }
                 }
@@ -6631,6 +6640,25 @@ mod tests {
         ));
         let m_desc = SpirvModule::from_words(&w_desc).expect("parse large SSBO descriptor array");
         assert_eq!(m_desc.validate_for_jit(), Ok(()));
+
+        // Large fixed-size SSBO array (e.g. Zink's 1M-uint StorageBuffer block) must pass
+        // validate_for_jit() when accessed element-wise, while an OpLoad of the entire struct
+        // by value is still rejected by per-instruction MAX_LOCAL_SCALARS.
+        let mut w_ssbo = base_header(20);
+        w_ssbo.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
+        w_ssbo.extend(mk_inst(Op::Constant, &[1, 2, 1_048_576]));
+        w_ssbo.extend(mk_inst(Op::TypeArray, &[3, 1, 2]));
+        w_ssbo.extend(mk_inst(Op::TypeStruct, &[4, 3]));
+        w_ssbo.extend(mk_inst(
+            Op::TypePointer,
+            &[5, StorageClass::StorageBuffer as u32, 4],
+        ));
+        w_ssbo.extend(mk_inst(
+            Op::Variable,
+            &[5, 6, StorageClass::StorageBuffer as u32],
+        ));
+        let m_ssbo = SpirvModule::from_words(&w_ssbo).expect("parse 1M-uint SSBO block");
+        assert_eq!(m_ssbo.validate_for_jit(), Ok(()));
 
         // Instruction result/pointee validation: a depth-40 diamond struct loaded via
         // PhysicalStorageBuffer OpConvertUToPtr + OpLoad (or OpCopyMemory) must be rejected

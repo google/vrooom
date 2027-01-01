@@ -2204,7 +2204,7 @@ impl<'a> WaveLowerer<'a> {
         let empty_dir = self
             .fb
             .ins()
-            .iconst(self.ptr_ty, empty_img_dir_ptr() as usize as i64);
+            .symbol_value(self.ptr_ty, self.math.empty_img_dir);
         let safe_dir = self.fb.ins().select(ext_ok, ext_dir, empty_dir);
         let page_off_const = self.fb.ins().iconst(
             self.ptr_ty,
@@ -2227,7 +2227,7 @@ impl<'a> WaveLowerer<'a> {
         } else {
             self.fb
                 .ins()
-                .iconst(self.ptr_ty, EMPTY_IMG_PAGE.as_ptr() as usize as i64)
+                .symbol_value(self.ptr_ty, self.math.empty_img_page)
         };
         let img_ptr = self.fb.ins().select(ext_ok, ext_elem, fallback_ptr);
         // An allocated table slot can hold a null descriptor. Its size, levels
@@ -2279,7 +2279,7 @@ impl<'a> WaveLowerer<'a> {
         let empty_dir = self
             .fb
             .ins()
-            .iconst(self.ptr_ty, empty_samp_dir_ptr() as usize as i64);
+            .symbol_value(self.ptr_ty, self.math.empty_samp_dir);
         let safe_dir = self.fb.ins().select(ext_ok, ext_dir, empty_dir);
         let page_off_const = self.fb.ins().iconst(
             self.ptr_ty,
@@ -2302,7 +2302,7 @@ impl<'a> WaveLowerer<'a> {
         } else {
             self.fb
                 .ins()
-                .iconst(self.ptr_ty, EMPTY_SAMP_PAGE.as_ptr() as usize as i64)
+                .symbol_value(self.ptr_ty, self.math.empty_samp_page)
         };
         let samp_ptr = self.fb.ins().select(ext_ok, ext_elem, fallback_ptr);
         (samp_ptr, valid)
@@ -2314,7 +2314,7 @@ impl<'a> WaveLowerer<'a> {
         let empty = self
             .fb
             .ins()
-            .iconst(self.ptr_ty, EMPTY_IMG_PAGE.as_ptr() as usize as i64);
+            .symbol_value(self.ptr_ty, self.math.empty_img_page);
         if (set as usize) >= MAX_DESCRIPTOR_SETS {
             return empty;
         }
@@ -2354,7 +2354,7 @@ impl<'a> WaveLowerer<'a> {
         let empty_dir = self
             .fb
             .ins()
-            .iconst(self.ptr_ty, empty_img_dir_ptr() as usize as i64);
+            .symbol_value(self.ptr_ty, self.math.empty_img_dir);
         let safe_dir = self.fb.ins().select(has_ext, ext_dir, empty_dir);
         let safe_page_idx = self.fb.ins().select(has_ext, page_idx, zero_i);
         let page_ptr_idx = if self.ptr_ty == types::I64 {
@@ -2388,7 +2388,7 @@ impl<'a> WaveLowerer<'a> {
         let empty = self
             .fb
             .ins()
-            .iconst(self.ptr_ty, EMPTY_SAMP_PAGE.as_ptr() as usize as i64);
+            .symbol_value(self.ptr_ty, self.math.empty_samp_page);
         if (set as usize) >= MAX_DESCRIPTOR_SETS {
             return empty;
         }
@@ -2428,7 +2428,7 @@ impl<'a> WaveLowerer<'a> {
         let empty_dir = self
             .fb
             .ins()
-            .iconst(self.ptr_ty, empty_samp_dir_ptr() as usize as i64);
+            .symbol_value(self.ptr_ty, self.math.empty_samp_dir);
         let safe_dir = self.fb.ins().select(has_ext, ext_dir, empty_dir);
         let safe_page_idx = self.fb.ins().select(has_ext, page_idx, zero_i);
         let page_ptr_idx = if self.ptr_ty == types::I64 {
@@ -2462,7 +2462,7 @@ impl<'a> WaveLowerer<'a> {
         let empty = self
             .fb
             .ins()
-            .iconst(self.ptr_ty, EMPTY_IMG_PAGE.as_ptr() as usize as i64);
+            .symbol_value(self.ptr_ty, self.math.empty_img_page);
         let Some((_, b)) = self.db_binding_for(set, vk_binding) else {
             return empty;
         };
@@ -2484,7 +2484,7 @@ impl<'a> WaveLowerer<'a> {
         let empty = self
             .fb
             .ins()
-            .iconst(self.ptr_ty, EMPTY_SAMP_PAGE.as_ptr() as usize as i64);
+            .symbol_value(self.ptr_ty, self.math.empty_samp_page);
         let Some((_, b)) = self.db_binding_for(set, vk_binding) else {
             return empty;
         };
