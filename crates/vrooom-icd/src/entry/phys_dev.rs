@@ -462,6 +462,15 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
                 descriptorBufferPushDescriptors
             )
         }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceCooperativeMatrixFeaturesKHR>(node);
+            f.cooperativeMatrix = sys::VK_TRUE;
+            f.cooperativeMatrixRobustBufferAccess = sys::VK_TRUE;
+            feat_end!(
+                sys::VkPhysicalDeviceCooperativeMatrixFeaturesKHR,
+                cooperativeMatrixRobustBufferAccess
+            )
+        }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceImagelessFramebufferFeatures>(node);
             f.imagelessFramebuffer = sys::VK_TRUE;
@@ -2286,6 +2295,11 @@ impl VrooomDriver {
                     zero_out_struct::<sys::VkPhysicalDeviceExternalMemoryHostPropertiesEXT>(node);
                 emh.minImportedHostPointerAlignment = min_imported_host_pointer_alignment();
             }
+            sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR => {
+                let cm =
+                    zero_out_struct::<sys::VkPhysicalDeviceCooperativeMatrixPropertiesKHR>(node);
+                cm.cooperativeMatrixSupportedStages = sys::VK_SHADER_STAGE_COMPUTE_BIT;
+            }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES => {
                 let m5 = zero_out_struct::<sys::VkPhysicalDeviceMaintenance5Properties>(node);
                 m5.earlyFragmentMultisampleCoverageAfterSampleCounting = sys::VK_TRUE;
@@ -3407,6 +3421,103 @@ impl VrooomDriver {
             *p_property_count = 0;
         }
     }
+
+    pub(crate) unsafe fn get_physical_device_cooperative_matrix_properties_khr(
+        _physical_device: sys::VkPhysicalDevice,
+        p_property_count: *mut u32,
+        p_properties: *mut sys::VkCooperativeMatrixPropertiesKHR,
+    ) -> sys::VkResult {
+        if p_property_count.is_null() {
+            return sys::VK_SUCCESS;
+        }
+        // Entry 0 MUST be F16×F16+F32->F32 (16×16×16, SUBGROUP) so ML runtimes (e.g. llama.cpp)
+        // latch 16×16×16 for GEMM and FlashAttention.
+        const SUPPORTED: &[(
+            sys::VkComponentTypeKHR,
+            sys::VkComponentTypeKHR,
+            sys::VkComponentTypeKHR,
+            sys::VkComponentTypeKHR,
+            sys::VkBool32,
+        )] = &[
+            (
+                sys::VK_COMPONENT_TYPE_FLOAT16_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT16_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT32_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT32_KHR,
+                sys::VK_FALSE,
+            ),
+            (
+                sys::VK_COMPONENT_TYPE_FLOAT16_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT16_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT16_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT16_KHR,
+                sys::VK_FALSE,
+            ),
+            (
+                sys::VK_COMPONENT_TYPE_FLOAT32_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT32_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT32_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT32_KHR,
+                sys::VK_FALSE,
+            ),
+            (
+                sys::VK_COMPONENT_TYPE_SINT8_KHR,
+                sys::VK_COMPONENT_TYPE_SINT8_KHR,
+                sys::VK_COMPONENT_TYPE_SINT32_KHR,
+                sys::VK_COMPONENT_TYPE_SINT32_KHR,
+                sys::VK_FALSE,
+            ),
+            (
+                sys::VK_COMPONENT_TYPE_SINT8_KHR,
+                sys::VK_COMPONENT_TYPE_SINT8_KHR,
+                sys::VK_COMPONENT_TYPE_SINT32_KHR,
+                sys::VK_COMPONENT_TYPE_SINT32_KHR,
+                sys::VK_TRUE,
+            ),
+            (
+                sys::VK_COMPONENT_TYPE_UINT8_KHR,
+                sys::VK_COMPONENT_TYPE_UINT8_KHR,
+                sys::VK_COMPONENT_TYPE_UINT32_KHR,
+                sys::VK_COMPONENT_TYPE_UINT32_KHR,
+                sys::VK_FALSE,
+            ),
+            (
+                sys::VK_COMPONENT_TYPE_UINT8_KHR,
+                sys::VK_COMPONENT_TYPE_UINT8_KHR,
+                sys::VK_COMPONENT_TYPE_UINT32_KHR,
+                sys::VK_COMPONENT_TYPE_UINT32_KHR,
+                sys::VK_TRUE,
+            ),
+        ];
+        let total = SUPPORTED.len() as u32;
+        if p_properties.is_null() {
+            *p_property_count = total;
+            return sys::VK_SUCCESS;
+        }
+        let cap = *p_property_count;
+        let write_n = cap.min(total);
+        for (i, &(a_ty, b_ty, c_ty, r_ty, sat)) in
+            SUPPORTED.iter().take(write_n as usize).enumerate()
+        {
+            let dst = &mut *p_properties.add(i);
+            dst.sType = sys::VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+            dst.MSize = 16;
+            dst.NSize = 16;
+            dst.KSize = 16;
+            dst.AType = a_ty;
+            dst.BType = b_ty;
+            dst.CType = c_ty;
+            dst.ResultType = r_ty;
+            dst.saturatingAccumulation = sat;
+            dst.scope = sys::VK_SCOPE_SUBGROUP_KHR;
+        }
+        *p_property_count = write_n;
+        if cap < total {
+            sys::VK_INCOMPLETE
+        } else {
+            sys::VK_SUCCESS
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3452,5 +3563,93 @@ mod tests {
             parse_physical_device_type("other"),
             sys::VK_PHYSICAL_DEVICE_TYPE_OTHER
         );
+    }
+
+    #[test]
+    fn cooperative_matrix_properties_order_and_stages() {
+        unsafe {
+            let ci = sys::VkInstanceCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                ..Default::default()
+            };
+            let mut inst = core::ptr::null_mut();
+            assert_eq!(
+                VrooomDriver::create_instance(&ci, core::ptr::null(), &mut inst),
+                sys::VK_SUCCESS
+            );
+            let mut pd_cnt = 1u32;
+            let mut pd = core::ptr::null_mut();
+            assert_eq!(
+                VrooomDriver::enumerate_physical_devices(inst, &mut pd_cnt, &mut pd),
+                sys::VK_SUCCESS
+            );
+            assert!(!pd.is_null());
+
+            let mut count = 0u32;
+            let res = VrooomDriver::get_physical_device_cooperative_matrix_properties_khr(
+                pd,
+                &mut count,
+                core::ptr::null_mut(),
+            );
+            assert_eq!(res, sys::VK_SUCCESS);
+            assert_eq!(count, 7);
+
+            // Partial query returns VK_INCOMPLETE.
+            let mut partial = [sys::VkCooperativeMatrixPropertiesKHR::default(); 2];
+            let mut cap = 2u32;
+            let res_inc = VrooomDriver::get_physical_device_cooperative_matrix_properties_khr(
+                pd,
+                &mut cap,
+                partial.as_mut_ptr(),
+            );
+            assert_eq!(res_inc, sys::VK_INCOMPLETE);
+            assert_eq!(cap, 2);
+
+            // Full query: entry 0 MUST be F16×F16+F32->F32 (16×16×16, SUBGROUP).
+            let mut props = [sys::VkCooperativeMatrixPropertiesKHR::default(); 7];
+            let mut full_cap = 7u32;
+            let res_ok = VrooomDriver::get_physical_device_cooperative_matrix_properties_khr(
+                pd,
+                &mut full_cap,
+                props.as_mut_ptr(),
+            );
+            assert_eq!(res_ok, sys::VK_SUCCESS);
+            assert_eq!(full_cap, 7);
+            assert_eq!(props[0].MSize, 16);
+            assert_eq!(props[0].NSize, 16);
+            assert_eq!(props[0].KSize, 16);
+            assert_eq!(props[0].AType, sys::VK_COMPONENT_TYPE_FLOAT16_KHR);
+            assert_eq!(props[0].BType, sys::VK_COMPONENT_TYPE_FLOAT16_KHR);
+            assert_eq!(props[0].CType, sys::VK_COMPONENT_TYPE_FLOAT32_KHR);
+            assert_eq!(props[0].ResultType, sys::VK_COMPONENT_TYPE_FLOAT32_KHR);
+            assert_eq!(props[0].saturatingAccumulation, sys::VK_FALSE);
+            assert_eq!(props[0].scope, sys::VK_SCOPE_SUBGROUP_KHR);
+            for p in &props {
+                assert_eq!(
+                    p.sType,
+                    sys::VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR
+                );
+                assert_eq!((p.MSize, p.NSize, p.KSize), (16, 16, 16));
+                assert_eq!(p.scope, sys::VK_SCOPE_SUBGROUP_KHR);
+            }
+
+            // Properties2 chain reports COMPUTE_BIT only.
+            let mut cm_props = sys::VkPhysicalDeviceCooperativeMatrixPropertiesKHR {
+                sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+                ..Default::default()
+            };
+            let mut props2 = sys::VkPhysicalDeviceProperties2 {
+                sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                pNext: (&mut cm_props as *mut sys::VkPhysicalDeviceCooperativeMatrixPropertiesKHR)
+                    .cast(),
+                ..Default::default()
+            };
+            VrooomDriver::get_physical_device_properties2(pd, &mut props2);
+            assert_eq!(
+                cm_props.cooperativeMatrixSupportedStages,
+                sys::VK_SHADER_STAGE_COMPUTE_BIT
+            );
+            VrooomDriver::destroy_instance(inst, core::ptr::null());
+        }
     }
 }

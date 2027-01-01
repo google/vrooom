@@ -21,18 +21,31 @@ use super::*;
 // Unified Wide-Wave SIMD Lowerer (Compute / Vertex / Pull-Model Fragment)
 // ============================================================================
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum CoopMatBacking {
+    /// Lives on the Cranelift stack (non-barrier shaders).
+    Stack(StackSlot),
+    /// Lives persistently inside the per-strip coroutine spill buffer (barrier/wide-subgroup shaders).
+    Spill(u32),
+}
+
 #[derive(Clone)]
 pub(super) enum SimdVal {
     Scalar(Value),      // F32X4 or I32X4 (bools = I32X4 -1/0 per lane)
     Vector(Vec<Value>), // 2..4 components, each F32X4 or I32X4
+    /// Subgroup-distributed 16×16 cooperative matrix value (`VK_KHR_cooperative_matrix`).
+    CoopMat {
+        backing: CoopMatBacking,
+        ty_id: u32,
+    },
 }
 
 impl SimdVal {
     pub(super) fn as_scalar(&self) -> Result<Value, CompileError> {
         match self {
             Self::Scalar(v) => Ok(*v),
-            Self::Vector(_) => Err(CompileError::Unsupported(
-                "expected scalar SimdVal, found vector".into(),
+            Self::Vector(_) | Self::CoopMat { .. } => Err(CompileError::Unsupported(
+                "expected scalar SimdVal, found vector or cooperative matrix".into(),
             )),
         }
     }
@@ -41,6 +54,7 @@ impl SimdVal {
         match self {
             Self::Scalar(v) => vec![*v],
             Self::Vector(vs) => vs.clone(),
+            Self::CoopMat { .. } => Vec::new(),
         }
     }
 }
@@ -61,6 +75,10 @@ pub(super) enum SsaBinding {
     },
     VarScalar(Variable),
     VarVec(Vec<Variable>),
+    CoopMat {
+        backing: CoopMatBacking,
+        ty_id: u32,
+    },
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -271,6 +289,18 @@ pub(super) enum PtrVal {
         total_elems: usize,
         pointee_ty: u32,
     },
+    /// Pointer to a `Function`/`Private` `OpTypeCooperativeMatrixKHR` scalar, array, or element.
+    CoopMatLocal {
+        backing: CoopMatBacking,
+        coopmat_ty: u32,
+        mat_offset: usize,
+        dyn_mat_offset: Option<Variable>,
+        dyn_oob: Option<Variable>,
+        total_mats: usize,
+        elem_index: Option<usize>,
+        dyn_elem_index: Option<Variable>,
+        pointee_ty: u32,
+    },
 }
 
 impl PtrVal {
@@ -324,7 +354,8 @@ impl PtrVal {
             | PtrVal::Workgroup { pointee_ty, .. }
             | PtrVal::UniformConstant { pointee_ty, .. }
             | PtrVal::RawAddr { pointee_ty, .. }
-            | PtrVal::RayQuery { pointee_ty, .. } => {
+            | PtrVal::RayQuery { pointee_ty, .. }
+            | PtrVal::CoopMatLocal { pointee_ty, .. } => {
                 *pointee_ty = new_pointee;
             }
             PtrVal::StageBlock { struct_ty, .. } | PtrVal::GsInputBlock { struct_ty, .. } => {
@@ -424,6 +455,22 @@ impl PtrVal {
                 dyn_elem_offset, ..
             } => {
                 if let Some(v) = *dyn_elem_offset {
+                    f(v);
+                }
+            }
+            PtrVal::CoopMatLocal {
+                dyn_mat_offset,
+                dyn_oob,
+                dyn_elem_index,
+                ..
+            } => {
+                if let Some(v) = *dyn_mat_offset {
+                    f(v);
+                }
+                if let Some(v) = *dyn_oob {
+                    f(v);
+                }
+                if let Some(v) = *dyn_elem_index {
                     f(v);
                 }
             }
@@ -530,6 +577,7 @@ pub(super) struct CallRetSlot {
     pub(super) ptr_bounds: Option<([Variable; 4], [Variable; 4])>,
     pub(super) ptr_is_readonly: bool,
     pub(super) ptr_is_image: bool,
+    pub(super) coopmat: Option<(CoopMatBacking, u32)>,
 }
 
 pub(super) struct WaveLowerer<'a> {
@@ -747,8 +795,14 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) ray_query_vars: HashMap<u32, (RayQueryStorage, usize, u32)>,
     pub(super) ray_query_storage_bytes: u32,
     pub(super) rq_scratch_slot: Option<StackSlot>,
+    /// `Function`/`Private` cooperative-matrix variables: `var_id -> (backing, mat_count, leaf_cm_ty, pointee_ty)`.
+    pub(super) coopmat_vars: HashMap<u32, (CoopMatBacking, usize, u32, u32)>,
+    pub(super) coopmat_storage_bytes: u32,
+    /// Persistent per-strip coroutine spill bytes shared by `RayQuery` + `CoopMat` backings.
+    pub(super) spill_resident_bytes: u32,
     pub(super) strip_var_opt: Option<Variable>,
     pub(super) phi_vars: HashMap<u32, Vec<Variable>>,
+    pub(super) phi_coopmats: HashMap<u32, (CoopMatBacking, u32)>,
     pub(super) phi_ptr_bounds: HashMap<u32, ([Variable; 4], [Variable; 4])>,
     pub(super) call_ret_stack: Vec<CallRetSlot>,
     pub(super) call_depth: usize,
@@ -811,7 +865,8 @@ pub(super) fn is_cross_strip_subgroup_inst(spv: &SpirvModule, inst: &SpirvInst) 
         | Op::GroupNonUniformShuffle
         | Op::GroupNonUniformShuffleXor
         | Op::GroupNonUniformShuffleUp
-        | Op::GroupNonUniformShuffleDown => true,
+        | Op::GroupNonUniformShuffleDown
+        | Op::CooperativeMatrixMulAddKHR => true,
         Op::GroupNonUniformRotateKHR => inst
             .operands
             .get(5)
@@ -1301,8 +1356,12 @@ impl<'a> WaveLowerer<'a> {
             ray_query_vars: HashMap::new(),
             ray_query_storage_bytes: 0,
             rq_scratch_slot: None,
+            coopmat_vars: HashMap::new(),
+            coopmat_storage_bytes: 0,
+            spill_resident_bytes: 0,
             strip_var_opt: None,
             phi_vars: HashMap::new(),
+            phi_coopmats: HashMap::new(),
             phi_ptr_bounds: HashMap::new(),
             call_ret_stack: Vec::new(),
             call_depth: 0,
@@ -2149,8 +2208,25 @@ impl<'a> WaveLowerer<'a> {
         &mut self,
         count: usize,
     ) -> Result<RayQueryStorage, CompileError> {
-        let (aligned, bytes) = reserve_ray_query_storage(&mut self.ray_query_storage_bytes, count)?;
+        let (_rq_aligned, bytes) =
+            reserve_ray_query_storage(&mut self.ray_query_storage_bytes, count)?;
         if self.has_barrier_coroutine {
+            let aligned = self
+                .spill_resident_bytes
+                .checked_add(15)
+                .map(|v| v & !15)
+                .ok_or_else(|| {
+                    CompileError::OutOfMemory("coroutine spill resident size overflow".into())
+                })?;
+            let next_res = aligned.checked_add(bytes).ok_or_else(|| {
+                CompileError::OutOfMemory("coroutine spill resident size overflow".into())
+            })?;
+            if (next_res as usize) > crate::compiler::MAX_CU_OVERFLOW_SPILL {
+                return Err(CompileError::OutOfMemory(
+                    "coroutine spill resident storage exceeds CU cap".into(),
+                ));
+            }
+            self.spill_resident_bytes = next_res;
             Ok(RayQueryStorage::Spill(aligned))
         } else {
             let slot = self.fb.create_sized_stack_slot(StackSlotData::new(
@@ -2870,6 +2946,62 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn define_ssa(&mut self, id: u32, ty_id: u32, val: SimdVal) {
+        if let SimdVal::CoopMat {
+            backing,
+            ty_id: cm_ty,
+        } = val
+        {
+            let escaping_loop = self.is_escaping_loop_def(id);
+            if let Some(&SsaBinding::CoopMat {
+                backing: prev_back,
+                ty_id: prev_ty,
+            }) = self.ssa_vars.get(&id)
+            {
+                if prev_ty == cm_ty && prev_back != backing {
+                    if let Some(info) = self.coopmat_info(cm_ty) {
+                        let dst_ptr = self.emit_coopmat_base_ptr(prev_back);
+                        let src_ptr = self.emit_coopmat_base_ptr(backing);
+                        let mask_opt = if escaping_loop {
+                            Some(self.fb.use_var(self.exec_mask_var))
+                        } else {
+                            None
+                        };
+                        self.emit_coopmat_masked_copy(dst_ptr, src_ptr, mask_opt, info.lane_bytes);
+                    }
+                }
+                self.ssa_types.insert(id, ty_id);
+                return;
+            }
+            if escaping_loop {
+                if let (Ok(dst_back), Some(info)) = (
+                    self.alloc_coopmat_storage(1, cm_ty),
+                    self.coopmat_info(cm_ty),
+                ) {
+                    let dst_ptr = self.emit_coopmat_base_ptr(dst_back);
+                    let src_ptr = self.emit_coopmat_base_ptr(backing);
+                    let em = self.fb.use_var(self.exec_mask_var);
+                    self.emit_coopmat_masked_copy(dst_ptr, src_ptr, Some(em), info.lane_bytes);
+                    self.ssa_vars.insert(
+                        id,
+                        SsaBinding::CoopMat {
+                            backing: dst_back,
+                            ty_id: cm_ty,
+                        },
+                    );
+                    self.ssa_types.insert(id, ty_id);
+                    return;
+                }
+            }
+            self.ssa_vars.insert(
+                id,
+                SsaBinding::CoopMat {
+                    backing,
+                    ty_id: cm_ty,
+                },
+            );
+            self.ssa_types.insert(id, ty_id);
+            return;
+        }
         if self.ssa_plan.direct_ok_ids.contains(&id) && !self.ssa_vars.contains_key(&id) {
             if let Some(def_blk) = self.fb.current_block() {
                 let arm = self.live_cf_stack.last().copied().unwrap_or(0);
@@ -2887,6 +3019,7 @@ impl<'a> WaveLowerer<'a> {
                         epoch,
                         vals: vs,
                     },
+                    SimdVal::CoopMat { .. } => unreachable!(),
                 };
                 self.ssa_vars.insert(id, binding);
                 self.ssa_types.insert(id, ty_id);
@@ -3403,6 +3536,51 @@ impl<'a> WaveLowerer<'a> {
                     },
                 );
             }
+            PtrVal::CoopMatLocal {
+                backing,
+                coopmat_ty,
+                mat_offset,
+                dyn_mat_offset,
+                dyn_oob,
+                total_mats,
+                elem_index,
+                dyn_elem_index,
+                pointee_ty,
+            } => {
+                if let Some(PtrVal::CoopMatLocal {
+                    dyn_mat_offset: prev_dm,
+                    dyn_oob: prev_oob,
+                    dyn_elem_index: prev_de,
+                    ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    if update_opt_var(self, prev_dm, dyn_mat_offset, blend)
+                        && update_opt_var(self, prev_oob, dyn_oob, blend)
+                        && update_opt_var(self, prev_de, dyn_elem_index, blend)
+                    {
+                        self.ssa_types.insert(res_id, res_ty);
+                        return;
+                    }
+                }
+                let dm = self.hdr_clone_opt_var_i32x4(dyn_mat_offset, blend);
+                let oob = self.hdr_clone_opt_var_i32x4(dyn_oob, blend);
+                let de = self.hdr_clone_opt_var_i32x4(dyn_elem_index, blend);
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(
+                    res_id,
+                    PtrVal::CoopMatLocal {
+                        backing,
+                        coopmat_ty,
+                        mat_offset,
+                        dyn_mat_offset: dm,
+                        dyn_oob: oob,
+                        total_mats,
+                        elem_index,
+                        dyn_elem_index: de,
+                        pointee_ty,
+                    },
+                );
+            }
             PtrVal::Builtin {
                 builtin,
                 is_output,
@@ -3761,6 +3939,9 @@ impl<'a> WaveLowerer<'a> {
                 )));
             }
         }
+        if let Some(&(backing, ty_id)) = self.phi_coopmats.get(&id) {
+            return Ok(SimdVal::CoopMat { backing, ty_id });
+        }
         if let Some(vars) = self.phi_vars.get(&id).cloned() {
             if vars.len() == 1 {
                 return Ok(SimdVal::Scalar(self.fb.use_var(vars[0])));
@@ -3801,6 +3982,9 @@ impl<'a> WaveLowerer<'a> {
                 return Ok(SimdVal::Vector(
                     vars.into_iter().map(|v| self.fb.use_var(v)).collect(),
                 ));
+            }
+            Some(SsaBinding::CoopMat { backing, ty_id }) => {
+                return Ok(SimdVal::CoopMat { backing, ty_id });
             }
             None => {}
         }
@@ -3902,6 +4086,7 @@ impl<'a> WaveLowerer<'a> {
         if self.local_var_tys.contains_key(&id)
             || self.local_vars.contains_key(&id)
             || self.ray_query_vars.contains_key(&id)
+            || self.coopmat_vars.contains_key(&id)
         {
             return Some(StorageClass::Function);
         }
@@ -4158,6 +4343,18 @@ impl<'a> WaveLowerer<'a> {
                 ty_id,
                 constituents,
             } => {
+                if self.is_coopmat_type(*ty_id) {
+                    if let Some(&cid) = constituents.first().filter(|&&c| c != 0) {
+                        let s = self.eval_val(cid)?.as_scalar()?;
+                        return self.emit_coopmat_splat(*ty_id, s);
+                    }
+                    let backing = self.alloc_coopmat_storage(1, *ty_id)?;
+                    self.emit_coopmat_zero(backing, 1, *ty_id)?;
+                    return Ok(SimdVal::CoopMat {
+                        backing,
+                        ty_id: *ty_id,
+                    });
+                }
                 let declared_len = match self.spv.types.get(ty_id) {
                     Some(SpirvType::Vector { count, .. }) => Some(*count as usize),
                     Some(SpirvType::Matrix { col_count, .. }) => Some(*col_count as usize),
@@ -4197,6 +4394,14 @@ impl<'a> WaveLowerer<'a> {
                 Ok(SimdVal::Vector(out))
             }
             SpirvConst::Null { ty_id } | SpirvConst::Undef { ty_id } => {
+                if self.is_coopmat_type(*ty_id) {
+                    let backing = self.alloc_coopmat_storage(1, *ty_id)?;
+                    self.emit_coopmat_zero(backing, 1, *ty_id)?;
+                    return Ok(SimdVal::CoopMat {
+                        backing,
+                        ty_id: *ty_id,
+                    });
+                }
                 let comp_tys = self.type_component_types(*ty_id);
                 if comp_tys.len() <= 1 {
                     let vty = comp_tys.first().copied().unwrap_or(types::I32X4);

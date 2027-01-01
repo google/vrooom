@@ -126,6 +126,12 @@ pub struct SubgroupScratch {
     pub data32: [[u32; 64]; 4],
     /// 64-bit lane/strip payloads (`comp ∈ 0..4`, `lane_or_strip ∈ 0..64`).
     pub data64: [[u64; 64]; 4],
+    /// Staging buffers for cross-strip (`G ∈ {8, 16, 32, 64}`) `OpCooperativeMatrixMulAddKHR`
+    /// (`16×16` tiles, max 4 bytes/element = 1024 B each).
+    pub coopmat_a: [u32; 256],
+    pub coopmat_b: [u32; 256],
+    pub coopmat_c: [u32; 256],
+    pub coopmat_out: [u32; 256],
 }
 
 impl SubgroupScratch {
@@ -833,6 +839,46 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
     (
         "vrooom_copy_memory_sized",
         vrooom_copy_memory_sized as *const u8,
+    ),
+    (
+        "vrooom_coopmat_muladd_f32",
+        crate::coopmat::vrooom_coopmat_muladd_f32 as *const u8,
+    ),
+    (
+        "vrooom_coopmat_muladd_f16_f32",
+        crate::coopmat::vrooom_coopmat_muladd_f16_f32 as *const u8,
+    ),
+    (
+        "vrooom_coopmat_muladd_f16_f16",
+        crate::coopmat::vrooom_coopmat_muladd_f16_f16 as *const u8,
+    ),
+    (
+        "vrooom_coopmat_muladd_i8_i32",
+        crate::coopmat::vrooom_coopmat_muladd_i8_i32 as *const u8,
+    ),
+    (
+        "vrooom_coopmat_load_store",
+        crate::coopmat::vrooom_coopmat_load_store as *const u8,
+    ),
+    (
+        "vrooom_coopmat_splat",
+        crate::coopmat::vrooom_coopmat_splat as *const u8,
+    ),
+    (
+        "vrooom_coopmat_masked_copy",
+        crate::coopmat::vrooom_coopmat_masked_copy as *const u8,
+    ),
+    (
+        "vrooom_coopmat_select",
+        crate::coopmat::vrooom_coopmat_select as *const u8,
+    ),
+    (
+        "vrooom_coopmat_ewise_unop",
+        crate::coopmat::vrooom_coopmat_ewise_unop as *const u8,
+    ),
+    (
+        "vrooom_coopmat_ewise_binop",
+        crate::coopmat::vrooom_coopmat_ewise_binop as *const u8,
     ),
     #[cfg(feature = "hardened")]
     (

@@ -55,6 +55,7 @@
 
 mod alu;
 mod anchor;
+mod coopmat;
 mod dot_atomic;
 mod helpers;
 mod image;

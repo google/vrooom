@@ -56,6 +56,16 @@ pub(super) struct MathHelperIds {
     pub(super) rq_get: FuncId,
     pub(super) copy_memory_sized: FuncId,
     pub(super) read_clock: FuncId,
+    pub(super) coopmat_muladd_f32: FuncId,
+    pub(super) coopmat_muladd_f16_f32: FuncId,
+    pub(super) coopmat_muladd_f16_f16: FuncId,
+    pub(super) coopmat_muladd_i8_i32: FuncId,
+    pub(super) coopmat_load_store: FuncId,
+    pub(super) coopmat_splat: FuncId,
+    pub(super) coopmat_masked_copy: FuncId,
+    pub(super) coopmat_select: FuncId,
+    pub(super) coopmat_ewise_unop: FuncId,
+    pub(super) coopmat_ewise_binop: FuncId,
     #[cfg(feature = "workload-hist")]
     pub(super) hist_inline_sample: FuncId,
     #[cfg(feature = "workload-hist")]
@@ -123,6 +133,16 @@ pub(super) struct MathHelperRefs {
     pub(super) rq_get: FuncRef,
     pub(super) copy_memory_sized: FuncRef,
     pub(super) read_clock: FuncRef,
+    pub(super) coopmat_muladd_f32: FuncRef,
+    pub(super) coopmat_muladd_f16_f32: FuncRef,
+    pub(super) coopmat_muladd_f16_f16: FuncRef,
+    pub(super) coopmat_muladd_i8_i32: FuncRef,
+    pub(super) coopmat_load_store: FuncRef,
+    pub(super) coopmat_splat: FuncRef,
+    pub(super) coopmat_masked_copy: FuncRef,
+    pub(super) coopmat_select: FuncRef,
+    pub(super) coopmat_ewise_unop: FuncRef,
+    pub(super) coopmat_ewise_binop: FuncRef,
     #[cfg(feature = "workload-hist")]
     pub(super) hist_inline_sample: FuncRef,
     #[cfg(feature = "workload-hist")]
@@ -757,6 +777,85 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         )
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
 
+    let mut cm_4ptr_sig = Signature::new(cc);
+    for _ in 0..4 {
+        cm_4ptr_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    let coopmat_muladd_f32 = module
+        .declare_function("vrooom_coopmat_muladd_f32", Linkage::Import, &cm_4ptr_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let coopmat_muladd_f16_f32 = module
+        .declare_function(
+            "vrooom_coopmat_muladd_f16_f32",
+            Linkage::Import,
+            &cm_4ptr_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let coopmat_muladd_f16_f16 = module
+        .declare_function(
+            "vrooom_coopmat_muladd_f16_f16",
+            Linkage::Import,
+            &cm_4ptr_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut cm_i8_sig = cm_4ptr_sig.clone();
+    cm_i8_sig.params.push(AbiParam::new(types::I32));
+    let coopmat_muladd_i8_i32 = module
+        .declare_function("vrooom_coopmat_muladd_i8_i32", Linkage::Import, &cm_i8_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut cm_ls_sig = Signature::new(cc);
+    cm_ls_sig.params.push(AbiParam::new(ptr_ty));
+    for _ in 0..4 {
+        cm_ls_sig.params.push(AbiParam::new(types::I64));
+    }
+    cm_ls_sig.params.push(AbiParam::new(types::I32));
+    cm_ls_sig.params.push(AbiParam::new(ptr_ty));
+    cm_ls_sig.params.push(AbiParam::new(types::I32));
+    let coopmat_load_store = module
+        .declare_function("vrooom_coopmat_load_store", Linkage::Import, &cm_ls_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut cm_splat_sig = Signature::new(cc);
+    cm_splat_sig.params.push(AbiParam::new(ptr_ty));
+    cm_splat_sig.params.push(AbiParam::new(ptr_ty));
+    for _ in 0..3 {
+        cm_splat_sig.params.push(AbiParam::new(types::I32));
+    }
+    let coopmat_splat = module
+        .declare_function("vrooom_coopmat_splat", Linkage::Import, &cm_splat_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut cm_copy_sig = Signature::new(cc);
+    for _ in 0..3 {
+        cm_copy_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    cm_copy_sig.params.push(AbiParam::new(types::I32));
+    let coopmat_masked_copy = module
+        .declare_function("vrooom_coopmat_masked_copy", Linkage::Import, &cm_copy_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut cm_sel_sig = cm_4ptr_sig;
+    cm_sel_sig.params.push(AbiParam::new(types::I32));
+    let coopmat_select = module
+        .declare_function("vrooom_coopmat_select", Linkage::Import, &cm_sel_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut cm_unop_sig = Signature::new(cc);
+    cm_unop_sig.params.push(AbiParam::new(ptr_ty));
+    cm_unop_sig.params.push(AbiParam::new(ptr_ty));
+    for _ in 0..4 {
+        cm_unop_sig.params.push(AbiParam::new(types::I32));
+    }
+    let coopmat_ewise_unop = module
+        .declare_function("vrooom_coopmat_ewise_unop", Linkage::Import, &cm_unop_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut cm_binop_sig = Signature::new(cc);
+    for _ in 0..3 {
+        cm_binop_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    for _ in 0..5 {
+        cm_binop_sig.params.push(AbiParam::new(types::I32));
+    }
+    let coopmat_ewise_binop = module
+        .declare_function("vrooom_coopmat_ewise_binop", Linkage::Import, &cm_binop_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+
     Ok(MathHelperIds {
         unary,
         binary,
@@ -793,6 +892,16 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         rq_get,
         copy_memory_sized,
         read_clock,
+        coopmat_muladd_f32,
+        coopmat_muladd_f16_f32,
+        coopmat_muladd_f16_f16,
+        coopmat_muladd_i8_i32,
+        coopmat_load_store,
+        coopmat_splat,
+        coopmat_masked_copy,
+        coopmat_select,
+        coopmat_ewise_unop,
+        coopmat_ewise_binop,
         #[cfg(feature = "workload-hist")]
         hist_inline_sample,
         #[cfg(feature = "workload-hist")]
@@ -877,6 +986,16 @@ pub(super) fn import_math_helpers(
     let hist_inline_img_op = module.declare_func_in_func(ids.hist_inline_img_op, func);
     let copy_memory_sized = module.declare_func_in_func(ids.copy_memory_sized, func);
     let read_clock = module.declare_func_in_func(ids.read_clock, func);
+    let coopmat_muladd_f32 = module.declare_func_in_func(ids.coopmat_muladd_f32, func);
+    let coopmat_muladd_f16_f32 = module.declare_func_in_func(ids.coopmat_muladd_f16_f32, func);
+    let coopmat_muladd_f16_f16 = module.declare_func_in_func(ids.coopmat_muladd_f16_f16, func);
+    let coopmat_muladd_i8_i32 = module.declare_func_in_func(ids.coopmat_muladd_i8_i32, func);
+    let coopmat_load_store = module.declare_func_in_func(ids.coopmat_load_store, func);
+    let coopmat_splat = module.declare_func_in_func(ids.coopmat_splat, func);
+    let coopmat_masked_copy = module.declare_func_in_func(ids.coopmat_masked_copy, func);
+    let coopmat_select = module.declare_func_in_func(ids.coopmat_select, func);
+    let coopmat_ewise_unop = module.declare_func_in_func(ids.coopmat_ewise_unop, func);
+    let coopmat_ewise_binop = module.declare_func_in_func(ids.coopmat_ewise_binop, func);
     #[cfg(feature = "hardened")]
     let hardened_check_bda = module.declare_func_in_func(ids.hardened_check_bda, func);
     #[cfg(feature = "hardened")]
@@ -938,6 +1057,16 @@ pub(super) fn import_math_helpers(
         rq_get,
         copy_memory_sized,
         read_clock,
+        coopmat_muladd_f32,
+        coopmat_muladd_f16_f32,
+        coopmat_muladd_f16_f16,
+        coopmat_muladd_i8_i32,
+        coopmat_load_store,
+        coopmat_splat,
+        coopmat_masked_copy,
+        coopmat_select,
+        coopmat_ewise_unop,
+        coopmat_ewise_binop,
         #[cfg(feature = "workload-hist")]
         hist_inline_sample,
         #[cfg(feature = "workload-hist")]

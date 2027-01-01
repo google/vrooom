@@ -1011,6 +1011,7 @@ impl<'a> WaveLowerer<'a> {
         match a {
             SimdVal::Scalar(v) => SimdVal::Scalar(f(self, *v)),
             SimdVal::Vector(vs) => SimdVal::Vector(vs.iter().map(|&v| f(self, v)).collect()),
+            SimdVal::CoopMat { .. } => a.clone(),
         }
     }
 
@@ -1034,6 +1035,7 @@ impl<'a> WaveLowerer<'a> {
             (SimdVal::Scalar(x), SimdVal::Vector(ys)) => {
                 SimdVal::Vector(ys.iter().map(|&y| f(self, *x, y)).collect())
             }
+            (SimdVal::CoopMat { .. }, _) | (_, SimdVal::CoopMat { .. }) => a.clone(),
         }
     }
 
@@ -3332,6 +3334,10 @@ impl<'a> WaveLowerer<'a> {
             Op::RayQueryGetIntersectionTriangleVertexPositionsKHR => {
                 self.emit_ray_query_get(inst, crate::rt::RQ_PROP_TRIANGLE_VERTICES, true)
             }
+            Op::CooperativeMatrixLengthKHR => self.emit_coopmat_length(inst),
+            Op::CooperativeMatrixLoadKHR => self.emit_coopmat_load(inst),
+            Op::CooperativeMatrixStoreKHR => self.emit_coopmat_store(inst),
+            Op::CooperativeMatrixMulAddKHR => self.emit_coopmat_muladd(inst),
             Op::Load => self.emit_load(inst),
             Op::Store => self.emit_store(inst),
             Op::ExtInst => self.emit_ext_inst(inst),
@@ -3393,6 +3399,11 @@ impl<'a> WaveLowerer<'a> {
             Op::FAdd => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let exact_f16_rtz = self.spv.uses_float_controls
                     && self.rounding_mode_rtz_16
                     && self.float_scalar_width(rt) == Some(16);
@@ -3420,6 +3431,11 @@ impl<'a> WaveLowerer<'a> {
             Op::FSub => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let exact_f16_rtz = self.spv.uses_float_controls
                     && self.rounding_mode_rtz_16
                     && self.float_scalar_width(rt) == Some(16);
@@ -3447,6 +3463,11 @@ impl<'a> WaveLowerer<'a> {
             Op::FMul | Op::VectorTimesScalar | Op::MatrixTimesScalar => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().fmul(x, y));
                 let r = self.maybe_round_f16(r, rt);
                 self.define_ssa(rid, rt, r);
@@ -3578,6 +3599,11 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let const_div = self.try_const_uniform_f32(ops[3]);
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let bs = b.as_components();
                 let is_f32x4 = bs
                     .first()
@@ -3668,6 +3694,11 @@ impl<'a> WaveLowerer<'a> {
             Op::FNegate => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
+                if let SimdVal::CoopMat { backing, ty_id } = a {
+                    let r = self.emit_coopmat_unop(rt, backing, ty_id, inst.op, rid)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let r = self.map_unary(&a, |s, x| s.fb.ins().fneg(x));
                 self.define_ssa(rid, rt, r);
                 Ok(())
@@ -3694,6 +3725,11 @@ impl<'a> WaveLowerer<'a> {
             Op::IAdd => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let r = self.map_binary(&a, &b, |s, x, y| {
                     // Place `iadd_pairwise` (4x8-bit packed dot product tree) on the left of `iadd`
                     // so Cranelift ISLE folds into AArch64 `sdot`/`usdot` and x86-64 `vpdpbusd`.
@@ -3716,6 +3752,11 @@ impl<'a> WaveLowerer<'a> {
             Op::ISub => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().isub(x, y));
                 let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
@@ -3724,6 +3765,11 @@ impl<'a> WaveLowerer<'a> {
             Op::IMul => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().imul(x, y));
                 let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
@@ -3732,6 +3778,11 @@ impl<'a> WaveLowerer<'a> {
             Op::SNegate => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
+                if let SimdVal::CoopMat { backing, ty_id } = a {
+                    let r = self.emit_coopmat_unop(rt, backing, ty_id, inst.op, rid)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let r = self.map_unary(&a, |s, x| s.fb.ins().ineg(x));
                 let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
@@ -3740,6 +3791,11 @@ impl<'a> WaveLowerer<'a> {
             Op::SDiv => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 if let Some((w, _)) = self.int_scalar_info(rt) {
                     if w == 8 || w == 16 {
                         a = self.map_unary(&a, |s, v| s.normalize_small_int_vec(v, w, true));
@@ -3754,6 +3810,11 @@ impl<'a> WaveLowerer<'a> {
             Op::UDiv => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let int_w = self.int_scalar_info(rt).map(|(w, _)| w).unwrap_or(32);
                 if int_w == 8 || int_w == 16 {
                     a = self.map_unary(&a, |s, v| s.normalize_small_int_vec(v, int_w, false));
@@ -4177,6 +4238,30 @@ impl<'a> WaveLowerer<'a> {
                         "OpSelect on unsupported pointer type %{rt} ({storage_class:?})"
                     )));
                 }
+                if self.is_coopmat_type(rt) {
+                    if cond.is_empty() {
+                        return Err(CompileError::Unsupported(
+                            "OpSelect on cooperative matrix missing condition".into(),
+                        ));
+                    }
+                    let (
+                        SimdVal::CoopMat {
+                            backing: a_back, ..
+                        },
+                        SimdVal::CoopMat {
+                            backing: b_back, ..
+                        },
+                    ) = (self.eval_val(ops[3])?, self.eval_val(ops[4])?)
+                    else {
+                        return Err(CompileError::Unsupported(
+                            "OpSelect on cooperative matrix requires cooperative matrix operands"
+                                .into(),
+                        ));
+                    };
+                    let r = self.emit_coopmat_select(rt, cond[0], a_back, b_back)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let t = self.eval_val(ops[3])?.as_components();
                 let f = self.eval_val(ops[4])?.as_components();
                 if cond.is_empty() || t.len() != f.len() {
@@ -4212,7 +4297,13 @@ impl<'a> WaveLowerer<'a> {
             Op::UConvert | Op::SConvert => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let signed = inst.op == Op::SConvert;
-                let src_comps = self.eval_val(ops[2])?.as_components();
+                let src_val = self.eval_val(ops[2])?;
+                if let SimdVal::CoopMat { backing, ty_id } = src_val {
+                    let r = self.emit_coopmat_unop(rt, backing, ty_id, inst.op, rid)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
+                let src_comps = src_val.as_components();
                 let src_is_64 = !src_comps.is_empty()
                     && self.fb.func.dfg.value_type(src_comps[0]) == types::I64;
                 let src_w = self
@@ -4294,6 +4385,11 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let src_id = ops[2];
                 let a = self.eval_val(src_id)?;
+                if let SimdVal::CoopMat { backing, ty_id } = a {
+                    let r = self.emit_coopmat_unop(rt, backing, ty_id, inst.op, rid)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let dst_w = self.float_scalar_width(rt).unwrap_or(32);
                 let src_w = self
                     .value_type_id(src_id)
@@ -4336,7 +4432,13 @@ impl<'a> WaveLowerer<'a> {
             Op::ConvertSToF | Op::ConvertUToF => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let signed = inst.op == Op::ConvertSToF;
-                let a = self.eval_val(ops[2])?.as_components();
+                let src_val = self.eval_val(ops[2])?;
+                if let SimdVal::CoopMat { backing, ty_id } = src_val {
+                    let r = self.emit_coopmat_unop(rt, backing, ty_id, inst.op, rid)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
+                let a = src_val.as_components();
                 let src_w = self
                     .value_type_id(ops[2])
                     .and_then(|t| self.int_scalar_info(t))
@@ -4390,7 +4492,13 @@ impl<'a> WaveLowerer<'a> {
             Op::ConvertFToS | Op::ConvertFToU => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let signed = inst.op == Op::ConvertFToS;
-                let a = self.eval_val(ops[2])?.as_components();
+                let src_val = self.eval_val(ops[2])?;
+                if let SimdVal::CoopMat { backing, ty_id } = src_val {
+                    let r = self.emit_coopmat_unop(rt, backing, ty_id, inst.op, rid)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
+                let a = src_val.as_components();
                 let (dst_w, dst_signed) = self.int_scalar_info(rt).unwrap_or((32, signed));
                 let r = if dst_w == 64 {
                     let mut vs = Vec::with_capacity(a.len() * 4);
@@ -4475,7 +4583,13 @@ impl<'a> WaveLowerer<'a> {
                             .into(),
                     ));
                 }
-                let src = self.eval_val(ops[2])?.as_components();
+                let src_val = self.eval_val(ops[2])?;
+                if let SimdVal::CoopMat { backing, ty_id } = src_val {
+                    let r = self.emit_coopmat_unop(rt, backing, ty_id, inst.op, rid)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
+                let src = src_val.as_components();
                 let dst_tys = self.type_component_types(rt);
                 let bitcast_layout = |ty: u32| -> Option<(u32, usize)> {
                     match self.spv.types.get(&ty) {
@@ -5094,6 +5208,36 @@ impl<'a> WaveLowerer<'a> {
                 if ops.len() > 2 {
                     self.fb.ins().fence();
                 }
+                if let (
+                    PtrVal::CoopMatLocal {
+                        backing: dst_b,
+                        coopmat_ty: dst_cm,
+                        mat_offset: dst_mo,
+                        dyn_mat_offset: dst_dm,
+                        dyn_oob: dst_oob,
+                        total_mats: dst_tot,
+                        elem_index: dst_ei,
+                        dyn_elem_index: dst_dei,
+                        ..
+                    },
+                    PtrVal::CoopMatLocal { .. },
+                ) = (&dst_ptr, &src_ptr)
+                {
+                    let val = self.load_from_ptr(src_ptr, pointee_ty)?;
+                    let tmp_id = u32::MAX;
+                    self.define_ssa(tmp_id, pointee_ty, val);
+                    let res = self.emit_coopmat_local_store(
+                        *dst_b, *dst_cm, *dst_mo, *dst_dm, *dst_oob, *dst_tot, *dst_ei, *dst_dei,
+                        tmp_id,
+                    );
+                    self.ssa_vars.remove(&tmp_id);
+                    self.ssa_types.remove(&tmp_id);
+                    res?;
+                    if ops.len() > 2 {
+                        self.fb.ins().fence();
+                    }
+                    return Ok(());
+                }
                 let val = self.load_from_ptr(src_ptr, pointee_ty)?;
                 let comps = val.as_components();
                 self.emit_store_to_ptr(dst_ptr, &comps)?;
@@ -5107,6 +5251,18 @@ impl<'a> WaveLowerer<'a> {
 
             Op::CompositeConstruct => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
+                if self.is_coopmat_type(rt) {
+                    let s_id = *ops.get(2).ok_or_else(|| {
+                        CompileError::Unsupported(
+                            "OpCompositeConstruct on cooperative matrix missing scalar operand"
+                                .into(),
+                        )
+                    })?;
+                    let s_v = self.eval_val(s_id)?.as_scalar()?;
+                    let cm = self.emit_coopmat_splat(rt, s_v)?;
+                    self.define_ssa(rid, rt, cm);
+                    return Ok(());
+                }
                 let mut comps = Vec::new();
                 for &cid in &ops[2..] {
                     comps.extend(self.eval_val(cid)?.as_components());
@@ -5124,7 +5280,18 @@ impl<'a> WaveLowerer<'a> {
                 if self.exact_f16_ssa.contains(&ops[2]) {
                     self.exact_f16_ssa.insert(rid);
                 }
-                let base = self.eval_val(ops[2])?.as_components();
+                let base_val = self.eval_val(ops[2])?;
+                if let SimdVal::CoopMat { backing, ty_id } = base_val {
+                    let idx = *ops.get(3).ok_or_else(|| {
+                        CompileError::Unsupported(
+                            "OpCompositeExtract on cooperative matrix missing index".into(),
+                        )
+                    })? as usize;
+                    let r = self.emit_coopmat_extract(backing, ty_id, idx)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
+                let base = base_val.as_components();
                 let mut cur_ty = self.value_type_id(ops[2]).unwrap_or(0);
                 let mut offset = 0usize;
                 for &raw_idx in &ops[3..] {
@@ -5177,8 +5344,21 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::CompositeInsert => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
-                let obj = self.eval_val(ops[2])?.as_components();
-                let mut base = self.eval_val(ops[3])?.as_components();
+                let obj_val = self.eval_val(ops[2])?;
+                let base_val = self.eval_val(ops[3])?;
+                if let SimdVal::CoopMat { backing, ty_id } = base_val {
+                    let idx = *ops.get(4).ok_or_else(|| {
+                        CompileError::Unsupported(
+                            "OpCompositeInsert on cooperative matrix missing index".into(),
+                        )
+                    })? as usize;
+                    let elem_v = obj_val.as_scalar()?;
+                    let r = self.emit_coopmat_insert(backing, ty_id, elem_v, idx)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
+                let obj = obj_val.as_components();
+                let mut base = base_val.as_components();
                 let mut cur_ty = self.value_type_id(ops[3]).unwrap_or(rt);
                 let mut offset = 0usize;
                 for &raw_idx in &ops[4..] {

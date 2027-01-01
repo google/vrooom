@@ -206,6 +206,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_KHR_present_wait2",
     "VK_GOOGLE_display_timing",
     "VK_KHR_workgroup_memory_explicit_layout",
+    "VK_KHR_cooperative_matrix",
     "VK_KHR_shader_untyped_pointers",
     "VK_KHR_variable_pointers",
     "VK_KHR_multiview",
@@ -1195,6 +1196,13 @@ static void clamp_properties_pnext(void* pNext) {
             if (emh->minImportedHostPointerAlignment < min_align) {
                 emh->minImportedHostPointerAlignment = min_align;
             }
+#endif
+#ifdef VK_KHR_cooperative_matrix
+        } else if (s->sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR) {
+            VkPhysicalDeviceCooperativeMatrixPropertiesKHR* cm =
+                (VkPhysicalDeviceCooperativeMatrixPropertiesKHR*)s;
+            cm->cooperativeMatrixSupportedStages &= VK_SHADER_STAGE_COMPUTE_BIT;
 #endif
 #ifdef VK_EXT_descriptor_buffer
         } else if (s->sType ==

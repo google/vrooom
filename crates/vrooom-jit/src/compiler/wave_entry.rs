@@ -886,6 +886,12 @@ impl<'a> WaveLowerer<'a> {
             for inst in &blk.instructions {
                 if inst.op == Op::Phi {
                     if let (Some(ty_id), Some(res_id)) = (inst.result_type, inst.result_id) {
+                        if self.is_coopmat_type(ty_id) {
+                            let backing = self.alloc_coopmat_storage(1, ty_id)?;
+                            self.phi_coopmats.insert(res_id, (backing, ty_id));
+                            self.ssa_types.insert(res_id, ty_id);
+                            continue;
+                        }
                         let comp_tys = self.type_component_types(ty_id);
                         let mut vars = Vec::with_capacity(comp_tys.len());
                         for &vty in &comp_tys {
@@ -931,6 +937,12 @@ impl<'a> WaveLowerer<'a> {
                     .insert(lv.id, (storage, rq_count, lv.pointee_ty));
                 continue;
             }
+            if let Some((cm_count, cm_ty)) = self.coopmat_var_count(lv.pointee_ty) {
+                let backing = self.alloc_coopmat_storage(cm_count, cm_ty)?;
+                self.coopmat_vars
+                    .insert(lv.id, (backing, cm_count, cm_ty, lv.pointee_ty));
+                continue;
+            }
             let comp_tys = self.type_component_types(lv.pointee_ty);
             let is_dyn = self.dyn_indexed_locals.contains(&lv.id);
             let storage = self.declare_local_storage(lv.pointee_ty, &comp_tys, is_dyn);
@@ -961,6 +973,12 @@ impl<'a> WaveLowerer<'a> {
                 let storage = self.alloc_ray_query_storage(rq_count)?;
                 self.ray_query_vars
                     .insert(gv_id, (storage, rq_count, pointee_ty));
+                continue;
+            }
+            if let Some((cm_count, cm_ty)) = self.coopmat_var_count(pointee_ty) {
+                let backing = self.alloc_coopmat_storage(cm_count, cm_ty)?;
+                self.coopmat_vars
+                    .insert(gv_id, (backing, cm_count, cm_ty, pointee_ty));
                 continue;
             }
             let comp_tys = self.type_component_types(pointee_ty);
@@ -1649,6 +1667,10 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.ins().call(self.math.rq_zero, &[rq_ptr, cnt]);
                 continue;
             }
+            if let Some(&(backing, cm_count, cm_ty, _)) = self.coopmat_vars.get(&lv_id) {
+                self.init_coopmat_var(backing, cm_count, cm_ty, init_opt)?;
+                continue;
+            }
             let storage = self.local_vars[&lv_id].clone();
             let vars = match storage {
                 LocalStorage::Slot { slot, comp_tys } => {
@@ -1718,6 +1740,10 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.ins().call(self.math.rq_zero, &[rq_ptr, cnt]);
                 continue;
             }
+            if let Some(&(backing, cm_count, cm_ty, _)) = self.coopmat_vars.get(&gv_id) {
+                self.init_coopmat_var(backing, cm_count, cm_ty, init_opt)?;
+                continue;
+            }
             let storage = self.local_vars[&gv_id].clone();
             let vars = match storage {
                 LocalStorage::Slot { slot, comp_tys } => {
@@ -1771,6 +1797,10 @@ impl<'a> WaveLowerer<'a> {
                 let comp_tys = self.type_component_types(self.local_var_tys[&gv_id]);
                 self.init_local_vars(&vars, &comp_tys, init_opt, true)?;
             }
+        }
+        let phi_cm_list: Vec<(CoopMatBacking, u32)> = self.phi_coopmats.values().copied().collect();
+        for (backing, cm_ty) in phi_cm_list {
+            self.emit_coopmat_zero(backing, 1, cm_ty)?;
         }
         self.ptrs.clear();
         self.resources.clear();
@@ -1925,7 +1955,7 @@ impl<'a> WaveLowerer<'a> {
                 vec![Vec::new(); n_bar];
             const MAX_SPILL_FRAME_BYTES: u32 = crate::compiler::MAX_CU_OVERFLOW_SPILL as u32;
             self.spill_next_off = self
-                .ray_query_storage_bytes
+                .spill_resident_bytes
                 .checked_add(15)
                 .map(|v| v & !15)
                 .ok_or_else(|| {
@@ -3454,6 +3484,7 @@ impl<'a> WaveLowerer<'a> {
                 ptr_bounds: None,
                 ptr_is_readonly: false,
                 ptr_is_image: false,
+                coopmat: None,
             });
         }
 

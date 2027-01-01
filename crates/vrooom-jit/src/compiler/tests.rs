@@ -16021,3 +16021,272 @@ fn jit_resolved_quad_sampler_and_partial_quad_bindless_first_active_lane() {
     assert_eq!(out_c[0], [0.0; 4]);
     assert_eq!(out_c[3], [0.0; 4]);
 }
+
+#[test]
+fn jit_coopmat_f16_f32_muladd_all_subgroup_sizes() {
+    use crate::runtime::{SubgroupScratch, SG_PHASE_BIT};
+    let spv = compile_glsl(
+        "comp",
+        r#"
+        #version 450
+        #extension GL_KHR_memory_scope_semantics : enable
+        #extension GL_KHR_cooperative_matrix : enable
+        #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+        layout(constant_id = 0) const uint M = 16;
+        layout(constant_id = 1) const uint N = 16;
+        layout(constant_id = 2) const uint K = 16;
+        layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+        layout(set = 0, binding = 0) readonly buffer BufA { float16_t a[]; };
+        layout(set = 0, binding = 1) readonly buffer BufB { float16_t b[]; };
+        layout(set = 0, binding = 2) readonly buffer BufC { float c[]; };
+        layout(set = 0, binding = 3) writeonly buffer BufD { float d[]; };
+        shared float16_t shA[256];
+
+        coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> scale_add_one(
+            coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> m
+        ) {
+            for (int i = 0; i < m.length(); ++i) {
+                m[i] = m[i] + 1.0;
+            }
+            return m;
+        }
+
+        void main() {
+            uint tid = gl_LocalInvocationIndex;
+            uint stride = gl_WorkGroupSize.x;
+            for (uint i = tid; i < 256u; i += stride) {
+                shA[i] = a[i];
+            }
+            // Also verify coopmat survives across a workgroup OpControlBarrier!
+            coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> mC;
+            coopMatLoad(mC, c, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+            coopmat<float16_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> mA;
+            coopmat<float16_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> mB;
+            coopMatLoad(mA, shA, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB, b, 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
+            coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> mD =
+                coopMatMulAdd(mA, mB, mC);
+            mD = scale_add_one(mD);
+            coopMatStore(mD, d, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        }"#,
+    );
+
+    let mut a_f32 = [0.0f32; 256];
+    let mut b_f32 = [0.0f32; 256]; // logical B[k][n]
+    let mut a_f16 = [0u16; 256];
+    let mut b_col_f16 = [0u16; 256]; // column-major: col n, row k -> [n*16 + k]
+    let mut c_f32 = [0.0f32; 256];
+    for r in 0..16 {
+        for c in 0..16 {
+            let av = ((r as i32 * 3 - c as i32) % 7) as f32 * 0.25;
+            let bv = ((r as i32 + c as i32 * 2) % 5) as f32 * 0.5 - 1.0;
+            a_f32[r * 16 + c] = av;
+            b_f32[r * 16 + c] = bv;
+            a_f16[r * 16 + c] = crate::f32_to_f16_bits(av);
+            b_col_f16[c * 16 + r] = crate::f32_to_f16_bits(bv);
+            c_f32[r * 16 + c] = (r * 16 + c) as f32 * 0.125;
+        }
+    }
+    let mut expected = [0.0f32; 256];
+    for m in 0..16 {
+        for n in 0..16 {
+            let mut acc = c_f32[m * 16 + n];
+            for k in 0..16 {
+                acc += a_f32[m * 16 + k] * b_f32[k * 16 + n];
+            }
+            expected[m * 16 + n] = acc + 1.0;
+        }
+    }
+
+    for &sg in &[4u32, 8, 16, 32, 64] {
+        let mut spec: HashMap<u32, u64> = HashMap::new();
+        spec.insert(0, 16);
+        spec.insert(1, 16);
+        spec.insert(2, 16);
+        spec.insert(3, sg as u64);
+        let cs = compile_compute_shader_with_subgroup_size(&spv, "main", &spec, &[], sg)
+            .unwrap_or_else(|e| panic!("compile failed for sg={sg}: {e:?}"));
+
+        let mut d_out = [0.0f32; 256];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: a_f16.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&a_f16) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: b_col_f16.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&b_col_f16) as u64,
+        };
+        desc.buffers[0][2] = DescriptorBufferBinding {
+            ptr: c_f32.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&c_f32) as u64,
+        };
+        desc.buffers[0][3] = DescriptorBufferBinding {
+            ptr: d_out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&d_out) as u64,
+        };
+
+        let mut lds = [0u8; 4096];
+        let mut spill = vec![0u8; (sg as usize / 4).max(1) * cs.spill_frame_bytes.max(16)];
+        let mut scratch = [
+            SubgroupScratch::new_zeroed_box(),
+            SubgroupScratch::new_zeroed_box(),
+        ];
+        let scratch_ptrs = scratch
+            .each_mut()
+            .map(|s| s.as_mut() as *mut SubgroupScratch);
+        let (mut phase, mut flip) = (0u32, 0usize);
+        loop {
+            let mut ctx = ComputeWaveContext {
+                wave_width: sg,
+                exec_mask: if sg == 64 { u64::MAX } else { (1u64 << sg) - 1 },
+                local_size: [sg, 1, 1],
+                num_workgroups: [1; 3],
+                descriptors: &*desc,
+                resume_phase: phase,
+                workgroup_mem: lds.as_mut_ptr(),
+                workgroup_mem_size: lds.len() as u32,
+                spill_stride: cs.spill_frame_bytes as u32,
+                spill_ptr: spill.as_mut_ptr(),
+                sg_scratch_write: scratch_ptrs[flip],
+                sg_scratch_read: scratch_ptrs[flip ^ 1],
+                ..unsafe { core::mem::zeroed() }
+            };
+            phase = unsafe { (cs.entry_fn)(&mut ctx) };
+            if phase == 0 {
+                break;
+            }
+            flip ^= usize::from((phase & SG_PHASE_BIT) != 0);
+        }
+
+        for i in 0..256 {
+            assert!(
+                (d_out[i] - expected[i]).abs() < 1e-3,
+                "sg={sg} idx={i}: got {} expected {}",
+                d_out[i],
+                expected[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn jit_coopmat_i8_saturating_vec4_stride0_and_oob() {
+    use crate::runtime::{SubgroupScratch, SG_PHASE_BIT};
+    let spv = compile_glsl(
+        "comp",
+        r#"
+        #version 450
+        #extension GL_KHR_memory_scope_semantics : enable
+        #extension GL_KHR_cooperative_matrix : enable
+        #extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+        layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+        layout(set = 0, binding = 0) readonly buffer BufA { int8_t a[]; };
+        layout(set = 0, binding = 1) readonly buffer BufB { uvec4 b[]; };
+        layout(set = 0, binding = 2) readonly buffer BufC { int c[]; };
+        layout(set = 0, binding = 3) writeonly buffer BufD { int d[]; };
+        layout(set = 0, binding = 4) readonly buffer ShortIn { int short_in[]; };
+        layout(set = 0, binding = 5) writeonly buffer ShortOut { int short_out[]; };
+
+        void main() {
+            // 1. i8 x i8 + i32 saturating with stride=0 broadcast on A and uvec4 pointer on B
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC;
+            coopMatLoad(mA, a, 0, 0, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB, b, 0, 1, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mC, c, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mD =
+                coopMatMulAdd(mA, mB, mC, gl_MatrixOperandsSaturatingAccumulation);
+            coopMatStore(mD, d, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+
+            // 2. Robust OOB clamping on short buffers (only 16 ints = 1 row) + element-wise ops
+            coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mS;
+            coopMatLoad(mS, short_in, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+            mS = mS + coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(5);
+            coopMatStore(mS, short_out, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        }"#,
+    );
+
+    // Row 0 of A: all 100s (broadcast to all 16 rows via stride=0); B: all 100s -> dot = 16*10000 = 160000.
+    // With C[0] = i32::MAX - 10, saturating add clamps to i32::MAX!
+    let a_row0 = [100i8; 16];
+    let b_uvec4 = [[0x6464_6464u32; 4]; 16]; // 16 rows * 16 bytes of 100i8 (stride = 1 uvec4)
+    let mut c_in = [0i32; 256];
+    c_in[0] = i32::MAX - 10;
+    c_in[1] = i32::MIN + 5;
+    let short_in: [i32; 16] = core::array::from_fn(|i| (i as i32) * 10);
+
+    for &sg in &[4u32, 16] {
+        let mut spec: HashMap<u32, u64> = HashMap::new();
+        spec.insert(0, sg as u64);
+        let cs = compile_compute_shader_with_subgroup_size(&spv, "main", &spec, &[], sg)
+            .unwrap_or_else(|e| panic!("compile failed for sg={sg}: {e:?}"));
+
+        let mut d_out = [0i32; 256];
+        let mut short_out = [0i32; 16];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: a_row0.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&a_row0) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: b_uvec4.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&b_uvec4) as u64,
+        };
+        desc.buffers[0][2] = DescriptorBufferBinding {
+            ptr: c_in.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&c_in) as u64,
+        };
+        desc.buffers[0][3] = DescriptorBufferBinding {
+            ptr: d_out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&d_out) as u64,
+        };
+        desc.buffers[0][4] = DescriptorBufferBinding {
+            ptr: short_in.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&short_in) as u64,
+        };
+        desc.buffers[0][5] = DescriptorBufferBinding {
+            ptr: short_out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&short_out) as u64,
+        };
+
+        let mut spill = vec![0u8; (sg as usize / 4).max(1) * cs.spill_frame_bytes.max(16)];
+        let mut scratch = [
+            SubgroupScratch::new_zeroed_box(),
+            SubgroupScratch::new_zeroed_box(),
+        ];
+        let scratch_ptrs = scratch
+            .each_mut()
+            .map(|s| s.as_mut() as *mut SubgroupScratch);
+        let (mut phase, mut flip) = (0u32, 0usize);
+        loop {
+            let mut ctx = ComputeWaveContext {
+                wave_width: sg,
+                exec_mask: (1u64 << sg) - 1,
+                local_size: [sg, 1, 1],
+                num_workgroups: [1; 3],
+                descriptors: &*desc,
+                resume_phase: phase,
+                spill_stride: cs.spill_frame_bytes as u32,
+                spill_ptr: spill.as_mut_ptr(),
+                sg_scratch_write: scratch_ptrs[flip],
+                sg_scratch_read: scratch_ptrs[flip ^ 1],
+                ..unsafe { core::mem::zeroed() }
+            };
+            phase = unsafe { (cs.entry_fn)(&mut ctx) };
+            if phase == 0 {
+                break;
+            }
+            flip ^= usize::from((phase & SG_PHASE_BIT) != 0);
+        }
+
+        assert_eq!(d_out[0], i32::MAX, "sg={sg} saturating overflow failed");
+        assert_eq!(d_out[1], (i32::MIN + 5).saturating_add(160_000), "sg={sg}");
+        assert_eq!(d_out[17], 160_000, "sg={sg} stride=0 broadcast failed");
+        for i in 0..16 {
+            assert_eq!(short_out[i], (i as i32) * 10 + 5, "sg={sg} short_out[{i}]");
+        }
+    }
+}

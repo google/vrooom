@@ -18,6 +18,7 @@
 
 pub mod code_cache;
 pub mod compiler;
+pub mod coopmat;
 pub mod jit_arena;
 pub mod rt;
 pub mod runtime;

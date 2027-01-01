@@ -607,6 +607,39 @@ pub(super) fn spirv_inst_input_ids(inst: &SpirvInst, out: &mut Vec<u32>) {
                 out.push(ops[4]);
             }
         }
+        Op::CooperativeMatrixLengthKHR => {}
+        Op::CooperativeMatrixLoadKHR => {
+            if ops.len() > 2 {
+                out.push(ops[2]);
+            }
+            if ops.len() > 3 {
+                out.push(ops[3]);
+            }
+            if ops.len() > 4 {
+                out.push(ops[4]);
+            }
+        }
+        Op::CooperativeMatrixStoreKHR => {
+            if !ops.is_empty() {
+                out.push(ops[0]);
+            }
+            if ops.len() > 1 {
+                out.push(ops[1]);
+            }
+            if ops.len() > 2 {
+                out.push(ops[2]);
+            }
+            if ops.len() > 3 {
+                out.push(ops[3]);
+            }
+        }
+        Op::CooperativeMatrixMulAddKHR => {
+            if ops.len() > 4 {
+                out.push(ops[2]);
+                out.push(ops[3]);
+                out.push(ops[4]);
+            }
+        }
         _ => {
             if ops.len() > start {
                 out.extend_from_slice(&ops[start..]);
@@ -788,6 +821,40 @@ pub(super) fn spirv_inst_id_operand_indices(inst: &SpirvInst, out: &mut Vec<usiz
             out.push(3);
         }
         Op::SDotAccSat | Op::UDotAccSat | Op::SUDotAccSat => {
+            if ops.len() < 5 {
+                return false;
+            }
+            out.push(2);
+            out.push(3);
+            out.push(4);
+        }
+        Op::CooperativeMatrixLengthKHR => {
+            if ops.len() < 3 {
+                return false;
+            }
+        }
+        Op::CooperativeMatrixLoadKHR => {
+            if ops.len() < 4 || ops.len() > 5 {
+                return false;
+            }
+            out.push(2);
+            out.push(3);
+            if ops.len() == 5 {
+                out.push(4);
+            }
+        }
+        Op::CooperativeMatrixStoreKHR => {
+            if ops.len() < 3 || ops.len() > 4 {
+                return false;
+            }
+            out.push(0);
+            out.push(1);
+            out.push(2);
+            if ops.len() == 4 {
+                out.push(3);
+            }
+        }
+        Op::CooperativeMatrixMulAddKHR => {
             if ops.len() < 5 {
                 return false;
             }

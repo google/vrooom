@@ -52,6 +52,7 @@ impl<'a> WaveLowerer<'a> {
         // effect simultaneously, so cyclic swaps (`a' = b; b' = a`) MUST read all incoming values
         // before defining any phi variable.
         let mut pending: Vec<(Vec<Variable>, Vec<Value>)> = Vec::new();
+        let mut pending_cm: Vec<(CoopMatBacking, CoopMatBacking, u32, usize)> = Vec::new();
         for inst in &target_blk.instructions {
             if inst.op != Op::Phi {
                 break;
@@ -59,6 +60,31 @@ impl<'a> WaveLowerer<'a> {
             let Some(res_id) = inst.result_id else {
                 continue;
             };
+            if let Some(&(dst_back, cm_ty)) = self.phi_coopmats.get(&res_id) {
+                let info = self.coopmat_info(cm_ty).ok_or_else(|| {
+                    CompileError::Unsupported(format!(
+                        "unsupported cooperative matrix phi type %{cm_ty}"
+                    ))
+                })?;
+                let mut i = 2;
+                while i + 1 < inst.operands.len() {
+                    let val_id = inst.operands[i];
+                    let pred_lbl = inst.operands[i + 1];
+                    if pred_lbl == from_label {
+                        let SimdVal::CoopMat {
+                            backing: src_back, ..
+                        } = self.eval_val(val_id)?
+                        else {
+                            return Err(CompileError::Unsupported(format!(
+                                "OpPhi %{res_id} incoming value %{val_id} is not a cooperative matrix"
+                            )));
+                        };
+                        pending_cm.push((dst_back, src_back, cm_ty, info.lane_bytes));
+                    }
+                    i += 2;
+                }
+                continue;
+            }
             let Some(vars) = self.phi_vars.get(&res_id).cloned() else {
                 continue;
             };
@@ -164,6 +190,41 @@ impl<'a> WaveLowerer<'a> {
         for (vars, merged) in pending {
             for (&var, &mv) in vars.iter().zip(merged.iter()) {
                 self.fb.def_var(var, mv);
+            }
+        }
+        if !pending_cm.is_empty() {
+            let mask_opt = if unmasked { None } else { Some(mask) };
+            let has_alias = pending_cm.len() > 1
+                && pending_cm
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, &(_, src_b, _, _))| {
+                        pending_cm[..idx]
+                            .iter()
+                            .any(|&(dst_b, _, _, _)| dst_b == src_b)
+                    });
+            if has_alias {
+                let mut snaps = Vec::with_capacity(pending_cm.len());
+                for &(dst_b, src_b, cm_ty, lane_bytes) in &pending_cm {
+                    let tmp_b = self.alloc_coopmat_storage(1, cm_ty)?;
+                    let tp = self.emit_coopmat_base_ptr(tmp_b);
+                    let sp = self.emit_coopmat_base_ptr(src_b);
+                    self.emit_coopmat_masked_copy(tp, sp, None, lane_bytes);
+                    snaps.push((dst_b, tmp_b, lane_bytes));
+                }
+                for (dst_b, tmp_b, lane_bytes) in snaps {
+                    let dp = self.emit_coopmat_base_ptr(dst_b);
+                    let tp = self.emit_coopmat_base_ptr(tmp_b);
+                    self.emit_coopmat_masked_copy(dp, tp, mask_opt, lane_bytes);
+                }
+            } else {
+                for (dst_b, src_b, _, lane_bytes) in pending_cm {
+                    if dst_b != src_b {
+                        let dp = self.emit_coopmat_base_ptr(dst_b);
+                        let sp = self.emit_coopmat_base_ptr(src_b);
+                        self.emit_coopmat_masked_copy(dp, sp, mask_opt, lane_bytes);
+                    }
+                }
             }
         }
         Ok(())
@@ -2967,88 +3028,113 @@ impl<'a> WaveLowerer<'a> {
                     self.early_exit_events = self.early_exit_events.wrapping_add(1);
                     let em = self.fb.use_var(self.exec_mask_var);
                     if let Some(ret_slot) = self.call_ret_stack.last().cloned() {
-                        let is_non_bda_ptr_ret = matches!(
-                            self.spv.types.get(&ret_slot.ret_ty),
-                            Some(SpirvType::Pointer { storage_class, .. })
-                                if *storage_class != StorageClass::PhysicalStorageBuffer
-                        );
-                        let (ret_comps, ret_bounds_opt) = if is_non_bda_ptr_ret {
-                            self.verify_ptr_storage_class(
-                                ret_slot.ret_ty,
-                                *val_id,
-                                "OpReturnValue",
-                            )?;
-                            let p = self.resolve_ptr(*val_id)?;
-                            let is_ro = self.ptr_is_readonly(&p);
-                            let is_img = matches!(p, PtrVal::RawAddr { is_image: true, .. });
-                            if let Some(slot_mut) = self.call_ret_stack.last_mut() {
-                                slot_mut.ptr_is_readonly |= is_ro;
-                                slot_mut.ptr_is_image |= is_img;
-                            }
-                            let (addrs, bounds) = self.emit_ptr_to_raw_addrs_and_bounds(&p)?;
-                            (addrs.to_vec(), bounds)
-                        } else {
-                            (self.eval_val(*val_id)?.as_components(), None)
-                        };
-                        let ret_vars = &ret_slot.vars;
-                        let is_empty_struct_ret = ret_vars.is_empty()
-                            && self.type_component_types(ret_slot.ret_ty).is_empty();
-                        if !is_empty_struct_ret {
-                            if ret_comps.len() != ret_vars.len() {
+                        if let Some((dst_back, cm_ty)) = ret_slot.coopmat {
+                            let info = self.coopmat_info(cm_ty).ok_or_else(|| {
+                                CompileError::Unsupported(format!(
+                                    "unsupported cooperative matrix return type %{cm_ty}"
+                                ))
+                            })?;
+                            let SimdVal::CoopMat {
+                                backing: src_back, ..
+                            } = self.eval_val(*val_id)?
+                            else {
                                 return Err(CompileError::Unsupported(format!(
+                                    "OpReturnValue %{val_id} expected cooperative matrix"
+                                )));
+                            };
+                            let dp = self.emit_coopmat_base_ptr(dst_back);
+                            let sp = self.emit_coopmat_base_ptr(src_back);
+                            let mask_opt = if self.is_uncond_local_lane() {
+                                None
+                            } else {
+                                Some(em)
+                            };
+                            self.emit_coopmat_masked_copy(dp, sp, mask_opt, info.lane_bytes);
+                        } else {
+                            let is_non_bda_ptr_ret = matches!(
+                                self.spv.types.get(&ret_slot.ret_ty),
+                                Some(SpirvType::Pointer { storage_class, .. })
+                                    if *storage_class != StorageClass::PhysicalStorageBuffer
+                            );
+                            let (ret_comps, ret_bounds_opt) = if is_non_bda_ptr_ret {
+                                self.verify_ptr_storage_class(
+                                    ret_slot.ret_ty,
+                                    *val_id,
+                                    "OpReturnValue",
+                                )?;
+                                let p = self.resolve_ptr(*val_id)?;
+                                let is_ro = self.ptr_is_readonly(&p);
+                                let is_img = matches!(p, PtrVal::RawAddr { is_image: true, .. });
+                                if let Some(slot_mut) = self.call_ret_stack.last_mut() {
+                                    slot_mut.ptr_is_readonly |= is_ro;
+                                    slot_mut.ptr_is_image |= is_img;
+                                }
+                                let (addrs, bounds) = self.emit_ptr_to_raw_addrs_and_bounds(&p)?;
+                                (addrs.to_vec(), bounds)
+                            } else {
+                                (self.eval_val(*val_id)?.as_components(), None)
+                            };
+                            let ret_vars = &ret_slot.vars;
+                            let is_empty_struct_ret = ret_vars.is_empty()
+                                && self.type_component_types(ret_slot.ret_ty).is_empty();
+                            if !is_empty_struct_ret {
+                                if ret_comps.len() != ret_vars.len() {
+                                    return Err(CompileError::Unsupported(format!(
                                     "OpReturnValue %{val_id} component count mismatch ({} vs {})",
                                     ret_comps.len(),
                                     ret_vars.len()
                                 )));
-                            }
-                            if self.is_uncond_local_lane() {
-                                for (&var, &val) in ret_vars.iter().zip(ret_comps.iter()) {
-                                    self.fb.def_var(var, val);
                                 }
-                            } else {
-                                let old_vals: Vec<Value> =
-                                    ret_vars.iter().map(|&v| self.fb.use_var(v)).collect();
-                                for (ci, (&rv, &ov)) in
-                                    ret_comps.iter().zip(old_vals.iter()).enumerate()
-                                {
-                                    let rt = self.fb.func.dfg.value_type(rv);
-                                    let ot = self.fb.func.dfg.value_type(ov);
-                                    if rt != ot {
-                                        return Err(CompileError::Unsupported(format!(
+                                if self.is_uncond_local_lane() {
+                                    for (&var, &val) in ret_vars.iter().zip(ret_comps.iter()) {
+                                        self.fb.def_var(var, val);
+                                    }
+                                } else {
+                                    let old_vals: Vec<Value> =
+                                        ret_vars.iter().map(|&v| self.fb.use_var(v)).collect();
+                                    for (ci, (&rv, &ov)) in
+                                        ret_comps.iter().zip(old_vals.iter()).enumerate()
+                                    {
+                                        let rt = self.fb.func.dfg.value_type(rv);
+                                        let ot = self.fb.func.dfg.value_type(ov);
+                                        if rt != ot {
+                                            return Err(CompileError::Unsupported(format!(
                                             "OpReturnValue %{val_id} comp {ci} type mismatch: ret_var={ot} vs val={rt}"
                                         )));
+                                        }
+                                    }
+                                    let blended =
+                                        self.masked_select_slice(em, &ret_comps, &old_vals);
+                                    for (&var, &val) in ret_vars.iter().zip(blended.iter()) {
+                                        self.fb.def_var(var, val);
                                     }
                                 }
-                                let blended = self.masked_select_slice(em, &ret_comps, &old_vals);
-                                for (&var, &val) in ret_vars.iter().zip(blended.iter()) {
-                                    self.fb.def_var(var, val);
-                                }
                             }
-                        }
-                        if let Some((b_vars, e_vars)) = ret_slot.ptr_bounds {
-                            let (in_b, in_e) = ret_bounds_opt.unwrap_or_else(|| {
-                                let z = self.fb.ins().iconst(types::I64, 0);
-                                ([z; 4], [z; 4])
-                            });
-                            if self.is_uncond_local_lane() {
-                                for (&var, &val) in b_vars.iter().zip(in_b.iter()) {
-                                    self.fb.def_var(var, val);
-                                }
-                                for (&var, &val) in e_vars.iter().zip(in_e.iter()) {
-                                    self.fb.def_var(var, val);
-                                }
-                            } else {
-                                let old_b: Vec<Value> =
-                                    b_vars.iter().map(|&v| self.fb.use_var(v)).collect();
-                                let old_e: Vec<Value> =
-                                    e_vars.iter().map(|&v| self.fb.use_var(v)).collect();
-                                let mb = self.masked_select_slice(em, &in_b, &old_b);
-                                let me = self.masked_select_slice(em, &in_e, &old_e);
-                                for (&var, &val) in b_vars.iter().zip(mb.iter()) {
-                                    self.fb.def_var(var, val);
-                                }
-                                for (&var, &val) in e_vars.iter().zip(me.iter()) {
-                                    self.fb.def_var(var, val);
+                            if let Some((b_vars, e_vars)) = ret_slot.ptr_bounds {
+                                let (in_b, in_e) = ret_bounds_opt.unwrap_or_else(|| {
+                                    let z = self.fb.ins().iconst(types::I64, 0);
+                                    ([z; 4], [z; 4])
+                                });
+                                if self.is_uncond_local_lane() {
+                                    for (&var, &val) in b_vars.iter().zip(in_b.iter()) {
+                                        self.fb.def_var(var, val);
+                                    }
+                                    for (&var, &val) in e_vars.iter().zip(in_e.iter()) {
+                                        self.fb.def_var(var, val);
+                                    }
+                                } else {
+                                    let old_b: Vec<Value> =
+                                        b_vars.iter().map(|&v| self.fb.use_var(v)).collect();
+                                    let old_e: Vec<Value> =
+                                        e_vars.iter().map(|&v| self.fb.use_var(v)).collect();
+                                    let mb = self.masked_select_slice(em, &in_b, &old_b);
+                                    let me = self.masked_select_slice(em, &in_e, &old_e);
+                                    for (&var, &val) in b_vars.iter().zip(mb.iter()) {
+                                        self.fb.def_var(var, val);
+                                    }
+                                    for (&var, &val) in e_vars.iter().zip(me.iter()) {
+                                        self.fb.def_var(var, val);
+                                    }
                                 }
                             }
                         }
@@ -3377,7 +3463,9 @@ impl<'a> WaveLowerer<'a> {
         let saved_local_var_tys = self.local_var_tys.clone();
         let saved_local_ptr_bounds = self.local_ptr_bounds.clone();
         let saved_ray_query_vars = self.ray_query_vars.clone();
+        let saved_coopmat_vars = self.coopmat_vars.clone();
         let saved_phi_vars = core::mem::take(&mut self.phi_vars);
+        let saved_phi_coopmats = core::mem::take(&mut self.phi_coopmats);
         let saved_phi_ptr_bounds = core::mem::take(&mut self.phi_ptr_bounds);
         let saved_cf_boundaries = core::mem::take(&mut self.cf_boundary_labels);
 
@@ -3440,6 +3528,13 @@ impl<'a> WaveLowerer<'a> {
             for binst in &blk.instructions {
                 if binst.op == Op::Phi {
                     if let (Some(ty_id), Some(res_id)) = (binst.result_type, binst.result_id) {
+                        if self.is_coopmat_type(ty_id) {
+                            let backing = self.alloc_coopmat_storage(1, ty_id)?;
+                            self.emit_coopmat_zero(backing, 1, ty_id)?;
+                            self.phi_coopmats.insert(res_id, (backing, ty_id));
+                            self.ssa_types.insert(res_id, ty_id);
+                            continue;
+                        }
                         let comp_tys = self.type_component_types(ty_id);
                         let mut vars = Vec::with_capacity(comp_tys.len());
                         for &vty in &comp_tys {
@@ -3485,6 +3580,13 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.ins().call(self.math.rq_zero, &[rq_ptr, cnt]);
                 self.ray_query_vars
                     .insert(lv.id, (storage, rq_count, lv.pointee_ty));
+                continue;
+            }
+            if let Some((cm_count, cm_ty)) = self.coopmat_var_count(lv.pointee_ty) {
+                let backing = self.alloc_coopmat_storage(cm_count, cm_ty)?;
+                self.init_coopmat_var(backing, cm_count, cm_ty, lv.initializer)?;
+                self.coopmat_vars
+                    .insert(lv.id, (backing, cm_count, cm_ty, lv.pointee_ty));
                 continue;
             }
             let has_non_bda_ptr_lv = self.type_contains_non_bda_ptr(lv.pointee_ty);
@@ -3555,53 +3657,67 @@ impl<'a> WaveLowerer<'a> {
         let is_void = matches!(self.spv.types.get(&ret_ty), Some(SpirvType::Void));
         let mut ret_ptr_info: Option<(StorageClass, u32)> = None;
         if !is_void {
-            let mut ptr_bounds = None;
-            if let Some(SpirvType::Pointer {
-                storage_class,
-                pointee_ty,
-            }) = self.spv.types.get(&ret_ty).cloned()
-            {
-                if storage_class == StorageClass::Image {
-                    return Err(CompileError::Unsupported(
-                        "OpFunctionCall cannot return StorageClass::Image pointer".into(),
-                    ));
-                }
-                if storage_class != StorageClass::PhysicalStorageBuffer {
-                    if !is_first_class_ptr_sc(storage_class) {
-                        return Err(CompileError::Unsupported(format!(
+            if self.is_coopmat_type(ret_ty) {
+                let ret_back = self.alloc_coopmat_storage(1, ret_ty)?;
+                self.emit_coopmat_zero(ret_back, 1, ret_ty)?;
+                self.call_ret_stack.push(CallRetSlot {
+                    ret_ty,
+                    vars: Vec::new(),
+                    ptr_bounds: None,
+                    ptr_is_readonly: false,
+                    ptr_is_image: false,
+                    coopmat: Some((ret_back, ret_ty)),
+                });
+            } else {
+                let mut ptr_bounds = None;
+                if let Some(SpirvType::Pointer {
+                    storage_class,
+                    pointee_ty,
+                }) = self.spv.types.get(&ret_ty).cloned()
+                {
+                    if storage_class == StorageClass::Image {
+                        return Err(CompileError::Unsupported(
+                            "OpFunctionCall cannot return StorageClass::Image pointer".into(),
+                        ));
+                    }
+                    if storage_class != StorageClass::PhysicalStorageBuffer {
+                        if !is_first_class_ptr_sc(storage_class) {
+                            return Err(CompileError::Unsupported(format!(
                             "OpFunctionCall cannot return non-first-class pointer ({storage_class:?})"
                         )));
+                        }
+                        let z = self.fb.ins().iconst(types::I64, 0);
+                        let bv = [
+                            self.new_tracked_var(types::I64, z),
+                            self.new_tracked_var(types::I64, z),
+                            self.new_tracked_var(types::I64, z),
+                            self.new_tracked_var(types::I64, z),
+                        ];
+                        let ev = [
+                            self.new_tracked_var(types::I64, z),
+                            self.new_tracked_var(types::I64, z),
+                            self.new_tracked_var(types::I64, z),
+                            self.new_tracked_var(types::I64, z),
+                        ];
+                        ptr_bounds = Some((bv, ev));
+                        ret_ptr_info = Some((storage_class, pointee_ty));
                     }
-                    let z = self.fb.ins().iconst(types::I64, 0);
-                    let bv = [
-                        self.new_tracked_var(types::I64, z),
-                        self.new_tracked_var(types::I64, z),
-                        self.new_tracked_var(types::I64, z),
-                        self.new_tracked_var(types::I64, z),
-                    ];
-                    let ev = [
-                        self.new_tracked_var(types::I64, z),
-                        self.new_tracked_var(types::I64, z),
-                        self.new_tracked_var(types::I64, z),
-                        self.new_tracked_var(types::I64, z),
-                    ];
-                    ptr_bounds = Some((bv, ev));
-                    ret_ptr_info = Some((storage_class, pointee_ty));
                 }
+                let ret_tys = self.type_component_types(ret_ty);
+                let mut rvars = Vec::with_capacity(ret_tys.len());
+                for &vty in &ret_tys {
+                    let z = self.zero_vec(vty);
+                    rvars.push(self.new_tracked_var(vty, z));
+                }
+                self.call_ret_stack.push(CallRetSlot {
+                    ret_ty,
+                    vars: rvars,
+                    ptr_bounds,
+                    ptr_is_readonly: false,
+                    ptr_is_image: false,
+                    coopmat: None,
+                });
             }
-            let ret_tys = self.type_component_types(ret_ty);
-            let mut rvars = Vec::with_capacity(ret_tys.len());
-            for &vty in &ret_tys {
-                let z = self.zero_vec(vty);
-                rvars.push(self.new_tracked_var(vty, z));
-            }
-            self.call_ret_stack.push(CallRetSlot {
-                ret_ty,
-                vars: rvars,
-                ptr_bounds,
-                ptr_is_readonly: false,
-                ptr_is_image: false,
-            });
         }
 
         // 4. Emit callee body inline!
@@ -3661,7 +3777,9 @@ impl<'a> WaveLowerer<'a> {
         self.local_var_tys = saved_local_var_tys;
         self.local_ptr_bounds = saved_local_ptr_bounds;
         self.ray_query_vars = saved_ray_query_vars;
+        self.coopmat_vars = saved_coopmat_vars;
         self.phi_vars = saved_phi_vars;
+        self.phi_coopmats = saved_phi_coopmats;
         self.phi_ptr_bounds = saved_phi_ptr_bounds;
         self.cf_boundary_labels = saved_cf_boundaries;
 
@@ -3709,7 +3827,16 @@ impl<'a> WaveLowerer<'a> {
         }
 
         if let Some(slot) = ret_slot_opt {
-            if let Some((sc, pointee_ty)) = ret_ptr_info {
+            if let Some((backing, cm_ty)) = slot.coopmat {
+                self.define_ssa(
+                    rid,
+                    ret_ty,
+                    SimdVal::CoopMat {
+                        backing,
+                        ty_id: cm_ty,
+                    },
+                );
+            } else if let Some((sc, pointee_ty)) = ret_ptr_info {
                 if slot.vars.len() == 4 {
                     // Materialize SSA `Value`s from callee return variables and register via
                     // `define_raw_addr_ptr` so fresh caller-scoped `Tracked` variables are

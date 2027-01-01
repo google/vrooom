@@ -495,6 +495,11 @@ impl ComputeArena {
                                 {
                                     buf.strip_active = [0u64; 16];
                                     buf.strip_pred = [0u64; 16];
+                                    if sg_lanes < sg_size {
+                                        buf.coopmat_a = [0u32; 256];
+                                        buf.coopmat_b = [0u32; 256];
+                                        buf.coopmat_c = [0u32; 256];
+                                    }
                                 }
                             }
                             let wave_spill_ptr = if spill_stride > 0 {

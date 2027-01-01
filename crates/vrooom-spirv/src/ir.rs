@@ -89,6 +89,17 @@ pub enum SpirvType {
     },
     AccelerationStructureKHR,
     RayQueryKHR,
+    CooperativeMatrixKHR {
+        elem_ty: u32,
+        scope_id: u32,
+        rows_id: u32,
+        cols_id: u32,
+        use_id: u32,
+        scope: u32,
+        rows: u32,
+        cols: u32,
+        mat_use: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -943,6 +954,22 @@ impl SpirvModule {
                         },
                     );
                 }
+                Op::TypeCooperativeMatrixKHR if ops.len() >= 6 => {
+                    module.types.insert(
+                        ops[0],
+                        SpirvType::CooperativeMatrixKHR {
+                            elem_ty: ops[1],
+                            scope_id: ops[2],
+                            rows_id: ops[3],
+                            cols_id: ops[4],
+                            use_id: ops[5],
+                            scope: 0,
+                            rows: 0,
+                            cols: 0,
+                            mat_use: u32::MAX,
+                        },
+                    );
+                }
                 Op::TypeArray if ops.len() >= 3 => {
                     module.types.insert(
                         ops[0],
@@ -1369,6 +1396,46 @@ impl SpirvModule {
             }
         }
 
+        // Resolve `OpTypeCooperativeMatrixKHR` scope, rows, cols, and matrix use after
+        // specialization constant overrides and `OpSpecConstantOp` evaluation.
+        let resolved_coopmats: Vec<(u32, u32, u32, u32, u32)> = module
+            .types
+            .iter()
+            .filter_map(|(&tid, ty)| {
+                if let SpirvType::CooperativeMatrixKHR {
+                    scope_id,
+                    rows_id,
+                    cols_id,
+                    use_id,
+                    ..
+                } = *ty
+                {
+                    let scope = module.const_as_u32(scope_id).unwrap_or(0);
+                    let rows = module.const_as_u32(rows_id).unwrap_or(0);
+                    let cols = module.const_as_u32(cols_id).unwrap_or(0);
+                    let mat_use = module.const_as_u32(use_id).unwrap_or(u32::MAX);
+                    Some((tid, scope, rows, cols, mat_use))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (tid, scope, rows, cols, mat_use) in resolved_coopmats {
+            if let Some(SpirvType::CooperativeMatrixKHR {
+                scope: s,
+                rows: r,
+                cols: c,
+                mat_use: u,
+                ..
+            }) = module.types.get_mut(&tid)
+            {
+                *s = scope;
+                *r = rows;
+                *c = cols;
+                *u = mat_use;
+            }
+        }
+
         // Re-evaluate `has_control_barrier` AFTER specialization overrides and `OpSpecConstantOp`
         // so an `OpControlBarrier` whose execution scope specializes to Workgroup/Device/CrossDevice
         // (<= 2) is never missed during coroutine lowering.
@@ -1636,6 +1703,7 @@ impl SpirvModule {
             Some(SpirvType::Matrix { col_ty, .. }) => {
                 self.type_alignment_memo(*col_ty, depth + 1, size_memo, align_memo, &mut sub)
             }
+            Some(SpirvType::CooperativeMatrixKHR { .. }) => 16,
             Some(SpirvType::Array { elem_ty, .. }) => {
                 self.type_alignment_memo(*elem_ty, depth + 1, size_memo, align_memo, &mut sub)
             }
@@ -1718,6 +1786,14 @@ impl SpirvModule {
             Some(SpirvType::Matrix { col_ty, col_count }) => self
                 .type_byte_size_memo(*col_ty, depth + 1, size_memo, align_memo, &mut sub)
                 .saturating_mul(*col_count),
+            Some(SpirvType::CooperativeMatrixKHR {
+                elem_ty,
+                rows,
+                cols,
+                ..
+            }) => self
+                .type_byte_size_memo(*elem_ty, depth + 1, size_memo, align_memo, &mut sub)
+                .saturating_mul(rows.saturating_mul(*cols)),
             Some(SpirvType::Array {
                 elem_ty,
                 len_const_id,
@@ -1819,6 +1895,14 @@ impl SpirvModule {
             Some(SpirvType::Matrix { col_ty, col_count }) => self
                 .type_scalar_count_memo(*col_ty, depth + 1, memo, &mut sub)
                 .saturating_mul(*col_count as u64),
+            Some(SpirvType::CooperativeMatrixKHR {
+                elem_ty,
+                rows,
+                cols,
+                ..
+            }) => self
+                .type_scalar_count_memo(*elem_ty, depth + 1, memo, &mut sub)
+                .saturating_mul((*rows as u64).saturating_mul(*cols as u64)),
             Some(SpirvType::Array {
                 elem_ty,
                 len_const_id,
@@ -1955,6 +2039,7 @@ impl SpirvModule {
         match self.types.get(&ty_id) {
             Some(SpirvType::Vector { elem_ty, count }) => Some((*count as usize, *elem_ty)),
             Some(SpirvType::Matrix { col_ty, col_count }) => Some((*col_count as usize, *col_ty)),
+            Some(SpirvType::CooperativeMatrixKHR { elem_ty, .. }) => Some((1, *elem_ty)),
             Some(SpirvType::Array {
                 elem_ty,
                 len_const_id,
@@ -2950,6 +3035,27 @@ impl SpirvModule {
                     let ch = dfs_type(types, *col_ty, depth + 1, state)?;
                     max_h = max_h.max(ch.saturating_add(1));
                 }
+                SpirvType::CooperativeMatrixKHR {
+                    elem_ty,
+                    scope,
+                    rows,
+                    cols,
+                    mat_use,
+                    ..
+                } => {
+                    let valid_elem = matches!(
+                        types.get(elem_ty),
+                        Some(
+                            SpirvType::Float { width: 16 | 32 }
+                                | SpirvType::Int { width: 8 | 32, .. }
+                        )
+                    );
+                    if !valid_elem || *scope != 3 || *rows != 16 || *cols != 16 || *mat_use > 2 {
+                        return Err(SpirvValidationError::InvalidType(tid));
+                    }
+                    let ch = dfs_type(types, *elem_ty, depth + 1, state)?;
+                    max_h = max_h.max(ch.saturating_add(1));
+                }
                 SpirvType::Struct { member_tys, .. } => {
                     for &mty in member_tys {
                         let ch = dfs_type(types, mty, depth + 1, state)?;
@@ -3170,6 +3276,7 @@ impl SpirvModule {
                             self.const_as_u32(*len_const_id).map(|n| n as usize)
                         }
                         Some(SpirvType::Struct { member_tys, .. }) => Some(member_tys.len()),
+                        Some(SpirvType::CooperativeMatrixKHR { .. }) => Some(1),
                         _ => None,
                     };
                     if expected_len != Some(constituents.len()) {
@@ -3396,6 +3503,15 @@ impl SpirvModule {
                 SpirvType::Matrix { col_ty, col_count } => {
                     let (k, rows) = scalar_kind(types, *col_ty)?;
                     Some((k, rows.saturating_mul(*col_count)))
+                }
+                SpirvType::CooperativeMatrixKHR {
+                    elem_ty,
+                    rows,
+                    cols,
+                    ..
+                } => {
+                    let (k, _) = scalar_kind(types, *elem_ty)?;
+                    Some((k, rows.saturating_mul(*cols)))
                 }
                 _ => None,
             }
@@ -3875,11 +3991,19 @@ impl SpirvModule {
                                 }
                             }
                             Op::VectorTimesScalar | Op::MatrixTimesScalar => {
-                                let Some((ScalarKind::Float(w), lanes)) = rt_kind else {
+                                let is_cm = inst.op == Op::MatrixTimesScalar
+                                    && matches!(
+                                        self.types.get(&rt),
+                                        Some(SpirvType::CooperativeMatrixKHR { .. })
+                                    );
+                                let Some((k, lanes)) = rt_kind else {
                                     return mismatch();
                                 };
-                                if op_kind(2) != Some((ScalarKind::Float(w), lanes))
-                                    || op_kind(3) != Some((ScalarKind::Float(w), 1))
+                                let kind_ok = matches!(k, ScalarKind::Float(_))
+                                    || (is_cm && matches!(k, ScalarKind::Int(_)));
+                                if !kind_ok
+                                    || op_kind(2) != Some((k, lanes))
+                                    || op_kind(3) != Some((k, 1))
                                 {
                                     return mismatch();
                                 }
@@ -4196,6 +4320,13 @@ impl SpirvModule {
                                                 .iter()
                                                 .zip(member_tys.iter())
                                                 .any(|(id, mty)| val_types.get(id) != Some(mty))
+                                        {
+                                            return mismatch();
+                                        }
+                                    }
+                                    Some(SpirvType::CooperativeMatrixKHR { elem_ty, .. }) => {
+                                        if comps.len() != 1
+                                            || val_types.get(&comps[0]) != Some(elem_ty)
                                         {
                                             return mismatch();
                                         }

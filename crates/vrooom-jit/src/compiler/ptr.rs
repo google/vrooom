@@ -41,6 +41,19 @@ impl<'a> WaveLowerer<'a> {
                 pointee_ty,
             });
         }
+        if let Some(&(backing, total_mats, coopmat_ty, pointee_ty)) = self.coopmat_vars.get(&id) {
+            return Ok(PtrVal::CoopMatLocal {
+                backing,
+                coopmat_ty,
+                mat_offset: 0,
+                dyn_mat_offset: None,
+                dyn_oob: None,
+                total_mats,
+                elem_index: None,
+                dyn_elem_index: None,
+                pointee_ty,
+            });
+        }
         if let Some(storage) = self.local_vars.get(&id).cloned() {
             let pointee_ty = self
                 .local_var_tys
@@ -1306,6 +1319,41 @@ impl<'a> WaveLowerer<'a> {
                     pointee_ty,
                 }
             }
+            PtrVal::CoopMatLocal {
+                backing,
+                coopmat_ty,
+                mat_offset,
+                dyn_mat_offset,
+                dyn_oob,
+                total_mats,
+                elem_index,
+                dyn_elem_index,
+                pointee_ty,
+            } => {
+                let dm = dyn_mat_offset.map(|v| {
+                    let cur = self.fb.use_var(v);
+                    self.new_tracked_var(types::I32X4, cur)
+                });
+                let dob = dyn_oob.map(|v| {
+                    let cur = self.fb.use_var(v);
+                    self.new_tracked_var(types::I32X4, cur)
+                });
+                let de = dyn_elem_index.map(|v| {
+                    let cur = self.fb.use_var(v);
+                    self.new_tracked_var(types::I32X4, cur)
+                });
+                PtrVal::CoopMatLocal {
+                    backing,
+                    coopmat_ty,
+                    mat_offset,
+                    dyn_mat_offset: dm,
+                    dyn_oob: dob,
+                    total_mats,
+                    elem_index,
+                    dyn_elem_index: de,
+                    pointee_ty,
+                }
+            }
             PtrVal::FsOutput {
                 location,
                 comp_offset,
@@ -2505,6 +2553,84 @@ impl<'a> WaveLowerer<'a> {
                             }
                         }
                         *pointee_ty = elem_ty;
+                    }
+                }
+                PtrVal::CoopMatLocal {
+                    mat_offset,
+                    dyn_mat_offset,
+                    dyn_oob,
+                    elem_index,
+                    dyn_elem_index,
+                    pointee_ty,
+                    ..
+                } => {
+                    let cur_ty = *pointee_ty;
+                    match self.spv.types.get(&cur_ty).cloned() {
+                        Some(SpirvType::Array {
+                            elem_ty,
+                            len_const_id,
+                            ..
+                        }) => {
+                            let dim_len = self.const_u32(len_const_id).unwrap_or(1);
+                            let stride =
+                                self.coopmat_var_count(elem_ty).map(|(n, _)| n).unwrap_or(1);
+                            if let Some(idx) = self.const_index_u32_sat(idx_id) {
+                                if idx >= dim_len {
+                                    let all_oob = self.splat_i32(-1);
+                                    if let Some(ov) = *dyn_oob {
+                                        self.fb.def_var(ov, all_oob);
+                                    } else {
+                                        *dyn_oob =
+                                            Some(self.new_tracked_var(types::I32X4, all_oob));
+                                    }
+                                } else {
+                                    *mat_offset = mat_offset
+                                        .saturating_add((idx as usize).saturating_mul(stride));
+                                }
+                            } else {
+                                let idx_v = self.eval_index_u32x4_sat(idx_id)?;
+                                let dim_v = self.splat_i32(dim_len as i32);
+                                let oob = self.fb.ins().icmp(
+                                    IntCC::UnsignedGreaterThanOrEqual,
+                                    idx_v,
+                                    dim_v,
+                                );
+                                if let Some(ov) = *dyn_oob {
+                                    let prev = self.fb.use_var(ov);
+                                    let next = self.fb.ins().bor(prev, oob);
+                                    self.fb.def_var(ov, next);
+                                } else {
+                                    *dyn_oob = Some(self.new_tracked_var(types::I32X4, oob));
+                                }
+                                let z = self.splat_i32(0);
+                                let safe_idx = self.masked_select(oob, z, idx_v);
+                                let scaled = if stride == 1 {
+                                    safe_idx
+                                } else {
+                                    let sv = self.splat_i32(stride as i32);
+                                    self.fb.ins().imul(safe_idx, sv)
+                                };
+                                if let Some(dv) = *dyn_mat_offset {
+                                    let cur = self.fb.use_var(dv);
+                                    let sum = self.fb.ins().iadd(cur, scaled);
+                                    self.fb.def_var(dv, sum);
+                                } else {
+                                    *dyn_mat_offset =
+                                        Some(self.new_tracked_var(types::I32X4, scaled));
+                                }
+                            }
+                            *pointee_ty = elem_ty;
+                        }
+                        Some(SpirvType::CooperativeMatrixKHR { elem_ty, .. }) => {
+                            if let Some(idx) = self.const_index_u32_sat(idx_id) {
+                                *elem_index = Some(idx as usize);
+                            } else {
+                                let idx_v = self.eval_index_u32x4_sat(idx_id)?;
+                                *dyn_elem_index = Some(self.new_tracked_var(types::I32X4, idx_v));
+                            }
+                            *pointee_ty = elem_ty;
+                        }
+                        _ => {}
                     }
                 }
             }

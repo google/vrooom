@@ -230,6 +230,28 @@ impl<'a> WaveLowerer<'a> {
         res_ty: u32,
     ) -> Result<SimdVal, CompileError> {
         let val = match ptr {
+            PtrVal::CoopMatLocal {
+                backing,
+                coopmat_ty,
+                mat_offset,
+                dyn_mat_offset,
+                dyn_oob,
+                total_mats,
+                elem_index,
+                dyn_elem_index,
+                ..
+            } => {
+                return self.emit_coopmat_local_load(
+                    backing,
+                    coopmat_ty,
+                    mat_offset,
+                    dyn_mat_offset,
+                    dyn_oob,
+                    total_mats,
+                    elem_index,
+                    dyn_elem_index,
+                );
+            }
             PtrVal::Local {
                 storage,
                 comp_offset,
@@ -3680,6 +3702,34 @@ impl<'a> WaveLowerer<'a> {
                 )));
             }
         }
+        if let PtrVal::CoopMatLocal {
+            backing,
+            coopmat_ty,
+            mat_offset,
+            dyn_mat_offset,
+            dyn_oob,
+            total_mats,
+            elem_index,
+            dyn_elem_index,
+            ..
+        } = ptr
+        {
+            self.emit_coopmat_local_store(
+                backing,
+                coopmat_ty,
+                mat_offset,
+                dyn_mat_offset,
+                dyn_oob,
+                total_mats,
+                elem_index,
+                dyn_elem_index,
+                val_id,
+            )?;
+            if inst.operands.get(2).is_some_and(|&m| (m & 0x08) != 0) {
+                self.fb.ins().fence();
+            }
+            return Ok(());
+        }
         let val = self.eval_val(val_id)?;
         let comps = val.as_components();
         self.emit_store_to_ptr(ptr, &comps)?;
@@ -5391,7 +5441,8 @@ impl<'a> WaveLowerer<'a> {
                 ..
             }
             | PtrVal::UniformConstant { pointee_ty, .. }
-            | PtrVal::RayQuery { pointee_ty, .. } => *pointee_ty,
+            | PtrVal::RayQuery { pointee_ty, .. }
+            | PtrVal::CoopMatLocal { pointee_ty, .. } => *pointee_ty,
         }
     }
 }
