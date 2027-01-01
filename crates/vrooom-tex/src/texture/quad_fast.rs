@@ -16,9 +16,9 @@
 //! compressed ASTC/ETC2 block-cached wave samplers, LOD planner, and non-uniform fallback.
 
 use crate::abi::{
-    DescriptorImageBinding, DescriptorSamplerBinding, DescriptorTable, TexWaveRequest,
-    WaveSampleFn, IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC,
-    IMG_LAYOUT_LINEAR, MAX_MIP_LEVELS,
+    DescriptorImageBinding, DescriptorSamplerBinding, DescriptorTable, ResolvedQuadSampleFn,
+    ResolvedQuadSampler, TexWaveRequest, WaveSampleFn, IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR,
+    IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR, MAX_MIP_LEVELS,
 };
 use crate::shared_cache::{SharedCachePool, TexTilePin};
 use vrooom_vk::SRGB_TO_LINEAR_TABLE;
@@ -572,6 +572,278 @@ pub unsafe extern "C" fn vrooom_sample_2d_quad_uniform_dyn(
         return;
     };
     sample_2d_quad_fast_resolved(img, samp, u4, v4, extra4, flags, out_rgba4);
+}
+
+unsafe extern "C" fn resolved_sample_null(
+    _slot: *const ResolvedQuadSampler,
+    _u4: *const f32,
+    _v4: *const f32,
+    _extra4: *const f32,
+    out_rgba4: *mut f32,
+) {
+    if !out_rgba4.is_null() {
+        core::ptr::write_bytes(out_rgba4, 0, 16);
+    }
+}
+
+unsafe extern "C" fn resolved_sample_kill(
+    _slot: *const ResolvedQuadSampler,
+    _u4: *const f32,
+    _v4: *const f32,
+    _extra4: *const f32,
+    out_rgba4: *mut f32,
+) {
+    if !out_rgba4.is_null() {
+        for lane in 0..4 {
+            *out_rgba4.add(lane) = 0.5;
+            *out_rgba4.add(4 + lane) = 0.5;
+            *out_rgba4.add(8 + lane) = 0.5;
+            *out_rgba4.add(12 + lane) = 1.0;
+        }
+    }
+}
+
+unsafe extern "C" fn resolved_sample_single_mip_rgba8<
+    const BGRA: bool,
+    const SRGB: bool,
+    const LINEAR: bool,
+    const ID_SWIZ: bool,
+>(
+    slot: *const ResolvedQuadSampler,
+    u4: *const f32,
+    v4: *const f32,
+    _extra4: *const f32,
+    out_rgba4: *mut f32,
+) {
+    let s = &*slot;
+    let img = &*s.img;
+    let samp = &*s.samp;
+    crate::hist::record_quad_sample(crate::hist::SamplePath::QuadSimd, img, samp, s.flags);
+    let u = &*(u4 as *const [f32; 4]);
+    let v = &*(v4 as *const [f32; 4]);
+    let soa = sample_quad_rgba8_level_soa::<BGRA, SRGB>(img, samp, 0, 0, u, v, LINEAR);
+    if ID_SWIZ {
+        store_soa_quad(out_rgba4, &soa);
+    } else {
+        store_soa_quad(out_rgba4, &apply_swizzle_soa(&soa, img.swizzle));
+    }
+}
+
+unsafe extern "C" fn resolved_sample_mip_rgba8<
+    const BGRA: bool,
+    const SRGB: bool,
+    const ID_SWIZ: bool,
+>(
+    slot: *const ResolvedQuadSampler,
+    u4: *const f32,
+    v4: *const f32,
+    extra4: *const f32,
+    out_rgba4: *mut f32,
+) {
+    let s = &*slot;
+    let img = &*s.img;
+    let samp = &*s.samp;
+    if ID_SWIZ {
+        sample_2d_mip_rgba8_resolved::<BGRA, SRGB>(img, samp, u4, v4, extra4, s.flags, out_rgba4);
+    } else {
+        let mut soa = [[0.0f32; 4]; 4];
+        sample_2d_mip_rgba8_resolved::<BGRA, SRGB>(
+            img,
+            samp,
+            u4,
+            v4,
+            extra4,
+            s.flags,
+            soa.as_mut_ptr() as *mut f32,
+        );
+        store_soa_quad(out_rgba4, &apply_swizzle_soa(&soa, img.swizzle));
+    }
+}
+
+unsafe extern "C" fn resolved_sample_fallback(
+    slot: *const ResolvedQuadSampler,
+    u4: *const f32,
+    v4: *const f32,
+    extra4: *const f32,
+    out_rgba4: *mut f32,
+) {
+    let s = &*slot;
+    sample_2d_quad_resolved::<true>(&*s.img, &*s.samp, u4, v4, extra4, s.flags, out_rgba4);
+}
+
+/// Populate a stack-cached [`ResolvedQuadSampler`] once per wave from pre-resolved `(img, samp)`.
+#[inline]
+pub fn resolve_quad_sampler_into(
+    img: Option<&DescriptorImageBinding>,
+    samp: Option<&DescriptorSamplerBinding>,
+    flags: u32,
+    out: &mut ResolvedQuadSampler,
+) {
+    out.flags = flags;
+    out._pad0 = 0;
+    out._reserved = [0; 4];
+    if kill_tex_enabled() {
+        out.dispatch_fn = resolved_sample_kill as ResolvedQuadSampleFn as usize;
+        out.img = core::ptr::null();
+        out.samp = core::ptr::null();
+        return;
+    }
+    let (Some(img), Some(samp)) = (img, samp) else {
+        out.dispatch_fn = resolved_sample_null as ResolvedQuadSampleFn as usize;
+        out.img = core::ptr::null();
+        out.samp = core::ptr::null();
+        return;
+    };
+    if img.ptr.is_null() {
+        out.dispatch_fn = resolved_sample_null as ResolvedQuadSampleFn as usize;
+        out.img = core::ptr::null();
+        out.samp = core::ptr::null();
+        return;
+    }
+    out.img = img as *const DescriptorImageBinding;
+    out.samp = samp as *const DescriptorSamplerBinding;
+
+    const SLOW_FLAGS: u32 = SAMPLE_FLAG_DREF
+        | SAMPLE_FLAG_CONST_OFFSET
+        | SAMPLE_FLAG_DYN_OFFSET
+        | SAMPLE_FLAG_ARRAYED
+        | SAMPLE_FLAG_DIM_1D
+        | SAMPLE_FLAG_DIM_3D
+        | SAMPLE_FLAG_DIM_CUBE
+        | SAMPLE_FLAG_HAS_GRAD
+        | SAMPLE_FLAG_HAS_MIN_LOD
+        | SAMPLE_FLAG_DIM_BUFFER;
+    if (flags & SLOW_FLAGS) == 0
+        && img.view_type == 1
+        && img.layout_kind == IMG_LAYOUT_LINEAR
+        && img.bpp == 4
+        && img.plane0_pixel_stride <= img.bpp
+        && img.samples <= 1
+        && (img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) == 0
+        && samp.unnormalized == 0
+        && samp.ycbcr_enable == 0
+        && samp.reduction_mode == 0
+        && samp.address_u != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
+        && samp.address_v != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
+        && img.swizzle.iter().all(|&s| s <= 6)
+    {
+        let rgba8_kind = match img.format {
+            VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_A8B8G8R8_UNORM_PACK32 => Some((false, false)),
+            VK_FORMAT_B8G8R8A8_UNORM => Some((true, false)),
+            VK_FORMAT_R8G8B8A8_SRGB | VK_FORMAT_A8B8G8R8_SRGB_PACK32 => Some((false, true)),
+            VK_FORMAT_B8G8R8A8_SRGB => Some((true, true)),
+            _ => None,
+        };
+        if let Some((bgra, srgb)) = rgba8_kind {
+            let is_explicit = (flags & SAMPLE_FLAG_EXPLICIT_LOD) != 0;
+            let aniso_eff =
+                samp.anisotropy_enable != 0 && samp.max_anisotropy > 1.0 && !is_explicit;
+            let single_mip_noop =
+                img.mip_count <= 1 && !aniso_eff && samp.mag_filter == samp.min_filter;
+            let id_swiz = is_identity_swizzle(img.swizzle);
+            let fn_ptr: ResolvedQuadSampleFn = if single_mip_noop {
+                let linear = samp.mag_filter == VK_FILTER_LINEAR;
+                match (bgra, srgb, linear, id_swiz) {
+                    (false, false, false, true) => {
+                        resolved_sample_single_mip_rgba8::<false, false, false, true>
+                    }
+                    (false, false, true, true) => {
+                        resolved_sample_single_mip_rgba8::<false, false, true, true>
+                    }
+                    (true, false, false, true) => {
+                        resolved_sample_single_mip_rgba8::<true, false, false, true>
+                    }
+                    (true, false, true, true) => {
+                        resolved_sample_single_mip_rgba8::<true, false, true, true>
+                    }
+                    (false, true, false, true) => {
+                        resolved_sample_single_mip_rgba8::<false, true, false, true>
+                    }
+                    (false, true, true, true) => {
+                        resolved_sample_single_mip_rgba8::<false, true, true, true>
+                    }
+                    (true, true, false, true) => {
+                        resolved_sample_single_mip_rgba8::<true, true, false, true>
+                    }
+                    (true, true, true, true) => {
+                        resolved_sample_single_mip_rgba8::<true, true, true, true>
+                    }
+                    (false, false, false, false) => {
+                        resolved_sample_single_mip_rgba8::<false, false, false, false>
+                    }
+                    (false, false, true, false) => {
+                        resolved_sample_single_mip_rgba8::<false, false, true, false>
+                    }
+                    (true, false, false, false) => {
+                        resolved_sample_single_mip_rgba8::<true, false, false, false>
+                    }
+                    (true, false, true, false) => {
+                        resolved_sample_single_mip_rgba8::<true, false, true, false>
+                    }
+                    (false, true, false, false) => {
+                        resolved_sample_single_mip_rgba8::<false, true, false, false>
+                    }
+                    (false, true, true, false) => {
+                        resolved_sample_single_mip_rgba8::<false, true, true, false>
+                    }
+                    (true, true, false, false) => {
+                        resolved_sample_single_mip_rgba8::<true, true, false, false>
+                    }
+                    (true, true, true, false) => {
+                        resolved_sample_single_mip_rgba8::<true, true, true, false>
+                    }
+                }
+            } else {
+                match (bgra, srgb, id_swiz) {
+                    (false, false, true) => resolved_sample_mip_rgba8::<false, false, true>,
+                    (true, false, true) => resolved_sample_mip_rgba8::<true, false, true>,
+                    (false, true, true) => resolved_sample_mip_rgba8::<false, true, true>,
+                    (true, true, true) => resolved_sample_mip_rgba8::<true, true, true>,
+                    (false, false, false) => resolved_sample_mip_rgba8::<false, false, false>,
+                    (true, false, false) => resolved_sample_mip_rgba8::<true, false, false>,
+                    (false, true, false) => resolved_sample_mip_rgba8::<false, true, false>,
+                    (true, true, false) => resolved_sample_mip_rgba8::<true, true, false>,
+                }
+            };
+            out.dispatch_fn = fn_ptr as usize;
+            return;
+        }
+    }
+    out.dispatch_fn = resolved_sample_fallback as ResolvedQuadSampleFn as usize;
+}
+
+/// Resolve a traditional/paged descriptor `(img_sb, samp_sb)` once per wave into `out_slot`.
+pub unsafe extern "C" fn vrooom_resolve_quad_sampler(
+    desc: *const DescriptorTable,
+    img_sb: u32,
+    samp_sb: u32,
+    flags: u32,
+    out_slot: *mut ResolvedQuadSampler,
+) {
+    if out_slot.is_null() {
+        return;
+    }
+    let out = &mut *out_slot;
+    match lookup_img_samp(desc, img_sb, samp_sb) {
+        Some((img, samp)) => resolve_quad_sampler_into(Some(img), Some(samp), flags, out),
+        None => resolve_quad_sampler_into(None, None, flags, out),
+    }
+}
+
+/// Resolve pre-resolved pointer `(img, samp)` once per wave into `out_slot`.
+pub unsafe extern "C" fn vrooom_resolve_quad_sampler_ptr(
+    img: *const DescriptorImageBinding,
+    samp: *const DescriptorSamplerBinding,
+    flags: u32,
+    out_slot: *mut ResolvedQuadSampler,
+) {
+    if out_slot.is_null() {
+        return;
+    }
+    let out = &mut *out_slot;
+    let img_ref = (!img.is_null()).then(|| &*img);
+    let samp_ref = (!samp.is_null()).then(|| &*samp);
+    resolve_quad_sampler_into(img_ref, samp_ref, flags, out);
 }
 
 /// Canonicalize a `VkComponentMapping` so explicit `R/G/B/A` in its own slot becomes `IDENTITY`.

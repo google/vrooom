@@ -757,6 +757,14 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
         crate::texture::vrooom_sample_2d_quad_uniform_dyn as *const u8,
     ),
     (
+        "vrooom_resolve_quad_sampler",
+        crate::texture::vrooom_resolve_quad_sampler as *const u8,
+    ),
+    (
+        "vrooom_resolve_quad_sampler_db",
+        vrooom_resolve_quad_sampler_db as *const u8,
+    ),
+    (
         "vrooom_sample_2d_quad_fast_ptr",
         crate::texture::vrooom_sample_2d_quad_fast_ptr as *const u8,
     ),
@@ -1274,6 +1282,38 @@ unsafe fn sanitize_db_samp_quad(
         base.add(slot_idx[2]),
         base.add(slot_idx[3]),
     ]
+}
+
+pub unsafe extern "C" fn vrooom_resolve_quad_sampler_db(
+    img: *const DescriptorImageBinding,
+    samp: *const DescriptorSamplerBinding,
+    flags: u32,
+    out_slot: *mut vrooom_tex::ResolvedQuadSampler,
+    hardened_copy_buf: *mut u8,
+) {
+    #[cfg(feature = "hardened")]
+    {
+        if out_slot.is_null() {
+            return;
+        }
+        if hardened_copy_buf.is_null() {
+            crate::texture::resolve_quad_sampler_into(None, None, flags, &mut *out_slot);
+            return;
+        }
+        let img_c = sanitize_db_img_slot(img);
+        let samp_c = crate::texture::sanitize_db_sampler_copy(samp);
+        let img_dst = hardened_copy_buf as *mut DescriptorImageBinding;
+        let samp_dst = hardened_copy_buf.add(core::mem::size_of::<DescriptorImageBinding>())
+            as *mut DescriptorSamplerBinding;
+        core::ptr::write(img_dst, img_c);
+        core::ptr::write(samp_dst, samp_c);
+        crate::texture::vrooom_resolve_quad_sampler_ptr(img_dst, samp_dst, flags, out_slot);
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        let _ = hardened_copy_buf;
+        crate::texture::vrooom_resolve_quad_sampler_ptr(img, samp, flags, out_slot);
+    }
 }
 
 pub unsafe extern "C" fn vrooom_sample_2d_quad_db(

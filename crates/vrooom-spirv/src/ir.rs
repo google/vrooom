@@ -135,6 +135,7 @@ pub struct Decorations {
     pub centroid: bool,
     pub sample: bool,
     pub non_uniform: bool,
+    pub non_writable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -298,6 +299,7 @@ pub struct SpirvModule {
     pub member_no_perspective: HashSet<(u32, u32)>,
     pub member_centroid: HashSet<(u32, u32)>,
     pub member_sample: HashSet<(u32, u32)>,
+    pub member_non_writable: HashSet<(u32, u32)>,
     pub member_matrix_strides: HashMap<(u32, u32), u32>,
     pub member_row_major: HashMap<(u32, u32), bool>,
     pub member_xfb_buffers: HashMap<(u32, u32), u32>,
@@ -559,6 +561,9 @@ impl SpirvModule {
                 Decoration::NonUniform => {
                     entry.non_uniform = true;
                 }
+                Decoration::NonWritable => {
+                    entry.non_writable = true;
+                }
                 Decoration::Block => entry.block = true,
                 Decoration::BufferBlock => entry.buffer_block = true,
                 Decoration::Aliased => entry.aliased = true,
@@ -606,6 +611,9 @@ impl SpirvModule {
                 Decoration::Sample => {
                     self.member_sample.insert((struct_id, member_idx));
                 }
+                Decoration::NonWritable => {
+                    self.member_non_writable.insert((struct_id, member_idx));
+                }
                 Decoration::MatrixStride if dec_args.len() >= 2 => {
                     self.member_matrix_strides
                         .insert((struct_id, member_idx), dec_args[1]);
@@ -631,6 +639,31 @@ impl SpirvModule {
                 _ => {}
             }
         }
+    }
+
+    /// Returns `true` when global `StorageBuffer` variable `var_id` is statically read-only
+    /// (decorated `NonWritable` on the variable itself, or on every member of its block struct).
+    pub fn is_var_non_writable(&self, var_id: u32) -> bool {
+        let Some(gv) = self.global_vars.get(&var_id) else {
+            return false;
+        };
+        if gv.decorations.non_writable
+            || self
+                .decorations
+                .get(&var_id)
+                .is_some_and(|d| d.non_writable)
+        {
+            return true;
+        }
+        if let Some(SpirvType::Struct { member_tys, .. }) = self.types.get(&gv.pointee_ty) {
+            if !member_tys.is_empty()
+                && (0..member_tys.len() as u32)
+                    .all(|m| self.member_non_writable.contains(&(gv.pointee_ty, m)))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn from_words(words: &[u32]) -> Result<Self, SpirvDecodeError> {
@@ -661,6 +694,7 @@ impl SpirvModule {
             member_no_perspective: HashSet::new(),
             member_centroid: HashSet::new(),
             member_sample: HashSet::new(),
+            member_non_writable: HashSet::new(),
             member_matrix_strides: HashMap::new(),
             member_row_major: HashMap::new(),
             member_xfb_buffers: HashMap::new(),

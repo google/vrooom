@@ -1608,8 +1608,15 @@ fn compile_stage_internal(
         inline_single_exit_helpers(&mut spv, func_id_spv);
         simplify_const_cfg(&mut spv, func_id_spv);
     }
-    if stage == CompileStage::Fragment && !spv.has_control_barrier {
-        unroll_small_const_loops(&mut spv, func_id_spv);
+    if matches!(stage, CompileStage::Fragment | CompileStage::Compute)
+        && !spv.has_control_barrier
+        && !pre_has_cross_strip_sg
+    {
+        let mut func_ids: Vec<u32> = spv.functions.keys().copied().collect();
+        func_ids.sort_unstable();
+        for fid in func_ids {
+            unroll_small_const_loops(&mut spv, fid);
+        }
     }
     let func = spv
         .functions
@@ -1751,6 +1758,7 @@ fn compile_stage_internal(
                 h_refs,
                 true,
                 has_hw_fma,
+                has_mem_writes,
                 db_layout,
             );
             let prof = compile_profile_enabled();
@@ -1859,6 +1867,7 @@ fn compile_stage_internal(
             h_refs,
             false,
             has_hw_fma,
+            has_mem_writes,
             db_layout,
         );
         let prof = compile_profile_enabled();
@@ -1998,6 +2007,7 @@ fn compile_stage_internal(
                 h_refs,
                 false,
                 has_hw_fma,
+                has_mem_writes,
                 db_layout,
             );
             let prof = compile_profile_enabled();
@@ -2090,6 +2100,7 @@ fn compile_stage_internal(
                 h_refs,
                 false,
                 has_hw_fma,
+                has_mem_writes,
                 db_layout,
             );
             let prof = compile_profile_enabled();

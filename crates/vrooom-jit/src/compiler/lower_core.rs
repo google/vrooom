@@ -514,6 +514,7 @@ pub(super) struct LoopCtx {
     pub(super) continue_label: u32,
     pub(super) loop_active_var: Variable,
     pub(super) loop_cont_var: Variable,
+    pub(super) is_uniform_loop: bool,
 }
 
 pub(super) struct SwitchCtx {
@@ -677,12 +678,15 @@ pub(super) struct WaveLowerer<'a> {
     #[cfg(feature = "hardened")]
     pub(super) loop_fuel_var: Variable,
     pub(super) cf_depth: u32,
+    pub(super) divergent_cf_depth: u32,
     pub(super) cf_boundary_labels: Vec<u32>,
     pub(super) region_depth: u32,
     pub(super) region_active: HashSet<u32>,
     pub(super) any_lane_killed_or_returned: bool,
     pub(super) callee_early_returned: bool,
     pub(super) early_exit_events: u32,
+    pub(super) loop_exit_events: u32,
+    pub(super) cur_arm_done_blk: Option<Block>,
     pub(super) main_early_exit_blk: Option<Block>,
     pub(super) fn_early_exit_stack: Vec<Option<Block>>,
     pub(super) sincos_cache: HashMap<(Block, Value), (Value, Value)>,
@@ -704,18 +708,29 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) wave_tex_saved_pi_slot: Option<StackSlot>,
     pub(super) wave_tex_saved_pj_slot: Option<StackSlot>,
     pub(super) wave_tex_skip_main_bary: bool,
+    pub(super) wave_unif_slot: Option<StackSlot>,
+    pub(super) wave_unif_ready: HashMap<u32, (Vec<types::Type>, i32)>,
+    pub(super) wave_unif_skip_entry: HashSet<usize>,
+    pub(super) wave_unif_entry_label: u32,
+    pub(super) in_wave_unif_prepass: bool,
+    pub(super) resolved_samplers: HashMap<u32, StackSlot>,
 
     // SSA / local / pointer / descriptor resource tables & inlined call stack
     pub(super) ssa_vars: HashMap<u32, SsaBinding>,
     pub(super) ssa_types: HashMap<u32, u32>,
     pub(super) ssa_plan: Arc<FuncSsaPlan>,
     pub(super) func_ssa_plans: HashMap<u32, Arc<FuncSsaPlan>>,
+    pub(super) func_unif: Arc<FuncUniformity>,
+    pub(super) shader_has_mem_writes: bool,
     pub(super) cur_func_has_barriers: bool,
     pub(super) live_cf_stack: Vec<u32>,
     pub(super) next_cf_arm_id: u32,
     pub(super) live_bar_epoch: u32,
     /// SSA IDs whose FP32 lane values are already exact IEEE-754 binary16 values.
     pub(super) exact_f16_ssa: HashSet<u32>,
+    /// Non-RTZ `OpFConvert(->f16)` IDs whose only uses are `OpStore` to 16-bit memory or
+    /// `PackHalf2x16` (when `!uses_float_controls`), avoiding double f32->f16 quantization.
+    pub(super) fconvert_store_only_ids: HashSet<u32>,
     pub(super) ptrs: HashMap<u32, PtrVal>,
     pub(super) resources: HashMap<u32, ResourceVal>,
     pub(super) local_vars: HashMap<u32, LocalStorage>,
@@ -983,6 +998,7 @@ impl<'a> WaveLowerer<'a> {
         outlined_func_refs: HashMap<u32, cranelift_codegen::ir::FuncRef>,
         is_outlined_helper: bool,
         has_hw_fma: bool,
+        shader_has_mem_writes: bool,
         db_layout: Option<&'a DbPipelineLayoutDesc>,
     ) -> Self {
         let blocks_by_label = func.blocks.iter().map(|b| (b.label_id, b)).collect();
@@ -1069,6 +1085,26 @@ impl<'a> WaveLowerer<'a> {
         #[cfg(feature = "hardened")]
         let db_buf_out_slot =
             fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
+        let func_unif = Arc::new(analyze_func_uniformity(
+            spv,
+            func,
+            stage,
+            local_size,
+            subgroup_size,
+            shader_has_mem_writes,
+            has_barrier_coroutine,
+            &outlined_plan,
+            if is_outlined_helper {
+                // Pure outlined helpers have all parameters marked `Divergent` (`&[]`) and own
+                // fresh `Function` locals written unmasked at `divergent_cf_depth == 0`, so
+                // `Strip`-uniform control flow (e.g. `for (int i = 0; i < N; i++)` inside FBM /
+                // raymarch helpers) safely lowers to native scalar jumps/loops.
+                Uniformity::Strip
+            } else {
+                Uniformity::Wave
+            },
+            &[],
+        ));
         let dummy = Value::from_u32(0);
         Self {
             spv,
@@ -1199,12 +1235,15 @@ impl<'a> WaveLowerer<'a> {
             #[cfg(feature = "hardened")]
             loop_fuel_var,
             cf_depth: 0,
+            divergent_cf_depth: 0,
             cf_boundary_labels: Vec::new(),
             region_depth: 0,
             region_active: HashSet::new(),
             any_lane_killed_or_returned: false,
             callee_early_returned: false,
             early_exit_events: 0,
+            loop_exit_events: 0,
+            cur_arm_done_blk: None,
             main_early_exit_blk: None,
             fn_early_exit_stack: Vec::new(),
             sincos_cache: HashMap::new(),
@@ -1224,15 +1263,28 @@ impl<'a> WaveLowerer<'a> {
             wave_tex_saved_pi_slot: None,
             wave_tex_saved_pj_slot: None,
             wave_tex_skip_main_bary: false,
+            wave_unif_slot: None,
+            wave_unif_ready: HashMap::new(),
+            wave_unif_skip_entry: HashSet::new(),
+            wave_unif_entry_label: 0,
+            in_wave_unif_prepass: false,
+            resolved_samplers: HashMap::new(),
             ssa_vars: HashMap::new(),
             ssa_types: HashMap::new(),
             ssa_plan: Arc::new(FuncSsaPlan::default()),
             func_ssa_plans: HashMap::new(),
+            func_unif,
+            shader_has_mem_writes,
             cur_func_has_barriers: has_barrier_coroutine,
             live_cf_stack: Vec::new(),
             next_cf_arm_id: 0,
             live_bar_epoch: 0,
             exact_f16_ssa: HashSet::new(),
+            fconvert_store_only_ids: collect_fconvert_store_only_ids(
+                spv,
+                func,
+                rounding_mode_rtz_16,
+            ),
             ptrs: HashMap::new(),
             resources: HashMap::new(),
             local_vars: HashMap::new(),
@@ -1432,7 +1484,9 @@ impl<'a> WaveLowerer<'a> {
 
     #[inline(always)]
     pub(super) fn is_uncond_local_lane(&self) -> bool {
-        self.cf_depth == 0 && !self.any_lane_killed_or_returned && !self.callee_early_returned
+        self.divergent_cf_depth == 0
+            && !self.any_lane_killed_or_returned
+            && !self.callee_early_returned
     }
 
     #[inline(always)]
@@ -1493,27 +1547,88 @@ impl<'a> WaveLowerer<'a> {
         self.fb.ins().fmax(x, y)
     }
 
+    /// True when `id` is a compile-time SPIR-V constant (`Null`, `Scalar`, or `Composite`)
+    /// containing strictly non-NaN floating-point values (enables 1-insn exact `NMin`/`NMax`).
+    pub(super) fn is_known_non_nan_const(&self, id: u32) -> bool {
+        match self.spv.consts.get(&id) {
+            Some(SpirvConst::Null { .. }) => true,
+            Some(SpirvConst::Scalar { ty_id, bits }) => match self.spv.types.get(ty_id) {
+                Some(SpirvType::Float { width: 32 }) => !f32::from_bits(*bits as u32).is_nan(),
+                Some(SpirvType::Float { width: 16 }) => !f16_to_f32_bits(*bits as u16).is_nan(),
+                Some(SpirvType::Float { width: 64 }) => !f64::from_bits(*bits).is_nan(),
+                _ => false,
+            },
+            Some(SpirvConst::Composite { constituents, .. }) => {
+                !constituents.is_empty()
+                    && constituents
+                        .iter()
+                        .all(|&cid| self.is_known_non_nan_const(cid))
+            }
+            _ => false,
+        }
+    }
+
+    /// Exact IEEE-754 branchless scalar `f16` (low 16 bits of `I32`) -> `F32` conversion,
+    /// avoiding XMM `splat`/`extractlane` crossings on uniform `f16` UBO/SSBO loads.
+    pub(super) fn emit_f16_to_f32_scalar(&mut self, h_i32: Value) -> Value {
+        let sign_raw = self.fb.ins().band_imm_u(h_i32, 0x8000);
+        let sign = self.fb.ins().ishl_imm_u(sign_raw, 16);
+        let abs_h = self.fb.ins().band_imm_u(h_i32, 0x7FFF);
+        let shifted = self.fb.ins().ishl_imm_u(abs_h, 13);
+
+        let is_zero_sub = self
+            .fb
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThan, abs_h, 0x0400);
+        let is_inf_nan = self
+            .fb
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, abs_h, 0x7C00);
+
+        let sub_or = self.fb.ins().bor_imm_u(shifted, 0x3880_0000);
+        let sub_f_raw = self
+            .fb
+            .ins()
+            .bitcast(types::F32, MemFlagsData::new(), sub_or);
+        let magic_f = self.fb.ins().f32const(f32::from_bits(0x3880_0000));
+        let sub_f = self.fb.ins().fsub(sub_f_raw, magic_f);
+        let sub_bits = self
+            .fb
+            .ins()
+            .bitcast(types::I32, MemFlagsData::new(), sub_f);
+
+        let norm_bits = self.fb.ins().iadd_imm_u(shifted, 0x3800_0000);
+        let inf_nan_bits = self.fb.ins().iadd_imm_u(norm_bits, 0x3800_0000);
+        let non_sub = self.fb.ins().select(is_inf_nan, inf_nan_bits, norm_bits);
+        let mag_bits = self.fb.ins().select(is_zero_sub, sub_bits, non_sub);
+        let final_bits = self.fb.ins().bor(mag_bits, sign);
+        self.fb
+            .ins()
+            .bitcast(types::F32, MemFlagsData::new(), final_bits)
+    }
+
     /// Exact IEEE-754 branchless 4-lane SIMD `f16` (low 16 bits of `I32X4`) -> `F32X4` conversion.
     /// Zero FFI calls, zero register spills, bit-exact across all 65,536 `u16` values (including
     /// subnormals, `-0.0`, `±Inf`, and `NaN` payloads).
     pub(super) fn emit_f16x4_to_f32x4(&mut self, h_i32x4: Value) -> Value {
         let sign_m = self.splat_i32(0x8000u32 as i32);
         let abs_m = self.splat_i32(0x7FFFu32 as i32);
-        let exp_m = self.splat_i32(0x7C00u32 as i32);
-        let zero_i = self.splat_i32(0);
+        let sub_lim = self.splat_i32(0x0400);
+        let inf_lim = self.splat_i32(0x7C00);
         let magic_i = self.splat_i32(0x3880_0000u32 as i32); // 2^-14
         let magic_f = self.splat_f32(f32::from_bits(0x3880_0000));
         let bias_i = self.splat_i32(0x3800_0000u32 as i32); // (127 - 15) << 23
-        let inf_i = self.splat_i32(0x7F80_0000u32 as i32);
 
         let sign_raw = self.fb.ins().band(h_i32x4, sign_m);
         let sign = self.fb.ins().ishl_imm_u(sign_raw, 16);
         let abs_h = self.fb.ins().band(h_i32x4, abs_m);
         let shifted = self.fb.ins().ishl_imm_u(abs_h, 13);
-        let exp = self.fb.ins().band(abs_h, exp_m);
 
-        let is_zero_sub = self.fb.ins().icmp(IntCC::Equal, exp, zero_i);
-        let is_inf_nan = self.fb.ins().icmp(IntCC::Equal, exp, exp_m);
+        let is_zero_sub = self.fb.ins().icmp(IntCC::SignedLessThan, abs_h, sub_lim);
+        let is_inf_nan = self
+            .fb
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, abs_h, inf_lim);
 
         let sub_or = self.fb.ins().bor(shifted, magic_i);
         let sub_f_raw = self
@@ -1527,9 +1642,8 @@ impl<'a> WaveLowerer<'a> {
             .bitcast(types::I32X4, MemFlagsData::new(), sub_f);
 
         let norm_bits = self.fb.ins().iadd(shifted, bias_i);
-        let inf_nan_bits = self.fb.ins().bor(shifted, inf_i);
-
-        let non_sub = self.fb.ins().bitselect(is_inf_nan, inf_nan_bits, norm_bits);
+        let extra_bias = self.fb.ins().band(is_inf_nan, bias_i);
+        let non_sub = self.fb.ins().iadd(norm_bits, extra_bias);
         let mag_bits = self.fb.ins().bitselect(is_zero_sub, sub_bits, non_sub);
         let final_bits = self.fb.ins().bor(mag_bits, sign);
         self.fb
@@ -2513,6 +2627,14 @@ impl<'a> WaveLowerer<'a> {
             self.fb.ins().iconst(types::I8, 0)
         } else if vty == types::F32 {
             self.fb.ins().f32const(0.0)
+        } else if vty == types::I64X2 {
+            self.emit_cached_vconst_u32(types::I64X2, 0)
+        } else if vty == types::F64X2 {
+            self.emit_cached_vconst_u32(types::F64X2, 0)
+        } else if vty == types::I16X8 {
+            self.emit_cached_vconst_u32(types::I16X8, 0)
+        } else if vty == types::I8X16 {
+            self.emit_cached_vconst_u32(types::I8X16, 0)
         } else {
             self.emit_cached_vconst_u32(types::I32X4, 0)
         }
@@ -3682,6 +3804,32 @@ impl<'a> WaveLowerer<'a> {
             }
             None => {}
         }
+        if self.call_depth == 0 && !self.in_wave_unif_prepass {
+            if let (Some(slot), Some((comp_tys, base_off))) =
+                (self.wave_unif_slot, self.wave_unif_ready.get(&id).cloned())
+            {
+                let slot_ptr = self.fb.ins().stack_addr(self.ptr_ty, slot, 0);
+                let mf = MemFlagsData::trusted().with_readonly().with_can_move();
+                let mut vals = Vec::with_capacity(comp_tys.len());
+                for (c, vty) in comp_tys.into_iter().enumerate() {
+                    let sty = if vty == types::F32X4 {
+                        types::F32
+                    } else {
+                        types::I32
+                    };
+                    let s = self
+                        .fb
+                        .ins()
+                        .load(sty, mf, slot_ptr, base_off + (c as i32) * 4);
+                    vals.push(self.fb.ins().splat(vty, s));
+                }
+                return Ok(if vals.len() == 1 {
+                    SimdVal::Scalar(vals[0])
+                } else {
+                    SimdVal::Vector(vals)
+                });
+            }
+        }
         if let Some(c) = self.spv.consts.get(&id).cloned() {
             return self.eval_const(&c);
         }
@@ -4163,6 +4311,121 @@ impl<'a> WaveLowerer<'a> {
             ),
         }
     }
+}
+
+/// Collect non-RTZ `OpFConvert(->f16)` result IDs in `func` whose ONLY uses are direct
+/// `OpStore` writes to 16-bit memory (`StorageBuffer` / `Workgroup` / `PhysicalStorageBuffer`)
+/// or `GlslStd450Op::PackHalf2x16`. Disabled under `VK_KHR_shader_float_controls` so sNaN
+/// quieting semantics are never perturbed.
+fn collect_fconvert_store_only_ids(
+    spv: &SpirvModule,
+    func: &SpirvFunction,
+    rounding_mode_rtz_16: bool,
+) -> HashSet<u32> {
+    if spv.uses_float_controls || rounding_mode_rtz_16 {
+        return HashSet::new();
+    }
+    let is_f16_ty = |ty_id: u32| -> bool {
+        match spv.types.get(&ty_id) {
+            Some(SpirvType::Float { width: 16 }) => true,
+            Some(SpirvType::Vector { elem_ty, .. }) => {
+                matches!(spv.types.get(elem_ty), Some(SpirvType::Float { width: 16 }))
+            }
+            _ => false,
+        }
+    };
+    let is_f16_mem_ptr_ty = |ty_id: u32| -> bool {
+        matches!(
+            spv.types.get(&ty_id),
+            Some(SpirvType::Pointer {
+                storage_class: StorageClass::StorageBuffer
+                    | StorageClass::Workgroup
+                    | StorageClass::PhysicalStorageBuffer,
+                pointee_ty,
+            }) if is_f16_ty(*pointee_ty)
+        )
+    };
+
+    let mut val_tys: HashMap<u32, u32> = HashMap::new();
+    for gv in spv.global_vars.values() {
+        val_tys.insert(gv.id, gv.ptr_ty);
+    }
+    for &(pid, pty) in &func.params {
+        val_tys.insert(pid, pty);
+    }
+
+    let mut candidates: HashSet<u32> = HashSet::new();
+    for blk in &func.blocks {
+        for inst in &blk.instructions {
+            if let (Some(rid), Some(rty)) = (inst.result_id, inst.result_type) {
+                val_tys.insert(rid, rty);
+                if inst.op == Op::FConvert && is_f16_ty(rty) {
+                    let explicit_rtz =
+                        spv.decorations.get(&rid).and_then(|d| d.fp_rounding_mode) == Some(1);
+                    if !explicit_rtz {
+                        candidates.insert(rid);
+                    }
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return candidates;
+    }
+
+    let mut used: HashSet<u32> = HashSet::new();
+    let mut disqualified: HashSet<u32> = HashSet::new();
+    for blk in &func.blocks {
+        match &blk.terminator {
+            BlockTerminator::BranchConditional { cond_id, .. } if candidates.contains(cond_id) => {
+                disqualified.insert(*cond_id);
+            }
+            BlockTerminator::Switch { selector_id, .. } if candidates.contains(selector_id) => {
+                disqualified.insert(*selector_id);
+            }
+            BlockTerminator::ReturnValue(v) if candidates.contains(v) => {
+                disqualified.insert(*v);
+            }
+            _ => {}
+        }
+        for inst in &blk.instructions {
+            let skip =
+                usize::from(inst.result_type.is_some()) + usize::from(inst.result_id.is_some());
+            if inst.op == Op::Store && inst.operands.len() >= 2 {
+                let ptr_id = inst.operands[0];
+                let val_id = inst.operands[1];
+                if candidates.contains(&ptr_id) {
+                    disqualified.insert(ptr_id);
+                }
+                if candidates.contains(&val_id) {
+                    if val_tys.get(&ptr_id).copied().is_some_and(is_f16_mem_ptr_ty) {
+                        used.insert(val_id);
+                    } else {
+                        disqualified.insert(val_id);
+                    }
+                }
+                continue;
+            }
+            if inst.op == Op::ExtInst
+                && inst.operands.len() >= 5
+                && spv.glsl_std_450_id == Some(inst.operands[2])
+                && GlslStd450Op::from_u32(inst.operands[3]) == Some(GlslStd450Op::PackHalf2x16)
+            {
+                let arg_id = inst.operands[4];
+                if candidates.contains(&arg_id) {
+                    used.insert(arg_id);
+                }
+                continue;
+            }
+            for &op_id in &inst.operands[skip..] {
+                if candidates.contains(&op_id) {
+                    disqualified.insert(op_id);
+                }
+            }
+        }
+    }
+    candidates.retain(|id| used.contains(id) && !disqualified.contains(id));
+    candidates
 }
 
 #[cfg(test)]

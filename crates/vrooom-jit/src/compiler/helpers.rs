@@ -27,6 +27,8 @@ pub(super) struct MathHelperIds {
     pub(super) ldexp: FuncId,
     pub(super) sample_2d: FuncId,
     pub(super) sample_2d_uniform_dyn: FuncId,
+    pub(super) resolve_quad_sampler: FuncId,
+    pub(super) resolve_quad_sampler_db: FuncId,
     pub(super) image_fetch: FuncId,
     pub(super) image_write: FuncId,
     pub(super) image_query_size: FuncId,
@@ -82,6 +84,7 @@ pub(super) struct MathHelperIds {
     pub(super) image_texel_ptr_db: FuncId,
     pub(super) sample_2d_sig: Signature,
     pub(super) sample_wave_sig: Signature,
+    pub(super) resolved_quad_sample_sig: Signature,
 }
 
 pub(super) struct MathHelperRefs {
@@ -91,6 +94,8 @@ pub(super) struct MathHelperRefs {
     pub(super) ldexp: FuncRef,
     pub(super) sample_2d: FuncRef,
     pub(super) sample_2d_uniform_dyn: FuncRef,
+    pub(super) resolve_quad_sampler: FuncRef,
+    pub(super) resolve_quad_sampler_db: FuncRef,
     pub(super) image_fetch: FuncRef,
     pub(super) image_write: FuncRef,
     pub(super) image_query_size: FuncRef,
@@ -146,6 +151,7 @@ pub(super) struct MathHelperRefs {
     pub(super) image_texel_ptr_db: FuncRef,
     pub(super) sample_2d_sig: SigRef,
     pub(super) sample_wave_sig: SigRef,
+    pub(super) resolved_quad_sample_sig: SigRef,
 }
 
 pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperIds, CompileError> {
@@ -315,6 +321,42 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
             &sample_2d_sig,
         )
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+
+    // (desc, img_sb, samp_sb, flags, out_slot) -> void
+    let mut resolve_qs_sig = Signature::new(cc);
+    resolve_qs_sig.params.push(AbiParam::new(ptr_ty));
+    resolve_qs_sig.params.push(AbiParam::new(types::I32));
+    resolve_qs_sig.params.push(AbiParam::new(types::I32));
+    resolve_qs_sig.params.push(AbiParam::new(types::I32));
+    resolve_qs_sig.params.push(AbiParam::new(ptr_ty));
+    let resolve_quad_sampler = module
+        .declare_function(
+            "vrooom_resolve_quad_sampler",
+            Linkage::Import,
+            &resolve_qs_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+
+    // (img_ptr, samp_ptr, flags, out_slot, hardened_copy_buf) -> void
+    let mut resolve_qs_db_sig = Signature::new(cc);
+    resolve_qs_db_sig.params.push(AbiParam::new(ptr_ty));
+    resolve_qs_db_sig.params.push(AbiParam::new(ptr_ty));
+    resolve_qs_db_sig.params.push(AbiParam::new(types::I32));
+    resolve_qs_db_sig.params.push(AbiParam::new(ptr_ty));
+    resolve_qs_db_sig.params.push(AbiParam::new(ptr_ty));
+    let resolve_quad_sampler_db = module
+        .declare_function(
+            "vrooom_resolve_quad_sampler_db",
+            Linkage::Import,
+            &resolve_qs_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+
+    // (slot_ptr, u4_ptr, v4_ptr, extra4_ptr, out_ptr) -> void
+    let mut resolved_quad_sample_sig = Signature::new(cc);
+    for _ in 0..5 {
+        resolved_quad_sample_sig.params.push(AbiParam::new(ptr_ty));
+    }
     let image_fetch = module
         .declare_function("vrooom_image_fetch_quad", Linkage::Import, &image_fetch_sig)
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
@@ -722,6 +764,8 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         ldexp,
         sample_2d,
         sample_2d_uniform_dyn,
+        resolve_quad_sampler,
+        resolve_quad_sampler_db,
         image_fetch,
         image_write,
         image_query_size,
@@ -777,6 +821,7 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         image_texel_ptr_db,
         sample_2d_sig,
         sample_wave_sig,
+        resolved_quad_sample_sig,
     })
 }
 
@@ -799,6 +844,8 @@ pub(super) fn import_math_helpers(
     let ldexp = module.declare_func_in_func(ids.ldexp, func);
     let sample_2d = module.declare_func_in_func(ids.sample_2d, func);
     let sample_2d_uniform_dyn = module.declare_func_in_func(ids.sample_2d_uniform_dyn, func);
+    let resolve_quad_sampler = module.declare_func_in_func(ids.resolve_quad_sampler, func);
+    let resolve_quad_sampler_db = module.declare_func_in_func(ids.resolve_quad_sampler_db, func);
     let image_fetch = module.declare_func_in_func(ids.image_fetch, func);
     let image_write = module.declare_func_in_func(ids.image_write, func);
     let image_query_size = module.declare_func_in_func(ids.image_query_size, func);
@@ -854,6 +901,7 @@ pub(super) fn import_math_helpers(
     let image_texel_ptr_db = module.declare_func_in_func(ids.image_texel_ptr_db, func);
     let sample_2d_sig = func.import_signature(ids.sample_2d_sig.clone());
     let sample_wave_sig = func.import_signature(ids.sample_wave_sig.clone());
+    let resolved_quad_sample_sig = func.import_signature(ids.resolved_quad_sample_sig.clone());
     MathHelperRefs {
         unary,
         binary,
@@ -861,6 +909,8 @@ pub(super) fn import_math_helpers(
         ldexp,
         sample_2d,
         sample_2d_uniform_dyn,
+        resolve_quad_sampler,
+        resolve_quad_sampler_db,
         image_fetch,
         image_write,
         image_query_size,
@@ -916,5 +966,6 @@ pub(super) fn import_math_helpers(
         image_texel_ptr_db,
         sample_2d_sig,
         sample_wave_sig,
+        resolved_quad_sample_sig,
     }
 }

@@ -15482,3 +15482,542 @@ fn jit_fast_color_source_classification() {
         );
     }
 }
+
+#[test]
+fn jit_simd_transcendentals_nminmax_and_pow2_fmod_parity() {
+    let spv = compile_glsl(
+        "comp",
+        r#"#version 450
+        layout(local_size_x = 16) in;
+        layout(std430, set = 0, binding = 0) buffer InBuf { vec4 inp[]; };
+        layout(std430, set = 0, binding = 1) buffer OutBuf { vec4 outp[]; };
+        void main() {
+            uint i = gl_GlobalInvocationID.x;
+            vec4 v = inp[i];
+            float a2 = atan(v.y, v.x);
+            float a1 = atan(v.x);
+            float t1 = tan(clamp(v.x, -1.2, 1.2));
+            float as1 = asin(clamp(v.x, -1.0, 1.0));
+            float ac1 = acos(clamp(v.x, -1.0, 1.0));
+            float p025 = pow(max(v.z, 0.001), 0.25);
+            float p180 = pow(clamp(v.z, 0.5, 1.0), 180.0);
+            float fm = mod(v.w, 4.0);
+            outp[i * 2u] = vec4(a2, a1, t1, as1);
+            outp[i * 2u + 1u] = vec4(ac1, p025, p180, fm);
+        }"#,
+    );
+    let cs = compile_compute_shader(&spv, "main").unwrap();
+    let inputs: [[f32; 4]; 16] = [
+        [1.0, 0.0, 0.81, 5.25],
+        [-1.0, 0.0, 0.99, -3.5],
+        [0.0, 1.0, 0.5, 4.0],
+        [0.0, -1.0, 1.0, -4.0],
+        [1.0, 1.0, 0.95, 17.75],
+        [-1.0, 1.0, 0.7, 0.125],
+        [-1.0, -1.0, 0.6, -0.125],
+        [1.0, -1.0, 0.995, 100.5],
+        [0.25, 0.75, 0.51, 3.99],
+        [-0.75, 0.25, 0.88, -7.25],
+        [0.5, -0.5, 0.92, 8.0],
+        [-0.5, -0.5, 0.97, -8.0],
+        [0.001, 3.5, 0.999, 12.25],
+        [-3.5, 0.001, 0.625, -12.75],
+        [0.999, -0.999, 0.85, 0.0],
+        [-0.999, 0.999, 0.77, 15.5],
+    ];
+    let mut outputs = [[0.0f32; 4]; 32];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: inputs.as_ptr() as *mut u8,
+        size: core::mem::size_of_val(&inputs) as u64,
+    };
+    desc.buffers[0][1] = DescriptorBufferBinding {
+        ptr: outputs.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&outputs) as u64,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 16,
+        exec_mask: 0xFFFF,
+        local_size: [16, 1, 1],
+        num_workgroups: [1, 1, 1],
+        descriptors: &*desc,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+    for (i, v) in inputs.iter().enumerate() {
+        let o0 = outputs[i * 2];
+        let o1 = outputs[i * 2 + 1];
+        let exp_a2 = v[1].atan2(v[0]);
+        let exp_a1 = v[0].atan();
+        let exp_t1 = v[0].clamp(-1.2, 1.2).tan();
+        let exp_as = v[0].clamp(-1.0, 1.0).asin();
+        let exp_ac = v[0].clamp(-1.0, 1.0).acos();
+        let exp_p025 = v[2].max(0.001).powf(0.25);
+        let exp_p180 = v[2].clamp(0.5, 1.0).powf(180.0);
+        let exp_fm = v[3] - 4.0 * (v[3] / 4.0).floor();
+        assert!(
+            (o0[0] - exp_a2).abs() < 1e-5,
+            "atan2[{i}]: got {} exp {}",
+            o0[0],
+            exp_a2
+        );
+        assert!(
+            (o0[1] - exp_a1).abs() < 1e-5,
+            "atan[{i}]: got {} exp {}",
+            o0[1],
+            exp_a1
+        );
+        assert!(
+            (o0[2] - exp_t1).abs() < 1e-4,
+            "tan[{i}]: got {} exp {}",
+            o0[2],
+            exp_t1
+        );
+        assert!(
+            (o0[3] - exp_as).abs() < 1e-5,
+            "asin[{i}]: got {} exp {}",
+            o0[3],
+            exp_as
+        );
+        assert!(
+            (o1[0] - exp_ac).abs() < 1e-5,
+            "acos[{i}]: got {} exp {}",
+            o1[0],
+            exp_ac
+        );
+        assert!(
+            (o1[1] - exp_p025).abs() < 1e-5,
+            "pow025[{i}]: got {} exp {}",
+            o1[1],
+            exp_p025
+        );
+        assert!(
+            (o1[2] - exp_p180).abs() < 1e-4,
+            "pow180[{i}]: got {} exp {}",
+            o1[2],
+            exp_p180
+        );
+        assert_eq!(
+            o1[3].to_bits(),
+            exp_fm.to_bits(),
+            "fmod pow2[{i}] must be bit-exact"
+        );
+    }
+}
+
+#[test]
+fn jit_coalesced_vec2_vec4_f16_ssbo_and_bda_roundtrip() {
+    let spv = compile_glsl(
+        "comp",
+        r#"#version 450
+        #extension GL_EXT_shader_16bit_storage : require
+        #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+        #extension GL_EXT_buffer_reference : require
+        layout(local_size_x = 8) in;
+        layout(std430, set = 0, binding = 0) buffer Vec4In { vec4 v4_in[]; };
+        layout(std430, set = 0, binding = 1) buffer Vec4Out { vec4 v4_out[]; };
+        layout(std430, set = 0, binding = 2) buffer F16In { f16vec4 h4_in[]; };
+        layout(std430, set = 0, binding = 3) buffer F16Out { float16_t h1_out[]; };
+        layout(buffer_reference, std430, buffer_reference_align = 2) buffer BdaF16 { float16_t v[]; };
+        layout(push_constant) uniform PC { BdaF16 bda_in; BdaF16 bda_out; } pc;
+        void main() {
+            uint i = gl_GlobalInvocationID.x;
+            vec4 v = v4_in[i];
+            f16vec4 h = h4_in[i];
+            v4_out[i] = v + vec4(h);
+            h1_out[i] = float16_t(v.x + float(h.y));
+            float16_t bv = pc.bda_in.v[i];
+            pc.bda_out.v[i] = float16_t(float(bv) * 2.0);
+        }"#,
+    );
+    let cs = compile_compute_shader(&spv, "main").unwrap();
+    let v4_in: [[f32; 4]; 8] =
+        core::array::from_fn(|i| [i as f32 + 0.5, -(i as f32), (i as f32) * 0.25, 1.0]);
+    let mut v4_out = [[0.0f32; 4]; 8];
+    let h4_in: [[u16; 4]; 8] = core::array::from_fn(|i| {
+        [
+            crate::f32_to_f16_bits((i as f32) * 0.5),
+            crate::f32_to_f16_bits(1.25),
+            crate::f32_to_f16_bits(-0.5),
+            crate::f32_to_f16_bits(2.0),
+        ]
+    });
+    let mut h1_out = [0u16; 8];
+    let bda_in: [u16; 8] = core::array::from_fn(|i| crate::f32_to_f16_bits((i as f32) - 3.5));
+    let mut bda_out = [0u16; 8];
+    #[cfg(feature = "hardened")]
+    {
+        crate::register_device_memory_range(
+            bda_in.as_ptr() as u64,
+            core::mem::size_of_val(&bda_in) as u64,
+        );
+        crate::register_device_memory_range(
+            bda_out.as_ptr() as u64,
+            core::mem::size_of_val(&bda_out) as u64,
+        );
+    }
+    let mut pc = [0u8; 16];
+    pc[0..8].copy_from_slice(&(bda_in.as_ptr() as u64).to_le_bytes());
+    pc[8..16].copy_from_slice(&(bda_out.as_mut_ptr() as u64).to_le_bytes());
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: v4_in.as_ptr() as *mut u8,
+        size: core::mem::size_of_val(&v4_in) as u64,
+    };
+    desc.buffers[0][1] = DescriptorBufferBinding {
+        ptr: v4_out.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&v4_out) as u64,
+    };
+    desc.buffers[0][2] = DescriptorBufferBinding {
+        ptr: h4_in.as_ptr() as *mut u8,
+        size: core::mem::size_of_val(&h4_in) as u64,
+    };
+    desc.buffers[0][3] = DescriptorBufferBinding {
+        ptr: h1_out.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&h1_out) as u64,
+    };
+    // Run with partial mask (6 of 8 lanes active: strip 0 full, strip 1 partial!)
+    let mut ctx = ComputeWaveContext {
+        wave_width: 8,
+        exec_mask: 0b0011_1111,
+        local_size: [8, 1, 1],
+        num_workgroups: [1, 1, 1],
+        descriptors: &*desc,
+        push_constants: pc.as_ptr(),
+        push_constants_size: 16,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+    #[cfg(feature = "hardened")]
+    {
+        crate::unregister_device_memory_range(
+            bda_in.as_ptr() as u64,
+            core::mem::size_of_val(&bda_in) as u64,
+        );
+        crate::unregister_device_memory_range(
+            bda_out.as_ptr() as u64,
+            core::mem::size_of_val(&bda_out) as u64,
+        );
+    }
+    for i in 0..6usize {
+        assert_eq!(v4_out[i][0], v4_in[i][0] + (i as f32) * 0.5);
+        assert_eq!(v4_out[i][1], v4_in[i][1] + 1.25);
+        assert_eq!(v4_out[i][2], v4_in[i][2] - 0.5);
+        assert_eq!(v4_out[i][3], v4_in[i][3] + 2.0);
+        assert_eq!(h1_out[i], crate::f32_to_f16_bits(v4_in[i][0] + 1.25));
+        assert_eq!(bda_out[i], crate::f32_to_f16_bits(((i as f32) - 3.5) * 2.0));
+    }
+    // Inactive lanes 6, 7 MUST remain untouched (zero)!
+    for i in 6..8usize {
+        assert_eq!(v4_out[i], [0.0; 4]);
+        assert_eq!(h1_out[i], 0);
+        assert_eq!(bda_out[i], 0);
+    }
+}
+
+#[test]
+fn jit_uniform_cf_scalar_if_switch_fallthrough_loop_and_dead_tail_short_circuit() {
+    let spv = compile_glsl(
+        "comp",
+        r#"#version 450
+        layout(local_size_x = 8) in;
+        layout(std140, set = 0, binding = 0) uniform Ubo { vec4 tbl[8]; };
+        layout(std430, set = 0, binding = 1) readonly buffer RoIn { float ro_in[]; };
+        layout(std430, set = 0, binding = 2) buffer Out { float out_val[]; };
+        layout(std430, set = 0, binding = 3) buffer SideFx { uint dead_tail_hits[]; };
+        layout(push_constant) uniform PC {
+            uint mode;
+            uint tbl_idx;
+            uint count;
+            uint sparse_sel;
+        } pc;
+
+        float wave_helper(float x) {
+            float acc = x;
+            for (int k = 0; k < 4; k++) {
+                acc = sin(acc * 0.5) + cos(acc * 0.25) + 0.5;
+            }
+            return acc;
+        }
+
+        void main() {
+            uint id = gl_GlobalInvocationID.x;
+            float base = wave_helper(ro_in[0] + tbl[pc.tbl_idx].x);
+            float res = 0.0;
+            // Uniform if/else
+            if (pc.mode > 0u) {
+                res += base;
+            } else {
+                res -= base;
+            }
+            // Dense uniform switch with fallthrough (case 0 -> case 1)
+            switch (pc.mode) {
+                case 0u:
+                    res += 10.0;
+                    // fallthrough
+                case 1u:
+                    res += 20.0;
+                    break;
+                case 2u:
+                    res += 30.0;
+                    break;
+                default:
+                    res += 40.0;
+                    break;
+            }
+            // Sparse uniform switch (binary search path)
+            switch (pc.sparse_sel) {
+                case 10u:
+                    res += 1.0;
+                    break;
+                case 1000u:
+                    res += 2.0;
+                    break;
+                case 50000u:
+                    res += 3.0;
+                    break;
+                case 900000u:
+                    res += 4.0;
+                    break;
+                default:
+                    res += 5.0;
+                    break;
+            }
+            // Uniform counted loop with inner divergent if
+            for (uint i = 0u; i < pc.count; i++) {
+                if ((id & 1u) != 0u) {
+                    res += float(i + 1u);
+                } else {
+                    res += 0.5;
+                }
+            }
+            // Divergent loop with all-lane break inside Selection -> dead tail must NOT run!
+            for (int s = 0; s < 6; s++) {
+                if (s >= 2 && (id < 100u)) {
+                    break;
+                }
+                if (s >= 2) {
+                    // All lanes broke above; dead-lane loop-tail short-circuit skips this!
+                    atomicAdd(dead_tail_hits[0], 1u);
+                }
+                res += 0.25;
+            }
+            out_val[id] = res;
+        }"#,
+    );
+    let cs = compile_compute_shader(&spv, "main").unwrap();
+
+    let ubo_tbl: [[f32; 4]; 8] = core::array::from_fn(|i| [(i as f32) * 0.5 + 1.0, 0.0, 0.0, 0.0]);
+    let ro_in = [0.75f32; 4];
+
+    let ref_helper = |x: f32| {
+        let mut acc = x;
+        for _ in 0..4 {
+            acc = (acc * 0.5).sin() + (acc * 0.25).cos() + 0.5;
+        }
+        acc
+    };
+
+    for (mode, tbl_idx, count, sparse_sel) in [
+        (0u32, 3u32, 4u32, 10u32),
+        (1u32, 5u32, 3u32, 50000u32),
+        (2u32, 1u32, 5u32, 900000u32),
+        (9u32, 7u32, 2u32, 777u32),
+    ] {
+        let mut out_val = [0.0f32; 8];
+        let mut dead_tail_hits = [0u32; 4];
+        let pc = [mode, tbl_idx, count, sparse_sel];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: ubo_tbl.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&ubo_tbl) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: ro_in.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&ro_in) as u64,
+        };
+        desc.buffers[0][2] = DescriptorBufferBinding {
+            ptr: out_val.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out_val) as u64,
+        };
+        desc.buffers[0][3] = DescriptorBufferBinding {
+            ptr: dead_tail_hits.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&dead_tail_hits) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 8,
+            exec_mask: 0xFF,
+            local_size: [8, 1, 1],
+            num_workgroups: [1, 1, 1],
+            descriptors: &*desc,
+            push_constants: pc.as_ptr() as *const u8,
+            push_constants_size: 16,
+            ..unsafe { core::mem::zeroed() }
+        };
+        assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+        assert_eq!(
+            dead_tail_hits[0], 0,
+            "dead loop tail after all-lane break must not execute"
+        );
+        let base = ref_helper(ro_in[0] + ubo_tbl[tbl_idx as usize][0]);
+        for id in 0..8usize {
+            let mut exp = if mode > 0 { base } else { -base };
+            exp += match mode {
+                0 => 30.0,
+                1 => 20.0,
+                2 => 30.0,
+                _ => 40.0,
+            };
+            exp += match sparse_sel {
+                10 => 1.0,
+                1000 => 2.0,
+                50000 => 3.0,
+                900000 => 4.0,
+                _ => 5.0,
+            };
+            for i in 0..count {
+                exp += if (id & 1) != 0 { (i + 1) as f32 } else { 0.5 };
+            }
+            exp += 0.5; // 2 loop iterations before break at s == 2
+            assert!(
+                (out_val[id] - exp).abs() < 1e-4,
+                "mode={mode} id={id}: got {} exp {exp}",
+                out_val[id]
+            );
+        }
+    }
+}
+
+#[cfg(feature = "hardened")]
+#[test]
+fn jit_hardened_uniform_infinite_loop_terminates_via_fuel() {
+    let spv = compile_glsl(
+        "comp",
+        r#"#version 450
+        layout(local_size_x = 4) in;
+        layout(std430, set = 0, binding = 0) buffer Out { uint out_val[]; };
+        layout(push_constant) uniform PC { uint flag; } pc;
+        void main() {
+            uint acc = 0u;
+            while (pc.flag != 0u) {
+                acc += 1u;
+            }
+            out_val[gl_GlobalInvocationID.x] = acc;
+        }"#,
+    );
+    let cs = compile_compute_shader(&spv, "main").unwrap();
+    let mut out_val = [0u32; 4];
+    let pc = [1u32];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out_val.as_mut_ptr() as *mut u8,
+        size: 16,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 4,
+        exec_mask: 0xF,
+        local_size: [4, 1, 1],
+        num_workgroups: [1, 1, 1],
+        descriptors: &*desc,
+        push_constants: pc.as_ptr() as *const u8,
+        push_constants_size: 4,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+    assert_eq!(
+        out_val, [1_000_000; 4],
+        "hardened uniform loop must terminate cleanly at strip loop fuel budget"
+    );
+}
+
+#[test]
+fn jit_resolved_quad_sampler_and_partial_quad_bindless_first_active_lane() {
+    let spv = compile_glsl(
+        "comp",
+        r#"#version 450
+        #extension GL_EXT_nonuniform_qualifier : require
+        layout(local_size_x = 4) in;
+        layout(set = 0, binding = 0) uniform sampler2D static_tex;
+        layout(set = 0, binding = 1) uniform sampler2D bindless_tex[4];
+        layout(std430, set = 0, binding = 5) readonly buffer IdxBuf { uint idxs[]; };
+        layout(std430, set = 0, binding = 6) buffer Out { vec4 out_c[]; };
+        void main() {
+            uint id = gl_GlobalInvocationID.x;
+            // Static sampler inside a loop -> exercises stack-cached ResolvedQuadSampler!
+            vec4 sum = vec4(0.0);
+            for (int i = 0; i < 3; i++) {
+                sum += textureLod(static_tex, vec2(0.5, 0.5), 0.0);
+            }
+            // Dynamic nonuniform-qualified bindless index where inactive lane 0 has garbage
+            // OOB index (999) while active lanes 1..2 share uniform index 1!
+            uint bi = idxs[id];
+            vec4 bc = textureLod(bindless_tex[nonuniformEXT(bi)], vec2(0.5, 0.5), 0.0);
+            out_c[id] = sum + bc;
+        }"#,
+    );
+    let cs = compile_compute_shader(&spv, "main").unwrap();
+
+    let px_static: [u32; 4] = [0xFF00_0080; 4]; // R = 128/255
+    let px_b0: [u32; 4] = [0xFF00_FF00; 4]; // G = 1.0
+    let px_b1: [u32; 4] = [0xFFFF_0000; 4]; // B = 1.0
+    let make_img = |ptr: *const u32| {
+        let mut img = DescriptorImageBinding::default();
+        img.ptr = ptr as *mut u8;
+        img.size = 16;
+        img.width = 2;
+        img.height = 2;
+        img.depth = 1;
+        img.mip_count = 1;
+        img.layer_count = 1;
+        img.bpp = 4;
+        img.format = 37; // VK_FORMAT_R8G8B8A8_UNORM
+        img.view_type = 1;
+        img.samples = 1;
+        img.mip0_stride = 8;
+        img.fmt_codec_id = crate::texture::resolve_fmt_codec_id(37, 0);
+        img
+    };
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.mag_filter = 0;
+    samp.min_filter = 0;
+    samp.address_u = 2;
+    samp.address_v = 2;
+
+    let idxs: [u32; 4] = [999, 1, 1, 888];
+    let mut out_c = [[0.0f32; 4]; 4];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.images[0][0] = make_img(px_static.as_ptr());
+    desc.samplers[0][0] = samp;
+    desc.images[0][1] = make_img(px_b0.as_ptr());
+    desc.samplers[0][1] = samp;
+    desc.images[0][2] = make_img(px_b1.as_ptr());
+    desc.samplers[0][2] = samp;
+    desc.buffers[0][5] = DescriptorBufferBinding {
+        ptr: idxs.as_ptr() as *mut u8,
+        size: 16,
+    };
+    desc.buffers[0][6] = DescriptorBufferBinding {
+        ptr: out_c.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out_c) as u64,
+    };
+
+    // Only lanes 1 and 2 active (lane 0 inactive with garbage index 999!)
+    let mut ctx = ComputeWaveContext {
+        wave_width: 4,
+        exec_mask: 0b0110,
+        local_size: [4, 1, 1],
+        num_workgroups: [1, 1, 1],
+        descriptors: &*desc,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+    let exp_r = 3.0 * (128.0 / 255.0);
+    for lane in [1usize, 2usize] {
+        assert!((out_c[lane][0] - exp_r).abs() < 1e-4);
+        assert!((out_c[lane][1] - 0.0).abs() < 1e-4);
+        assert!((out_c[lane][2] - 1.0).abs() < 1e-4);
+        assert!((out_c[lane][3] - 4.0).abs() < 1e-4);
+    }
+    assert_eq!(out_c[0], [0.0; 4]);
+    assert_eq!(out_c[3], [0.0; 4]);
+}
