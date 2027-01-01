@@ -641,6 +641,7 @@ impl VrooomDriver {
                 ci.imageFormat,
                 ci.minImageCount,
                 has_scaling,
+                ci.presentMode,
             ),
             #[cfg(all(not(target_os = "android"), feature = "wsi"))]
             sys::VK_ICD_WSI_PLATFORM_XLIB => {
@@ -653,6 +654,7 @@ impl VrooomDriver {
                     ci.imageFormat,
                     ci.minImageCount,
                     has_scaling,
+                    ci.presentMode,
                 )
             }
             #[cfg(target_os = "android")]
@@ -690,7 +692,9 @@ impl VrooomDriver {
                         }
                     }
                     sys::VK_ICD_WSI_PLATFORM_XCB | sys::VK_ICD_WSI_PLATFORM_XLIB => {
-                        if sc.using_dmabuf {
+                        if sc.using_present {
+                            "xcb_shm_present"
+                        } else if sc.using_dmabuf {
                             "xcb_shm"
                         } else {
                             "xcb_put_image"
@@ -1007,6 +1011,8 @@ impl VrooomDriver {
 
         let mut present_fences: *const sys::VkFence = core::ptr::null();
         let mut present_fence_cnt = 0usize;
+        let mut present_modes: *const sys::VkPresentModeKHR = core::ptr::null();
+        let mut present_mode_cnt = 0usize;
         let mut present_ids: *const u64 = core::ptr::null();
         let mut present_id_cnt = 0usize;
         let mut google_times: *const sys::VkPresentTimeGOOGLE = core::ptr::null();
@@ -1016,6 +1022,11 @@ impl VrooomDriver {
                 let pf = &*(node as *const sys::VkSwapchainPresentFenceInfoKHR);
                 present_fences = pf.pFences;
                 present_fence_cnt = pf.swapchainCount as usize;
+            }
+            sys::VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR => {
+                let pm = &*(node as *const sys::VkSwapchainPresentModeInfoKHR);
+                present_modes = pm.pPresentModes;
+                present_mode_cnt = pm.swapchainCount as usize;
             }
             sys::VK_STRUCTURE_TYPE_PRESENT_ID_KHR => {
                 let pid = &*(node as *const sys::VkPresentIdKHR);
@@ -1055,6 +1066,9 @@ impl VrooomDriver {
                 };
                 let res = match sc_arc {
                     Some(sc) => {
+                        if !present_modes.is_null() && i < present_mode_cnt {
+                            sc.set_present_mode(*present_modes.add(i));
+                        }
                         let r = sc.present(img_idx);
                         if r == sys::VK_SUCCESS {
                             let pid = if !present_ids.is_null() && i < present_id_cnt {

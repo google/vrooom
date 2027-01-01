@@ -114,11 +114,17 @@ extern "C" {
         vk_format: u32,
         image_count: u32,
         has_scaling: i32,
+        present_mode: i32,
+        force_no_present: i32,
     ) -> *mut VrooomXcbSwapchain;
 
     fn vrooom_xcb_swapchain_destroy(sc: *mut VrooomXcbSwapchain);
 
     fn vrooom_xcb_swapchain_using_shm(sc: *const VrooomXcbSwapchain) -> i32;
+
+    fn vrooom_xcb_swapchain_using_present(sc: *const VrooomXcbSwapchain) -> i32;
+
+    fn vrooom_xcb_swapchain_set_present_mode(sc: *mut VrooomXcbSwapchain, present_mode: i32);
 
     fn vrooom_xcb_swapchain_get_image(
         sc: *const VrooomXcbSwapchain,
@@ -133,6 +139,8 @@ extern "C" {
         timeout_ns: u64,
         out_index: *mut u32,
     ) -> i32;
+
+    fn vrooom_xcb_swapchain_release(sc: *mut VrooomXcbSwapchain, index: u32);
 
     fn vrooom_xcb_swapchain_present(sc: *mut VrooomXcbSwapchain, index: u32) -> i32;
 }
@@ -313,6 +321,7 @@ pub struct SwapchainState {
     /// prematurely called `vkDestroyImage` on a swapchain image handle.
     pub image_spans: [(u64, u64); MAX_SWAPCHAIN_IMAGES],
     pub using_dmabuf: bool,
+    pub using_present: bool,
     backend: Mutex<SwapchainBackend>,
     pub timing: Mutex<SwapchainTimingState>,
     present_cv: Condvar,
@@ -398,6 +407,7 @@ impl SwapchainState {
             image_handles: [GenHandle::NULL; MAX_SWAPCHAIN_IMAGES],
             image_spans: [(0, 0); MAX_SWAPCHAIN_IMAGES],
             using_dmabuf,
+            using_present: false,
             backend: Mutex::new(SwapchainBackend::Wayland(raw)),
             timing: Mutex::new(SwapchainTimingState::default()),
             present_cv: Condvar::new(),
@@ -414,8 +424,15 @@ impl SwapchainState {
         format: sys::VkFormat,
         requested_count: u32,
         has_scaling: bool,
+        present_mode: sys::VkPresentModeKHR,
     ) -> Option<(Self, Vec<SwapchainImageMemory>)> {
         let count = requested_count.clamp(2, MAX_SWAPCHAIN_IMAGES as u32);
+        let force_no_present = i32::from(
+            std::env::var("VROOOM_WSI_NO_PRESENT")
+                .ok()
+                .as_deref()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+        );
         let raw = vrooom_xcb_swapchain_create(
             conn,
             window,
@@ -424,11 +441,14 @@ impl SwapchainState {
             format as u32,
             count,
             i32::from(has_scaling),
+            present_mode as i32,
+            force_no_present,
         );
         if raw.is_null() {
             return None;
         }
         let using_shm = vrooom_xcb_swapchain_using_shm(raw) != 0;
+        let using_present = vrooom_xcb_swapchain_using_present(raw) != 0;
 
         let mut mems = Vec::with_capacity(count as usize);
         for i in 0..count {
@@ -456,6 +476,7 @@ impl SwapchainState {
             image_handles: [GenHandle::NULL; MAX_SWAPCHAIN_IMAGES],
             image_spans: [(0, 0); MAX_SWAPCHAIN_IMAGES],
             using_dmabuf: using_shm,
+            using_present,
             backend: Mutex::new(SwapchainBackend::Xcb(raw)),
             timing: Mutex::new(SwapchainTimingState::default()),
             present_cv: Condvar::new(),
@@ -535,6 +556,7 @@ impl SwapchainState {
             image_handles: [GenHandle::NULL; MAX_SWAPCHAIN_IMAGES],
             image_spans: [(0, 0); MAX_SWAPCHAIN_IMAGES],
             using_dmabuf: false,
+            using_present: false,
             backend: Mutex::new(SwapchainBackend::Android(aw)),
             timing: Mutex::new(SwapchainTimingState::default()),
             present_cv: Condvar::new(),
@@ -595,6 +617,7 @@ impl SwapchainState {
             image_handles: [GenHandle::NULL; MAX_SWAPCHAIN_IMAGES],
             image_spans: [(0, 0); MAX_SWAPCHAIN_IMAGES],
             using_dmabuf: false,
+            using_present: false,
             backend: Mutex::new(SwapchainBackend::Headless(hl)),
             timing: Mutex::new(SwapchainTimingState::default()),
             present_cv: Condvar::new(),
@@ -622,6 +645,9 @@ impl SwapchainState {
                 let rc = unsafe { vrooom_xcb_swapchain_acquire(*raw, timeout_ns, &mut idx) };
                 match rc {
                     0 => Ok(idx),
+                    1 => Err(sys::VK_TIMEOUT),
+                    3 => Err(sys::VK_NOT_READY),
+                    -2 => Err(sys::VK_ERROR_SURFACE_LOST_KHR),
                     _ => Err(sys::VK_ERROR_OUT_OF_DATE_KHR),
                 }
             }
@@ -657,10 +683,10 @@ impl SwapchainState {
             #[cfg(all(not(target_os = "android"), feature = "wsi"))]
             SwapchainBackend::Xcb(raw) => {
                 let rc = unsafe { vrooom_xcb_swapchain_present(*raw, image_index) };
-                if rc == 0 {
-                    sys::VK_SUCCESS
-                } else {
-                    sys::VK_ERROR_OUT_OF_DATE_KHR
+                match rc {
+                    0 => sys::VK_SUCCESS,
+                    -2 => sys::VK_ERROR_SURFACE_LOST_KHR,
+                    _ => sys::VK_ERROR_OUT_OF_DATE_KHR,
                 }
             }
             #[cfg(target_os = "android")]
@@ -787,15 +813,37 @@ impl SwapchainState {
         }
     }
 
+    pub fn set_present_mode(&self, present_mode: sys::VkPresentModeKHR) {
+        #[cfg(all(not(target_os = "android"), feature = "wsi"))]
+        if let Ok(mut guard) = self.backend.lock() {
+            if let SwapchainBackend::Xcb(raw) = &mut *guard {
+                unsafe {
+                    vrooom_xcb_swapchain_set_present_mode(*raw, present_mode as i32);
+                }
+            }
+        }
+        let _ = present_mode;
+    }
+
     pub fn release_images(&self, indices: &[u32]) {
         #[cfg(all(not(target_os = "android"), feature = "wsi"))]
         if let Ok(mut guard) = self.backend.lock() {
-            if let SwapchainBackend::Wayland(raw) = &mut *guard {
-                for &idx in indices {
-                    unsafe {
-                        vrooom_wl_swapchain_release(*raw, idx);
+            match &mut *guard {
+                SwapchainBackend::Wayland(raw) => {
+                    for &idx in indices {
+                        unsafe {
+                            vrooom_wl_swapchain_release(*raw, idx);
+                        }
                     }
                 }
+                SwapchainBackend::Xcb(raw) => {
+                    for &idx in indices {
+                        unsafe {
+                            vrooom_xcb_swapchain_release(*raw, idx);
+                        }
+                    }
+                }
+                SwapchainBackend::Headless(_) => {}
             }
         }
         let _ = indices;

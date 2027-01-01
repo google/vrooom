@@ -50,6 +50,42 @@ fn find_wayland_protocols_dir() -> Option<PathBuf> {
     fallback.is_dir().then_some(fallback)
 }
 
+fn has_xcb_present(cc: &str, extra_cflags: &[String], target: &str, host: &str) -> bool {
+    let native_or_pkg_cfg = target.is_empty()
+        || target == host
+        || env::var_os("PKG_CONFIG_PATH").is_some()
+        || env::var_os("PKG_CONFIG_SYSROOT_DIR").is_some();
+    if native_or_pkg_cfg {
+        if let Ok(st) = Command::new("pkg-config")
+            .args(["--exists", "xcb-present"])
+            .status()
+        {
+            if st.success() {
+                return true;
+            }
+        }
+    }
+    // Fallback header check via the configured C compiler (handles cross-sysroots without
+    // pkg-config metadata or minimal environments with libxcb-present headers installed).
+    if let Ok(mut child) = Command::new(cc)
+        .args(extra_cflags)
+        .args(["-E", "-x", "c", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(b"#include <xcb/present.h>\n");
+        }
+        if let Ok(st) = child.wait() {
+            return st.success();
+        }
+    }
+    false
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/wsi_wayland.c");
@@ -59,6 +95,7 @@ fn main() {
         "AR",
         "CFLAGS",
         "PKG_CONFIG_PATH",
+        "PKG_CONFIG_SYSROOT_DIR",
         "WAYLAND_PROTOCOLS_DIR",
     ] {
         println!("cargo:rerun-if-env-changed={var}");
@@ -173,9 +210,14 @@ fn main() {
         .expect("failed to compile src/wsi_wayland.c");
     assert!(st.success(), "{cc} failed on src/wsi_wayland.c");
 
-    let st = Command::new(&cc)
-        .args(base_flags)
-        .args(&extra_cflags)
+    let xcb_present = has_xcb_present(&cc, &extra_cflags, &target, &host);
+
+    let mut xcb_cmd = Command::new(&cc);
+    xcb_cmd.args(base_flags).args(&extra_cflags);
+    if xcb_present {
+        xcb_cmd.arg("-DVROOOM_HAVE_XCB_PRESENT=1");
+    }
+    let st = xcb_cmd
         .args(["-c", "src/wsi_xcb.c", "-o"])
         .arg(&xcb_o)
         .status()
@@ -197,4 +239,7 @@ fn main() {
     println!("cargo:rustc-link-lib=wayland-client");
     println!("cargo:rustc-link-lib=xcb");
     println!("cargo:rustc-link-lib=xcb-shm");
+    if xcb_present {
+        println!("cargo:rustc-link-lib=xcb-present");
+    }
 }
