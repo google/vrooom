@@ -1422,7 +1422,7 @@ fn define_optimized_function(
     ptr_ty: types::Type,
     uses_float_controls: bool,
     label: &str,
-) -> Result<(), CompileError> {
+) -> Result<usize, CompileError> {
     let prof = compile_profile_enabled();
     let t_demote = prof.then(std::time::Instant::now);
     demote_loop_hoisted_vconsts(jit_module, ctx, ptr_ty, uses_float_controls)?;
@@ -1457,6 +1457,7 @@ fn define_optimized_function(
         );
     }
     let compiled = ctx.compiled_code().unwrap();
+    let code_len = compiled.code_buffer().len();
     let align = alignment
         .max(emit_isa.function_alignment().minimum as u64)
         .max(emit_isa.symbol_alignment());
@@ -1468,7 +1469,8 @@ fn define_optimized_function(
         .collect();
     jit_module
         .define_function_bytes(func_id, align, compiled.code_buffer(), &relocs)
-        .map_err(|e| CompileError::Cranelift(format!("define_function({label}) failed: {e:?}")))
+        .map_err(|e| CompileError::Cranelift(format!("define_function({label}) failed: {e:?}")))?;
+    Ok(code_len)
 }
 
 fn compile_stage_internal(
@@ -1638,6 +1640,23 @@ fn compile_stage_internal(
     ));
     let mut outlined_func_ids: HashMap<u32, cranelift_module::FuncId> =
         HashMap::with_capacity(outlined_plan.order.len());
+    let mut perf_syms: Vec<(cranelift_module::FuncId, usize, String)> = Vec::new();
+    let perf_tag = if crate::jit_arena::perf_map_enabled() {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &w in spirv_words {
+            h ^= w as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let stage_tag = match stage {
+            CompileStage::Compute => "cs",
+            CompileStage::Vertex => "vs",
+            CompileStage::Geometry => "gs",
+            CompileStage::Fragment => "fs",
+        };
+        Some(format!("vrooom_{stage_tag}_{h:016x}_{entry_point_name}"))
+    } else {
+        None
+    };
     let dump_asm = dump_asm_enabled();
     for &hfid in &outlined_plan.order {
         let Some(spec) = outlined_plan.specs.get(&hfid) else {
@@ -1733,7 +1752,7 @@ fn compile_stage_internal(
             .declare_function(&hname, Linkage::Local, &hsig)
             .map_err(|e| CompileError::Cranelift(e.to_string()))?;
         peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
-        match define_optimized_function(
+        let h_code_len = match define_optimized_function(
             &mut jit_module,
             h_clif_id,
             &mut ctx,
@@ -1741,13 +1760,16 @@ fn compile_stage_internal(
             spv.uses_float_controls,
             &hname,
         ) {
-            Ok(()) => {}
+            Ok(len) => len,
             Err(e @ CompileError::OutOfMemory(_)) => return Err(e),
             Err(_) => {
                 jit_module.clear_context(&mut ctx);
                 fb_ctx = FunctionBuilderContext::new();
                 continue;
             }
+        };
+        if let Some(ref tag) = perf_tag {
+            perf_syms.push((h_clif_id, h_code_len, format!("{tag}_h{hfid}")));
         }
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
@@ -1886,7 +1908,7 @@ fn compile_stage_internal(
         ctx.set_disasm(true);
     }
     peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
-    define_optimized_function(
+    let main_code_len = define_optimized_function(
         &mut jit_module,
         clif_func_id,
         &mut ctx,
@@ -1894,6 +1916,9 @@ fn compile_stage_internal(
         spv.uses_float_controls,
         export_name,
     )?;
+    if let Some(ref tag) = perf_tag {
+        perf_syms.push((clif_func_id, main_code_len, tag.clone()));
+    }
     if dump_asm {
         if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
             eprintln!("=== VROOOM ASM: {export_name} ===\n{vcode}");
@@ -1969,7 +1994,7 @@ fn compile_stage_internal(
             lowerer.fb.finalize(target_cfg);
         }
         peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
-        define_optimized_function(
+        let fast_code_len = define_optimized_function(
             &mut jit_module,
             fid,
             &mut ctx,
@@ -1977,6 +2002,10 @@ fn compile_stage_internal(
             spv.uses_float_controls,
             &fast_name,
         )?;
+        if let Some(ref tag) = perf_tag {
+            let suffix = fast_name.strip_prefix(export_name).unwrap_or("_fast");
+            perf_syms.push((fid, fast_code_len, format!("{tag}{suffix}")));
+        }
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
                 eprintln!("=== VROOOM ASM: {fast_name} ===\n{vcode}");
@@ -2057,7 +2086,7 @@ fn compile_stage_internal(
             lowerer.fb.finalize(target_cfg);
         }
         peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
-        define_optimized_function(
+        let fast_code_len = define_optimized_function(
             &mut jit_module,
             fid,
             &mut ctx,
@@ -2065,6 +2094,10 @@ fn compile_stage_internal(
             spv.uses_float_controls,
             &fast_name,
         )?;
+        if let Some(ref tag) = perf_tag {
+            let suffix = fast_name.strip_prefix(export_name).unwrap_or("_fast");
+            perf_syms.push((fid, fast_code_len, format!("{tag}{suffix}")));
+        }
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
                 eprintln!("=== VROOOM ASM: {fast_name} ===\n{vcode}");
@@ -2078,6 +2111,14 @@ fn compile_stage_internal(
 
     return_clif_scratch(ctx, fb_ctx, peak_clif_values);
     jit_module.finalize_definitions().map_err(map_module_err)?;
+
+    for (fid, code_len, sym_name) in &perf_syms {
+        crate::jit_arena::record_perf_map_symbol(
+            jit_module.get_finalized_function(*fid),
+            *code_len,
+            sym_name,
+        );
+    }
 
     let code_ptr = jit_module.get_finalized_function(clif_func_id);
     let fast_code_ptr = fast_func_id.map(|fid| jit_module.get_finalized_function(fid));

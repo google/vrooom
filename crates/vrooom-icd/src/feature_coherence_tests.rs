@@ -188,6 +188,7 @@ const FEATURE_STRUCTS: &[FeatureStruct] = &[
 const NO_FEATURE_STRUCT: &[&str] = &[
     "VK_KHR_swapchain", "VK_KHR_incremental_present", "VK_KHR_external_memory",
     "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
+    "VK_EXT_external_memory_host",
     "VK_EXT_image_drm_format_modifier", "VK_KHR_external_semaphore", "VK_KHR_external_semaphore_fd",
     "VK_EXT_sample_locations", "VK_KHR_image_format_list", "VK_KHR_create_renderpass2",
     "VK_KHR_depth_stencil_resolve", "VK_KHR_driver_properties", "VK_KHR_maintenance1",

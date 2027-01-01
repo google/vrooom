@@ -368,6 +368,8 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_external_memory",
     "VK_KHR_external_memory_fd",
     "VK_EXT_external_memory_dma_buf",
+    #[cfg(not(feature = "hardened"))]
+    "VK_EXT_external_memory_host",
     "VK_EXT_image_drm_format_modifier",
     "VK_KHR_external_semaphore",
     "VK_KHR_external_semaphore_fd",
@@ -889,6 +891,7 @@ vrooom_vk::delegate_vulkan_driver!(VrooomDriver {
     allocate_memory,
     get_memory_fd_khr,
     get_memory_fd_properties_khr,
+    get_memory_host_pointer_properties_ext,
     get_image_drm_format_modifier_properties_ext,
     free_memory,
     map_memory,
@@ -3954,6 +3957,214 @@ mod tests {
             .contains(&sys::VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT));
 
         unsafe {
+            VrooomDriver::destroy_device(dev, core::ptr::null());
+            VrooomDriver::destroy_instance(inst, core::ptr::null());
+        }
+    }
+
+    #[test]
+    fn external_memory_host_properties_and_lifecycle() {
+        let mut inst: sys::VkInstance = core::ptr::null_mut();
+        let ici = sys::VkInstanceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::create_instance(&ici, core::ptr::null(), &mut inst) },
+            sys::VK_SUCCESS
+        );
+        let mut count = 1u32;
+        let mut pd: sys::VkPhysicalDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut count, &mut pd) },
+            sys::VK_SUCCESS
+        );
+
+        let mut emh_props = sys::VkPhysicalDeviceExternalMemoryHostPropertiesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
+            ..Default::default()
+        };
+        let mut p2 = sys::VkPhysicalDeviceProperties2 {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            pNext: (&mut emh_props as *mut sys::VkPhysicalDeviceExternalMemoryHostPropertiesEXT)
+                .cast(),
+            ..Default::default()
+        };
+        unsafe { VrooomDriver::get_physical_device_properties2(pd, &mut p2) };
+        let min_align = emh_props.minImportedHostPointerAlignment as usize;
+        assert!(min_align >= 4096 && min_align.is_power_of_two());
+
+        // External buffer properties for HOST_ALLOCATION_BIT_EXT.
+        let eb_info = sys::VkPhysicalDeviceExternalBufferInfo {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+            usage: sys::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            handleType: sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            ..Default::default()
+        };
+        let mut eb_props = sys::VkExternalBufferProperties {
+            sType: sys::VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
+            ..Default::default()
+        };
+        unsafe {
+            VrooomDriver::get_physical_device_external_buffer_properties(
+                pd,
+                &eb_info,
+                &mut eb_props,
+            );
+        }
+        #[cfg(not(feature = "hardened"))]
+        {
+            assert!(DEVICE_EXTENSIONS.contains(&"VK_EXT_external_memory_host"));
+            assert_eq!(
+                eb_props.externalMemoryProperties.externalMemoryFeatures,
+                sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
+            );
+            assert_eq!(
+                eb_props
+                    .externalMemoryProperties
+                    .exportFromImportedHandleTypes,
+                0
+            );
+            assert_eq!(
+                eb_props.externalMemoryProperties.compatibleHandleTypes,
+                sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
+            );
+        }
+        #[cfg(feature = "hardened")]
+        {
+            assert!(!DEVICE_EXTENSIONS.contains(&"VK_EXT_external_memory_host"));
+            assert_eq!(eb_props.externalMemoryProperties.externalMemoryFeatures, 0);
+        }
+
+        let prio = 1.0f32;
+        let qci = sys::VkDeviceQueueCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            queueFamilyIndex: 0,
+            queueCount: 1,
+            pQueuePriorities: &prio,
+            ..Default::default()
+        };
+        let dci = sys::VkDeviceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &qci,
+            ..Default::default()
+        };
+        let mut dev: sys::VkDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pd, &dci, core::ptr::null(), &mut dev) },
+            sys::VK_SUCCESS
+        );
+
+        // Allocate a page-aligned host mapping owned by the caller.
+        let alloc_bytes = min_align * 2;
+        let host_raw = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                alloc_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(host_raw, libc::MAP_FAILED);
+        unsafe {
+            *(host_raw as *mut u32) = 0xCAFE_BABE;
+        }
+
+        // Unaligned pointer must always be rejected.
+        let mut hp_props = sys::VkMemoryHostPointerPropertiesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe {
+                VrooomDriver::get_memory_host_pointer_properties_ext(
+                    dev,
+                    sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                    (host_raw as *const u8).add(4).cast(),
+                    &mut hp_props,
+                )
+            },
+            sys::VK_ERROR_INVALID_EXTERNAL_HANDLE
+        );
+
+        // Aligned pointer query + import lifecycle.
+        let q_res = unsafe {
+            VrooomDriver::get_memory_host_pointer_properties_ext(
+                dev,
+                sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                host_raw,
+                &mut hp_props,
+            )
+        };
+        let import_info = sys::VkImportMemoryHostPointerInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+            handleType: sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            pHostPointer: host_raw,
+            ..Default::default()
+        };
+        let mai = sys::VkMemoryAllocateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            pNext: (&import_info as *const sys::VkImportMemoryHostPointerInfoEXT).cast(),
+            allocationSize: alloc_bytes as u64,
+            memoryTypeIndex: 0,
+        };
+        let mut mem: sys::VkDeviceMemory = core::ptr::null_mut();
+        let alloc_res =
+            unsafe { VrooomDriver::allocate_memory(dev, &mai, core::ptr::null(), &mut mem) };
+
+        #[cfg(feature = "hardened")]
+        {
+            assert_eq!(q_res, sys::VK_ERROR_INVALID_EXTERNAL_HANDLE);
+            assert_eq!(hp_props.memoryTypeBits, 0);
+            assert_eq!(alloc_res, sys::VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        }
+        #[cfg(not(feature = "hardened"))]
+        {
+            assert_eq!(q_res, sys::VK_SUCCESS);
+            assert_eq!(hp_props.memoryTypeBits, 1);
+            assert_eq!(alloc_res, sys::VK_SUCCESS);
+
+            // Unaligned allocationSize must be rejected.
+            let bad_mai = sys::VkMemoryAllocateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                pNext: (&import_info as *const sys::VkImportMemoryHostPointerInfoEXT).cast(),
+                allocationSize: (min_align + 64) as u64,
+                memoryTypeIndex: 0,
+            };
+            let mut bad_mem: sys::VkDeviceMemory = core::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    VrooomDriver::allocate_memory(dev, &bad_mai, core::ptr::null(), &mut bad_mem)
+                },
+                sys::VK_ERROR_INVALID_EXTERNAL_HANDLE
+            );
+
+            // Mapping imported host memory must alias the caller's pointer directly.
+            let mut mapped: *mut c_void = core::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    VrooomDriver::map_memory(dev, mem, 0, alloc_bytes as u64, 0, &mut mapped)
+                },
+                sys::VK_SUCCESS
+            );
+            assert_eq!(mapped, host_raw);
+            unsafe {
+                assert_eq!(*(mapped as *const u32), 0xCAFE_BABE);
+                *(mapped as *mut u32) = 0xDEAD_BEEF;
+                VrooomDriver::unmap_memory(dev, mem);
+                VrooomDriver::free_memory(dev, mem, core::ptr::null());
+                // Caller's mapping MUST remain valid after vkFreeMemory (no munmap!).
+                assert_eq!(*(host_raw as *const u32), 0xDEAD_BEEF);
+                *(host_raw as *mut u32) = 0x1234_5678;
+                assert_eq!(*(host_raw as *const u32), 0x1234_5678);
+            }
+        }
+
+        unsafe {
+            libc::munmap(host_raw, alloc_bytes);
             VrooomDriver::destroy_device(dev, core::ptr::null());
             VrooomDriver::destroy_instance(inst, core::ptr::null());
         }

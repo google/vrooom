@@ -533,6 +533,101 @@ pub fn host_page_size() -> usize {
     })
 }
 
+/// Returns `true` when `VROOOM_PERF_MAP=1` is enabled (disabled unconditionally in
+/// `--features hardened` builds to avoid writing `/tmp` or exposing JIT code addresses).
+#[inline]
+pub fn perf_map_enabled() -> bool {
+    #[cfg(any(
+        feature = "hardened",
+        not(any(target_os = "linux", target_os = "android"))
+    ))]
+    {
+        false
+    }
+    #[cfg(all(
+        not(feature = "hardened"),
+        any(target_os = "linux", target_os = "android")
+    ))]
+    {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var_os("VROOOM_PERF_MAP")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        })
+    }
+}
+
+/// Format a single Linux `perf` JIT map line (`<hex_addr> <hex_size> <symbol>\n`),
+/// sanitizing non-graphic/whitespace bytes and capping symbol length to 256 bytes.
+#[cfg(any(
+    test,
+    all(
+        not(feature = "hardened"),
+        any(target_os = "linux", target_os = "android")
+    )
+))]
+pub(crate) fn format_perf_map_line(addr: usize, size: usize, name: &str) -> String {
+    let mut clean = String::with_capacity(name.len().min(256));
+    for ch in name.chars() {
+        if clean.len() >= 256 {
+            break;
+        }
+        if ch.is_ascii_graphic() {
+            clean.push(ch);
+        } else {
+            clean.push('_');
+        }
+    }
+    if clean.is_empty() {
+        clean.push_str("vrooom_jit");
+    }
+    format!("{addr:x} {size:x} {clean}\n")
+}
+
+/// Append a Linux `perf` JIT symbol map line (`<hex_addr> <hex_size> <symbol>\n`) to
+/// `/tmp/perf-<pid>.map` when `VROOOM_PERF_MAP=1` is enabled. Never panics on I/O errors.
+pub(crate) fn record_perf_map_symbol(addr: *const u8, size: usize, name: &str) {
+    #[cfg(any(
+        feature = "hardened",
+        not(any(target_os = "linux", target_os = "android"))
+    ))]
+    {
+        let _ = (addr, size, name);
+    }
+    #[cfg(all(
+        not(feature = "hardened"),
+        any(target_os = "linux", target_os = "android")
+    ))]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        if !perf_map_enabled() || addr.is_null() || size == 0 {
+            return;
+        }
+        static PERF_MAP_FILE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+        let lock = PERF_MAP_FILE.get_or_init(|| {
+            let path = format!("/tmp/perf-{}.map", std::process::id());
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .mode(0o600)
+                .open(path)
+                .ok();
+            Mutex::new(file)
+        });
+        let Ok(mut guard) = lock.lock() else {
+            return;
+        };
+        let Some(ref mut file) = *guard else {
+            return;
+        };
+        let line = format_perf_map_line(addr as usize, size, name);
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 #[inline]
 fn align_up(val: usize, align: usize) -> Option<usize> {
     debug_assert!(align.is_power_of_two());
@@ -1524,5 +1619,23 @@ mod tests {
         let st_end = pool.stats();
         assert_eq!(st_end.total_live_allocs, 0);
         assert_eq!(st_end.retired_slabs, 0);
+    }
+
+    #[test]
+    fn perf_map_formatting_sanitizes_and_hardened_disables() {
+        assert_eq!(
+            format_perf_map_line(0x7f00_1234, 0x1a0, "vrooom_fs_main\n\t bad"),
+            "7f001234 1a0 vrooom_fs_main___bad\n"
+        );
+        assert_eq!(
+            format_perf_map_line(0x1000, 0x40, ""),
+            "1000 40 vrooom_jit\n"
+        );
+        let long_name = "a".repeat(400);
+        let formatted = format_perf_map_line(0x2000, 0x80, &long_name);
+        let sym = formatted.split_whitespace().nth(2).unwrap();
+        assert_eq!(sym.len(), 256);
+        #[cfg(feature = "hardened")]
+        assert!(!perf_map_enabled());
     }
 }

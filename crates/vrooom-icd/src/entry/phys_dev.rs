@@ -28,6 +28,13 @@ use crate::*;
 // Physical Device Descriptor Helpers
 // ============================================================================
 
+/// Minimum required alignment for `VK_EXT_external_memory_host` imported pointers/sizes.
+/// Always a power of two `>= 4096` and aligned to the host OS page size.
+#[inline]
+pub(crate) fn min_imported_host_pointer_alignment() -> u64 {
+    (vrooom_jit::host_page_size().max(4096)) as u64
+}
+
 /// Zero-initializes a Vulkan `pNext` output struct `T` while preserving its
 /// `sType` and `pNext` chain header (`VkBaseOutStructure`).
 #[inline]
@@ -2274,6 +2281,11 @@ impl VrooomDriver {
                 let m4 = zero_out_struct::<sys::VkPhysicalDeviceMaintenance4Properties>(node);
                 m4.maxBufferSize = host_max_allocation_size();
             }
+            sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT => {
+                let emh =
+                    zero_out_struct::<sys::VkPhysicalDeviceExternalMemoryHostPropertiesEXT>(node);
+                emh.minImportedHostPointerAlignment = min_imported_host_pointer_alignment();
+            }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES => {
                 let m5 = zero_out_struct::<sys::VkPhysicalDeviceMaintenance5Properties>(node);
                 m5.earlyFragmentMultisampleCoverageAfterSampleCounting = sys::VK_TRUE;
@@ -3127,13 +3139,20 @@ impl VrooomDriver {
                 req_handle_type = ext.handleType;
             }
         });
+        #[cfg(not(feature = "hardened"))]
+        let host_types = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
+            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
+        #[cfg(feature = "hardened")]
+        let host_types: sys::VkExternalMemoryHandleTypeFlagBits = 0;
         #[cfg(target_os = "android")]
         let supported_types = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
             | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
-            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID
+            | host_types;
         #[cfg(not(target_os = "android"))]
         let supported_types = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
-            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+            | host_types;
         if req_handle_type != 0
             && (!req_handle_type.is_power_of_two() || (req_handle_type & supported_types) == 0)
         {
@@ -3145,46 +3164,55 @@ impl VrooomDriver {
             if (*node).sType == sys::VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES {
                 let out = &mut *(node as *mut sys::VkExternalImageFormatProperties);
                 if req_handle_type != 0 {
-                    let is_ahb = req_handle_type
-                        == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
-                    let is_dmabuf =
-                        req_handle_type == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-                    let udmabuf_ok = DeviceMemoryState::udmabuf_available();
-                    let can_export = !is_dmabuf || udmabuf_ok;
-                    let fd_exportable = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
-                        | if udmabuf_ok {
-                            sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
-                        } else {
-                            0
+                    let is_host = (req_handle_type & host_types) != 0;
+                    if is_host {
+                        out.externalMemoryProperties = sys::VkExternalMemoryProperties {
+                            externalMemoryFeatures: sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+                            exportFromImportedHandleTypes: 0,
+                            compatibleHandleTypes: req_handle_type,
                         };
-                    let feats = sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
-                        | if can_export {
-                            sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
-                        } else {
-                            0
-                        }
-                        | if is_ahb {
-                            sys::VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT
-                        } else {
-                            0
+                    } else {
+                        let is_ahb = req_handle_type
+                            == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+                        let is_dmabuf =
+                            req_handle_type == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                        let udmabuf_ok = DeviceMemoryState::udmabuf_available();
+                        let can_export = !is_dmabuf || udmabuf_ok;
+                        let fd_exportable = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                            | if udmabuf_ok {
+                                sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                            } else {
+                                0
+                            };
+                        let feats = sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
+                            | if can_export {
+                                sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
+                            } else {
+                                0
+                            }
+                            | if is_ahb {
+                                sys::VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT
+                            } else {
+                                0
+                            };
+                        out.externalMemoryProperties = sys::VkExternalMemoryProperties {
+                            externalMemoryFeatures: feats,
+                            exportFromImportedHandleTypes: if is_ahb {
+                                req_handle_type
+                            } else if can_export {
+                                fd_exportable
+                            } else {
+                                0
+                            },
+                            compatibleHandleTypes: if is_ahb {
+                                req_handle_type
+                            } else if can_export {
+                                fd_exportable
+                            } else {
+                                req_handle_type
+                            },
                         };
-                    out.externalMemoryProperties = sys::VkExternalMemoryProperties {
-                        externalMemoryFeatures: feats,
-                        exportFromImportedHandleTypes: if is_ahb {
-                            req_handle_type
-                        } else if can_export {
-                            fd_exportable
-                        } else {
-                            0
-                        },
-                        compatibleHandleTypes: if is_ahb {
-                            req_handle_type
-                        } else if can_export {
-                            fd_exportable
-                        } else {
-                            req_handle_type
-                        },
-                    };
+                    }
                 }
             } else if (*node).sType == sys::VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID
             {
@@ -3220,15 +3248,28 @@ impl VrooomDriver {
             return;
         }
         let ht = (*p_external_buffer_info).handleType;
+        #[cfg(not(feature = "hardened"))]
+        let host_types = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
+            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
+        #[cfg(feature = "hardened")]
+        let host_types: sys::VkExternalMemoryHandleTypeFlagBits = 0;
         #[cfg(target_os = "android")]
         let supported = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
             | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
-            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID
+            | host_types;
         #[cfg(not(target_os = "android"))]
         let supported = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
-            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+            | host_types;
         let out = &mut (*p_external_buffer_properties).externalMemoryProperties;
-        if ht.is_power_of_two() && (ht & supported) != 0 {
+        if ht.is_power_of_two() && (ht & host_types) != 0 {
+            *out = sys::VkExternalMemoryProperties {
+                externalMemoryFeatures: sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+                exportFromImportedHandleTypes: 0,
+                compatibleHandleTypes: ht,
+            };
+        } else if ht.is_power_of_two() && (ht & supported) != 0 {
             let is_ahb =
                 ht == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
             let is_dmabuf = ht == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;

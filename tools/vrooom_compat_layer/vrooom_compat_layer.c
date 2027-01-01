@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #if defined(__GNUC__)
 #define LAYER_EXPORT __attribute__((visibility("default")))
@@ -68,6 +69,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_KHR_external_memory",
     "VK_KHR_external_memory_fd",
     "VK_EXT_external_memory_dma_buf",
+    "VK_EXT_external_memory_host",
     "VK_EXT_image_drm_format_modifier",
     "VK_KHR_external_semaphore",
     "VK_KHR_external_semaphore_fd",
@@ -1182,6 +1184,17 @@ static void clamp_properties_pnext(void* pNext) {
             VkPhysicalDeviceMaintenance10PropertiesKHR* m10 =
                 (VkPhysicalDeviceMaintenance10PropertiesKHR*)s;
             m10->resolveSrgbFormatSupportsTransferFunctionControl = VK_FALSE;
+#endif
+#ifdef VK_EXT_external_memory_host
+        } else if (s->sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT) {
+            VkPhysicalDeviceExternalMemoryHostPropertiesEXT* emh =
+                (VkPhysicalDeviceExternalMemoryHostPropertiesEXT*)s;
+            long ps = sysconf(_SC_PAGESIZE);
+            VkDeviceSize min_align = (ps > 4096) ? (VkDeviceSize)ps : (VkDeviceSize)4096;
+            if (emh->minImportedHostPointerAlignment < min_align) {
+                emh->minImportedHostPointerAlignment = min_align;
+            }
 #endif
 #ifdef VK_EXT_descriptor_buffer
         } else if (s->sType ==

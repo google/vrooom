@@ -699,6 +699,8 @@ impl VrooomDriver {
         }
         let mut import_fd: Option<i32> = None;
         let mut import_fd_handle_type: sys::VkExternalMemoryHandleTypeFlagBits = 0;
+        let mut import_host_ptr: Option<(sys::VkExternalMemoryHandleTypeFlagBits, *mut c_void)> =
+            None;
         #[cfg(target_os = "android")]
         let mut import_ahb: *mut android::AHardwareBuffer = core::ptr::null_mut();
         #[cfg(target_os = "android")]
@@ -712,6 +714,10 @@ impl VrooomDriver {
                     import_fd = Some(imp.fd);
                     import_fd_handle_type = imp.handleType;
                 }
+            }
+            sys::VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT => {
+                let imp = &*(node as *const sys::VkImportMemoryHostPointerInfoEXT);
+                import_host_ptr = Some((imp.handleType, imp.pHostPointer));
             }
             #[cfg(target_os = "android")]
             sys::VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID => {
@@ -784,7 +790,51 @@ impl VrooomDriver {
         #[cfg(not(target_os = "android"))]
         let mem_ahb_opt: Option<DeviceMemoryState> = None;
 
+        let mem_host_opt = if let Some((ht, host_ptr)) = import_host_ptr {
+            #[cfg(feature = "hardened")]
+            {
+                let _ = (ht, host_ptr);
+                return sys::VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            }
+            #[cfg(not(feature = "hardened"))]
+            {
+                let min_align = super::phys_dev::min_imported_host_pointer_alignment();
+                let valid_ht = ht == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
+                    || ht == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
+                let size_usize = usize::try_from(info.allocationSize).ok();
+                if !valid_ht
+                    || import_fd.is_some()
+                    || mem_ahb_opt.is_some()
+                    || exportable
+                    || info.memoryTypeIndex != 0
+                    || host_ptr.is_null()
+                    || !((host_ptr as usize) as u64).is_multiple_of(min_align)
+                    || info.allocationSize == 0
+                    || !info.allocationSize.is_multiple_of(min_align)
+                    || size_usize.is_none_or(|sz| (host_ptr as usize).checked_add(sz).is_none())
+                {
+                    emit_device_memory_report(
+                        dev,
+                        sys::VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATION_FAILED_EXT,
+                        0,
+                        info.allocationSize,
+                        sys::VK_OBJECT_TYPE_DEVICE_MEMORY,
+                        0,
+                        0,
+                    );
+                    return sys::VK_ERROR_INVALID_EXTERNAL_HANDLE;
+                }
+                Some(DeviceMemoryState::import_host_pointer(
+                    host_ptr as *mut u8,
+                    size_usize.unwrap(),
+                ))
+            }
+        } else {
+            None
+        };
+
         if mem_ahb_opt.is_none()
+            && mem_host_opt.is_none()
             && import_fd.is_none()
             && info.allocationSize > super::phys_dev::host_max_allocation_size()
         {
@@ -801,6 +851,8 @@ impl VrooomDriver {
         }
 
         let mut mem = if let Some(m) = mem_ahb_opt {
+            m
+        } else if let Some(m) = mem_host_opt {
             m
         } else if let Some(fd) = import_fd {
             match DeviceMemoryState::import_fd(info.allocationSize as usize, fd) {
@@ -944,6 +996,42 @@ impl VrooomDriver {
         }
         (*p_memory_fd_properties).memoryTypeBits = 1;
         sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn get_memory_host_pointer_properties_ext(
+        device: sys::VkDevice,
+        handle_type: sys::VkExternalMemoryHandleTypeFlagBits,
+        p_host_pointer: *const c_void,
+        p_memory_host_pointer_properties: *mut sys::VkMemoryHostPointerPropertiesEXT,
+    ) -> sys::VkResult {
+        if device.is_null() || p_memory_host_pointer_properties.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        #[cfg(feature = "hardened")]
+        {
+            let _ = (handle_type, p_host_pointer);
+            (*p_memory_host_pointer_properties).memoryTypeBits = 0;
+            sys::VK_ERROR_INVALID_EXTERNAL_HANDLE
+        }
+        #[cfg(not(feature = "hardened"))]
+        {
+            let valid_ht = handle_type
+                == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
+                || handle_type
+                    == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
+            let min_align = super::phys_dev::min_imported_host_pointer_alignment();
+            if !valid_ht
+                || p_host_pointer.is_null()
+                || !((p_host_pointer as usize) as u64).is_multiple_of(min_align)
+            {
+                (*p_memory_host_pointer_properties).memoryTypeBits = 0;
+                return sys::VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            }
+            // Only memory type 0 (HOST_VISIBLE | HOST_COHERENT | HOST_CACHED, non-protected)
+            // supports host pointer import.
+            (*p_memory_host_pointer_properties).memoryTypeBits = 1;
+            sys::VK_SUCCESS
+        }
     }
 
     pub(crate) unsafe fn get_image_drm_format_modifier_properties_ext(

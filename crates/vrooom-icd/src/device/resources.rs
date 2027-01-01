@@ -56,6 +56,7 @@ pub struct DeviceMemoryState {
     pub memory_object_id: u64,
     tracked_budget_key: SharedBudgetKey,
     pub imported: bool,
+    pub is_host_imported: bool,
     pub is_uncached_external: bool,
     range_registered: AtomicBool,
 }
@@ -199,6 +200,7 @@ impl DeviceMemoryState {
             memory_object_id: 0,
             tracked_budget_key: SharedBudgetKey::None,
             imported: false,
+            is_host_imported: false,
             is_uncached_external: false,
             range_registered: AtomicBool::new(true),
         })
@@ -270,6 +272,7 @@ impl DeviceMemoryState {
             memory_object_id: mem_id,
             tracked_budget_key: budget_key,
             imported: false,
+            is_host_imported: false,
             is_uncached_external: false,
             range_registered: AtomicBool::new(true),
         })
@@ -403,6 +406,7 @@ impl DeviceMemoryState {
             memory_object_id: mem_id,
             tracked_budget_key: budget_key,
             imported: true,
+            is_host_imported: false,
             is_uncached_external: false,
             range_registered: AtomicBool::new(true),
         })
@@ -445,7 +449,33 @@ impl DeviceMemoryState {
             memory_object_id: ahb_id,
             tracked_budget_key: budget_key,
             imported: true,
+            is_host_imported: false,
             is_uncached_external,
+            range_registered: AtomicBool::new(true),
+        }
+    }
+
+    /// Wrap an application-owned host pointer (`VK_EXT_external_memory_host`).
+    /// Never calls `munmap` or `track_budget_free` on drop, and marks the allocation
+    /// `is_uncached_external = true` so direct host writes are always coherent with sampled images.
+    pub fn import_host_pointer(ptr: *mut u8, size: usize) -> Self {
+        vrooom_jit::register_device_memory_range(ptr as u64, size as u64);
+        Self {
+            ptr,
+            size,
+            mapped: false,
+            fd: None,
+            ahb: core::ptr::null_mut(),
+            ahb_locked: false,
+            ahb_planes: [AhbLockedPlane::default(); 3],
+            ahb_plane_count: 0,
+            ahb_format: 0,
+            ahb_stride_pixels: 0,
+            memory_object_id: 0,
+            tracked_budget_key: SharedBudgetKey::None,
+            imported: true,
+            is_host_imported: true,
+            is_uncached_external: true,
             range_registered: AtomicBool::new(true),
         }
     }
@@ -516,10 +546,15 @@ impl DeviceMemoryState {
 
 impl Drop for DeviceMemoryState {
     fn drop(&mut self) {
-        if self.size > 0 {
+        if self.size > 0 && !self.is_host_imported {
             track_budget_free(self.tracked_budget_key, self.size as u64);
         }
         self.unregister_range_once();
+        if self.is_host_imported {
+            self.ptr = core::ptr::null_mut();
+            self.size = 0;
+            return;
+        }
         #[cfg(target_os = "android")]
         if !self.ahb.is_null() {
             if self.ahb_locked {
