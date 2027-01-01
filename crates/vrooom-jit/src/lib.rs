@@ -36,7 +36,7 @@ pub use compiler::{
     compile_vertex_shader, compile_vertex_shader_in_arena, compile_vertex_shader_in_arena_with_db,
     compile_vertex_shader_with_spec, compile_vertex_shader_with_spec_and_remap, CompileError,
     CompiledComputeShader, CompiledFragmentShader, CompiledGeometryShader, CompiledVertexShader,
-    XfbLayout, XfbOutputEntry, XfbSource, MAX_CU_OVERFLOW_SPILL,
+    FastColorSource, XfbLayout, XfbOutputEntry, XfbSource, MAX_CU_OVERFLOW_SPILL,
 };
 pub use jit_arena::{
     cached_native_isa, hash_shader_content, hash_shader_content_with_subgroup_size,

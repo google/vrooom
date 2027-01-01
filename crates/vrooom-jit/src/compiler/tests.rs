@@ -15360,3 +15360,125 @@ fn f16_fconvert_explicit_rte_decoration_overrides_rtz_exec_mode() {
     assert_eq!(out[2], 0x7BFF, "undecorated FConvert inherits RTZ on 65520");
     assert_eq!(out[3], 0x7C00, "FPRoundingMode(RTE) overrides RTZ on 65520");
 }
+
+#[test]
+fn jit_fast_color_source_classification() {
+    let spv_lit = compile_glsl(
+        "frag",
+        r#"#version 450
+        layout(location = 0) out vec4 outColor;
+        void main() { outColor = vec4(0.25, 0.5, 0.75, 1.0); }"#,
+    );
+    let fs_lit = compile_fragment_shader(&spv_lit, "main").unwrap();
+    assert_eq!(
+        fs_lit.fast_color_source,
+        Some(FastColorSource::Literal([0.25, 0.5, 0.75, 1.0]))
+    );
+
+    let spv_pc = compile_glsl(
+        "frag",
+        r#"#version 450
+        layout(push_constant) uniform PC { vec4 pad; vec3 rgb; } pc;
+        layout(location = 0) out vec4 outColor;
+        void main() { outColor = vec4(pc.rgb, 1.0); }"#,
+    );
+    let fs_pc = compile_fragment_shader(&spv_pc, "main").unwrap();
+    assert_eq!(
+        fs_pc.fast_color_source,
+        Some(FastColorSource::PushConstant {
+            offsets: [Some(16), Some(20), Some(24), None],
+            fallback: [0.0, 0.0, 0.0, 1.0],
+        })
+    );
+
+    let spv_var = compile_glsl(
+        "frag",
+        r#"#version 450
+        layout(location = 0) in vec4 vCol;
+        layout(location = 0) out vec4 outColor;
+        void main() { outColor = vCol; }"#,
+    );
+    let fs_var = compile_fragment_shader(&spv_var, "main").unwrap();
+    assert_eq!(
+        fs_var.fast_color_source,
+        Some(FastColorSource::Varying {
+            slots: [Some(0), Some(1), Some(2), Some(3)],
+            fallback: [0.0; 4],
+            flat_mask: 0,
+            nopersp_mask: 0,
+        })
+    );
+
+    let spv_flat_np = compile_glsl(
+        "frag",
+        r#"#version 450
+        layout(location = 0) flat in vec3 vFlat;
+        layout(location = 1) noperspective in float vNp;
+        layout(location = 0) out vec4 outColor;
+        void main() { outColor = vec4(vFlat.x, 0.5, vFlat.z, vNp); }"#,
+    );
+    let fs_flat_np = compile_fragment_shader(&spv_flat_np, "main").unwrap();
+    assert_eq!(
+        fs_flat_np.fast_color_source,
+        Some(FastColorSource::Varying {
+            slots: [Some(0), None, Some(2), Some(4)],
+            fallback: [0.0, 0.5, 0.0, 0.0],
+            flat_mask: 0b0101,
+            nopersp_mask: 0b1000,
+        })
+    );
+
+    // Negative cases: MUST return None (fail-closed).
+    let negative_shaders = [
+        // discard
+        r#"#version 450
+        layout(location = 0) out vec4 outColor;
+        void main() { discard; outColor = vec4(1.0); }"#,
+        // gl_FragDepth write
+        r#"#version 450
+        layout(location = 0) out vec4 outColor;
+        void main() { gl_FragDepth = 0.5; outColor = vec4(1.0); }"#,
+        // SSBO side effect
+        r#"#version 450
+        layout(std430, set = 0, binding = 0) buffer B { uint x; } b;
+        layout(location = 0) out vec4 outColor;
+        void main() { b.x = 1u; outColor = vec4(1.0); }"#,
+        // MRT (2 outputs)
+        r#"#version 450
+        layout(location = 0) out vec4 c0;
+        layout(location = 1) out vec4 c1;
+        void main() { c0 = vec4(1.0); c1 = vec4(0.5); }"#,
+        // dual-source output (index = 1)
+        r#"#version 450
+        layout(location = 0, index = 0) out vec4 c0;
+        layout(location = 0, index = 1) out vec4 c1;
+        void main() { c0 = vec4(1.0); c1 = vec4(0.5); }"#,
+        // centroid varying
+        r#"#version 450
+        layout(location = 0) centroid in vec4 vCol;
+        layout(location = 0) out vec4 outColor;
+        void main() { outColor = vCol; }"#,
+        // arithmetic on varying
+        r#"#version 450
+        layout(location = 0) in vec4 vCol;
+        layout(location = 0) out vec4 outColor;
+        void main() { outColor = vCol * 0.5; }"#,
+        // conditional control flow
+        r#"#version 450
+        layout(location = 0) in vec4 vCol;
+        layout(location = 0) out vec4 outColor;
+        void main() { if (vCol.x > 0.5) outColor = vec4(1.0); else outColor = vec4(0.0); }"#,
+        // gl_FragCoord
+        r#"#version 450
+        layout(location = 0) out vec4 outColor;
+        void main() { outColor = gl_FragCoord; }"#,
+    ];
+    for (idx, src) in negative_shaders.iter().enumerate() {
+        let spv = compile_glsl("frag", src);
+        let fs = compile_fragment_shader(&spv, "main").unwrap();
+        assert_eq!(
+            fs.fast_color_source, None,
+            "negative case {idx} must not classify as FastColorSource"
+        );
+    }
+}

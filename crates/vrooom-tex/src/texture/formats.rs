@@ -595,38 +595,6 @@ pub(super) fn cube_uv_derivs_from_3d(
     ((dsc * ma - sc * dma) * scale, (dtc * ma - tc * dma) * scale)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-#[inline(always)]
-pub(super) unsafe fn cube_wave_all_interior(
-    cu: *const f32,
-    cv: *const f32,
-    n_lanes: usize,
-    qmask: u16,
-    min_dim: i32,
-) -> bool {
-    if min_dim <= 1 {
-        return false;
-    }
-    let margin = 0.5 / (min_dim as f32) + 1e-5;
-    let hi = 1.0 - margin;
-    let n_quads = n_lanes >> 2;
-    let mut rem = qmask;
-    for q in 0..n_quads {
-        if (rem & 1) != 0 {
-            let b = q * 4;
-            for l in 0..4 {
-                let u = *cu.add(b + l);
-                let v = *cv.add(b + l);
-                if !(u >= margin && u <= hi && v >= margin && v <= hi) {
-                    return false;
-                }
-            }
-        }
-        rem >>= 1;
-    }
-    true
-}
-
 // ============================================================================
 // Const-Generic Per-Format Texel Read / Write Accessors (0 format branches)
 // ============================================================================

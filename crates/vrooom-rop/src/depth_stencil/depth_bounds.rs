@@ -15,13 +15,16 @@
 //! Vulkan depth bounds test: discard samples whose *stored* depth is outside
 //! `[minDepthBounds, maxDepthBounds]` (Vulkan §28.8). Runs before stencil/depth.
 
+use fearless_simd::prelude::*;
 use vrooom_rast::Z_ORDER_QUAD_OFFSETS;
 use vrooom_vk::sys;
 
-use crate::rop::{TileMsaa4, TileU32};
+use crate::rop::{tile_bounds_zmask, TileMsaa4, TileU32};
 use crate::types::ActiveAttachment;
 
-use super::scalar::{d24_to_f32, format_has_depth, read_depth_stencil_sample, D16_INV};
+use super::scalar::{
+    d24_to_f32, format_has_depth, read_depth_stencil_sample, D16_INV, D24_INV_F64,
+};
 
 /// Pipeline / dynamic depth-bounds state consumed by the ROP.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -89,6 +92,97 @@ fn pixel_in_bounds(
     Some((px, py))
 }
 
+#[inline(always)]
+unsafe fn apply_depth_bounds_tile_1x_simd<S: Simd>(
+    simd: S,
+    tile_ptr: *const u8,
+    format: sys::VkFormat,
+    eff_mask: u64,
+    min_b: f32,
+    max_b: f32,
+) -> u64 {
+    let min_v = S::f32s::splat(simd, min_b);
+    let max_v = S::f32s::splat(simd, max_b);
+    let w = S::f32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
+    let mut surviving = 0u64;
+    let mut lane = 0usize;
+    match format {
+        sys::VK_FORMAT_D32_SFLOAT => {
+            let tile = core::slice::from_raw_parts(tile_ptr as *const f32, 64);
+            while lane < 64 {
+                let mc = (eff_mask >> lane) & chunk_bits;
+                if mc != 0 {
+                    let z = S::f32s::from_slice(simd, &tile[lane..lane + w]);
+                    let pass = z.simd_ge(min_v) & z.simd_le(max_v);
+                    surviving |= (pass.to_bitmask() & mc) << lane;
+                }
+                lane += w;
+            }
+        }
+        sys::VK_FORMAT_D24_UNORM_S8_UINT | sys::VK_FORMAT_X8_D24_UNORM_PACK32 => {
+            let tile = core::slice::from_raw_parts(tile_ptr as *const u32, 64);
+            let d24_mask = S::u32s::splat(simd, 0x00FF_FFFF);
+            let inv64 = S::f64s::splat(simd, D24_INV_F64);
+            while lane < 64 {
+                let mc = (eff_mask >> lane) & chunk_bits;
+                if mc != 0 {
+                    let raw = S::u32s::from_slice(simd, &tile[lane..lane + w]) & d24_mask;
+                    let (z_lo, z_hi) = S::f32s::float_from(raw.bitcast::<S::i32s>()).widen();
+                    let z = (z_lo * inv64).narrow(z_hi * inv64);
+                    let pass = z.simd_ge(min_v) & z.simd_le(max_v);
+                    surviving |= (pass.to_bitmask() & mc) << lane;
+                }
+                lane += w;
+            }
+        }
+        sys::VK_FORMAT_D16_UNORM => {
+            let tile = core::slice::from_raw_parts(tile_ptr as *const u16, 64);
+            let inv = S::f32s::splat(simd, D16_INV);
+            while lane < 64 {
+                let mc = (eff_mask >> lane) & chunk_bits;
+                if mc != 0 {
+                    let mut tmp = [0i32; 16];
+                    for i in 0..w {
+                        tmp[i] = tile[lane + i] as i32;
+                    }
+                    let z = S::f32s::float_from(S::i32s::from_slice(simd, &tmp[..w])) * inv;
+                    let pass = z.simd_ge(min_v) & z.simd_le(max_v);
+                    surviving |= (pass.to_bitmask() & mc) << lane;
+                }
+                lane += w;
+            }
+        }
+        sys::VK_FORMAT_D32_SFLOAT_S8_UINT => {
+            let tile = core::slice::from_raw_parts(tile_ptr as *const u32, 128);
+            while lane < 64 {
+                let mc = (eff_mask >> lane) & chunk_bits;
+                if mc != 0 {
+                    let lo = S::u32s::from_slice(simd, &tile[lane * 2..lane * 2 + w]);
+                    let hi = S::u32s::from_slice(simd, &tile[lane * 2 + w..lane * 2 + 2 * w]);
+                    let (z_u, _) = lo.deinterleave(hi);
+                    let z = z_u.bitcast::<S::f32s>();
+                    let pass = z.simd_ge(min_v) & z.simd_le(max_v);
+                    surviving |= (pass.to_bitmask() & mc) << lane;
+                }
+                lane += w;
+            }
+        }
+        _ => return eff_mask,
+    }
+    surviving
+}
+
+crate::define_simd_dispatch! {
+    unsafe fn apply_depth_bounds_tile_1x_fast(
+        tile_ptr: *const u8,
+        format: sys::VkFormat,
+        eff_mask: u64,
+        min_b: f32,
+        max_b: f32,
+    ) -> u64 => apply_depth_bounds_tile_1x_simd
+}
+
 /// Filter a 1× wave live mask against stored depth in an L1-resident depth tile.
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -106,6 +200,17 @@ pub unsafe fn apply_depth_bounds_tile_1x(
 ) -> u64 {
     if !bounds.enable || !format_has_depth(format) || live_mask == 0 {
         return live_mask;
+    }
+    if quad_base == 0 {
+        let eff_mask = if interior {
+            live_mask
+        } else {
+            live_mask & tile_bounds_zmask(tile_px_x, tile_px_y, width, height)
+        };
+        if eff_mask == 0 {
+            return 0;
+        }
+        return apply_depth_bounds_tile_1x_fast(tile_ptr, format, eff_mask, bounds.min, bounds.max);
     }
     let base_lane = (quad_base as usize) * 4;
     let mut surviving = 0u64;

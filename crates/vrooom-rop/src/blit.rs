@@ -225,29 +225,63 @@ fn blit_scaled_linear_row_unorm8_simd<S: Simd, const SWAP_RB: bool>(
     let c256_v = S::u32s::splat(simd, 256);
     let mask_ff = S::u32s::splat(simd, 0xFF);
     let round_half = S::u32s::splat(simd, 0x8000);
+    let ramp = S::f32s::from_slice(
+        simd,
+        &[
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+        ][..lanes],
+    );
+    let sx0_v = S::f32s::splat(simd, sx0);
+    let dx0_v = S::f32s::splat(simd, dx0);
+    let inv_dx_v = S::f32s::splat(simd, inv_dx);
+    let half_f = S::f32s::splat(simd, 0.5);
+    let zero_f = S::f32s::splat(simd, 0.0);
+    let one_f = S::f32s::splat(simd, 1.0);
+    let c256_f = S::f32s::splat(simd, 256.0);
+    let zero_i = S::i32s::splat(simd, 0);
+    let one_i = S::i32s::splat(simd, 1);
+    let max_sx_v = S::i32s::splat(simd, max_sx);
 
     let mut x = 0usize;
     let mut p00_a = [0u32; 16];
     let mut p10_a = [0u32; 16];
     let mut p01_a = [0u32; 16];
     let mut p11_a = [0u32; 16];
-    let mut fx_a = [0u32; 16];
+    let mut ix0_a = [0i32; 16];
+    let mut ix1_a = [0i32; 16];
 
     while x + lanes <= count {
-        for k in 0..lanes {
-            let dx = d_min_x + (x + k) as i32;
-            let u = sx0 + ((dx as f32 + 0.5) - dx0) * inv_dx - 0.5;
-            let x0_i = fast_floor_i32(u);
-            let fx = ((u - x0_i as f32).clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
-            let ix0 = (x0_i.clamp(0, max_sx) as usize) * 4;
-            let ix1 = (x0_i.saturating_add(1).clamp(0, max_sx) as usize) * 4;
-            fx_a[k] = fx;
-            p00_a[k] = u32::from_ne_bytes(r0_b[ix0..ix0 + 4].try_into().unwrap());
-            p10_a[k] = u32::from_ne_bytes(r0_b[ix1..ix1 + 4].try_into().unwrap());
-            p01_a[k] = u32::from_ne_bytes(r1_b[ix0..ix0 + 4].try_into().unwrap());
-            p11_a[k] = u32::from_ne_bytes(r1_b[ix1..ix1 + 4].try_into().unwrap());
+        let dx_v = S::f32s::splat(simd, (d_min_x + x as i32) as f32) + ramp;
+        let u_v = sx0_v + ((dx_v + half_f) - dx0_v) * inv_dx_v - half_f;
+        let fl_v = u_v.floor();
+        let fx_f = (u_v - fl_v).max(zero_f).min(one_f);
+        let fx_v = S::i32s::truncate_from(fx_f * c256_f + half_f).bitcast::<S::u32s>();
+        let x0_i = S::i32s::truncate_from(fl_v);
+        let x0_c = x0_i.max(zero_i).min(max_sx_v);
+        let x1_c = (x0_i + one_i).max(zero_i).min(max_sx_v);
+        let adj = (x0_c + one_i).simd_eq(x1_c).all_true();
+        x0_c.store_slice(&mut ix0_a[..lanes]);
+        if adj {
+            for k in 0..lanes {
+                let b_off = (ix0_a[k] as usize) * 4;
+                let pair0 = unsafe { core::ptr::read_unaligned(s_row0.add(b_off) as *const u64) };
+                let pair1 = unsafe { core::ptr::read_unaligned(s_row1.add(b_off) as *const u64) };
+                p00_a[k] = pair0 as u32;
+                p10_a[k] = (pair0 >> 32) as u32;
+                p01_a[k] = pair1 as u32;
+                p11_a[k] = (pair1 >> 32) as u32;
+            }
+        } else {
+            x1_c.store_slice(&mut ix1_a[..lanes]);
+            for k in 0..lanes {
+                let o0 = (ix0_a[k] as usize) * 4;
+                let o1 = (ix1_a[k] as usize) * 4;
+                p00_a[k] = u32::from_ne_bytes(r0_b[o0..o0 + 4].try_into().unwrap());
+                p10_a[k] = u32::from_ne_bytes(r0_b[o1..o1 + 4].try_into().unwrap());
+                p01_a[k] = u32::from_ne_bytes(r1_b[o0..o0 + 4].try_into().unwrap());
+                p11_a[k] = u32::from_ne_bytes(r1_b[o1..o1 + 4].try_into().unwrap());
+            }
         }
-        let fx_v = S::u32s::from_slice(simd, &fx_a[..lanes]);
         let ifx_v = c256_v - fx_v;
         let w00 = ifx_v * ify_v;
         let w10 = fx_v * ify_v;
@@ -421,14 +455,31 @@ fn blit_scaled_nearest_row_unorm8_simd<S: Simd, const SWAP_RB: bool>(
     let mask_ga = S::u32s::splat(simd, 0xFF00_FF00);
     let mask_r = S::u32s::splat(simd, 0x0000_00FF);
     let mask_b = S::u32s::splat(simd, 0x00FF_0000);
+    let ramp = S::f32s::from_slice(
+        simd,
+        &[
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+        ][..lanes],
+    );
+    let sx0_v = S::f32s::splat(simd, sx0);
+    let dx0_v = S::f32s::splat(simd, dx0);
+    let inv_dx_v = S::f32s::splat(simd, inv_dx);
+    let half_f = S::f32s::splat(simd, 0.5);
+    let zero_i = S::i32s::splat(simd, 0);
+    let max_sx_v = S::i32s::splat(simd, max_sx);
 
     let mut x = 0usize;
     let mut px_a = [0u32; 16];
+    let mut sx_a = [0i32; 16];
     while x + lanes <= count {
+        let dx_v = S::f32s::splat(simd, (d_min_x + x as i32) as f32) + ramp;
+        let sx_f = sx0_v + ((dx_v + half_f) - dx0_v) * inv_dx_v;
+        let sx_i = S::i32s::truncate_from(sx_f.floor())
+            .max(zero_i)
+            .min(max_sx_v);
+        sx_i.store_slice(&mut sx_a[..lanes]);
         for k in 0..lanes {
-            let dx = d_min_x + (x + k) as i32;
-            let sx_f = sx0 + ((dx as f32 + 0.5) - dx0) * inv_dx;
-            let sx = (fast_floor_i32(sx_f).clamp(0, max_sx) as usize) * 4;
+            let sx = (sx_a[k] as usize) * 4;
             px_a[k] = u32::from_ne_bytes(s_b[sx..sx + 4].try_into().unwrap());
         }
         let mut px = S::u32s::from_slice(simd, &px_a[..lanes]);

@@ -74,6 +74,7 @@ pub(super) struct FsStaticInfo {
     /// Deduplicated `(scalar_slot, flat, no_perspective)` for actually-referenced `StorageClass::Input` globals.
     pub(super) pulled_input_slots: Vec<(usize, bool, bool)>,
     pub(super) can_compile_fast_variant: bool,
+    pub(super) fast_color_source: Option<FastColorSource>,
 }
 
 #[inline]
@@ -3964,7 +3965,538 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
             }
         }
     }
+    info.fast_color_source = detect_fast_color_source(spv, entry_func_id, &info);
     info
+}
+
+/// Fail-closed classifier for trivial single-block, single-output (`Location 0`, `Index 0`,
+/// `vec4<f32>`) fragment shaders whose color output is a pure literal constant, push-constant
+/// read, or passthrough vertex varying (optionally mixed with literal constants).
+fn detect_fast_color_source(
+    spv: &SpirvModule,
+    entry_func_id: u32,
+    info: &FsStaticInfo,
+) -> Option<FastColorSource> {
+    if !info.can_compile_fast_variant
+        || info.has_mem_writes
+        || info.uses_subgroup_ops
+        || info.uses_centroid_interp
+        || info.reads_helper_invocation
+        || info.uses_front_facing
+        || info.uses_prim_id
+        || info.uses_layer
+        || info.uses_viewport_index
+        || spv.uses_float_controls
+    {
+        return None;
+    }
+    let f = spv.functions.get(&entry_func_id)?;
+    if f.blocks.len() != 1 || !matches!(f.blocks[0].terminator, BlockTerminator::Return) {
+        return None;
+    }
+
+    #[derive(Copy, Clone, Debug)]
+    enum FastScalar {
+        Const(f32),
+        PushConstF32 { byte_offset: u32 },
+        Varying { slot: u8, flat: bool, nopersp: bool },
+    }
+
+    #[derive(Copy, Clone, Debug)]
+    enum FastPtr {
+        Input {
+            ty_id: u32,
+            base_slot: usize,
+            flat: bool,
+            nopersp: bool,
+        },
+        PushConstant {
+            ty_id: u32,
+            byte_offset: u32,
+        },
+        OutputLoc0Vec4,
+        LocalFuncVar {
+            var_id: u32,
+            ty_id: u32,
+        },
+    }
+
+    fn f32_elem_count(spv: &SpirvModule, ty_id: u32) -> Option<usize> {
+        match spv.types.get(&ty_id)? {
+            SpirvType::Float { width: 32 } => Some(1),
+            SpirvType::Vector { elem_ty, count }
+                if (2..=4).contains(count)
+                    && matches!(spv.types.get(elem_ty), Some(SpirvType::Float { width: 32 })) =>
+            {
+                Some(*count as usize)
+            }
+            _ => None,
+        }
+    }
+
+    fn const_u32(spv: &SpirvModule, id: u32) -> Option<u32> {
+        match spv.consts.get(&id)? {
+            SpirvConst::Scalar { ty_id, bits } => match spv.types.get(ty_id)? {
+                SpirvType::Int { width: 32 | 64, .. } => u32::try_from(*bits).ok(),
+                _ => None,
+            },
+            SpirvConst::Null { ty_id } => match spv.types.get(ty_id)? {
+                SpirvType::Int { width: 32 | 64, .. } => Some(0),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn eval_const_f32s(spv: &SpirvModule, id: u32) -> Option<Vec<FastScalar>> {
+        match spv.consts.get(&id)? {
+            SpirvConst::Scalar { ty_id, bits } => {
+                if matches!(spv.types.get(ty_id), Some(SpirvType::Float { width: 32 })) {
+                    Some(vec![FastScalar::Const(f32::from_bits(*bits as u32))])
+                } else {
+                    None
+                }
+            }
+            SpirvConst::Null { ty_id } => {
+                let n = f32_elem_count(spv, *ty_id)?;
+                Some(vec![FastScalar::Const(0.0); n])
+            }
+            SpirvConst::Composite {
+                ty_id,
+                constituents,
+            } => {
+                let n = f32_elem_count(spv, *ty_id)?;
+                if constituents.len() != n {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(n);
+                for &cid in constituents {
+                    let elem = eval_const_f32s(spv, cid)?;
+                    if elem.len() != 1 {
+                        return None;
+                    }
+                    out.push(elem[0]);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    let mut ptrs: HashMap<u32, FastPtr> = HashMap::new();
+    for gv in spv.global_vars.values() {
+        match gv.storage_class {
+            StorageClass::Input if gv.decorations.builtin.is_none() => {
+                let loc = gv.decorations.location.unwrap_or(0) as usize;
+                let comp = gv.decorations.component.unwrap_or(0) as usize;
+                let base_slot = loc.checked_mul(4)?.checked_add(comp)?;
+                ptrs.insert(
+                    gv.id,
+                    FastPtr::Input {
+                        ty_id: gv.pointee_ty,
+                        base_slot,
+                        flat: gv.decorations.flat,
+                        nopersp: gv.decorations.no_perspective,
+                    },
+                );
+            }
+            StorageClass::PushConstant => {
+                ptrs.insert(
+                    gv.id,
+                    FastPtr::PushConstant {
+                        ty_id: gv.pointee_ty,
+                        byte_offset: 0,
+                    },
+                );
+            }
+            StorageClass::Output
+                if gv.decorations.builtin.is_none()
+                    && gv.decorations.location == Some(0)
+                    && gv.decorations.index.unwrap_or(0) == 0
+                    && gv.decorations.component.unwrap_or(0) == 0
+                    && f32_elem_count(spv, gv.pointee_ty) == Some(4) =>
+            {
+                ptrs.insert(gv.id, FastPtr::OutputLoc0Vec4);
+            }
+            _ => {}
+        }
+    }
+
+    let mut vals: HashMap<u32, Vec<FastScalar>> = HashMap::new();
+    let mut struct_loads: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut local_vals: HashMap<u32, Vec<FastScalar>> = HashMap::new();
+    let mut output_stores = 0usize;
+    let mut stored_rgba: Option<[FastScalar; 4]> = None;
+
+    let resolve_val = |id: u32, vals: &HashMap<u32, Vec<FastScalar>>| -> Option<Vec<FastScalar>> {
+        if let Some(v) = vals.get(&id) {
+            return Some(v.clone());
+        }
+        eval_const_f32s(spv, id)
+    };
+
+    for inst in &f.blocks[0].instructions {
+        match inst.op {
+            Op::Nop | Op::Line | Op::NoLine => {}
+            Op::Variable => {
+                let rid = inst.result_id?;
+                let rty = inst.result_type?;
+                let sc = inst.operands.get(2).copied()?;
+                if sc != StorageClass::Function as u32 {
+                    return None;
+                }
+                let SpirvType::Pointer { pointee_ty, .. } = spv.types.get(&rty)? else {
+                    return None;
+                };
+                f32_elem_count(spv, *pointee_ty)?;
+                if let Some(&init_id) = inst.operands.get(3) {
+                    let init_v = resolve_val(init_id, &vals)?;
+                    local_vals.insert(rid, init_v);
+                }
+                ptrs.insert(
+                    rid,
+                    FastPtr::LocalFuncVar {
+                        var_id: rid,
+                        ty_id: *pointee_ty,
+                    },
+                );
+            }
+            Op::AccessChain | Op::InBoundsAccessChain => {
+                let rid = inst.result_id?;
+                let base_id = *inst.operands.get(2)?;
+                let mut cur = *ptrs.get(&base_id)?;
+                for &idx_id in &inst.operands[3..] {
+                    let idx = const_u32(spv, idx_id)?;
+                    match cur {
+                        FastPtr::PushConstant { ty_id, byte_offset } => {
+                            match spv.types.get(&ty_id)? {
+                                SpirvType::Struct {
+                                    member_tys,
+                                    member_offsets,
+                                    ..
+                                } => {
+                                    let mty = *member_tys.get(idx as usize)?;
+                                    let moff = *member_offsets.get(idx as usize)?;
+                                    cur = FastPtr::PushConstant {
+                                        ty_id: mty,
+                                        byte_offset: byte_offset.checked_add(moff)?,
+                                    };
+                                }
+                                SpirvType::Array {
+                                    elem_ty, stride, ..
+                                } => {
+                                    if *stride == 0 {
+                                        return None;
+                                    }
+                                    cur = FastPtr::PushConstant {
+                                        ty_id: *elem_ty,
+                                        byte_offset: byte_offset
+                                            .checked_add(idx.checked_mul(*stride)?)?,
+                                    };
+                                }
+                                SpirvType::Vector { elem_ty, count } if idx < *count => {
+                                    if !matches!(
+                                        spv.types.get(elem_ty),
+                                        Some(SpirvType::Float { width: 32 })
+                                    ) {
+                                        return None;
+                                    }
+                                    cur = FastPtr::PushConstant {
+                                        ty_id: *elem_ty,
+                                        byte_offset: byte_offset
+                                            .checked_add(idx.checked_mul(4)?)?,
+                                    };
+                                }
+                                _ => return None,
+                            }
+                        }
+                        FastPtr::Input {
+                            ty_id,
+                            base_slot,
+                            flat,
+                            nopersp,
+                        } => match spv.types.get(&ty_id)? {
+                            SpirvType::Vector { elem_ty, count } if idx < *count => {
+                                cur = FastPtr::Input {
+                                    ty_id: *elem_ty,
+                                    base_slot: base_slot.checked_add(idx as usize)?,
+                                    flat,
+                                    nopersp,
+                                };
+                            }
+                            SpirvType::Array { elem_ty, .. } => {
+                                let elem_locs = stage_io_type_locations(spv, *elem_ty);
+                                let step = (idx as usize).checked_mul(elem_locs.checked_mul(4)?)?;
+                                cur = FastPtr::Input {
+                                    ty_id: *elem_ty,
+                                    base_slot: base_slot.checked_add(step)?,
+                                    flat,
+                                    nopersp,
+                                };
+                            }
+                            _ => return None,
+                        },
+                        _ => return None,
+                    }
+                }
+                ptrs.insert(rid, cur);
+            }
+            Op::Load => {
+                let rid = inst.result_id?;
+                let ptr_id = *inst.operands.get(2)?;
+                let mem_ops = inst.operands.get(3).copied().unwrap_or(0);
+                if (mem_ops & 0x1) != 0 {
+                    return None;
+                }
+                match *ptrs.get(&ptr_id)? {
+                    FastPtr::Input {
+                        ty_id,
+                        base_slot,
+                        flat,
+                        nopersp,
+                    } => {
+                        let n = f32_elem_count(spv, ty_id)?;
+                        if base_slot + n > 128 {
+                            return None;
+                        }
+                        let mut v = Vec::with_capacity(n);
+                        for c in 0..n {
+                            v.push(FastScalar::Varying {
+                                slot: (base_slot + c) as u8,
+                                flat,
+                                nopersp,
+                            });
+                        }
+                        vals.insert(rid, v);
+                    }
+                    FastPtr::PushConstant { ty_id, byte_offset } => {
+                        if let Some(n) = f32_elem_count(spv, ty_id) {
+                            if (byte_offset & 3) != 0
+                                || (byte_offset as usize) + n * 4
+                                    > crate::runtime::MAX_PUSH_CONSTANT_BYTES
+                            {
+                                return None;
+                            }
+                            let mut v = Vec::with_capacity(n);
+                            for c in 0..n {
+                                v.push(FastScalar::PushConstF32 {
+                                    byte_offset: byte_offset + (c as u32) * 4,
+                                });
+                            }
+                            vals.insert(rid, v);
+                        } else if matches!(spv.types.get(&ty_id), Some(SpirvType::Struct { .. })) {
+                            struct_loads.insert(rid, (ty_id, byte_offset));
+                        } else {
+                            return None;
+                        }
+                    }
+                    FastPtr::LocalFuncVar { var_id, .. } => {
+                        let v = local_vals.get(&var_id)?.clone();
+                        vals.insert(rid, v);
+                    }
+                    FastPtr::OutputLoc0Vec4 => return None,
+                }
+            }
+            Op::CompositeExtract => {
+                let rid = inst.result_id?;
+                let src_id = *inst.operands.get(2)?;
+                let indices = &inst.operands[3..];
+                if indices.is_empty() {
+                    return None;
+                }
+                if let Some(&(mut ty_id, mut byte_offset)) = struct_loads.get(&src_id) {
+                    for &idx in indices {
+                        match spv.types.get(&ty_id)? {
+                            SpirvType::Struct {
+                                member_tys,
+                                member_offsets,
+                                ..
+                            } => {
+                                ty_id = *member_tys.get(idx as usize)?;
+                                byte_offset =
+                                    byte_offset.checked_add(*member_offsets.get(idx as usize)?)?;
+                            }
+                            SpirvType::Vector { elem_ty, count } if idx < *count => {
+                                ty_id = *elem_ty;
+                                byte_offset = byte_offset.checked_add(idx.checked_mul(4)?)?;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    if let Some(n) = f32_elem_count(spv, ty_id) {
+                        if (byte_offset & 3) != 0
+                            || (byte_offset as usize) + n * 4
+                                > crate::runtime::MAX_PUSH_CONSTANT_BYTES
+                        {
+                            return None;
+                        }
+                        let mut v = Vec::with_capacity(n);
+                        for c in 0..n {
+                            v.push(FastScalar::PushConstF32 {
+                                byte_offset: byte_offset + (c as u32) * 4,
+                            });
+                        }
+                        vals.insert(rid, v);
+                    } else if matches!(spv.types.get(&ty_id), Some(SpirvType::Struct { .. })) {
+                        struct_loads.insert(rid, (ty_id, byte_offset));
+                    } else {
+                        return None;
+                    }
+                } else {
+                    if indices.len() != 1 {
+                        return None;
+                    }
+                    let src = resolve_val(src_id, &vals)?;
+                    let elem = *src.get(indices[0] as usize)?;
+                    vals.insert(rid, vec![elem]);
+                }
+            }
+            Op::CompositeConstruct => {
+                let rid = inst.result_id?;
+                let rty = inst.result_type?;
+                let expected = f32_elem_count(spv, rty)?;
+                let mut out = Vec::with_capacity(expected);
+                for &cid in &inst.operands[2..] {
+                    out.extend(resolve_val(cid, &vals)?);
+                }
+                if out.len() != expected {
+                    return None;
+                }
+                vals.insert(rid, out);
+            }
+            Op::VectorShuffle => {
+                let rid = inst.result_id?;
+                let rty = inst.result_type?;
+                let expected = f32_elem_count(spv, rty)?;
+                let v1 = resolve_val(*inst.operands.get(2)?, &vals)?;
+                let v2 = resolve_val(*inst.operands.get(3)?, &vals)?;
+                let total = v1.len() + v2.len();
+                let idxs = &inst.operands[4..];
+                if idxs.len() != expected {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(expected);
+                for &idx in idxs {
+                    let i = idx as usize;
+                    if idx == u32::MAX || i >= total {
+                        return None;
+                    }
+                    if i < v1.len() {
+                        out.push(v1[i]);
+                    } else {
+                        out.push(v2[i - v1.len()]);
+                    }
+                }
+                vals.insert(rid, out);
+            }
+            Op::CopyObject => {
+                let rid = inst.result_id?;
+                let src = *inst.operands.get(2)?;
+                if let Some(&sl) = struct_loads.get(&src) {
+                    struct_loads.insert(rid, sl);
+                } else {
+                    let v = resolve_val(src, &vals)?;
+                    vals.insert(rid, v);
+                }
+            }
+            Op::Store => {
+                let ptr_id = *inst.operands.first()?;
+                let val_id = *inst.operands.get(1)?;
+                let mem_ops = inst.operands.get(2).copied().unwrap_or(0);
+                if (mem_ops & 0x1) != 0 {
+                    return None;
+                }
+                match *ptrs.get(&ptr_id)? {
+                    FastPtr::LocalFuncVar { var_id, ty_id } => {
+                        let v = resolve_val(val_id, &vals)?;
+                        if Some(v.len()) != f32_elem_count(spv, ty_id) {
+                            return None;
+                        }
+                        local_vals.insert(var_id, v);
+                    }
+                    FastPtr::OutputLoc0Vec4 => {
+                        if output_stores != 0 {
+                            return None;
+                        }
+                        let v = resolve_val(val_id, &vals)?;
+                        if v.len() != 4 {
+                            return None;
+                        }
+                        stored_rgba = Some([v[0], v[1], v[2], v[3]]);
+                        output_stores = 1;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    if output_stores != 1 {
+        return None;
+    }
+    let rgba = stored_rgba?;
+    let mut has_pc = false;
+    let mut has_var = false;
+    for ch in &rgba {
+        match ch {
+            FastScalar::Const(_) => {}
+            FastScalar::PushConstF32 { .. } => has_pc = true,
+            FastScalar::Varying { .. } => has_var = true,
+        }
+    }
+    if has_pc && has_var {
+        return None;
+    }
+    if !has_pc && !has_var {
+        let mut lit = [0.0f32; 4];
+        for c in 0..4 {
+            if let FastScalar::Const(v) = rgba[c] {
+                lit[c] = v;
+            }
+        }
+        return Some(FastColorSource::Literal(lit));
+    }
+    if has_pc {
+        let mut offsets = [None; 4];
+        let mut fallback = [0.0f32; 4];
+        for c in 0..4 {
+            match rgba[c] {
+                FastScalar::PushConstF32 { byte_offset } => offsets[c] = Some(byte_offset),
+                FastScalar::Const(v) => fallback[c] = v,
+                FastScalar::Varying { .. } => return None,
+            }
+        }
+        return Some(FastColorSource::PushConstant { offsets, fallback });
+    }
+    let mut slots = [None; 4];
+    let mut fallback = [0.0f32; 4];
+    let mut flat_mask = 0u8;
+    let mut nopersp_mask = 0u8;
+    for c in 0..4 {
+        match rgba[c] {
+            FastScalar::Varying {
+                slot,
+                flat,
+                nopersp,
+            } => {
+                slots[c] = Some(slot);
+                if flat {
+                    flat_mask |= 1u8 << c;
+                } else if nopersp {
+                    nopersp_mask |= 1u8 << c;
+                }
+            }
+            FastScalar::Const(v) => fallback[c] = v,
+            FastScalar::PushConstF32 { .. } => return None,
+        }
+    }
+    Some(FastColorSource::Varying {
+        slots,
+        fallback,
+        flat_mask,
+        nopersp_mask,
+    })
 }
 
 /// Per-function SSA lowering plan computed in O(N) before Cranelift IR emission.

@@ -301,6 +301,35 @@ impl CompiledGeometryShader {
     }
 }
 
+/// Static classification of trivial single-output fragment shaders whose color output
+/// can be evaluated directly inside the native-width SIMD tile ROP, bypassing the
+/// Cranelift fragment shader call and 1 KiB SOA color scratch buffer.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum FastColorSource {
+    /// Constant literal `vec4<f32>` RGBA color (e.g. `outColor = vec4(1.0, 0.0, 0.0, 1.0)`).
+    Literal([f32; 4]),
+    /// Push-constant `f32` channels (optionally mixed with literal fallbacks, e.g.
+    /// `outColor = pc.color` or `outColor = vec4(pc.rgb, 1.0)`).
+    PushConstant {
+        /// Byte offset in push constants for each channel, or `None` to use `fallback[c]`.
+        offsets: [Option<u32>; 4],
+        /// Constant fallback value used when `offsets[c]` is `None`.
+        fallback: [f32; 4],
+    },
+    /// Direct passthrough of interpolated `f32` vertex varyings and/or literal constants
+    /// (e.g. `outColor = vCol` or `outColor = vec4(vCol.rgb, 1.0)`).
+    Varying {
+        /// Per-channel scalar varying slot (`0..128`), or `None` to use `fallback[c]`.
+        slots: [Option<u8>; 4],
+        /// Constant fallback value used when `slots[c]` is `None`.
+        fallback: [f32; 4],
+        /// Bitmask of channels (0..4) decorated with `Flat`.
+        flat_mask: u8,
+        /// Bitmask of channels (0..4) decorated with `NoPerspective`.
+        nopersp_mask: u8,
+    },
+}
+
 /// Owned JIT-compiled pull-model fragment shader.
 pub struct CompiledFragmentShader {
     _code: JitCodeLease,
@@ -312,6 +341,8 @@ pub struct CompiledFragmentShader {
     /// no-depth, null-centroid waves (affine or perspective) using native-SIMD wave varying
     /// pre-evaluation.
     pub fast_persp_nodepth_fn: Option<FragmentWaveFn>,
+    /// Optional direct tile-ROP fast color source for trivial solid/push-constant/Gouraud shaders.
+    pub fast_color_source: Option<FastColorSource>,
     pub input_varying_scalars: usize,
     pub uses_discard: bool,
     pub writes_depth: bool,
@@ -480,6 +511,7 @@ struct StageCompileOut {
     full_color_output_mask: u8,
     fs_writes_dual_src: bool,
     fs_full_dual_src_output: bool,
+    fs_fast_color_source: Option<FastColorSource>,
     xfb: XfbLayout,
     sample_sites: Vec<SampleSiteDesc>,
 }
@@ -1602,6 +1634,7 @@ fn compile_stage_internal(
             fs_static.sample_id_only_for_subpass_load = false;
         }
         fs_static.can_compile_fast_variant = false;
+        fs_static.fast_color_source = None;
     }
     let has_mem_writes = if matches!(
         stage,
@@ -2259,6 +2292,11 @@ fn compile_stage_internal(
         full_color_output_mask,
         fs_writes_dual_src,
         fs_full_dual_src_output,
+        fs_fast_color_source: if !uses_discard && !writes_depth && !fs_writes_dual_src {
+            fs_static.fast_color_source
+        } else {
+            None
+        },
         xfb: xfb_layout,
         sample_sites,
     })
@@ -2718,6 +2756,7 @@ fn compile_fragment_shader_uncached(
         entry_fn,
         fast_affine_nodepth_fn,
         fast_persp_nodepth_fn,
+        fast_color_source: out.fs_fast_color_source,
         input_varying_scalars: out.max_varying_scalars,
         uses_discard: out.uses_discard,
         writes_depth: out.writes_depth,

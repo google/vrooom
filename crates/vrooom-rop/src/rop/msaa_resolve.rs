@@ -1575,12 +1575,55 @@ pub(super) unsafe fn resolve_row_32_fast(
     }
 }
 
+#[inline(always)]
+fn resolve_tile_msaa4_unorm8_simd<S: Simd>(simd: S, packed: u64, src: &TileMsaa4) -> TileU32 {
+    use fearless_simd::{mask32x4, u16x8, u32x4, u8x16};
+    let mut out = TileU32([0u32; 64]);
+    let two = u16x8::splat(simd, 2);
+    for q in 0..16usize {
+        let qp = (packed >> (q * 4)) & 0xF;
+        let sbase = q * 16;
+        let dbase = q * 4;
+        if qp == 0xF {
+            out.0[dbase] = src.0[sbase];
+            out.0[dbase + 1] = src.0[sbase + 1];
+            out.0[dbase + 2] = src.0[sbase + 2];
+            out.0[dbase + 3] = src.0[sbase + 3];
+        } else {
+            // Load 4 pixels × 4 samples = 4 × u8x16, widen to u16x8, average (+2)>>2, narrow!
+            let b0 = u32x4::from_slice(simd, &src.0[sbase..sbase + 4]).bitcast::<u8x16<S>>();
+            let b1 = u32x4::from_slice(simd, &src.0[sbase + 4..sbase + 8]).bitcast::<u8x16<S>>();
+            let b2 = u32x4::from_slice(simd, &src.0[sbase + 8..sbase + 12]).bitcast::<u8x16<S>>();
+            let b3 = u32x4::from_slice(simd, &src.0[sbase + 12..sbase + 16]).bitcast::<u8x16<S>>();
+            let (l0, h0) = b0.widen();
+            let (l1, h1) = b1.widen();
+            let (l2, h2) = b2.widen();
+            let (l3, h3) = b3.widen();
+            let avg_l = (l0 + l1 + l2 + l3 + two) >> 2;
+            let avg_h = (h0 + h1 + h2 + h3 + two) >> 2;
+            let avg = avg_l.relaxed_narrow(avg_h).bitcast::<u32x4<S>>();
+            let res = if qp == 0 {
+                avg
+            } else {
+                let pm = mask32x4::from_bitmask(simd, qp);
+                pm.select(b0.bitcast::<u32x4<S>>(), avg)
+            };
+            res.store_slice(&mut out.0[dbase..dbase + 4]);
+        }
+    }
+    out
+}
+
+crate::define_simd_dispatch! {
+    unsafe fn resolve_tile_msaa4_unorm8_fast(packed: u64, src: &TileMsaa4) -> TileU32 => resolve_tile_msaa4_unorm8_simd
+}
+
 /// Resolve one 8×8 4× MSAA `TileMsaa4` in-cache into a quad-linear 1× `TileU32` (exploiting
 /// `packed` so interior pixels copy sample 0 directly with zero averaging or sRGB conversion).
 #[inline]
 pub fn resolve_tile_msaa4_to_u32(format: sys::VkFormat, packed: u64, src: &TileMsaa4) -> TileU32 {
-    let mut out = TileU32([0u32; 64]);
     if packed == u64::MAX {
+        let mut out = TileU32([0u32; 64]);
         for q in 0..16usize {
             let sbase = q * 16;
             let dbase = q * 4;
@@ -1591,6 +1634,15 @@ pub fn resolve_tile_msaa4_to_u32(format: sys::VkFormat, packed: u64, src: &TileM
         }
         return out;
     }
+    if matches!(
+        format,
+        sys::VK_FORMAT_R8G8B8A8_UNORM
+            | sys::VK_FORMAT_B8G8R8A8_UNORM
+            | sys::VK_FORMAT_A8B8G8R8_UNORM_PACK32
+    ) {
+        return unsafe { resolve_tile_msaa4_unorm8_fast(packed, src) };
+    }
+    let mut out = TileU32([0u32; 64]);
     for q in 0..16usize {
         let qp = (packed >> (q * 4)) & 0xF;
         let sbase = q * 16;

@@ -592,9 +592,21 @@ fn apply_wave_swizzle_in_place(r: &mut TexWaveRequest, swiz: [u8; 4]) {
     if is_identity_swizzle(swiz) {
         return;
     }
-    let n_quads = ((r.lane_count as usize).min(64)) >> 2;
-    let mut qmask = r.active_quad_mask;
+    let n_lanes = (r.lane_count as usize).min(64);
+    let n_quads = n_lanes >> 2;
     let src_map: [SwizzleSource; 4] = core::array::from_fn(|i| swizzle_source(swiz[i], i));
+    if n_quads == 16 && r.active_quad_mask == 0xFFFF {
+        let orig = r.data;
+        for c in 0..4 {
+            match src_map[c] {
+                SwizzleSource::Zero => r.data[c].fill(0.0),
+                SwizzleSource::One => r.data[c].fill(1.0),
+                SwizzleSource::Channel(s) => r.data[c] = orig[s],
+            }
+        }
+        return;
+    }
+    let mut qmask = r.active_quad_mask;
     for q in 0..n_quads {
         if (qmask & 1) != 0 {
             let base = q * 4;
@@ -2351,166 +2363,16 @@ pub(super) unsafe fn sample_quad_rgba8_aniso_level_soa<const BGRA: bool, const S
 }
 
 /// Fast wave sampler for anisotropic 2D RGBA8/BGRA8 (UNORM/sRGB) textures.
-/// Uses quad-centered Vulkan §16.9.1 derivatives (1 `sqrt`/`log2` pair per 2×2 quad) and
-/// runs the vectorized 4-lane AVX2/SSE2 `sample_quad_rgba8_level_soa` path across ALL quads
-/// (both isotropic and 2×–16× anisotropic!).
+/// Dispatches once per wave to the hoisted `fearless_simd` aniso wave kernel (eliminating
+/// per-tap SIMD dispatch overhead across all 16 quads × up to 16 taps × 2 mips).
 pub unsafe extern "C" fn vrooom_sample_wave_rgba8_aniso<const BGRA: bool, const SRGB: bool>(
     req: *mut TexWaveRequest,
 ) {
-    if kill_tex_enabled() {
-        fill_wave_rgba(req, 0.5, 0.5, 0.5, 1.0);
-        return;
-    }
-    let r = &mut *req;
-    if r.img.is_null() || r.samp.is_null() {
-        fill_wave_default(req);
-        return;
-    }
-    let img = &*r.img;
-    let samp = &*r.samp;
-    if img.ptr.is_null() {
-        fill_wave_default(req);
-        return;
-    }
-    let flags = r.flags;
-    crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveAniso);
-    let has_bias = (flags & SAMPLE_FLAG_BIAS) != 0;
-    let uniform_lod = (flags & SAMPLE_FLAG_UNIFORM_LOD_OFFSET) != 0;
-    let base_w = mip_dim(img.width, img.base_mip as u32) as f32;
-    let base_h = mip_dim(img.height, img.base_mip as u32) as f32;
-    let inv_w = 1.0 / base_w.max(1.0);
-    let inv_h = 1.0 / base_h.max(1.0);
-    let max_mip_idx = (img.mip_count as u32).max(1) - 1;
-    let max_mip_f = max_mip_idx as f32;
-    let samp_min_lod = samp.min_lod;
-    let samp_max_lod = samp.max_lod.max(samp_min_lod);
-    let max_aniso = samp.max_anisotropy.clamp(1.0, 16.0);
-    let mag_lin = samp.mag_filter == VK_FILTER_LINEAR;
-    let min_lin = samp.min_filter == VK_FILTER_LINEAR;
-    let mip_lin = samp.mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR;
-
-    let n_quads = ((r.lane_count as usize).min(64)) >> 2;
-    let mut qmask = r.active_quad_mask;
-    for q in 0..n_quads {
-        if (qmask & 1) != 0 {
-            let base = q * 4;
-            let u = [
-                r.data[0][base],
-                r.data[0][base + 1],
-                r.data[0][base + 2],
-                r.data[0][base + 3],
-            ];
-            let v = [
-                r.data[1][base],
-                r.data[1][base + 1],
-                r.data[1][base + 2],
-                r.data[1][base + 3],
-            ];
-            // Coarse P0 derivatives (lanes 0/1 use P1-P0, lanes 2/3 reuse the same delta):
-            // uniform aniso_n / mip across all 4 lanes -> full 4-lane AVX2 tap loop, while
-            // remaining one of the two derivative conventions allowed by Vulkan.
-            let dudx = (u[1] - u[0]) * base_w;
-            let dvdx = (v[1] - v[0]) * base_h;
-            let dudy = (u[2] - u[0]) * base_w;
-            let dvdy = (v[2] - v[0]) * base_h;
-
-            let px = (dudx * dudx + dvdx * dvdx).sqrt();
-            let py = (dudy * dudy + dvdy * dvdy).sqrt();
-            let p_max = px.max(py);
-            let p_min = px.min(py);
-            let eta = aniso_ratio(p_max, p_min, max_aniso);
-            let n = (fast_ceil_i32(eta).max(1) as u32).min(16);
-            let (ax_u, ax_v) = if n > 1 {
-                if px >= py {
-                    (dudx * inv_w, dvdx * inv_h)
-                } else {
-                    (dudy * inv_w, dvdy * inv_h)
-                }
-            } else {
-                (0.0, 0.0)
-            };
-            let rho = p_max / eta.max(1.0);
-            let base_lambda = footprint_log2(rho);
-
-            if !has_bias || uniform_lod {
-                let bias = if has_bias { r.lod_offset } else { 0.0 };
-                let lambda_prime = (base_lambda + clamp_lod_bias(samp.mip_lod_bias, bias))
-                    .clamp(samp_min_lod, samp_max_lod);
-                let use_linear = if lambda_prime <= 0.0 {
-                    mag_lin
-                } else {
-                    min_lin
-                };
-                let lod = lambda_prime.clamp(0.0, max_mip_f);
-                let q_soa = if max_mip_idx == 0 || !mip_lin {
-                    let m = nearest_mip_from_lod(lod, max_mip_idx);
-                    sample_quad_rgba8_aniso_level_soa::<BGRA, SRGB>(
-                        img, samp, m, 0, &u, &v, ax_u, ax_v, n, use_linear,
-                    )
-                } else {
-                    let (m0, m1, frac) = trilinear_mip_pair(lod, max_mip_idx);
-                    if m0 == m1 {
-                        sample_quad_rgba8_aniso_level_soa::<BGRA, SRGB>(
-                            img, samp, m0, 0, &u, &v, ax_u, ax_v, n, use_linear,
-                        )
-                    } else {
-                        let c0 = sample_quad_rgba8_aniso_level_soa::<BGRA, SRGB>(
-                            img, samp, m0, 0, &u, &v, ax_u, ax_v, n, use_linear,
-                        );
-                        let c1 = sample_quad_rgba8_aniso_level_soa::<BGRA, SRGB>(
-                            img, samp, m1, 0, &u, &v, ax_u, ax_v, n, use_linear,
-                        );
-                        lerp_soa_quad(&c0, &c1, frac)
-                    }
-                };
-                for c in 0..4 {
-                    r.data[c][base] = q_soa[c][0];
-                    r.data[c][base + 1] = q_soa[c][1];
-                    r.data[c][base + 2] = q_soa[c][2];
-                    r.data[c][base + 3] = q_soa[c][3];
-                }
-            } else {
-                for l in 0..4 {
-                    let lambda_prime = (base_lambda
-                        + clamp_lod_bias(samp.mip_lod_bias, r.data[3][base + l]))
-                    .clamp(samp_min_lod, samp_max_lod);
-                    let use_linear = if lambda_prime <= 0.0 {
-                        mag_lin
-                    } else {
-                        min_lin
-                    };
-                    let lod = lambda_prime.clamp(0.0, max_mip_f);
-                    let rgba = sample_lane_rgba8_aniso_fast::<BGRA, SRGB>(
-                        img,
-                        samp,
-                        0,
-                        u[l],
-                        v[l],
-                        ax_u,
-                        ax_v,
-                        n,
-                        lod,
-                        use_linear,
-                        max_mip_idx,
-                    );
-                    r.data[0][base + l] = rgba[0];
-                    r.data[1][base + l] = rgba[1];
-                    r.data[2][base + l] = rgba[2];
-                    r.data[3][base + l] = rgba[3];
-                }
-            }
-        }
-        qmask >>= 1;
-    }
+    super::wave_simd::select_wave_rgba8_aniso_simd(BGRA, SRGB)(req);
 }
 
 pub fn select_wave_rgba8_aniso(bgra: bool, srgb: bool) -> crate::abi::WaveSampleFn {
-    match (bgra, srgb) {
-        (false, false) => vrooom_sample_wave_rgba8_aniso::<false, false>,
-        (true, false) => vrooom_sample_wave_rgba8_aniso::<true, false>,
-        (false, true) => vrooom_sample_wave_rgba8_aniso::<false, true>,
-        (true, true) => vrooom_sample_wave_rgba8_aniso::<true, true>,
-    }
+    super::wave_simd::select_wave_rgba8_aniso_simd(bgra, srgb)
 }
 
 /// Exact block-coordinate divmod for ASTC block extents.
