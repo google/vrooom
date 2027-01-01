@@ -4710,7 +4710,7 @@ mod tests {
             vals.push((kf + 1.0).next_down());
         }
         vals.extend_from_slice(&[0.0, -0.0, f32::MIN_POSITIVE, 1e-42]);
-        while vals.len() % 16 != 0 {
+        while !vals.len().is_multiple_of(16) {
             vals.push(0.0);
         }
         fn check<S: Simd>(simd: S, vals: &[f32], label: &str) {
@@ -4790,7 +4790,7 @@ mod tests {
             }
         }
         f_vals.extend_from_slice(&[0.0, -0.0, 1e-42, -1e-42, 0.33333334, -123.456]);
-        while f_vals.len() % 16 != 0 {
+        while !f_vals.len().is_multiple_of(16) {
             f_vals.push(0.0);
         }
 
