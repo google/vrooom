@@ -458,6 +458,7 @@ impl DeviceMemoryState {
     /// Wrap an application-owned host pointer (`VK_EXT_external_memory_host`).
     /// Never calls `munmap` or `track_budget_free` on drop, and marks the allocation
     /// `is_uncached_external = true` so direct host writes are always coherent with sampled images.
+    #[cfg(not(feature = "hardened"))]
     pub fn import_host_pointer(ptr: *mut u8, size: usize) -> Self {
         vrooom_jit::register_device_memory_range(ptr as u64, size as u64);
         Self {
@@ -2135,7 +2136,10 @@ impl PipelineCacheState {
                 return;
             }
             let cur_bytes: usize = g.values().map(|s| s.approx_bytes()).sum();
-            if cur_bytes.saturating_add(stage.approx_bytes()) <= MAX_PIPELINE_CACHE_BYTES {
+            // Reserve 4 MiB headroom below MAX_PIPELINE_CACHE_BYTES for keys + envelope/headers
+            // so `vkGetPipelineCacheData` output always stays within `vkCreatePipelineCache`'s cap.
+            const MAX_STAGE_BYTES: usize = MAX_PIPELINE_CACHE_BYTES - 4 * 1024 * 1024;
+            if cur_bytes.saturating_add(stage.approx_bytes()) <= MAX_STAGE_BYTES {
                 g.insert(key, stage);
             }
         }

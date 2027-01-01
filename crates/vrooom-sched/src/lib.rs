@@ -1780,6 +1780,9 @@ impl DeviceScheduler {
             };
             let spawn_res = thread::Builder::new()
                 .name(format!("vrooom-w{idx}"))
+                // Explicit 4 MiB stack prevents stack overflow on Android (1 MiB default)
+                // and Linux (2 MiB default) when executing shaders with local/coopmat/ray-query stack slots.
+                .stack_size(4 * 1024 * 1024)
                 .spawn(move || {
                     while !sched.shutdown.load(Ordering::Acquire) {
                         let tile_pressure = tiles_clone

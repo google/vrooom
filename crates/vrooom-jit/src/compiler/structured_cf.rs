@@ -944,7 +944,10 @@ impl<'a> WaveLowerer<'a> {
                 matches!(
                     i.op,
                     Op::Kill | Op::TerminateInvocation | Op::DemoteToHelperInvocation
-                )
+                ) || (i.op == Op::FunctionCall
+                    && i.operands
+                        .get(2)
+                        .is_none_or(|&cid| super::prepass::func_can_kill_or_demote(self.spv, cid)))
             }) {
                 return None;
             }

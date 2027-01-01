@@ -121,7 +121,7 @@ vkCmd* → TokenChunk (64B-aligned slabs, direct-threaded CmdFnPtr) → vkQueueS
 
 ## 6. Target CPU / SIMD Baseline (`fearless_simd 1.4`)
 
-All hot runtime SIMD kernels across `vrooom-rop`, `vrooom-tex`, `vrooom-rast`, and image blits are written once in portable **`fearless_simd 1.4`** (**0 SIMD `core::arch` calls workspace-wide**, zero transitive crate bloat):
+All hot runtime SIMD kernels across `vrooom-rop`, `vrooom-tex`, `vrooom-rast`, `vrooom-jit` (`coopmat.rs`), and image blits are written once in portable **`fearless_simd 1.4`** (**0 SIMD `core::arch` calls workspace-wide**, zero transitive crate bloat):
 - **x86-64**: Portable SSE2 baseline with runtime-dispatched **SSE4.2**, **AVX2 + FMA**, and **AVX-512** (`fearless_simd::Level::new()`).
 - **AArch64 (Android / ChromeOS ARM64 / Apple Silicon)**: ARMv8.0-A 64-bit baseline (NEON unconditionally enabled with direct zero-branch dispatch, using `.max_precise()`/`.min_precise()` for IEEE NaN parity). Cranelift emits portable 128-bit NEON SIMD (`F32X4`/`I32X4`) for compiled shaders.
 
@@ -141,7 +141,7 @@ All hot runtime SIMD kernels across `vrooom-rop`, `vrooom-tex`, `vrooom-rast`, a
 | `VROOOM_SHARED_CACHE_DISCARD_ON_END` | `1`/`true`/`on` to `MADV_DONTNEED` idle texture cache pages on pass/barrier invalidation. |
 | `VROOOM_FAST_F16` | `1` to enable fast FP16 arithmetic lowering in Cranelift shader JIT. |
 | `VROOOM_VERIFY_IR` | `1` to run Cranelift IR verifier on every compiled shader. |
-| `VROOOM_PERF_MAP` | `1` to append JIT shader symbols (compiled and `VkPipelineCache`-relinked) to `/tmp/perf-<pid>.map` for Linux `perf` (disabled under `--features hardened`). |
+| `VROOOM_PERF_MAP` | `1` to append JIT shader symbols (compiled and `VkPipelineCache`-relinked) to `/tmp/perf-<pid>.map` (Linux) or `/data/local/tmp/perf-<pid>.map` (Android) for `perf`/`simpleperf` (disabled under `--features hardened`). |
 | `VROOOM_DUMP_CLIF` / `VROOOM_DUMP_ASM` | `1` to dump Cranelift IR / disassembled machine code for debugging. |
 | `VROOOM_STATS` / `VROOOM_PROFILE` | `1` to print per-stage counters or nanosecond profiler summary on device drop. |
 | `VROOOM_HIST` / `VROOOM_HIST_FILE` | Control texture/framebuffer workload histograms (requires `--features workload-hist`; `VROOOM_HIST=0` disables, `periodic` prints periodically). |

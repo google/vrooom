@@ -37,6 +37,7 @@ use std::sync::{Arc, OnceLock};
 
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::LibCall;
+#[cfg(not(feature = "hardened"))]
 use cranelift_jit::{BranchProtection, JITMemoryKind};
 use cranelift_module::{DataId, FuncId, ModuleDeclarations, ModuleReloc, ModuleRelocTarget};
 use vrooom_rast::TriangleSetup;
@@ -48,9 +49,10 @@ use crate::compiler::{
     FastColorSource, XfbLayout, XfbOutputEntry, XfbSource,
 };
 use crate::jit_arena::{
-    cached_native_isa, fast_f16_enabled, host_page_size, perf_map_enabled, record_perf_map_symbol,
-    verify_ir_enabled, JitArenaPool, JitCodeLease, Sha256,
+    cached_native_isa, fast_f16_enabled, verify_ir_enabled, JitArenaPool, JitCodeLease, Sha256,
 };
+#[cfg(not(feature = "hardened"))]
+use crate::jit_arena::{host_page_size, perf_map_enabled, record_perf_map_symbol};
 use crate::runtime::{
     ComputeWaveContext, ComputeWaveFn, DescriptorBufferBinding, DescriptorImageBinding,
     DescriptorSamplerBinding, DescriptorTable, FragmentWaveContext, FragmentWaveFn,
@@ -73,7 +75,9 @@ pub const MAX_STAGE_XFB_ENTRIES: usize = 1024;
 pub const MAX_ENTRY_NAME_BYTES: usize = 512;
 
 /// Veneer reservation matching `cranelift-jit`'s `CompiledBlob` layout (`[code][veneers][GOT]`).
+#[cfg(not(feature = "hardened"))]
 const VENEER_SIZE: usize = 16;
+#[cfg(not(feature = "hardened"))]
 const GOT_ENTRY_SIZE: usize = 8;
 
 /// Error returned when decoding or relinking a [`SerializedCompiledStage`] fails.
@@ -203,12 +207,29 @@ fn compute_fingerprint_inner(
         offset_of!(DescriptorTable, set_ext),
         offset_of!(DescriptorTable, db_sets),
         offset_of!(DescriptorTable, site_fns),
+        offset_of!(DescriptorTable, site_wave_fns),
         size_of::<DescriptorBufferBinding>(),
         size_of::<DescriptorImageBinding>(),
         size_of::<DescriptorSamplerBinding>(),
+        size_of::<crate::runtime::DescriptorSetExt>(),
+        size_of::<crate::runtime::DescriptorBufferSetBinding>(),
+        size_of::<crate::runtime::DbBindingDesc>(),
+        size_of::<crate::runtime::DbSetLayoutDesc>(),
+        size_of::<crate::runtime::DbPipelineLayoutDesc>(),
+        size_of::<vrooom_tex::abi::ImageMipsAux>(),
+        size_of::<vrooom_tex::abi::ImageMsaaAux>(),
+        size_of::<vrooom_tex::abi::ImageYcbcrAux>(),
+        size_of::<crate::runtime::TexWaveRequest>(),
+        size_of::<crate::runtime::GsInVertex>(),
+        size_of::<crate::runtime::GsOutVertex>(),
         size_of::<SubgroupScratch>(),
+        offset_of!(SubgroupScratch, coopmat_a),
+        offset_of!(SubgroupScratch, coopmat_b),
+        offset_of!(SubgroupScratch, coopmat_c),
+        offset_of!(SubgroupScratch, coopmat_out),
         size_of::<TriangleSetup>(),
         size_of::<ResolvedQuadSampler>(),
+        crate::rt::RAY_QUERY_QUAD_BYTES,
     ];
     h.update_u32(layout_nums.len() as u32);
     for &n in layout_nums {
@@ -251,33 +272,43 @@ fn compute_fingerprint_inner(
 // Closed LibCall & Relocation Enums (Zero `dlsym`)
 // ============================================================================
 
+#[cfg(not(feature = "hardened"))]
 extern "C" fn libcall_ceil_f32(x: f32) -> f32 {
     x.ceil()
 }
+#[cfg(not(feature = "hardened"))]
 extern "C" fn libcall_floor_f32(x: f32) -> f32 {
     x.floor()
 }
+#[cfg(not(feature = "hardened"))]
 extern "C" fn libcall_trunc_f32(x: f32) -> f32 {
     x.trunc()
 }
+#[cfg(not(feature = "hardened"))]
 extern "C" fn libcall_nearest_f32(x: f32) -> f32 {
     x.round_ties_even()
 }
+#[cfg(not(feature = "hardened"))]
 extern "C" fn libcall_fma_f32(a: f32, b: f32, c: f32) -> f32 {
     a.mul_add(b, c)
 }
+#[cfg(not(feature = "hardened"))]
 extern "C" fn libcall_ceil_f64(x: f64) -> f64 {
     x.ceil()
 }
+#[cfg(not(feature = "hardened"))]
 extern "C" fn libcall_floor_f64(x: f64) -> f64 {
     x.floor()
 }
+#[cfg(not(feature = "hardened"))]
 extern "C" fn libcall_trunc_f64(x: f64) -> f64 {
     x.trunc()
 }
+#[cfg(not(feature = "hardened"))]
 extern "C" fn libcall_nearest_f64(x: f64) -> f64 {
     x.round_ties_even()
 }
+#[cfg(not(feature = "hardened"))]
 extern "C" fn libcall_fma_f64(a: f64, b: f64, c: f64) -> f64 {
     a.mul_add(b, c)
 }
@@ -342,6 +373,7 @@ impl SerializedLibCall {
         })
     }
 
+    #[cfg(not(feature = "hardened"))]
     fn resolve_addr(self) -> *const u8 {
         match self {
             Self::CeilF32 => libcall_ceil_f32 as *const u8,
@@ -407,6 +439,7 @@ impl SerializedRelocKind {
         })
     }
 
+    #[cfg(not(feature = "hardened"))]
     fn is_supported_on_host(self) -> bool {
         match self {
             Self::Abs4 | Self::Abs8 => true,
@@ -419,6 +452,7 @@ impl SerializedRelocKind {
         }
     }
 
+    #[cfg(not(feature = "hardened"))]
     fn patch_width(self) -> usize {
         match self {
             Self::Abs8 => 8,
@@ -426,6 +460,7 @@ impl SerializedRelocKind {
         }
     }
 
+    #[cfg(not(feature = "hardened"))]
     fn needs_4byte_align(self) -> bool {
         matches!(
             self,
@@ -433,6 +468,7 @@ impl SerializedRelocKind {
         )
     }
 
+    #[cfg(not(feature = "hardened"))]
     fn needs_veneer(self) -> bool {
         matches!(
             self,
@@ -440,6 +476,7 @@ impl SerializedRelocKind {
         )
     }
 
+    #[cfg(not(feature = "hardened"))]
     fn needs_got(self) -> bool {
         matches!(self, Self::X86GOTPCRel4)
     }
@@ -924,8 +961,11 @@ impl<'a> BinReader<'a> {
             let samp_binding = self.u32()?;
             let bits = self.u8()?;
             let dim_kind = self.u8()?;
-            if dim_kind > 3 {
-                return Err(CodeCacheError::InvalidFormat("invalid dim_kind"));
+            if (img_set as usize) >= crate::runtime::MAX_DESCRIPTOR_SETS
+                || (samp_set as usize) >= crate::runtime::MAX_DESCRIPTOR_SETS
+                || dim_kind > 3
+            {
+                return Err(CodeCacheError::InvalidFormat("invalid sample_site field"));
             }
             out.push(SampleSiteDesc {
                 img_set,
@@ -955,6 +995,9 @@ impl<'a> BinReader<'a> {
         for i in 0..4 {
             buffer_strides[i] = self.u32()?;
             buffer_stream[i] = self.u8()?;
+            if buffer_stream[i] >= 4 {
+                return Err(CodeCacheError::InvalidFormat("invalid xfb buffer_stream"));
+            }
             buffer_used[i] = self.bool()?;
         }
         let n = self.u16()? as usize;
@@ -967,12 +1010,43 @@ impl<'a> BinReader<'a> {
             let stream = self.u8()?;
             let offset = self.u32()?;
             let size = self.u8()?;
+            if buffer >= 4
+                || stream >= 4
+                || !buffer_used[buffer as usize]
+                || (size != 2 && size != 4)
+            {
+                return Err(CodeCacheError::InvalidFormat("invalid xfb entry bounds"));
+            }
             let source = match self.u8()? {
-                0 => XfbSource::Varying(self.u16()?),
-                1 => XfbSource::Position(self.u8()?),
+                0 => {
+                    let s = self.u16()?;
+                    if s >= 128 {
+                        return Err(CodeCacheError::InvalidFormat("invalid xfb varying slot"));
+                    }
+                    XfbSource::Varying(s)
+                }
+                1 => {
+                    let c = self.u8()?;
+                    if c >= 4 {
+                        return Err(CodeCacheError::InvalidFormat("invalid xfb position comp"));
+                    }
+                    XfbSource::Position(c)
+                }
                 2 => XfbSource::PointSize,
-                3 => XfbSource::ClipDistance(self.u8()?),
-                4 => XfbSource::CullDistance(self.u8()?),
+                3 => {
+                    let c = self.u8()?;
+                    if c >= 8 {
+                        return Err(CodeCacheError::InvalidFormat("invalid xfb clip index"));
+                    }
+                    XfbSource::ClipDistance(c)
+                }
+                4 => {
+                    let c = self.u8()?;
+                    if c >= 8 {
+                        return Err(CodeCacheError::InvalidFormat("invalid xfb cull index"));
+                    }
+                    XfbSource::CullDistance(c)
+                }
                 5 => XfbSource::PrimitiveId,
                 6 => XfbSource::Layer,
                 7 => XfbSource::ViewportIndex,
@@ -1275,6 +1349,17 @@ pub fn decode_stage(bytes: &[u8]) -> Result<SerializedCompiledStage, CodeCacheEr
     let meta = match stage_tag {
         0 => {
             let local_size = [r.u32()?, r.u32()?, r.u32()?];
+            let total_inv = (local_size[0] as u64)
+                .saturating_mul(local_size[1] as u64)
+                .saturating_mul(local_size[2] as u64);
+            if local_size.contains(&0)
+                || local_size[0] > 1024
+                || local_size[1] > 1024
+                || local_size[2] > 64
+                || total_inv > 1024
+            {
+                return Err(CodeCacheError::InvalidFormat("invalid local_size"));
+            }
             let subgroup_size = r.u32()?;
             if !matches!(subgroup_size, 4 | 8 | 16 | 32 | 64) {
                 return Err(CodeCacheError::InvalidFormat("invalid subgroup_size"));
@@ -1284,6 +1369,13 @@ pub fn decode_stage(bytes: &[u8]) -> Result<SerializedCompiledStage, CodeCacheEr
             let has_mem_writes = r.bool()?;
             let workgroup_mem_bytes = r.u32()?;
             let spill_frame_bytes = r.u32()?;
+            if workgroup_mem_bytes > 65_536
+                || (spill_frame_bytes as usize) > crate::compiler::MAX_CU_OVERFLOW_SPILL
+            {
+                return Err(CodeCacheError::InvalidFormat(
+                    "compute memory metadata exceeds cap",
+                ));
+            }
             let sample_sites = r.sample_sites()?;
             SerializedStageMeta::Compute {
                 local_size,
@@ -1300,6 +1392,11 @@ pub fn decode_stage(bytes: &[u8]) -> Result<SerializedCompiledStage, CodeCacheEr
             let output_varying_scalars = r.u16()?;
             let clip_distance_count = r.u8()?;
             let cull_distance_count = r.u8()?;
+            if output_varying_scalars > 128 || clip_distance_count > 8 || cull_distance_count > 8 {
+                return Err(CodeCacheError::InvalidFormat(
+                    "vertex output counts exceed cap",
+                ));
+            }
             let uses_instance_index = r.bool()?;
             let writes_viewport_index = r.bool()?;
             let writes_layer = r.bool()?;
@@ -1330,6 +1427,17 @@ pub fn decode_stage(bytes: &[u8]) -> Result<SerializedCompiledStage, CodeCacheEr
             let output_varying_scalars = r.u16()?;
             let clip_distance_count = r.u8()?;
             let cull_distance_count = r.u8()?;
+            if max_vertices > 1024
+                || invocations == 0
+                || invocations > 32
+                || output_varying_scalars > 128
+                || clip_distance_count > 8
+                || cull_distance_count > 8
+            {
+                return Err(CodeCacheError::InvalidFormat(
+                    "geometry metadata exceeds cap",
+                ));
+            }
             let writes_prim_id = r.bool()?;
             let writes_layer = r.bool()?;
             let writes_viewport_index = r.bool()?;
@@ -1366,7 +1474,15 @@ pub fn decode_stage(bytes: &[u8]) -> Result<SerializedCompiledStage, CodeCacheEr
                     for slot in &mut offsets {
                         *slot = match r.u8()? {
                             0 => None,
-                            1 => Some(r.u32()?),
+                            1 => {
+                                let off = r.u32()?;
+                                if off > crate::runtime::MAX_PUSH_CONSTANT_BYTES as u32 {
+                                    return Err(CodeCacheError::InvalidFormat(
+                                        "invalid push constant offset",
+                                    ));
+                                }
+                                Some(off)
+                            }
                             _ => return Err(CodeCacheError::InvalidFormat("invalid pc opt")),
                         };
                     }
@@ -1403,6 +1519,11 @@ pub fn decode_stage(bytes: &[u8]) -> Result<SerializedCompiledStage, CodeCacheEr
                 _ => return Err(CodeCacheError::InvalidFormat("invalid fast_color_source")),
             };
             let input_varying_scalars = r.u16()?;
+            if input_varying_scalars > 128 {
+                return Err(CodeCacheError::InvalidFormat(
+                    "fragment input_varying_scalars exceeds cap",
+                ));
+            }
             let flags = r.u32()?;
             let flat_varying_mask = r.u128()?;
             let nopersp_varying_mask = r.u128()?;
@@ -1544,6 +1665,7 @@ struct RelinkedStage {
     fast_persp_ptr: Option<*const u8>,
 }
 
+#[cfg(not(feature = "hardened"))]
 fn host_branch_protection() -> BranchProtection {
     #[cfg(target_arch = "aarch64")]
     {
@@ -1560,6 +1682,7 @@ fn host_branch_protection() -> BranchProtection {
     BranchProtection::None
 }
 
+#[cfg(not(feature = "hardened"))]
 fn validate_stage_before_relink(stage: &SerializedCompiledStage) -> Result<(), CodeCacheError> {
     let ps = host_page_size();
     let syms_len = all_runtime_symbols().len();
@@ -1601,6 +1724,12 @@ fn validate_stage_before_relink(stage: &SerializedCompiledStage) -> Result<(), C
         }
         if f.code.is_empty() || f.code.len() > MAX_STAGE_CODE_BYTES {
             return Err(CodeCacheError::InvalidFormat("invalid func code len"));
+        }
+        #[cfg(target_arch = "aarch64")]
+        if al < 4 || (f.code.len() & 3) != 0 {
+            return Err(CodeCacheError::InvalidFormat(
+                "aarch64 func alignment/length must be 4-byte aligned",
+            ));
         }
         for rel in &f.relocs {
             if !rel.kind.is_supported_on_host() {
@@ -1664,314 +1793,336 @@ fn relink_raw(
     arena: &Arc<JitArenaPool>,
     stage: &SerializedCompiledStage,
 ) -> Result<RelinkedStage, CodeCacheError> {
-    validate_stage_before_relink(stage)?;
-    let syms = all_runtime_symbols();
-    let (mut provider, lease_rx) = arena.make_provider();
-
-    // 1. Allocate and populate read-only data objects.
-    let mut ro_ptrs: Vec<*mut u8> = Vec::with_capacity(stage.ro_data.len());
-    for ro in &stage.ro_data {
-        let alloc_sz = ro.bytes.len().max(1);
-        let ptr = provider
-            .allocate(alloc_sz, ro.align as u64, JITMemoryKind::ReadOnly)
-            .map_err(|e| CodeCacheError::AllocationFailed(e.to_string()))?;
-        if !ro.bytes.is_empty() {
-            unsafe {
-                core::ptr::copy_nonoverlapping(ro.bytes.as_ptr(), ptr, ro.bytes.len());
-            }
-        }
-        ro_ptrs.push(ptr);
+    #[cfg(feature = "hardened")]
+    {
+        let _ = (arena, stage);
+        Err(CodeCacheError::InvalidFormat(
+            "code cache relinking is disabled under --features hardened",
+        ))
     }
+    #[cfg(not(feature = "hardened"))]
+    {
+        validate_stage_before_relink(stage)?;
+        let syms = all_runtime_symbols();
+        let (mut provider, lease_rx) = arena.make_provider();
 
-    // 2. Allocate and populate executable functions (with veneer + GOT tail space).
-    struct AllocFunc {
-        ptr: *mut u8,
-        code_len: usize,
-        veneer_count: usize,
-        got_count: usize,
-        got_offset: usize,
-    }
-    let mut alloc_funcs: Vec<AllocFunc> = Vec::with_capacity(stage.funcs.len());
-    for f in &stage.funcs {
-        let mut veneer_count = 0usize;
-        let mut got_count = 0usize;
-        for rel in &f.relocs {
-            if rel.kind.needs_veneer() {
-                veneer_count += 1;
+        // 1. Allocate and populate read-only data objects.
+        let mut ro_ptrs: Vec<*mut u8> = Vec::with_capacity(stage.ro_data.len());
+        for ro in &stage.ro_data {
+            let alloc_sz = ro.bytes.len().max(1);
+            let ptr = provider
+                .allocate(alloc_sz, ro.align as u64, JITMemoryKind::ReadOnly)
+                .map_err(|e| CodeCacheError::AllocationFailed(e.to_string()))?;
+            if !ro.bytes.is_empty() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(ro.bytes.as_ptr(), ptr, ro.bytes.len());
+                }
             }
-            if rel.kind.needs_got() {
-                got_count += 1;
-            }
+            ro_ptrs.push(ptr);
         }
-        let after_veneers = f
-            .code
-            .len()
-            .checked_add(
-                veneer_count
-                    .checked_mul(VENEER_SIZE)
-                    .ok_or(CodeCacheError::LimitExceeded("veneer size overflow"))?,
-            )
-            .ok_or(CodeCacheError::LimitExceeded("func alloc size overflow"))?;
-        let got_offset = after_veneers.next_multiple_of(GOT_ENTRY_SIZE);
-        let alloc_size = if got_count > 0 {
-            got_offset
+
+        // 2. Allocate and populate executable functions (with veneer + GOT tail space).
+        struct AllocFunc {
+            ptr: *mut u8,
+            code_len: usize,
+            veneer_count: usize,
+            got_count: usize,
+            got_offset: usize,
+        }
+        let mut alloc_funcs: Vec<AllocFunc> = Vec::with_capacity(stage.funcs.len());
+        for f in &stage.funcs {
+            let mut veneer_count = 0usize;
+            let mut got_count = 0usize;
+            for rel in &f.relocs {
+                if rel.kind.needs_veneer() {
+                    veneer_count += 1;
+                }
+                if rel.kind.needs_got() {
+                    got_count += 1;
+                }
+            }
+            let after_veneers = f
+                .code
+                .len()
                 .checked_add(
-                    got_count
-                        .checked_mul(GOT_ENTRY_SIZE)
-                        .ok_or(CodeCacheError::LimitExceeded("GOT size overflow"))?,
+                    veneer_count
+                        .checked_mul(VENEER_SIZE)
+                        .ok_or(CodeCacheError::LimitExceeded("veneer size overflow"))?,
                 )
-                .ok_or(CodeCacheError::LimitExceeded("func alloc size overflow"))?
-        } else {
-            after_veneers
+                .ok_or(CodeCacheError::LimitExceeded("func alloc size overflow"))?;
+            let got_offset = after_veneers.next_multiple_of(GOT_ENTRY_SIZE);
+            let alloc_size = if got_count > 0 {
+                got_offset
+                    .checked_add(
+                        got_count
+                            .checked_mul(GOT_ENTRY_SIZE)
+                            .ok_or(CodeCacheError::LimitExceeded("GOT size overflow"))?,
+                    )
+                    .ok_or(CodeCacheError::LimitExceeded("func alloc size overflow"))?
+            } else {
+                after_veneers
+            };
+            let ptr = provider
+                .allocate(alloc_size, f.align as u64, JITMemoryKind::Executable)
+                .map_err(|e| CodeCacheError::AllocationFailed(e.to_string()))?;
+            unsafe {
+                core::ptr::copy_nonoverlapping(f.code.as_ptr(), ptr, f.code.len());
+            }
+            alloc_funcs.push(AllocFunc {
+                ptr,
+                code_len: f.code.len(),
+                veneer_count,
+                got_count,
+                got_offset,
+            });
+        }
+
+        // 3. Apply relocations (zero panics; every arithmetic step checked).
+        let resolve_target = |t: SerializedRelocTarget| -> Result<usize, CodeCacheError> {
+            match t {
+                SerializedRelocTarget::LocalFunc(i) => Ok(alloc_funcs[i as usize].ptr as usize),
+                SerializedRelocTarget::LocalFuncOffset(i, off) => (alloc_funcs[i as usize].ptr
+                    as usize)
+                    .checked_add(off as usize)
+                    .ok_or(CodeCacheError::InvalidReloc("func offset overflow")),
+                SerializedRelocTarget::LocalData(i) => Ok(ro_ptrs[i as usize] as usize),
+                SerializedRelocTarget::RuntimeSym(i) => Ok(syms[i as usize].1),
+                SerializedRelocTarget::LibCall(lc) => Ok(lc.resolve_addr() as usize),
+            }
         };
-        let ptr = provider
-            .allocate(alloc_size, f.align as u64, JITMemoryKind::Executable)
-            .map_err(|e| CodeCacheError::AllocationFailed(e.to_string()))?;
-        unsafe {
-            core::ptr::copy_nonoverlapping(f.code.as_ptr(), ptr, f.code.len());
-        }
-        alloc_funcs.push(AllocFunc {
-            ptr,
-            code_len: f.code.len(),
-            veneer_count,
-            got_count,
-            got_offset,
-        });
-    }
 
-    // 3. Apply relocations (zero panics; every arithmetic step checked).
-    let resolve_target = |t: SerializedRelocTarget| -> Result<usize, CodeCacheError> {
-        match t {
-            SerializedRelocTarget::LocalFunc(i) => Ok(alloc_funcs[i as usize].ptr as usize),
-            SerializedRelocTarget::LocalFuncOffset(i, off) => (alloc_funcs[i as usize].ptr
-                as usize)
-                .checked_add(off as usize)
-                .ok_or(CodeCacheError::InvalidReloc("func offset overflow")),
-            SerializedRelocTarget::LocalData(i) => Ok(ro_ptrs[i as usize] as usize),
-            SerializedRelocTarget::RuntimeSym(i) => Ok(syms[i as usize].1),
-            SerializedRelocTarget::LibCall(lc) => Ok(lc.resolve_addr() as usize),
-        }
-    };
+        for (fi, f) in stage.funcs.iter().enumerate() {
+            let af = &alloc_funcs[fi];
+            let mut next_veneer = 0usize;
+            let mut next_got = 0usize;
 
-    for (fi, f) in stage.funcs.iter().enumerate() {
-        let af = &alloc_funcs[fi];
-        let mut next_veneer = 0usize;
-        let mut next_got = 0usize;
+            for rel in &f.relocs {
+                let base = resolve_target(rel.target)?;
+                let addend = isize::try_from(rel.addend)
+                    .map_err(|_| CodeCacheError::InvalidReloc("addend out of isize"))?;
+                let what = base
+                    .checked_add_signed(addend)
+                    .ok_or(CodeCacheError::InvalidReloc("reloc target overflow"))?;
+                let at = unsafe { af.ptr.add(rel.offset as usize) };
+                let at_addr = at as usize;
 
-        for rel in &f.relocs {
-            let base = resolve_target(rel.target)?;
-            let addend = isize::try_from(rel.addend)
-                .map_err(|_| CodeCacheError::InvalidReloc("addend out of isize"))?;
-            let what = base
-                .checked_add_signed(addend)
-                .ok_or(CodeCacheError::InvalidReloc("reloc target overflow"))?;
-            let at = unsafe { af.ptr.add(rel.offset as usize) };
-            let at_addr = at as usize;
-
-            match rel.kind {
-                SerializedRelocKind::Abs4 => {
-                    let v = u32::try_from(what)
-                        .map_err(|_| CodeCacheError::InvalidReloc("Abs4 overflow"))?;
-                    unsafe { (at as *mut u32).write_unaligned(v) };
-                }
-                SerializedRelocKind::Abs8 => {
-                    let v = u64::try_from(what)
-                        .map_err(|_| CodeCacheError::InvalidReloc("Abs8 overflow"))?;
-                    unsafe { (at as *mut u64).write_unaligned(v) };
-                }
-                SerializedRelocKind::X86PCRel4 => {
-                    let delta = (what as isize)
-                        .checked_sub(at_addr as isize)
-                        .ok_or(CodeCacheError::InvalidReloc("X86PCRel4 delta overflow"))?;
-                    let pcrel = i32::try_from(delta)
-                        .map_err(|_| CodeCacheError::InvalidReloc("X86PCRel4 out of i32 range"))?;
-                    unsafe { (at as *mut i32).write_unaligned(pcrel) };
-                }
-                SerializedRelocKind::X86CallPCRel4 | SerializedRelocKind::X86CallPLTRel4 => {
-                    let delta = (what as isize)
-                        .checked_sub(at_addr as isize)
-                        .ok_or(CodeCacheError::InvalidReloc("X86Call delta overflow"))?;
-                    if let Ok(pcrel) = i32::try_from(delta) {
-                        unsafe { (at as *mut i32).write_unaligned(pcrel) };
-                    } else {
-                        if next_veneer >= af.veneer_count {
-                            return Err(CodeCacheError::InvalidReloc("veneer count exhausted"));
-                        }
-                        let veneer = unsafe { af.ptr.add(af.code_len + next_veneer * VENEER_SIZE) };
-                        next_veneer += 1;
-                        let target_addr = what
-                            .checked_add(4)
-                            .ok_or(CodeCacheError::InvalidReloc("x86 veneer target overflow"))?
-                            as u64;
-                        let v_delta = (veneer as isize)
-                            .checked_sub(at_addr as isize)
-                            .and_then(|d| d.checked_sub(4))
-                            .ok_or(CodeCacheError::InvalidReloc("x86 veneer delta overflow"))?;
-                        let pcrel = i32::try_from(v_delta)
-                            .map_err(|_| CodeCacheError::InvalidReloc("x86 veneer unreachable"))?;
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                [0xffu8, 0x25, 0, 0, 0, 0].as_ptr(),
-                                veneer,
-                                6,
-                            );
-                            veneer.add(6).cast::<u64>().write_unaligned(target_addr);
-                            (at as *mut i32).write_unaligned(pcrel);
-                        }
+                match rel.kind {
+                    SerializedRelocKind::Abs4 => {
+                        let v = u32::try_from(what)
+                            .map_err(|_| CodeCacheError::InvalidReloc("Abs4 overflow"))?;
+                        unsafe { (at as *mut u32).write_unaligned(v) };
                     }
-                }
-                SerializedRelocKind::X86GOTPCRel4 => {
-                    let symbol_addr = what
-                        .checked_add(4)
-                        .ok_or(CodeCacheError::InvalidReloc("GOT symbol addr overflow"))?
-                        as u64;
-                    let is_rip_mov = rel.offset >= 3 && {
-                        let insn = unsafe { at.cast_const().sub(3).cast::<[u8; 3]>().read() };
-                        matches!(insn, [0x48..=0x4f, 0x8b, modrm] if modrm & 0xc7 == 0x05)
-                    };
-                    let direct_pcrel = (what as isize)
-                        .checked_sub(at_addr as isize)
-                        .and_then(|d| i32::try_from(d).ok());
-                    match (is_rip_mov, direct_pcrel) {
-                        (true, Some(pcrel)) => unsafe {
-                            at.sub(2).write(0x8d); // mov -> lea relaxation
-                            (at as *mut i32).write_unaligned(pcrel);
-                        },
-                        _ => {
-                            if next_got >= af.got_count {
-                                return Err(CodeCacheError::InvalidReloc("GOT count exhausted"));
+                    SerializedRelocKind::Abs8 => {
+                        let v = u64::try_from(what)
+                            .map_err(|_| CodeCacheError::InvalidReloc("Abs8 overflow"))?;
+                        unsafe { (at as *mut u64).write_unaligned(v) };
+                    }
+                    SerializedRelocKind::X86PCRel4 => {
+                        let delta = (what as isize)
+                            .checked_sub(at_addr as isize)
+                            .ok_or(CodeCacheError::InvalidReloc("X86PCRel4 delta overflow"))?;
+                        let pcrel = i32::try_from(delta).map_err(|_| {
+                            CodeCacheError::InvalidReloc("X86PCRel4 out of i32 range")
+                        })?;
+                        unsafe { (at as *mut i32).write_unaligned(pcrel) };
+                    }
+                    SerializedRelocKind::X86CallPCRel4 | SerializedRelocKind::X86CallPLTRel4 => {
+                        let delta = (what as isize)
+                            .checked_sub(at_addr as isize)
+                            .ok_or(CodeCacheError::InvalidReloc("X86Call delta overflow"))?;
+                        if let Ok(pcrel) = i32::try_from(delta) {
+                            unsafe { (at as *mut i32).write_unaligned(pcrel) };
+                        } else {
+                            if next_veneer >= af.veneer_count {
+                                return Err(CodeCacheError::InvalidReloc("veneer count exhausted"));
                             }
-                            let entry =
-                                unsafe { af.ptr.add(af.got_offset + next_got * GOT_ENTRY_SIZE) };
-                            next_got += 1;
-                            let g_delta = (entry as isize)
+                            let veneer =
+                                unsafe { af.ptr.add(af.code_len + next_veneer * VENEER_SIZE) };
+                            next_veneer += 1;
+                            let target_addr = what
+                                .checked_add(4)
+                                .ok_or(CodeCacheError::InvalidReloc("x86 veneer target overflow"))?
+                                as u64;
+                            let v_delta = (veneer as isize)
                                 .checked_sub(at_addr as isize)
                                 .and_then(|d| d.checked_sub(4))
-                                .ok_or(CodeCacheError::InvalidReloc("GOT delta overflow"))?;
-                            let pcrel = i32::try_from(g_delta)
-                                .map_err(|_| CodeCacheError::InvalidReloc("GOT unreachable"))?;
+                                .ok_or(CodeCacheError::InvalidReloc("x86 veneer delta overflow"))?;
+                            let pcrel = i32::try_from(v_delta).map_err(|_| {
+                                CodeCacheError::InvalidReloc("x86 veneer unreachable")
+                            })?;
                             unsafe {
-                                entry.cast::<u64>().write_unaligned(symbol_addr);
+                                core::ptr::copy_nonoverlapping(
+                                    [0xffu8, 0x25, 0, 0, 0, 0].as_ptr(),
+                                    veneer,
+                                    6,
+                                );
+                                veneer.add(6).cast::<u64>().write_unaligned(target_addr);
                                 (at as *mut i32).write_unaligned(pcrel);
                             }
                         }
                     }
-                }
-                SerializedRelocKind::Arm64Call => {
-                    let iptr = at as *mut u32;
-                    let diff = (what as isize).wrapping_sub(at_addr as isize) >> 2;
-                    if (diff >> 25 == -1) || (diff >> 25 == 0) {
-                        let imm26 = ((diff as u32) << 6) >> 6;
-                        unsafe {
-                            let inst = iptr.read_unaligned();
-                            iptr.write_unaligned(inst | imm26);
-                        }
-                    } else {
-                        if next_veneer >= af.veneer_count {
-                            return Err(CodeCacheError::InvalidReloc("arm64 veneer exhausted"));
-                        }
-                        let veneer = unsafe { af.ptr.add(af.code_len + next_veneer * VENEER_SIZE) };
-                        next_veneer += 1;
-                        let v_diff = (veneer as isize).wrapping_sub(at_addr as isize) >> 2;
-                        if !((v_diff >> 25 == -1) || (v_diff >> 25 == 0)) {
-                            return Err(CodeCacheError::InvalidReloc("arm64 veneer unreachable"));
-                        }
-                        let imm26 = ((v_diff as u32) << 6) >> 6;
-                        unsafe {
-                            veneer.cast::<u32>().write_unaligned(0x5800_0050); // ldr x16, #8
-                            veneer.add(4).cast::<u32>().write_unaligned(0xd61f_0200); // br x16
-                            veneer.add(8).cast::<u64>().write_unaligned(what as u64);
-                            let inst = iptr.read_unaligned();
-                            iptr.write_unaligned(inst | imm26);
+                    SerializedRelocKind::X86GOTPCRel4 => {
+                        let symbol_addr = what
+                            .checked_add(4)
+                            .ok_or(CodeCacheError::InvalidReloc("GOT symbol addr overflow"))?
+                            as u64;
+                        let is_rip_mov = rel.offset >= 3 && {
+                            let insn = unsafe { at.cast_const().sub(3).cast::<[u8; 3]>().read() };
+                            matches!(insn, [0x48..=0x4f, 0x8b, modrm] if modrm & 0xc7 == 0x05)
+                        };
+                        let direct_pcrel = (what as isize)
+                            .checked_sub(at_addr as isize)
+                            .and_then(|d| i32::try_from(d).ok());
+                        match (is_rip_mov, direct_pcrel) {
+                            (true, Some(pcrel)) => unsafe {
+                                at.sub(2).write(0x8d); // mov -> lea relaxation
+                                (at as *mut i32).write_unaligned(pcrel);
+                            },
+                            _ => {
+                                if next_got >= af.got_count {
+                                    return Err(CodeCacheError::InvalidReloc(
+                                        "GOT count exhausted",
+                                    ));
+                                }
+                                let entry = unsafe {
+                                    af.ptr.add(af.got_offset + next_got * GOT_ENTRY_SIZE)
+                                };
+                                next_got += 1;
+                                let g_delta = (entry as isize)
+                                    .checked_sub(at_addr as isize)
+                                    .and_then(|d| d.checked_sub(4))
+                                    .ok_or(CodeCacheError::InvalidReloc("GOT delta overflow"))?;
+                                let pcrel = i32::try_from(g_delta)
+                                    .map_err(|_| CodeCacheError::InvalidReloc("GOT unreachable"))?;
+                                unsafe {
+                                    entry.cast::<u64>().write_unaligned(symbol_addr);
+                                    (at as *mut i32).write_unaligned(pcrel);
+                                }
+                            }
                         }
                     }
-                }
-                SerializedRelocKind::Aarch64AdrPrelPgHi21 => {
-                    let what_page = (what as isize) & !0xfff;
-                    let at_page = (at_addr as isize) & !0xfff;
-                    let pcrel = i32::try_from(what_page.wrapping_sub(at_page)).map_err(|_| {
-                        CodeCacheError::InvalidReloc("Aarch64AdrPrelPgHi21 out of range")
-                    })?;
-                    let hi21 = (pcrel >> 12) as u32;
-                    let lo = (hi21 & 0x3) << 29;
-                    let hi = (hi21 & 0x1f_fffc) << 3;
-                    let iptr = at as *mut u32;
-                    unsafe {
-                        let inst = iptr.read_unaligned();
-                        iptr.write_unaligned(inst | lo | hi);
+                    SerializedRelocKind::Arm64Call => {
+                        let iptr = at as *mut u32;
+                        let diff = (what as isize).wrapping_sub(at_addr as isize) >> 2;
+                        if (diff >> 25 == -1) || (diff >> 25 == 0) {
+                            let imm26 = ((diff as u32) << 6) >> 6;
+                            unsafe {
+                                let inst = iptr.read_unaligned();
+                                iptr.write_unaligned(inst | imm26);
+                            }
+                        } else {
+                            if next_veneer >= af.veneer_count {
+                                return Err(CodeCacheError::InvalidReloc("arm64 veneer exhausted"));
+                            }
+                            let veneer =
+                                unsafe { af.ptr.add(af.code_len + next_veneer * VENEER_SIZE) };
+                            next_veneer += 1;
+                            let v_diff = (veneer as isize).wrapping_sub(at_addr as isize) >> 2;
+                            if !((v_diff >> 25 == -1) || (v_diff >> 25 == 0)) {
+                                return Err(CodeCacheError::InvalidReloc(
+                                    "arm64 veneer unreachable",
+                                ));
+                            }
+                            let imm26 = ((v_diff as u32) << 6) >> 6;
+                            unsafe {
+                                veneer.cast::<u32>().write_unaligned(0x5800_0050); // ldr x16, #8
+                                veneer.add(4).cast::<u32>().write_unaligned(0xd61f_0200); // br x16
+                                veneer.add(8).cast::<u64>().write_unaligned(what as u64);
+                                let inst = iptr.read_unaligned();
+                                iptr.write_unaligned(inst | imm26);
+                            }
+                        }
                     }
-                }
-                SerializedRelocKind::Aarch64AddAbsLo12Nc => {
-                    let imm12 = ((what as u32) & 0xfff) << 10;
-                    let iptr = at as *mut u32;
-                    unsafe {
-                        let inst = iptr.read_unaligned();
-                        iptr.write_unaligned(inst | imm12);
+                    SerializedRelocKind::Aarch64AdrPrelPgHi21 => {
+                        let what_page = (what as i128) & !0xfff;
+                        let at_page = (at_addr as i128) & !0xfff;
+                        let page_diff = (what_page - at_page) >> 12;
+                        if !(-(1i128 << 20)..(1i128 << 20)).contains(&page_diff) {
+                            return Err(CodeCacheError::InvalidReloc(
+                                "Aarch64AdrPrelPgHi21 out of ±4 GiB range",
+                            ));
+                        }
+                        let hi21 = (page_diff as i32) as u32;
+                        let lo = (hi21 & 0x3) << 29;
+                        let hi = (hi21 & 0x1f_fffc) << 3;
+                        let iptr = at as *mut u32;
+                        unsafe {
+                            let inst = iptr.read_unaligned();
+                            iptr.write_unaligned(inst | lo | hi);
+                        }
+                    }
+                    SerializedRelocKind::Aarch64AddAbsLo12Nc => {
+                        let imm12 = ((what as u32) & 0xfff) << 10;
+                        let iptr = at as *mut u32;
+                        unsafe {
+                            let inst = iptr.read_unaligned();
+                            iptr.write_unaligned(inst | imm12);
+                        }
                     }
                 }
             }
         }
-    }
 
-    // 4. Finalize W^X permissions, flush AArch64 icache + membarrier, and acquire `JitCodeLease`.
-    provider
-        .finalize(host_branch_protection())
-        .map_err(|e| CodeCacheError::FinalizeFailed(e.to_string()))?;
-    drop(provider);
-    let lease = lease_rx.take(arena);
+        // 4. Finalize W^X permissions, flush AArch64 icache + membarrier, and acquire `JitCodeLease`.
+        provider
+            .finalize(host_branch_protection())
+            .map_err(|e| CodeCacheError::FinalizeFailed(e.to_string()))?;
+        drop(provider);
+        let lease = lease_rx.take(arena);
 
-    let mut main_ptr = core::ptr::null();
-    let mut fast_ptr = None;
-    let mut fast_persp_ptr = None;
-    let perf_tag = if perf_map_enabled() {
-        let h = u64::from_le_bytes(stage.shader_hash[..8].try_into().unwrap());
-        let st = match stage.meta {
-            SerializedStageMeta::Compute { .. } => "cs",
-            SerializedStageMeta::Vertex { .. } => "vs",
-            SerializedStageMeta::Geometry { .. } => "gs",
-            SerializedStageMeta::Fragment { .. } => "fs",
+        let mut main_ptr = core::ptr::null();
+        let mut fast_ptr = None;
+        let mut fast_persp_ptr = None;
+        let perf_tag = if perf_map_enabled() {
+            let h = u64::from_le_bytes(stage.shader_hash[..8].try_into().unwrap());
+            let st = match stage.meta {
+                SerializedStageMeta::Compute { .. } => "cs",
+                SerializedStageMeta::Vertex { .. } => "vs",
+                SerializedStageMeta::Geometry { .. } => "gs",
+                SerializedStageMeta::Fragment { .. } => "fs",
+            };
+            Some(format!("vrooom_{st}_{h:016x}_{}", stage.entry_name))
+        } else {
+            None
         };
-        Some(format!("vrooom_{st}_{h:016x}_{}", stage.entry_name))
-    } else {
-        None
-    };
 
-    for (f, af) in stage.funcs.iter().zip(alloc_funcs.iter()) {
-        let p = af.ptr as *const u8;
-        match f.role {
-            SerializedFuncRole::Main => {
-                main_ptr = p;
-                if let Some(ref tag) = perf_tag {
-                    record_perf_map_symbol(p, af.code_len, tag);
+        for (f, af) in stage.funcs.iter().zip(alloc_funcs.iter()) {
+            let p = af.ptr as *const u8;
+            match f.role {
+                SerializedFuncRole::Main => {
+                    main_ptr = p;
+                    if let Some(ref tag) = perf_tag {
+                        record_perf_map_symbol(p, af.code_len, tag);
+                    }
                 }
-            }
-            SerializedFuncRole::Fast => {
-                fast_ptr = Some(p);
-                if let Some(ref tag) = perf_tag {
-                    record_perf_map_symbol(p, af.code_len, &format!("{tag}_fast"));
+                SerializedFuncRole::Fast => {
+                    fast_ptr = Some(p);
+                    if let Some(ref tag) = perf_tag {
+                        record_perf_map_symbol(p, af.code_len, &format!("{tag}_fast"));
+                    }
                 }
-            }
-            SerializedFuncRole::FastPersp => {
-                fast_persp_ptr = Some(p);
-                if let Some(ref tag) = perf_tag {
-                    record_perf_map_symbol(p, af.code_len, &format!("{tag}_fast_persp"));
+                SerializedFuncRole::FastPersp => {
+                    fast_persp_ptr = Some(p);
+                    if let Some(ref tag) = perf_tag {
+                        record_perf_map_symbol(p, af.code_len, &format!("{tag}_fast_persp"));
+                    }
                 }
-            }
-            SerializedFuncRole::OutlinedHelper => {
-                if let Some(ref tag) = perf_tag {
-                    record_perf_map_symbol(p, af.code_len, &format!("{tag}_h{}", f.helper_id));
+                SerializedFuncRole::OutlinedHelper => {
+                    if let Some(ref tag) = perf_tag {
+                        record_perf_map_symbol(p, af.code_len, &format!("{tag}_h{}", f.helper_id));
+                    }
                 }
             }
         }
-    }
 
-    arena.record_pipeline_cache_relink();
-    Ok(RelinkedStage {
-        lease,
-        main_ptr,
-        fast_ptr,
-        fast_persp_ptr,
-    })
+        arena.record_pipeline_cache_relink();
+        Ok(RelinkedStage {
+            lease,
+            main_ptr,
+            fast_ptr,
+            fast_persp_ptr,
+        })
+    }
 }
 
 /// Relink a cached compute stage directly into `arena`, bypassing Cranelift completely.
@@ -2404,5 +2555,34 @@ mod tests {
             rel_fs.fast_persp_nodepth_fn.is_some()
         );
         assert_eq!(compiled_fs.fast_color_source, rel_fs.fast_color_source);
+    }
+
+    #[cfg(feature = "hardened")]
+    #[test]
+    fn hardened_mode_refuses_relinking_serialized_code() {
+        let arena = JitArenaPool::new();
+        let stage = Arc::new(SerializedCompiledStage {
+            shader_hash: [0u8; 32],
+            entry_name: "main".into(),
+            meta: SerializedStageMeta::Compute {
+                local_size: [1, 1, 1],
+                subgroup_size: 4,
+                has_control_barrier: false,
+                has_cross_strip_subgroup_ops: false,
+                has_mem_writes: false,
+                workgroup_mem_bytes: 0,
+                spill_frame_bytes: 0,
+                sample_sites: Vec::new(),
+            },
+            ro_data: Vec::new(),
+            funcs: vec![SerializedFunc {
+                role: SerializedFuncRole::Main,
+                helper_id: 0,
+                align: 16,
+                code: vec![0xC3],
+                relocs: Vec::new(),
+            }],
+        });
+        assert!(relink_compute_shader(&arena, &stage).is_err());
     }
 }

@@ -802,6 +802,7 @@ impl VrooomDriver {
                 let valid_ht = ht == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
                     || ht == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
                 let size_usize = usize::try_from(info.allocationSize).ok();
+                let max_alloc = super::phys_dev::host_max_allocation_size();
                 if !valid_ht
                     || import_fd.is_some()
                     || mem_ahb_opt.is_some()
@@ -810,8 +811,11 @@ impl VrooomDriver {
                     || host_ptr.is_null()
                     || !((host_ptr as usize) as u64).is_multiple_of(min_align)
                     || info.allocationSize == 0
+                    || info.allocationSize > max_alloc
                     || !info.allocationSize.is_multiple_of(min_align)
-                    || size_usize.is_none_or(|sz| (host_ptr as usize).checked_add(sz).is_none())
+                    || size_usize.is_none_or(|sz| {
+                        sz > isize::MAX as usize || (host_ptr as usize).checked_add(sz).is_none()
+                    })
                 {
                     emit_device_memory_report(
                         dev,

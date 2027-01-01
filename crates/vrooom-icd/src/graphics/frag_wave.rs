@@ -1239,7 +1239,10 @@ impl GraphicsArena {
                             let mut ok = true;
                             for c in 0..4 {
                                 if let Some(off) = offsets[c] {
-                                    let end = (off as usize) + 4;
+                                    let Some(end) = (off as usize).checked_add(4) else {
+                                        ok = false;
+                                        break;
+                                    };
                                     if end <= state.push_constants_size as usize
                                         && end <= state.push_constants.len()
                                     {

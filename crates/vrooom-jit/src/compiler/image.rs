@@ -582,7 +582,7 @@ impl<'a> WaveLowerer<'a> {
             let slot_ptr = self.fb.ins().stack_addr(self.ptr_ty, rslot, 0);
             let fn_ptr = self.fb.ins().load(
                 self.ptr_ty,
-                MemFlagsData::trusted().with_readonly().with_can_move(),
+                MemFlagsData::trusted(),
                 slot_ptr,
                 offset_of!(vrooom_tex::ResolvedQuadSampler, dispatch_fn) as i32,
             );

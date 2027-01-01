@@ -4099,3 +4099,123 @@ fn wave_srgb_quad4_swizzle_2d_array_compressed_lod_and_unnorm_match_scalar() {
         }
     }
 }
+
+#[test]
+fn wave_nearest_mip_half_integer_rounding_matches_vulkan_spec() {
+    use crate::abi::TexWaveRequest;
+
+    // 16x16 mip0 = red, 8x8 mip1 = green, 4x4 mip2 = blue (64B row stride for rel_mip >= 1).
+    let mip0_bytes = 16 * 64;
+    let mip1_bytes = 8 * 64;
+    let mip2_bytes = 4 * 64;
+    let mut mem = vec![0u8; mip0_bytes + mip1_bytes + mip2_bytes];
+    for p in (0..mip0_bytes).step_by(4) {
+        mem[p..p + 4].copy_from_slice(&[255, 0, 0, 255]);
+    }
+    for p in (mip0_bytes..mip0_bytes + mip1_bytes).step_by(4) {
+        mem[p..p + 4].copy_from_slice(&[0, 255, 0, 255]);
+    }
+    for p in (mip0_bytes + mip1_bytes..mem.len()).step_by(4) {
+        mem[p..p + 4].copy_from_slice(&[0, 0, 255, 255]);
+    }
+    let mut img = DescriptorImageBinding {
+        ptr: mem.as_mut_ptr(),
+        size: mem.len() as u64,
+        width: 16,
+        height: 16,
+        depth: 1,
+        mip0_stride: 64,
+        layer_stride: mem.len() as u64,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        bpp: 4,
+        layout_kind: crate::IMG_LAYOUT_LINEAR,
+        mip_count: 3,
+        layer_count: 1,
+        samples: 1,
+        view_type: 1, // 2D
+        aspect_mask: 1,
+        ..Default::default()
+    };
+    img.set_mip_offset(0, 0);
+    img.set_mip_offset(1, mip0_bytes as u64);
+    img.set_mip_offset(2, (mip0_bytes + mip1_bytes) as u64);
+    // Vulkan §16.9.2 NEAREST mipmap selection: d = ceil(lambda + 0.5) - 1
+    // -> 0.5 selects mip 0 (red), 0.5001 selects mip 1 (green),
+    //    1.5 selects mip 1 (green), 1.5001 selects mip 2 (blue).
+    let lods = [0.5f32, 0.5001, 1.5, 1.5001];
+    let expected_rgb = [
+        [1.0f32, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    for lin in [0u8, 1] {
+        let samp = DescriptorSamplerBinding {
+            mag_filter: lin,
+            min_filter: lin,
+            mipmap_mode: 0, // VK_SAMPLER_MIPMAP_MODE_NEAREST
+            address_u: 2,   // CLAMP_TO_EDGE
+            address_v: 2,
+            max_lod: 10.0,
+            ..Default::default()
+        };
+        let fast_fn = super::select_wave_sampler_for_binding(&img, &samp, SAMPLE_FLAG_EXPLICIT_LOD);
+        assert_ne!(
+            fast_fn as usize,
+            quad_fast::vrooom_sample_wave_fallback as *const () as usize
+        );
+        let mut req_fast: TexWaveRequest = unsafe { core::mem::zeroed() };
+        req_fast.img = &img;
+        req_fast.samp = &samp;
+        req_fast.flags = SAMPLE_FLAG_EXPLICIT_LOD;
+        req_fast.active_quad_mask = 0x1F; // 4 uniform quads + 1 divergent quad (20 lanes -> wide SIMD)
+        req_fast.lane_count = 20;
+        for q in 0..4 {
+            for l in 0..4 {
+                let idx = q * 4 + l;
+                req_fast.data[0][idx] = 0.5;
+                req_fast.data[1][idx] = 0.5;
+                req_fast.data[3][idx] = lods[q];
+            }
+        }
+        for l in 0..4 {
+            let idx = 16 + l;
+            req_fast.data[0][idx] = 0.5;
+            req_fast.data[1][idx] = 0.5;
+            req_fast.data[3][idx] = lods[l];
+        }
+        let mut req_ref = unsafe { core::ptr::read(&req_fast) };
+        unsafe {
+            fast_fn(&mut req_fast);
+            quad_fast::vrooom_sample_wave_fallback(&mut req_ref);
+        }
+        for q in 0..4 {
+            for l in 0..4 {
+                let idx = q * 4 + l;
+                for c in 0..3 {
+                    let got = req_fast.data[c][idx];
+                    let want = expected_rgb[q][c];
+                    let ref_v = req_ref.data[c][idx];
+                    assert!(
+                        (got - want).abs() <= 1e-5 && (got - ref_v).abs() <= 1e-5,
+                        "uniform lin={lin} q={q} lod={} ch={c}: got={got} ref={ref_v} want={want}",
+                        lods[q]
+                    );
+                }
+            }
+        }
+        for l in 0..4 {
+            let idx = 16 + l;
+            for c in 0..3 {
+                let got = req_fast.data[c][idx];
+                let want = expected_rgb[l][c];
+                let ref_v = req_ref.data[c][idx];
+                assert!(
+                    (got - want).abs() <= 1e-5 && (got - ref_v).abs() <= 1e-5,
+                    "divergent lin={lin} l={l} lod={} ch={c}: got={got} ref={ref_v} want={want}",
+                    lods[l]
+                );
+            }
+        }
+    }
+}

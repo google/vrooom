@@ -5208,27 +5208,78 @@ impl<'a> WaveLowerer<'a> {
                 if ops.len() > 2 {
                     self.fb.ins().fence();
                 }
-                if let (
-                    PtrVal::CoopMatLocal {
-                        backing: dst_b,
-                        coopmat_ty: dst_cm,
-                        mat_offset: dst_mo,
-                        dyn_mat_offset: dst_dm,
-                        dyn_oob: dst_oob,
-                        total_mats: dst_tot,
-                        elem_index: dst_ei,
-                        dyn_elem_index: dst_dei,
-                        ..
-                    },
-                    PtrVal::CoopMatLocal { .. },
-                ) = (&dst_ptr, &src_ptr)
+                if let PtrVal::CoopMatLocal {
+                    backing: dst_b,
+                    coopmat_ty: dst_cm,
+                    mat_offset: dst_mo,
+                    dyn_mat_offset: dst_dm,
+                    dyn_oob: dst_oob,
+                    total_mats: dst_tot,
+                    elem_index: dst_ei,
+                    dyn_elem_index: dst_dei,
+                    ..
+                } = dst_ptr
                 {
+                    if dst_ei.is_none() && dst_dei.is_none() {
+                        if let Some((cnt, _)) = self.coopmat_var_count(pointee_ty) {
+                            if cnt > 1 {
+                                let PtrVal::CoopMatLocal {
+                                    backing: src_b,
+                                    coopmat_ty: src_cm,
+                                    mat_offset: src_mo,
+                                    dyn_mat_offset: src_dm,
+                                    dyn_oob: src_oob,
+                                    total_mats: src_tot,
+                                    elem_index: None,
+                                    dyn_elem_index: None,
+                                    ..
+                                } = src_ptr
+                                else {
+                                    return Err(CompileError::Unsupported(
+                                        "OpCopyMemory of cooperative matrix array requires CoopMatLocal source"
+                                            .into(),
+                                    ));
+                                };
+                                let tmp_id = u32::MAX;
+                                for m in 0..cnt {
+                                    let val = self.emit_coopmat_local_load(
+                                        src_b,
+                                        src_cm,
+                                        src_mo + m,
+                                        src_dm,
+                                        src_oob,
+                                        src_tot,
+                                        None,
+                                        None,
+                                    )?;
+                                    self.define_ssa(tmp_id, dst_cm, val);
+                                    let res = self.emit_coopmat_local_store(
+                                        dst_b,
+                                        dst_cm,
+                                        dst_mo + m,
+                                        dst_dm,
+                                        dst_oob,
+                                        dst_tot,
+                                        None,
+                                        None,
+                                        tmp_id,
+                                    );
+                                    self.ssa_vars.remove(&tmp_id);
+                                    self.ssa_types.remove(&tmp_id);
+                                    res?;
+                                }
+                                if ops.len() > 2 {
+                                    self.fb.ins().fence();
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
                     let val = self.load_from_ptr(src_ptr, pointee_ty)?;
                     let tmp_id = u32::MAX;
                     self.define_ssa(tmp_id, pointee_ty, val);
                     let res = self.emit_coopmat_local_store(
-                        *dst_b, *dst_cm, *dst_mo, *dst_dm, *dst_oob, *dst_tot, *dst_ei, *dst_dei,
-                        tmp_id,
+                        dst_b, dst_cm, dst_mo, dst_dm, dst_oob, dst_tot, dst_ei, dst_dei, tmp_id,
                     );
                     self.ssa_vars.remove(&tmp_id);
                     self.ssa_types.remove(&tmp_id);
@@ -5239,6 +5290,12 @@ impl<'a> WaveLowerer<'a> {
                     return Ok(());
                 }
                 let val = self.load_from_ptr(src_ptr, pointee_ty)?;
+                if matches!(val, SimdVal::CoopMat { .. }) {
+                    return Err(CompileError::Unsupported(
+                        "OpCopyMemory of cooperative matrix to non-local target is unsupported"
+                            .into(),
+                    ));
+                }
                 let comps = val.as_components();
                 self.emit_store_to_ptr(dst_ptr, &comps)?;
                 if ops.len() > 2 {

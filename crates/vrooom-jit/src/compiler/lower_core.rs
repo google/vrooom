@@ -2977,6 +2977,7 @@ impl<'a> WaveLowerer<'a> {
                     self.alloc_coopmat_storage(1, cm_ty),
                     self.coopmat_info(cm_ty),
                 ) {
+                    let _ = self.emit_coopmat_zero(dst_back, 1, cm_ty);
                     let dst_ptr = self.emit_coopmat_base_ptr(dst_back);
                     let src_ptr = self.emit_coopmat_base_ptr(backing);
                     let em = self.fb.use_var(self.exec_mask_var);
@@ -3993,7 +3994,7 @@ impl<'a> WaveLowerer<'a> {
                 (self.wave_unif_slot, self.wave_unif_ready.get(&id).cloned())
             {
                 let slot_ptr = self.fb.ins().stack_addr(self.ptr_ty, slot, 0);
-                let mf = MemFlagsData::trusted().with_readonly().with_can_move();
+                let mf = MemFlagsData::trusted();
                 let mut vals = Vec::with_capacity(comp_tys.len());
                 for (c, vty) in comp_tys.into_iter().enumerate() {
                     let sty = if vty == types::F32X4 {
@@ -4555,7 +4556,7 @@ fn collect_fconvert_store_only_ids(
     for gv in spv.global_vars.values() {
         val_tys.insert(gv.id, gv.ptr_ty);
     }
-    for &(pid, pty) in &func.params {
+    for &(pty, pid) in &func.params {
         val_tys.insert(pid, pty);
     }
 

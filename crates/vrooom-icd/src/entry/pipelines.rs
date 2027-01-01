@@ -1682,76 +1682,83 @@ impl VrooomDriver {
                         let fp = &env[12..44];
                         let _flags = u32::from_le_bytes(env[44..48].try_into().unwrap());
                         let payload_len =
-                            u64::from_le_bytes(env[48..56].try_into().unwrap()) as usize;
+                            usize::try_from(u64::from_le_bytes(env[48..56].try_into().unwrap()))
+                                .ok();
                         let expected_sha = &env[56..88];
                         if magic == PIPELINE_CACHE_MAGIC
                             && fmt_ver == vrooom_jit::CODE_CACHE_FORMAT_VERSION
                             && fp == expected_fp
-                            && min_sz.checked_add(payload_len) == Some(bytes.len())
+                            && payload_len.and_then(|pl| min_sz.checked_add(pl))
+                                == Some(bytes.len())
                         {
                             let payload = &bytes[min_sz..];
                             let mut hasher = vrooom_jit::Sha256::new();
                             hasher.update(payload);
                             if hasher.finalize() == expected_sha && payload.len() >= 8 {
-                                let key_cnt =
-                                    u64::from_le_bytes(payload[0..8].try_into().unwrap()) as usize;
-                                let key_bytes_opt =
-                                    key_cnt.checked_mul(8).and_then(|b| b.checked_add(8));
-                                if key_cnt <= MAX_PIPELINE_CACHE_KEYS
-                                    && key_bytes_opt.is_some_and(|kb| kb <= payload.len())
+                                let key_cnt_opt = usize::try_from(u64::from_le_bytes(
+                                    payload[0..8].try_into().unwrap(),
+                                ))
+                                .ok();
+                                let key_bytes_opt = key_cnt_opt
+                                    .and_then(|kc| kc.checked_mul(8))
+                                    .and_then(|b| b.checked_add(8));
+                                if let Some(key_cnt) =
+                                    key_cnt_opt.filter(|&kc| kc <= MAX_PIPELINE_CACHE_KEYS)
                                 {
-                                    let mut pos = 8usize;
-                                    {
-                                        let mut keys = cache.keys.lock().unpoisoned();
-                                        for _ in 0..key_cnt {
-                                            let h = u64::from_le_bytes(
-                                                payload[pos..pos + 8].try_into().unwrap(),
-                                            );
-                                            keys.insert(h);
-                                            pos += 8;
-                                        }
-                                    }
-                                    // Under `--features hardened`, NEVER deserialize or load
-                                    // caller-supplied machine code from `pInitialData` (keys only).
-                                    #[cfg(not(feature = "hardened"))]
-                                    if pos + 4 <= payload.len() {
-                                        let stage_cnt = u32::from_le_bytes(
-                                            payload[pos..pos + 4].try_into().unwrap(),
-                                        )
-                                            as usize;
-                                        pos += 4;
-                                        let n_stages =
-                                            stage_cnt.min(crate::device::MAX_PIPELINE_CACHE_STAGES);
-                                        for _ in 0..n_stages {
-                                            if pos + 1 + 32 + 4 > payload.len() {
-                                                break;
+                                    if key_bytes_opt.is_some_and(|kb| kb <= payload.len()) {
+                                        let mut pos = 8usize;
+                                        {
+                                            let mut keys = cache.keys.lock().unpoisoned();
+                                            for _ in 0..key_cnt {
+                                                let h = u64::from_le_bytes(
+                                                    payload[pos..pos + 8].try_into().unwrap(),
+                                                );
+                                                keys.insert(h);
+                                                pos += 8;
                                             }
-                                            let stag = payload[pos];
-                                            pos += 1;
-                                            let mut shash = [0u8; 32];
-                                            shash.copy_from_slice(&payload[pos..pos + 32]);
-                                            pos += 32;
-                                            let blen = u32::from_le_bytes(
+                                        }
+                                        // Under `--features hardened`, NEVER deserialize or load
+                                        // caller-supplied machine code from `pInitialData` (keys only).
+                                        #[cfg(not(feature = "hardened"))]
+                                        if pos + 4 <= payload.len() {
+                                            let stage_cnt = u32::from_le_bytes(
                                                 payload[pos..pos + 4].try_into().unwrap(),
                                             )
                                                 as usize;
                                             pos += 4;
-                                            let Some(end) = pos.checked_add(blen) else {
-                                                break;
-                                            };
-                                            if end > payload.len() {
-                                                break;
-                                            }
-                                            if let Ok(decoded) =
-                                                vrooom_jit::decode_stage(&payload[pos..end])
-                                            {
-                                                if decoded.stage_tag() == stag
-                                                    && decoded.shader_hash == shash
-                                                {
-                                                    cache.insert_stage(Arc::new(decoded));
+                                            let n_stages = stage_cnt
+                                                .min(crate::device::MAX_PIPELINE_CACHE_STAGES);
+                                            for _ in 0..n_stages {
+                                                if pos + 1 + 32 + 4 > payload.len() {
+                                                    break;
                                                 }
+                                                let stag = payload[pos];
+                                                pos += 1;
+                                                let mut shash = [0u8; 32];
+                                                shash.copy_from_slice(&payload[pos..pos + 32]);
+                                                pos += 32;
+                                                let blen = u32::from_le_bytes(
+                                                    payload[pos..pos + 4].try_into().unwrap(),
+                                                )
+                                                    as usize;
+                                                pos += 4;
+                                                let Some(end) = pos.checked_add(blen) else {
+                                                    break;
+                                                };
+                                                if end > payload.len() {
+                                                    break;
+                                                }
+                                                if let Ok(decoded) =
+                                                    vrooom_jit::decode_stage(&payload[pos..end])
+                                                {
+                                                    if decoded.stage_tag() == stag
+                                                        && decoded.shader_hash == shash
+                                                    {
+                                                        cache.insert_stage(Arc::new(decoded));
+                                                    }
+                                                }
+                                                pos = end;
                                             }
-                                            pos = end;
                                         }
                                     }
                                 }
@@ -1954,7 +1961,15 @@ impl VrooomDriver {
             };
             if let Some(src) = src {
                 let src_keys: Vec<u64> = src.keys.lock().unpoisoned().iter().copied().collect();
-                dst.keys.lock().unpoisoned().extend(src_keys);
+                {
+                    let mut dst_keys = dst.keys.lock().unpoisoned();
+                    for k in src_keys {
+                        if dst_keys.len() >= MAX_PIPELINE_CACHE_KEYS {
+                            break;
+                        }
+                        dst_keys.insert(k);
+                    }
+                }
                 #[cfg(not(feature = "hardened"))]
                 {
                     let src_stages: Vec<Arc<vrooom_jit::SerializedCompiledStage>> =
@@ -2246,7 +2261,10 @@ impl VrooomDriver {
                 None
             };
             if let Some(ref cache) = cache_arc {
-                cache.keys.lock().unpoisoned().insert(pipe_hash);
+                let mut keys = cache.keys.lock().unpoisoned();
+                if keys.len() < MAX_PIPELINE_CACHE_KEYS {
+                    keys.insert(pipe_hash);
+                }
             }
             let mut pipes = dev.pools.pipelines.lock().unpoisoned();
             let Some((slot, gen)) = pipes.insert(PipelineState {
@@ -2743,7 +2761,10 @@ impl VrooomDriver {
             };
 
             if let (Some(cache), Some(key)) = (&cache_arc, pipe_hash) {
-                cache.keys.lock().unpoisoned().insert(key);
+                let mut keys = cache.keys.lock().unpoisoned();
+                if keys.len() < MAX_PIPELINE_CACHE_KEYS {
+                    keys.insert(key);
+                }
             }
             let mut pipes = dev.pools.pipelines.lock().unpoisoned();
             let Some((slot, gen)) = pipes.insert(pipe_state) else {

@@ -2921,7 +2921,9 @@ unsafe fn resolve_implicit_wave_lod_simd<S: Simd>(
             let pos = rho2.simd_gt(min_pos_v);
             let safe_rho2 = pos.select(rho2, min_pos_v);
             let base_lambda = pos.select(half_v * fast_log2_pos_simd(simd, safe_rho2), neg_big_v);
-            let lp = (base_lambda + bias_v).max(min_lod_v).min(max_lod_v);
+            let lp = (base_lambda + bias_v)
+                .max_precise(min_lod_v)
+                .min_precise(max_lod_v);
 
             if mag_lin == min_lin {
                 if mag_lin {
@@ -2933,12 +2935,13 @@ unsafe fn resolve_implicit_wave_lod_simd<S: Simd>(
                 lin_bits |= ((ul.to_bitmask() as u16) & mc) << q_base;
             }
 
-            let lod = lp.max(zero_v).min(max_mip_fv);
+            let lod = lp.max_precise(zero_v).min_precise(max_mip_fv);
             if !mip_lin || max_mip_idx == 0 {
-                let m = S::i32s::truncate_from(
-                    (lod + S::f32s::splat(simd, f32::next_down(0.5))).floor(),
-                )
-                .min(max_mip_iv);
+                // Vulkan §16.9.2: nearest mip level = ceil(lod + 0.5) - 1 (half-integers round DOWN).
+                let ceil_p = -(-(lod + half_v)).floor();
+                let m = (S::i32s::truncate_from(ceil_p) - one_i)
+                    .max(S::i32s::splat(simd, 0))
+                    .min(max_mip_iv);
                 m.store_slice(&mut m0_buf[q_base..q_base + w]);
                 m.store_slice(&mut m1_buf[q_base..q_base + w]);
             } else {

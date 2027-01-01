@@ -36,8 +36,10 @@ use crate::coopmat::{
     COOPMAT_UNOP_UTOF,
 };
 
-/// Maximum cumulative stack/spill bytes reserved for cooperative matrices per shader (1 MiB).
+/// Maximum cumulative spill bytes reserved for cooperative matrices in barrier/coroutine shaders (1 MiB).
 const MAX_COOPMAT_STORAGE_BYTES: u32 = 1024 * 1024;
+/// Maximum cumulative stack-slot bytes reserved for cooperative matrices in non-barrier shaders (256 KiB).
+const MAX_COOPMAT_STACK_BYTES: u32 = 256 * 1024;
 
 #[derive(Copy, Clone, Debug)]
 pub(super) struct CoopMatInfo {
@@ -51,6 +53,9 @@ pub(super) struct CoopMatInfo {
 
 impl<'a> WaveLowerer<'a> {
     pub(super) fn coopmat_info(&self, ty_id: u32) -> Option<CoopMatInfo> {
+        if self.stage != CompileStage::Compute {
+            return None;
+        }
         let Some(SpirvType::CooperativeMatrixKHR {
             elem_ty,
             scope,
@@ -147,14 +152,17 @@ impl<'a> WaveLowerer<'a> {
             .checked_add(15)
             .map(|v| v & !15)
             .ok_or_else(|| CompileError::OutOfMemory("coopmat storage size overflow".into()))?;
+        let storage_cap = if self.has_barrier_coroutine {
+            MAX_COOPMAT_STORAGE_BYTES
+        } else {
+            MAX_COOPMAT_STACK_BYTES
+        };
         let next_cm = self
             .coopmat_storage_bytes
             .checked_add(aligned_bytes)
-            .filter(|&tot| tot <= MAX_COOPMAT_STORAGE_BYTES)
+            .filter(|&tot| tot <= storage_cap)
             .ok_or_else(|| {
-                CompileError::OutOfMemory(
-                    "cooperative matrix storage exceeds 1 MiB shader cap".into(),
-                )
+                CompileError::OutOfMemory("cooperative matrix storage exceeds shader cap".into())
             })?;
         self.coopmat_storage_bytes = next_cm;
 
@@ -911,6 +919,48 @@ impl<'a> WaveLowerer<'a> {
         let pointee_stride_bytes =
             ptr_ty_stride.unwrap_or_else(|| self.spv.type_byte_size(pointee_ty).max(1)) as u64;
 
+        let stride_lanes_opt: Option<[Value; 4]> = if let Some(sid) = stride_id_opt {
+            let sv = self.eval_val(sid)?;
+            let lanes = match sv {
+                SimdVal::Scalar(v) => {
+                    let vty = self.fb.func.dfg.value_type(v);
+                    if vty == types::I64 {
+                        [v; 4]
+                    } else if vty == types::I32X4 {
+                        core::array::from_fn(|lane| {
+                            let s32 = self.fb.ins().extractlane(v, lane as u8);
+                            self.fb.ins().uextend(types::I64, s32)
+                        })
+                    } else {
+                        return Err(CompileError::Unsupported(format!(
+                            "invalid cooperative matrix stride type {vty}"
+                        )));
+                    }
+                }
+                SimdVal::Vector(vs)
+                    if vs.len() == 4
+                        && vs
+                            .iter()
+                            .all(|&v| self.fb.func.dfg.value_type(v) == types::I64) =>
+                {
+                    [vs[0], vs[1], vs[2], vs[3]]
+                }
+                SimdVal::Vector(vs)
+                    if vs.len() == 1 && self.fb.func.dfg.value_type(vs[0]) == types::I64 =>
+                {
+                    [vs[0]; 4]
+                }
+                _ => {
+                    return Err(CompileError::Unsupported(
+                        "invalid cooperative matrix stride operand".into(),
+                    ));
+                }
+            };
+            Some(lanes)
+        } else {
+            None
+        };
+
         let (addrs, bounds_opt) = self.emit_ptr_to_raw_addrs_and_bounds(&ptr)?;
         // Pick lane 0 (uniform per spec), or first active lane if lane 0 is masked off.
         let em = self.fb.use_var(self.exec_mask_var);
@@ -922,49 +972,36 @@ impl<'a> WaveLowerer<'a> {
         let mut sel_addr = addrs[0];
         let mut sel_lo = bases[0];
         let mut sel_hi = ends[0];
+        let mut sel_stride = stride_lanes_opt.map(|l| l[0]);
         for lane in (1..4u8).rev() {
             let ml = self.fb.ins().extractlane(em, lane);
             let on = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ml, 0);
             sel_addr = self.fb.ins().select(on, addrs[lane as usize], sel_addr);
             sel_lo = self.fb.ins().select(on, bases[lane as usize], sel_lo);
             sel_hi = self.fb.ins().select(on, ends[lane as usize], sel_hi);
+            if let (Some(lanes), Some(cur_s)) = (stride_lanes_opt, sel_stride) {
+                sel_stride = Some(self.fb.ins().select(on, lanes[lane as usize], cur_s));
+            }
         }
         let m0 = self.fb.ins().extractlane(em, 0);
         let on0 = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m0, 0);
         sel_addr = self.fb.ins().select(on0, addrs[0], sel_addr);
         sel_lo = self.fb.ins().select(on0, bases[0], sel_lo);
         sel_hi = self.fb.ins().select(on0, ends[0], sel_hi);
+        if let (Some(lanes), Some(cur_s)) = (stride_lanes_opt, sel_stride) {
+            sel_stride = Some(self.fb.ins().select(on0, lanes[0], cur_s));
+        }
 
-        let stride_bytes = if let Some(sid) = stride_id_opt {
-            let sv = self.eval_val(sid)?;
-            let stride_u64 = match sv {
-                SimdVal::Scalar(v) => {
-                    let vty = self.fb.func.dfg.value_type(v);
-                    if vty == types::I64 {
-                        v
-                    } else {
-                        let s32 = self.fb.ins().extractlane(v, 0);
-                        self.fb.ins().uextend(types::I64, s32)
-                    }
-                }
-                SimdVal::Vector(vs) if !vs.is_empty() => {
-                    let vty = self.fb.func.dfg.value_type(vs[0]);
-                    if vty == types::I64 {
-                        vs[0]
-                    } else {
-                        let s32 = self.fb.ins().extractlane(vs[0], 0);
-                        self.fb.ins().uextend(types::I64, s32)
-                    }
-                }
-                _ => {
-                    return Err(CompileError::Unsupported(
-                        "invalid cooperative matrix stride operand".into(),
-                    ));
-                }
-            };
-            self.fb
+        let stride_bytes = if let Some(stride_u64) = sel_stride {
+            let scale_v = self
+                .fb
                 .ins()
-                .imul_imm_u(stride_u64, pointee_stride_bytes as i64)
+                .iconst(types::I64, pointee_stride_bytes as i64);
+            let prod_lo = self.fb.ins().imul(stride_u64, scale_v);
+            let prod_hi = self.fb.ins().umulhi(stride_u64, scale_v);
+            let overflow = self.fb.ins().icmp_imm_u(IntCC::NotEqual, prod_hi, 0);
+            let sentinel = self.fb.ins().iconst(types::I64, -1i64);
+            self.fb.ins().select(overflow, sentinel, prod_lo)
         } else {
             self.fb
                 .ins()
@@ -1335,7 +1372,7 @@ impl<'a> WaveLowerer<'a> {
             Some(0) => false,
             _ => self.rounding_mode_rtz_16,
         };
-        let unop_tag = match op {
+        let base_tag = match op {
             Op::FNegate => COOPMAT_UNOP_FNEG,
             Op::SNegate => COOPMAT_UNOP_SNEG,
             Op::FConvert => {
@@ -1357,6 +1394,11 @@ impl<'a> WaveLowerer<'a> {
                     "unsupported cooperative matrix unary op {op:?}"
                 )));
             }
+        };
+        let unop_tag = if rtz_16 && matches!(op, Op::FConvert | Op::ConvertSToF | Op::ConvertUToF) {
+            base_tag | 0x1_0000
+        } else {
+            base_tag
         };
         let dst_backing = self.alloc_coopmat_storage(1, res_ty)?;
         let dst_ptr = self.emit_coopmat_base_ptr(dst_backing);

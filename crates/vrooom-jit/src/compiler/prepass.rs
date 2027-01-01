@@ -2775,6 +2775,8 @@ pub(super) fn callee_is_side_effect_free(
                     }
                 }
                 Op::CopyMemorySized
+                | Op::CooperativeMatrixStoreKHR
+                | Op::CooperativeMatrixMulAddKHR
                 | Op::DemoteToHelperInvocation
                 | Op::EmitVertex
                 | Op::EndPrimitive
@@ -2885,6 +2887,7 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
         match inst.op {
             Op::CopyMemory
             | Op::CopyMemorySized
+            | Op::CooperativeMatrixStoreKHR
             | Op::DemoteToHelperInvocation
             | Op::ImageWrite
             | Op::AtomicLoad
@@ -3517,6 +3520,7 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                     // to compile), so unlike `OpStore` it needs no pointer provenance.
                     Op::ImageWrite
                     | Op::CopyMemorySized
+                    | Op::CooperativeMatrixStoreKHR
                     | Op::AtomicLoad
                     | Op::AtomicStore
                     | Op::AtomicExchange
@@ -4198,6 +4202,24 @@ fn detect_fast_color_source(
     let mut local_vals: HashMap<u32, Vec<FastScalar>> = HashMap::new();
     let mut output_stores = 0usize;
     let mut stored_rgba: Option<[FastScalar; 4]> = None;
+
+    for lv in &f.local_vars {
+        if lv.storage_class == StorageClass::Function
+            && f32_elem_count(spv, lv.pointee_ty).is_some()
+        {
+            if let Some(init_id) = lv.initializer {
+                let init_v = eval_const_f32s(spv, init_id)?;
+                local_vals.insert(lv.id, init_v);
+            }
+            ptrs.insert(
+                lv.id,
+                FastPtr::LocalFuncVar {
+                    var_id: lv.id,
+                    ty_id: lv.pointee_ty,
+                },
+            );
+        }
+    }
 
     let resolve_val = |id: u32, vals: &HashMap<u32, Vec<FastScalar>>| -> Option<Vec<FastScalar>> {
         if let Some(v) = vals.get(&id) {
@@ -5843,6 +5865,84 @@ fn func_own_body_is_pure(spv: &SpirvModule, func: &SpirvFunction) -> bool {
     true
 }
 
+/// Transitively verifies that `func_id` and every function reachable through `OpFunctionCall`
+/// satisfies [`func_own_body_is_pure`] without recursion/cycles.
+fn func_is_transitively_pure(spv: &SpirvModule, func_id: u32) -> bool {
+    fn dfs(
+        spv: &SpirvModule,
+        fid: u32,
+        visiting: &mut HashSet<u32>,
+        verified: &mut HashSet<u32>,
+    ) -> bool {
+        if verified.contains(&fid) {
+            return true;
+        }
+        if !visiting.insert(fid) {
+            return false;
+        }
+        let Some(f) = spv.functions.get(&fid) else {
+            return false;
+        };
+        if !func_own_body_is_pure(spv, f) {
+            return false;
+        }
+        for blk in &f.blocks {
+            for inst in &blk.instructions {
+                if inst.op == Op::FunctionCall {
+                    let Some(&cid) = inst.operands.get(2) else {
+                        return false;
+                    };
+                    if !dfs(spv, cid, visiting, verified) {
+                        return false;
+                    }
+                }
+            }
+        }
+        visiting.remove(&fid);
+        verified.insert(fid);
+        true
+    }
+    let mut visiting = HashSet::new();
+    let mut verified = HashSet::new();
+    dfs(spv, func_id, &mut visiting, &mut verified)
+}
+
+/// Returns `true` if `func_id` (or any transitively called callee) can execute `OpKill`,
+/// `OpTerminateInvocation`, or `OpDemoteToHelperInvocation`.
+pub(super) fn func_can_kill_or_demote(spv: &SpirvModule, func_id: u32) -> bool {
+    let mut stack = vec![func_id];
+    let mut seen = HashSet::new();
+    while let Some(fid) = stack.pop() {
+        if !seen.insert(fid) {
+            continue;
+        }
+        let Some(f) = spv.functions.get(&fid) else {
+            return true;
+        };
+        for blk in &f.blocks {
+            if matches!(blk.terminator, BlockTerminator::Kill) {
+                return true;
+            }
+            for inst in &blk.instructions {
+                match inst.op {
+                    Op::Kill | Op::TerminateInvocation | Op::DemoteToHelperInvocation => {
+                        return true;
+                    }
+                    Op::FunctionCall => {
+                        if let Some(&cid) = inst.operands.get(2) {
+                            stack.push(cid);
+                        } else {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Analyze parameter ABI + pointer-param write flags for a pure candidate function.
 /// Returns `None` if parameters or return type exceed the `CallConv::Tail` SIMD4 ABI envelope
 /// or if a pointer parameter is used in an unrecognized way.
@@ -6728,8 +6828,9 @@ fn analyze_func_uniformity_inner(
                     .get(&gv.pointee_ty)
                     .is_some_and(|d| d.buffer_block);
                 if is_ssbo {
-                    let nw = spv.is_var_non_writable(gv.id)
-                        || (!shader_has_mem_writes && !has_barrier_coroutine);
+                    let nw = !shader_has_mem_writes
+                        && !has_barrier_coroutine
+                        && !spv.is_var_coherent_or_volatile(gv.id);
                     if nw {
                         out.ro_ssbo_ptrs.insert(gv.id);
                     }
@@ -6752,8 +6853,9 @@ fn analyze_func_uniformity_inner(
                 }
             }
             StorageClass::StorageBuffer => {
-                let nw = spv.is_var_non_writable(gv.id)
-                    || (!shader_has_mem_writes && !has_barrier_coroutine);
+                let nw = !shader_has_mem_writes
+                    && !has_barrier_coroutine
+                    && !spv.is_var_coherent_or_volatile(gv.id);
                 if nw {
                     out.ro_ssbo_ptrs.insert(gv.id);
                 }
@@ -6907,6 +7009,47 @@ fn analyze_func_uniformity_inner(
         res
     };
 
+    let bfs_stopping_at_set = |starts: &[u32], stops: &HashSet<u32>| -> Vec<u32> {
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut stack: Vec<u32> = starts
+            .iter()
+            .copied()
+            .filter(|s| !stops.contains(s))
+            .collect();
+        let mut res = Vec::new();
+        let mut tgts = Vec::new();
+        while let Some(lbl) = stack.pop() {
+            if stops.contains(&lbl) || !seen.insert(lbl) {
+                continue;
+            }
+            res.push(lbl);
+            if let Some(&b) = blocks_by_label.get(&lbl) {
+                spirv_terminator_targets(&b.terminator, &mut tgts);
+                for &t in &tgts {
+                    if !stops.contains(&t) && !seen.contains(&t) {
+                        stack.push(t);
+                    }
+                }
+            }
+        }
+        res
+    };
+
+    let block_has_direct_exit = |b: &SpirvBlock| -> bool {
+        matches!(
+            b.terminator,
+            BlockTerminator::Kill | BlockTerminator::Return | BlockTerminator::ReturnValue(_)
+        ) || b.instructions.iter().any(|i| {
+            matches!(
+                i.op,
+                Op::Kill | Op::TerminateInvocation | Op::DemoteToHelperInvocation
+            ) || (i.op == Op::FunctionCall
+                && i.operands
+                    .get(2)
+                    .is_none_or(|&cid| func_can_kill_or_demote(spv, cid)))
+        })
+    };
+
     struct SelRegion {
         hdr: u32,
         merge: u32,
@@ -6941,21 +7084,9 @@ fn analyze_func_uniformity_inner(
                     .iter()
                     .copied()
                     .filter(|lbl| {
-                        blocks_by_label.get(lbl).is_some_and(|b| {
-                            matches!(
-                                b.terminator,
-                                BlockTerminator::Kill
-                                    | BlockTerminator::Return
-                                    | BlockTerminator::ReturnValue(_)
-                            ) || b.instructions.iter().any(|i| {
-                                matches!(
-                                    i.op,
-                                    Op::Kill
-                                        | Op::TerminateInvocation
-                                        | Op::DemoteToHelperInvocation
-                                )
-                            })
-                        })
+                        blocks_by_label
+                            .get(lbl)
+                            .is_some_and(|b| block_has_direct_exit(b))
                     })
                     .collect();
                 let post_blocks = if exit_blocks.is_empty() {
@@ -6981,21 +7112,9 @@ fn analyze_func_uniformity_inner(
                     .iter()
                     .copied()
                     .filter(|lbl| {
-                        blocks_by_label.get(lbl).is_some_and(|b| {
-                            matches!(
-                                b.terminator,
-                                BlockTerminator::Kill
-                                    | BlockTerminator::Return
-                                    | BlockTerminator::ReturnValue(_)
-                            ) || b.instructions.iter().any(|i| {
-                                matches!(
-                                    i.op,
-                                    Op::Kill
-                                        | Op::TerminateInvocation
-                                        | Op::DemoteToHelperInvocation
-                                )
-                            })
-                        })
+                        blocks_by_label
+                            .get(lbl)
+                            .is_some_and(|b| block_has_direct_exit(b))
                     })
                     .collect();
                 let post_blocks = if exit_blocks.is_empty() {
@@ -7013,6 +7132,72 @@ fn analyze_func_uniformity_inner(
                 });
             }
             None => {}
+        }
+    }
+
+    // Refine Selection regions for mid-arm early exits to enclosing Selection/Loop boundaries
+    // (e.g. `if (divergent) break;` inside a uniform `switch` case or enclosing loop): trim
+    // `sr.blocks` at outer stops and record blocks targeting outer stops in `sr.exit_blocks` so
+    // the remainder of the case/body after `sr.merge` inherits the divergent control-flow mask.
+    let sel_meta: Vec<(u32, u32, HashSet<u32>)> = sel_regions
+        .iter()
+        .map(|s| (s.hdr, s.merge, s.blocks.iter().copied().collect()))
+        .collect();
+    let loop_meta: Vec<(u32, u32, u32, HashSet<u32>)> = loop_regions
+        .iter()
+        .map(|l| (l.hdr, l.merge, l.cont, l.blocks.iter().copied().collect()))
+        .collect();
+    for sr in &mut sel_regions {
+        let mut outer_stops: HashSet<u32> = HashSet::new();
+        for (ohdr, omerge, oblocks) in &sel_meta {
+            if *ohdr != sr.hdr && *omerge != sr.merge && oblocks.contains(&sr.hdr) {
+                outer_stops.insert(*omerge);
+            }
+        }
+        for (lhdr, lmerge, lcont, lblocks) in &loop_meta {
+            if *lhdr != sr.hdr && lblocks.contains(&sr.hdr) {
+                if *lmerge != sr.merge {
+                    outer_stops.insert(*lmerge);
+                }
+                if *lcont != sr.merge {
+                    outer_stops.insert(*lcont);
+                }
+            }
+        }
+        if !outer_stops.is_empty() {
+            if let Some(&hdr_b) = blocks_by_label.get(&sr.hdr) {
+                let mut all_stops = outer_stops.clone();
+                all_stops.insert(sr.merge);
+                spirv_terminator_targets(&hdr_b.terminator, &mut tgts);
+                sr.blocks = bfs_stopping_at_set(&tgts, &all_stops);
+                let mut has_direct_exit = false;
+                let mut has_outer_jump = false;
+                let mut exits = Vec::new();
+                for &lbl in &sr.blocks {
+                    if let Some(&b) = blocks_by_label.get(&lbl) {
+                        let direct = block_has_direct_exit(b);
+                        spirv_terminator_targets(&b.terminator, &mut tgts);
+                        let jumps_out = tgts.iter().any(|t| outer_stops.contains(t));
+                        if direct {
+                            has_direct_exit = true;
+                        }
+                        if jumps_out {
+                            has_outer_jump = true;
+                        }
+                        if direct || jumps_out {
+                            exits.push(lbl);
+                        }
+                    }
+                }
+                sr.exit_blocks = exits;
+                if has_direct_exit {
+                    sr.post_blocks = bfs_stopping_at(&[sr.merge], u32::MAX);
+                } else if has_outer_jump {
+                    sr.post_blocks = bfs_stopping_at_set(&[sr.merge], &outer_stops);
+                } else {
+                    sr.post_blocks.clear();
+                }
+            }
         }
     }
 
@@ -7108,17 +7293,7 @@ fn analyze_func_uniformity_inner(
                         _ => {}
                     }
                 }
-                if matches!(
-                    b.terminator,
-                    BlockTerminator::Kill
-                        | BlockTerminator::Return
-                        | BlockTerminator::ReturnValue(_)
-                ) || b.instructions.iter().any(|i| {
-                    matches!(
-                        i.op,
-                        Op::Kill | Op::TerminateInvocation | Op::DemoteToHelperInvocation
-                    )
-                }) {
+                if block_has_direct_exit(b) {
                     loop_u = loop_u.max(b_cf);
                 }
             }
@@ -7437,7 +7612,7 @@ fn analyze_func_uniformity_inner(
                                         if non_writable {
                                             unif
                                         } else {
-                                            unif.max(Uniformity::Strip)
+                                            unif.max(Uniformity::Strip).max(b_cf)
                                         }
                                     } else {
                                         Uniformity::Divergent
@@ -7569,7 +7744,7 @@ fn analyze_func_uniformity_inner(
                                 .entry(cid)
                                 .or_insert_with(|| {
                                     let callee = spv.functions.get(&cid)?;
-                                    if !func_own_body_is_pure(spv, callee) {
+                                    if !func_is_transitively_pure(spv, cid) {
                                         return None;
                                     }
                                     let empty = HashMap::new();
@@ -7588,6 +7763,20 @@ fn analyze_func_uniformity_inner(
                                 })
                                 .clone()
                         };
+
+                        if param_written_opt.is_none() {
+                            for gv in spv.global_vars.values() {
+                                if gv.storage_class == StorageClass::Private {
+                                    let entry = local_var_unif
+                                        .entry(gv.id)
+                                        .or_insert(Uniformity::Divergent);
+                                    if *entry != Uniformity::Divergent {
+                                        *entry = Uniformity::Divergent;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
 
                         let mut arg_unifs = Vec::with_capacity(arg_ids.len());
                         let mut unknown_ptr_arg = false;
@@ -7794,7 +7983,7 @@ fn analyze_func_uniformity_inner(
                         let u = if spv.decorations.get(&rid).is_some_and(|d| d.non_uniform) {
                             Uniformity::Divergent
                         } else {
-                            Uniformity::Strip
+                            Uniformity::Strip.max(b_cf)
                         };
                         let e = vals.entry(rid).or_insert(Uniformity::Wave);
                         if u > *e {
@@ -7815,7 +8004,7 @@ fn analyze_func_uniformity_inner(
                             && idx_u <= Uniformity::Strip
                             && !spv.decorations.get(&rid).is_some_and(|d| d.non_uniform)
                         {
-                            Uniformity::Strip
+                            Uniformity::Strip.max(b_cf)
                         } else {
                             Uniformity::Divergent
                         };
@@ -7848,7 +8037,7 @@ fn analyze_func_uniformity_inner(
                         let u = if is_reduce
                             && !spv.decorations.get(&rid).is_some_and(|d| d.non_uniform)
                         {
-                            Uniformity::Strip
+                            Uniformity::Strip.max(b_cf)
                         } else {
                             Uniformity::Divergent
                         };
@@ -8145,6 +8334,7 @@ pub(super) fn plan_wave_uniform_hoist(
         match inst.op {
             Op::CopyMemory
             | Op::CopyMemorySized
+            | Op::CooperativeMatrixStoreKHR
             | Op::Kill
             | Op::TerminateInvocation
             | Op::DemoteToHelperInvocation
@@ -8216,10 +8406,7 @@ pub(super) fn plan_wave_uniform_hoist(
                 if let Some((rt, rid)) = inst.result_pair() {
                     if func_unif.get(rid) == Uniformity::Wave {
                         let is_pure_callee = outlined_plan.specs.contains_key(&cid)
-                            || spv
-                                .functions
-                                .get(&cid)
-                                .is_some_and(|cf| func_own_body_is_pure(spv, cf));
+                            || func_is_transitively_pure(spv, cid);
                         if is_pure_callee {
                             let mut comps = Vec::new();
                             if spirv_pure_simd4_components(spv, rt, 0, 16, &mut comps)
@@ -8334,6 +8521,9 @@ pub(super) fn plan_wave_uniform_hoist(
                         | Op::ImageGather
                         | Op::ImageDrefGather
                         | Op::ImageQueryLod
+                        | Op::CooperativeMatrixLoadKHR
+                        | Op::CooperativeMatrixStoreKHR
+                        | Op::CooperativeMatrixMulAddKHR
                 )
             {
                 slice_ok = false;

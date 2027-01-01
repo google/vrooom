@@ -3982,7 +3982,10 @@ mod tests {
         };
         unsafe { VrooomDriver::get_physical_device_properties2(pd, &mut p2) };
         let min_align = emh_props.minImportedHostPointerAlignment as usize;
+        #[cfg(not(feature = "hardened"))]
         assert!(min_align >= 4096 && min_align.is_power_of_two());
+        #[cfg(feature = "hardened")]
+        assert_eq!(min_align, 0);
 
         // External buffer properties for HOST_ALLOCATION_BIT_EXT.
         let eb_info = sys::VkPhysicalDeviceExternalBufferInfo {
@@ -4047,7 +4050,7 @@ mod tests {
         );
 
         // Allocate a page-aligned host mapping owned by the caller.
-        let alloc_bytes = min_align * 2;
+        let alloc_bytes = vrooom_jit::host_page_size().max(4096) * 2;
         let host_raw = unsafe {
             libc::mmap(
                 core::ptr::null_mut(),

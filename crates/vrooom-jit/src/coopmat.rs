@@ -779,6 +779,39 @@ unsafe fn write_elem_bits(ptr: *mut u8, idx: usize, kind: u32, bits: u32, rtz_16
     }
 }
 
+/// Convert `f64` directly to IEEE-754 binary16 bits using round-toward-zero (RTZ),
+/// avoiding double rounding through `f32` and clamping finite overflow to `±65504.0` (`0x7BFF`).
+#[inline]
+fn f64_to_f16_rtz_bits(v: f64) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 48) & 0x8000) as u16;
+    let exp = ((bits >> 52) & 0x7FF) as i32;
+    let mant = bits & 0x000F_FFFF_FFFF_FFFF;
+    if exp == 0x7FF {
+        return if mant != 0 {
+            sign | 0x7E00 | ((mant >> 42) as u16)
+        } else {
+            sign | 0x7C00
+        };
+    }
+    let unbiased = exp - 1023;
+    if unbiased > 15 {
+        return sign | 0x7BFF;
+    }
+    if unbiased < -24 {
+        return sign;
+    }
+    if unbiased < -14 {
+        let shift = (-14 - unbiased) as u32;
+        let full_mant = mant | (1u64 << 52);
+        let hmant = full_mant >> (42 + shift);
+        return sign | (hmant as u16);
+    }
+    let hexp = (unbiased + 15) as u32;
+    let hmant = mant >> 42;
+    sign | ((hexp << 10) as u16) | (hmant as u16)
+}
+
 /// Element-wise unary op & conversion helper on strip coopmat buffers (`4 * elems_per_lane`).
 pub extern "C" fn vrooom_coopmat_ewise_unop(
     dst_ptr: *mut u8,
@@ -792,7 +825,8 @@ pub extern "C" fn vrooom_coopmat_ewise_unop(
         return;
     }
     let total = (elems_per_lane as usize).min(64) * 4;
-    if op == COOPMAT_UNOP_BITCAST {
+    let op_code = op & 0xFFFF;
+    if op_code == COOPMAT_UNOP_BITCAST {
         let sb = elem_bytes_for_kind(src_kind);
         let db = elem_bytes_for_kind(dst_kind);
         if sb == db {
@@ -802,11 +836,11 @@ pub extern "C" fn vrooom_coopmat_ewise_unop(
             return;
         }
     }
-    let rtz_16 = op == COOPMAT_UNOP_FCONVERT_RTZ;
+    let rtz_16 = (op & 0x1_0000) != 0 || op_code == COOPMAT_UNOP_FCONVERT_RTZ;
     for i in 0..total {
         unsafe {
             let s = read_elem_bits(src_ptr, i, src_kind);
-            let out_bits: u32 = match op {
+            let out_bits: u32 = match op_code {
                 COOPMAT_UNOP_FNEG => {
                     if src_kind == COOPMAT_ELEM_F16 && dst_kind == COOPMAT_ELEM_F16 {
                         let h = (src_ptr as *const u16).add(i).read_unaligned() ^ 0x8000;
@@ -833,6 +867,11 @@ pub extern "C" fn vrooom_coopmat_ewise_unop(
                         COOPMAT_ELEM_I8 | COOPMAT_ELEM_U8 => (s as i8) as i32,
                         _ => s as i32,
                     };
+                    if rtz_16 && dst_kind == COOPMAT_ELEM_F16 {
+                        let h = f64_to_f16_rtz_bits(sv as f64);
+                        (dst_ptr as *mut u16).add(i).write_unaligned(h);
+                        continue;
+                    }
                     (sv as f32).to_bits()
                 }
                 COOPMAT_UNOP_UTOF => {
@@ -840,6 +879,11 @@ pub extern "C" fn vrooom_coopmat_ewise_unop(
                         COOPMAT_ELEM_I8 | COOPMAT_ELEM_U8 => s & 0xFF,
                         _ => s,
                     };
+                    if rtz_16 && dst_kind == COOPMAT_ELEM_F16 {
+                        let h = f64_to_f16_rtz_bits(uv as f64);
+                        (dst_ptr as *mut u16).add(i).write_unaligned(h);
+                        continue;
+                    }
                     (uv as f32).to_bits()
                 }
                 COOPMAT_UNOP_FTOS => {
@@ -901,8 +945,26 @@ pub extern "C" fn vrooom_coopmat_ewise_binop(
                     read_elem_bits(b_ptr, idx, elem_kind)
                 };
                 let res: u32 = match op {
-                    COOPMAT_BINOP_FADD => (f32::from_bits(av) + f32::from_bits(bv)).to_bits(),
-                    COOPMAT_BINOP_FSUB => (f32::from_bits(av) - f32::from_bits(bv)).to_bits(),
+                    COOPMAT_BINOP_FADD => {
+                        if rtz && elem_kind == COOPMAT_ELEM_F16 {
+                            let h = f64_to_f16_rtz_bits(
+                                (f32::from_bits(av) as f64) + (f32::from_bits(bv) as f64),
+                            );
+                            (dst_ptr as *mut u16).add(idx).write_unaligned(h);
+                            continue;
+                        }
+                        (f32::from_bits(av) + f32::from_bits(bv)).to_bits()
+                    }
+                    COOPMAT_BINOP_FSUB => {
+                        if rtz && elem_kind == COOPMAT_ELEM_F16 {
+                            let h = f64_to_f16_rtz_bits(
+                                (f32::from_bits(av) as f64) - (f32::from_bits(bv) as f64),
+                            );
+                            (dst_ptr as *mut u16).add(idx).write_unaligned(h);
+                            continue;
+                        }
+                        (f32::from_bits(av) - f32::from_bits(bv)).to_bits()
+                    }
                     COOPMAT_BINOP_FMUL => (f32::from_bits(av) * f32::from_bits(bv)).to_bits(),
                     COOPMAT_BINOP_FDIV => (f32::from_bits(av) / f32::from_bits(bv)).to_bits(),
                     COOPMAT_BINOP_IADD => av.wrapping_add(bv),

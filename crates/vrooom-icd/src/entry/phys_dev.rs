@@ -30,6 +30,7 @@ use crate::*;
 
 /// Minimum required alignment for `VK_EXT_external_memory_host` imported pointers/sizes.
 /// Always a power of two `>= 4096` and aligned to the host OS page size.
+#[cfg(not(feature = "hardened"))]
 #[inline]
 pub(crate) fn min_imported_host_pointer_alignment() -> u64 {
     (vrooom_jit::host_page_size().max(4096)) as u64
@@ -2291,9 +2292,12 @@ impl VrooomDriver {
                 m4.maxBufferSize = host_max_allocation_size();
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT => {
-                let emh =
+                let _emh =
                     zero_out_struct::<sys::VkPhysicalDeviceExternalMemoryHostPropertiesEXT>(node);
-                emh.minImportedHostPointerAlignment = min_imported_host_pointer_alignment();
+                #[cfg(not(feature = "hardened"))]
+                {
+                    _emh.minImportedHostPointerAlignment = min_imported_host_pointer_alignment();
+                }
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR => {
                 let cm =

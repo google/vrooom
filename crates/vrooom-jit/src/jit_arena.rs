@@ -600,21 +600,37 @@ pub(crate) fn record_perf_map_symbol(addr: *const u8, size: usize, name: &str) {
     ))]
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
         if !perf_map_enabled() || addr.is_null() || size == 0 {
             return;
         }
         static PERF_MAP_FILE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
         let lock = PERF_MAP_FILE.get_or_init(|| {
-            let path = format!("/tmp/perf-{}.map", std::process::id());
+            #[cfg(target_os = "android")]
+            let dir = "/data/local/tmp";
+            #[cfg(not(target_os = "android"))]
+            let dir = "/tmp";
+            let path = format!("{dir}/perf-{}.map", std::process::id());
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .mode(0o600)
                 .open(path)
-                .ok();
+                .ok()
+                .and_then(|f| {
+                    let meta = f.metadata().ok()?;
+                    let euid = unsafe { libc::geteuid() };
+                    if meta.file_type().is_file()
+                        && meta.uid() == euid
+                        && (meta.mode() & 0o077) == 0
+                    {
+                        Some(f)
+                    } else {
+                        None
+                    }
+                });
             Mutex::new(file)
         });
         let Ok(mut guard) = lock.lock() else {
@@ -645,8 +661,8 @@ fn aarch64_clear_icache(ptr: *const u8, len: usize) {
         core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
     }
     // CTR_EL0.DminLine = bits [19:16], IminLine = bits [3:0] (log2 of words -> 4 << n bytes).
-    let dline = (4usize << ((ctr >> 16) & 0xF)).max(16);
-    let iline = (4usize << (ctr & 0xF)).max(16);
+    let dline = (4usize << ((ctr >> 16) & 0xF)).max(4);
+    let iline = (4usize << (ctr & 0xF)).max(4);
     let start = ptr as usize;
     let end = start.saturating_add(len);
 
@@ -1224,6 +1240,7 @@ impl JitArenaPool {
         self.reclaim_retired();
     }
 
+    #[cfg(not(feature = "hardened"))]
     pub(crate) fn record_pipeline_cache_relink(&self) {
         self.pipeline_cache_relinks.fetch_add(1, Ordering::Relaxed);
     }
