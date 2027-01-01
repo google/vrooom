@@ -1003,6 +1003,7 @@ pub struct JitArenaStats {
     pub total_unmapped_slabs: u64,
     pub shader_cache_hits: u64,
     pub shader_cache_misses: u64,
+    pub pipeline_cache_relinks: u64,
 }
 
 struct StageShaderCache<T> {
@@ -1100,6 +1101,7 @@ pub struct JitArenaPool {
     allocated_bytes: [AtomicUsize; 3],
     shader_cache_hits: AtomicU64,
     shader_cache_misses: AtomicU64,
+    pipeline_cache_relinks: AtomicU64,
 }
 
 impl JitArenaPool {
@@ -1130,6 +1132,7 @@ impl JitArenaPool {
             ],
             shader_cache_hits: AtomicU64::new(0),
             shader_cache_misses: AtomicU64::new(0),
+            pipeline_cache_relinks: AtomicU64::new(0),
         })
     }
 
@@ -1221,6 +1224,10 @@ impl JitArenaPool {
         self.reclaim_retired();
     }
 
+    pub(crate) fn record_pipeline_cache_relink(&self) {
+        self.pipeline_cache_relinks.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn stats(&self) -> JitArenaStats {
         let mut s = JitArenaStats {
             exec_allocated_bytes: self.allocated_bytes[0].load(Ordering::Relaxed),
@@ -1228,6 +1235,7 @@ impl JitArenaPool {
             writable_allocated_bytes: self.allocated_bytes[2].load(Ordering::Relaxed),
             shader_cache_hits: self.shader_cache_hits.load(Ordering::Relaxed),
             shader_cache_misses: self.shader_cache_misses.load(Ordering::Relaxed),
+            pipeline_cache_relinks: self.pipeline_cache_relinks.load(Ordering::Relaxed),
             ..JitArenaStats::default()
         };
         for m in &self.kinds {

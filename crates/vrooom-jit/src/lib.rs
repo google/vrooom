@@ -16,6 +16,7 @@
 //! supporting Compute (including variable subgroup sizes `4/8/16/32/64`), Vertex,
 //! Geometry, and Pull-Model Fragment shaders.
 
+pub mod code_cache;
 pub mod compiler;
 pub mod jit_arena;
 pub mod rt;
@@ -24,19 +25,27 @@ pub mod sampler_jit;
 
 pub use vrooom_tex::{astc, bc, etc2, hist, shared_cache, texture, ycbcr};
 
+pub use code_cache::{
+    code_cache_fingerprint, decode_stage, encode_stage, pipeline_cache_uuid, relink_compute_shader,
+    relink_fragment_shader, relink_geometry_shader, relink_vertex_shader, CodeCacheError,
+    SerializedCompiledStage, CODE_CACHE_ABI_VERSION, CODE_CACHE_FORMAT_VERSION,
+};
 pub use compiler::{
     compile_compute_shader, compile_compute_shader_in_arena,
-    compile_compute_shader_in_arena_with_db, compile_compute_shader_with_spec,
-    compile_compute_shader_with_spec_and_remap, compile_compute_shader_with_subgroup_size,
-    compile_fragment_shader, compile_fragment_shader_in_arena,
+    compile_compute_shader_in_arena_with_cache, compile_compute_shader_in_arena_with_db,
+    compile_compute_shader_with_spec, compile_compute_shader_with_spec_and_remap,
+    compile_compute_shader_with_subgroup_size, compile_fragment_shader,
+    compile_fragment_shader_in_arena, compile_fragment_shader_in_arena_with_cache,
     compile_fragment_shader_in_arena_with_db, compile_fragment_shader_with_spec,
     compile_fragment_shader_with_spec_and_remap, compile_geometry_shader,
-    compile_geometry_shader_in_arena, compile_geometry_shader_in_arena_with_db,
-    compile_geometry_shader_with_spec, compile_geometry_shader_with_spec_and_remap,
-    compile_vertex_shader, compile_vertex_shader_in_arena, compile_vertex_shader_in_arena_with_db,
-    compile_vertex_shader_with_spec, compile_vertex_shader_with_spec_and_remap, CompileError,
-    CompiledComputeShader, CompiledFragmentShader, CompiledGeometryShader, CompiledVertexShader,
-    FastColorSource, XfbLayout, XfbOutputEntry, XfbSource, MAX_CU_OVERFLOW_SPILL,
+    compile_geometry_shader_in_arena, compile_geometry_shader_in_arena_with_cache,
+    compile_geometry_shader_in_arena_with_db, compile_geometry_shader_with_spec,
+    compile_geometry_shader_with_spec_and_remap, compile_vertex_shader,
+    compile_vertex_shader_in_arena, compile_vertex_shader_in_arena_with_cache,
+    compile_vertex_shader_in_arena_with_db, compile_vertex_shader_with_spec,
+    compile_vertex_shader_with_spec_and_remap, CompileError, CompiledComputeShader,
+    CompiledFragmentShader, CompiledGeometryShader, CompiledVertexShader, FastColorSource,
+    XfbLayout, XfbOutputEntry, XfbSource, MAX_CU_OVERFLOW_SPILL,
 };
 pub use jit_arena::{
     cached_native_isa, hash_shader_content, hash_shader_content_with_subgroup_size,

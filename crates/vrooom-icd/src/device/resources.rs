@@ -2081,14 +2081,63 @@ impl Default for PrivateDataSlotState {
     }
 }
 
+#[cfg(not(feature = "hardened"))]
+pub const MAX_PIPELINE_CACHE_STAGES: usize = 4096;
+pub const MAX_PIPELINE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
 pub struct PipelineCacheState {
     pub keys: Mutex<HashSet<u64>>,
+    #[cfg(not(feature = "hardened"))]
+    pub stages: Mutex<HashMap<(u8, [u8; 32]), Arc<vrooom_jit::SerializedCompiledStage>>>,
 }
 
 impl Default for PipelineCacheState {
     fn default() -> Self {
         Self {
             keys: Mutex::new(HashSet::new()),
+            #[cfg(not(feature = "hardened"))]
+            stages: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl PipelineCacheState {
+    pub fn lookup_stage(
+        &self,
+        stage_tag: u8,
+        shader_hash: &[u8; 32],
+    ) -> Option<Arc<vrooom_jit::SerializedCompiledStage>> {
+        #[cfg(feature = "hardened")]
+        {
+            let _ = (stage_tag, shader_hash);
+            None
+        }
+        #[cfg(not(feature = "hardened"))]
+        {
+            self.stages
+                .lock()
+                .unpoisoned()
+                .get(&(stage_tag, *shader_hash))
+                .cloned()
+        }
+    }
+
+    pub fn insert_stage(&self, stage: Arc<vrooom_jit::SerializedCompiledStage>) {
+        #[cfg(feature = "hardened")]
+        {
+            let _ = stage;
+        }
+        #[cfg(not(feature = "hardened"))]
+        {
+            let mut g = self.stages.lock().unpoisoned();
+            let key = (stage.stage_tag(), stage.shader_hash);
+            if g.contains_key(&key) || g.len() >= MAX_PIPELINE_CACHE_STAGES {
+                return;
+            }
+            let cur_bytes: usize = g.values().map(|s| s.approx_bytes()).sum();
+            if cur_bytes.saturating_add(stage.approx_bytes()) <= MAX_PIPELINE_CACHE_BYTES {
+                g.insert(key, stage);
+            }
         }
     }
 }

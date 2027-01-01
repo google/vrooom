@@ -2264,12 +2264,27 @@ fn previous_pipeline_revision_is_not_reused() {
     assert_eq!(result, VK_SUCCESS);
     assert!(!key.key.ends_with(b"-V07"), "global key still at V07");
 
-    // Keys imported from a cache blob holding one key, written under `uuid`.
+    // Keys imported from a VRMCAC02 cache blob holding one key, written under `uuid`.
     let imported = |uuid: [u8; 16]| {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u64.to_le_bytes());
+        payload.extend_from_slice(&42u64.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        let mut hasher = vrooom_jit::Sha256::new();
+        hasher.update(&payload);
+        let sha = hasher.finalize();
+
         let header = [32, 1, VROOOM_VENDOR_ID, VROOOM_DEVICE_ID];
         let mut blob: Vec<u8> = header.iter().flat_map(|w: &u32| w.to_le_bytes()).collect();
         blob.extend_from_slice(&uuid);
-        blob.extend([1u64, 42].iter().flat_map(|w| w.to_le_bytes()));
+        blob.extend_from_slice(&PIPELINE_CACHE_MAGIC);
+        blob.extend_from_slice(&vrooom_jit::CODE_CACHE_FORMAT_VERSION.to_le_bytes());
+        blob.extend_from_slice(&vrooom_jit::code_cache_fingerprint());
+        blob.extend_from_slice(&0u32.to_le_bytes());
+        blob.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&sha);
+        blob.extend_from_slice(&payload);
+
         let ci = VkPipelineCacheCreateInfo {
             sType: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
             initialDataSize: blob.len(),
@@ -2277,22 +2292,226 @@ fn previous_pipeline_revision_is_not_reused() {
             ..Default::default()
         };
         let mut cache = core::ptr::null_mut();
-        let mut size = 0;
+        let mut size = 0usize;
         unsafe {
             let device = raw_device(dev);
             let null = core::ptr::null();
             let result = VrooomDriver::create_pipeline_cache(device, &ci, null, &mut cache);
             assert_eq!(result, VK_SUCCESS);
-            let data = core::ptr::null_mut();
-            VrooomDriver::get_pipeline_cache_data(device, cache, &mut size, data);
+            VrooomDriver::get_pipeline_cache_data(device, cache, &mut size, core::ptr::null_mut());
             VrooomDriver::destroy_pipeline_cache(device, cache, null);
         }
-        (size - 32 - 8) / 8
+        (size - 32 - PIPELINE_CACHE_ENVELOPE_BYTES - 8 - 4) / 8
     };
-    let mut previous = VROOOM_PIPELINE_CACHE_UUID;
-    previous[13..].copy_from_slice(b"B07");
-    assert_eq!(imported(VROOOM_PIPELINE_CACHE_UUID), 1);
-    assert_eq!(imported(previous), 0, "B07 cache data was accepted");
+    let cur_uuid = vrooom_pipeline_cache_uuid();
+    let mut previous = cur_uuid;
+    previous[15] ^= 0xFF;
+    assert_eq!(imported(cur_uuid), 1);
+    assert_eq!(imported(previous), 0, "stale UUID cache data was accepted");
+}
+
+#[test]
+fn persistent_pipeline_cache_relinks_compute_code_and_hardened_ignores_machine_code() {
+    let dev1 = device();
+    // Minimal valid SPIR-V 1.0 compute shader: `layout(local_size_x = 1) in; void main() {}`
+    let spv: Vec<u32> = vec![
+        0x0723_0203,
+        0x0001_0000,
+        0,
+        6,
+        0,
+        (2 << 16) | 17,
+        1, // OpCapability Shader
+        (3 << 16) | 14,
+        0,
+        1, // OpMemoryModel Logical GLSL450
+        (5 << 16) | 15,
+        5,
+        4,
+        u32::from_le_bytes(*b"main"),
+        0, // OpEntryPoint GLCompute %4 "main"
+        (6 << 16) | 16,
+        4,
+        17,
+        1,
+        1,
+        1, // OpExecutionMode %4 LocalSize 1 1 1
+        (2 << 16) | 19,
+        2, // OpTypeVoid %2
+        (3 << 16) | 33,
+        3,
+        2, // OpTypeFunction %3 %2
+        (5 << 16) | 54,
+        2,
+        4,
+        0,
+        3, // OpFunction %2 %4 None %3
+        (2 << 16) | 248,
+        5,               // OpLabel %5
+        (1 << 16) | 253, // OpReturn
+        (1 << 16) | 56,  // OpFunctionEnd
+    ];
+    let mut sm_ci = VkShaderModuleCreateInfo {
+        sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        codeSize: core::mem::size_of_val(spv.as_slice()),
+        pCode: spv.as_ptr(),
+        ..Default::default()
+    };
+    let mut sm1 = core::ptr::null_mut();
+    let mut layout1 = core::ptr::null_mut();
+    let mut cache1 = core::ptr::null_mut();
+    let mut pipe1 = core::ptr::null_mut();
+    let pl_ci = VkPipelineLayoutCreateInfo {
+        sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        ..Default::default()
+    };
+    let pc_ci = VkPipelineCacheCreateInfo {
+        sType: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+        ..Default::default()
+    };
+    let entry = c"main";
+    unsafe {
+        let d1 = raw_device(dev1);
+        let null = core::ptr::null();
+        assert_eq!(
+            VrooomDriver::create_shader_module(d1, &sm_ci, null, &mut sm1),
+            VK_SUCCESS
+        );
+        assert_eq!(
+            VrooomDriver::create_pipeline_layout(d1, &pl_ci, null, &mut layout1),
+            VK_SUCCESS
+        );
+        assert_eq!(
+            VrooomDriver::create_pipeline_cache(d1, &pc_ci, null, &mut cache1),
+            VK_SUCCESS
+        );
+        let cp_ci = VkComputePipelineCreateInfo {
+            sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            stage: VkPipelineShaderStageCreateInfo {
+                sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module: sm1,
+                pName: entry.as_ptr(),
+                ..Default::default()
+            },
+            layout: layout1,
+            ..Default::default()
+        };
+        assert_eq!(
+            VrooomDriver::create_compute_pipelines(d1, cache1, 1, &cp_ci, null, &mut pipe1),
+            VK_SUCCESS
+        );
+        let mut sz = 0usize;
+        assert_eq!(
+            VrooomDriver::get_pipeline_cache_data(d1, cache1, &mut sz, core::ptr::null_mut()),
+            VK_SUCCESS
+        );
+        let mut blob = vec![0u8; sz];
+        assert_eq!(
+            VrooomDriver::get_pipeline_cache_data(d1, cache1, &mut sz, blob.as_mut_ptr().cast()),
+            VK_SUCCESS
+        );
+        assert_eq!(sz, blob.len());
+
+        // Destroy the first pipeline/shader module/cache and clear hot arena LRU so the live
+        // `Arc<CompiledComputeShader>` is completely evicted before importing `blob`.
+        VrooomDriver::destroy_pipeline(d1, pipe1, null);
+        VrooomDriver::destroy_pipeline_cache(d1, cache1, null);
+        VrooomDriver::destroy_pipeline_layout(d1, layout1, null);
+        VrooomDriver::destroy_shader_module(d1, sm1, null);
+        dev1.cp_shared.jit_arena.clear_hot_shader_caches();
+
+        // Import `blob` into a fresh VkPipelineCache, merge into another cache, and verify
+        // pipeline creation relinks directly from `VRMCAC02` without invoking Cranelift.
+        let d2 = d1;
+        let mut sm2 = core::ptr::null_mut();
+        let mut layout2 = core::ptr::null_mut();
+        let mut cache2 = core::ptr::null_mut();
+        let mut cache_merged = core::ptr::null_mut();
+        let mut pipe2 = core::ptr::null_mut();
+        assert_eq!(
+            VrooomDriver::create_shader_module(d2, &sm_ci, null, &mut sm2),
+            VK_SUCCESS
+        );
+        assert_eq!(
+            VrooomDriver::create_pipeline_layout(d2, &pl_ci, null, &mut layout2),
+            VK_SUCCESS
+        );
+        let pc2_ci = VkPipelineCacheCreateInfo {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+            initialDataSize: blob.len(),
+            pInitialData: blob.as_ptr().cast(),
+            ..Default::default()
+        };
+        assert_eq!(
+            VrooomDriver::create_pipeline_cache(d2, &pc2_ci, null, &mut cache2),
+            VK_SUCCESS
+        );
+        assert_eq!(
+            VrooomDriver::create_pipeline_cache(d2, &pc_ci, null, &mut cache_merged),
+            VK_SUCCESS
+        );
+        assert_eq!(
+            VrooomDriver::merge_pipeline_caches(d2, cache_merged, 1, &cache2),
+            VK_SUCCESS
+        );
+        let cp2_ci = VkComputePipelineCreateInfo {
+            sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            stage: VkPipelineShaderStageCreateInfo {
+                sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module: sm2,
+                pName: entry.as_ptr(),
+                ..Default::default()
+            },
+            layout: layout2,
+            ..Default::default()
+        };
+        let relinks_before = dev1.cp_shared.jit_arena.stats().pipeline_cache_relinks;
+        assert_eq!(
+            VrooomDriver::create_compute_pipelines(d2, cache_merged, 1, &cp2_ci, null, &mut pipe2),
+            VK_SUCCESS
+        );
+        let relinks_after = dev1.cp_shared.jit_arena.stats().pipeline_cache_relinks;
+        #[cfg(not(feature = "hardened"))]
+        assert_eq!(
+            relinks_after,
+            relinks_before + 1,
+            "expected persistent VkPipelineCache relink without Cranelift recompile"
+        );
+        #[cfg(feature = "hardened")]
+        assert_eq!(
+            relinks_after, relinks_before,
+            "hardened build must NEVER relink/execute machine code from pInitialData"
+        );
+
+        // Corrupting a single byte in the blob must safely fall back to empty cache (zero panics).
+        let mut bad_blob = blob.clone();
+        let last = bad_blob.len() - 1;
+        bad_blob[last] ^= 0x5A;
+        let bad_ci = VkPipelineCacheCreateInfo {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+            initialDataSize: bad_blob.len(),
+            pInitialData: bad_blob.as_ptr().cast(),
+            ..Default::default()
+        };
+        let mut bad_cache = core::ptr::null_mut();
+        assert_eq!(
+            VrooomDriver::create_pipeline_cache(d2, &bad_ci, null, &mut bad_cache),
+            VK_SUCCESS
+        );
+        let mut bad_sz = 0usize;
+        VrooomDriver::get_pipeline_cache_data(d2, bad_cache, &mut bad_sz, core::ptr::null_mut());
+        assert_eq!(bad_sz, 32 + PIPELINE_CACHE_ENVELOPE_BYTES + 8 + 4);
+
+        VrooomDriver::destroy_pipeline_cache(d2, bad_cache, null);
+        VrooomDriver::destroy_pipeline(d2, pipe2, null);
+        VrooomDriver::destroy_pipeline_cache(d2, cache_merged, null);
+        VrooomDriver::destroy_pipeline_cache(d2, cache2, null);
+        VrooomDriver::destroy_pipeline_layout(d2, layout2, null);
+        VrooomDriver::destroy_shader_module(d2, sm2, null);
+        let _ = &mut sm_ci;
+    }
 }
 
 #[test]

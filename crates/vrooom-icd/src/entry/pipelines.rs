@@ -1636,6 +1636,11 @@ pub(crate) unsafe fn fill_pipeline_creation_feedback(
     });
 }
 
+const PIPELINE_CACHE_MAGIC: [u8; 8] = *b"VRMCAC02";
+const PIPELINE_CACHE_ENVELOPE_BYTES: usize = 8 + 4 + 32 + 4 + 8 + 32; // 88 B
+const PIPELINE_CACHE_FLAG_MACHINE_CODE: u32 = 1 << 0;
+const MAX_PIPELINE_CACHE_KEYS: usize = 262_144;
+
 impl VrooomDriver {
     pub(crate) unsafe fn create_pipeline_cache(
         device: sys::VkDevice,
@@ -1650,7 +1655,10 @@ impl VrooomDriver {
         if !p_create_info.is_null() {
             let ci = &*p_create_info;
             let hdr_sz = core::mem::size_of::<sys::VkPipelineCacheHeaderVersionOne>();
-            if ci.initialDataSize >= hdr_sz + 8 {
+            let min_sz = hdr_sz + PIPELINE_CACHE_ENVELOPE_BYTES;
+            if ci.initialDataSize >= min_sz
+                && ci.initialDataSize <= crate::device::MAX_PIPELINE_CACHE_BYTES
+            {
                 if let Some(bytes) =
                     checked_raw_slice(ci.pInitialData as *const u8, ci.initialDataSize)
                 {
@@ -1660,20 +1668,94 @@ impl VrooomDriver {
                         (&mut hdr as *mut sys::VkPipelineCacheHeaderVersionOne) as *mut u8,
                         hdr_sz,
                     );
+                    let expected_uuid = vrooom_pipeline_cache_uuid();
+                    let expected_fp = vrooom_jit::code_cache_fingerprint();
                     if hdr.headerSize == hdr_sz as u32
                         && hdr.headerVersion == sys::VK_PIPELINE_CACHE_HEADER_VERSION_ONE
                         && hdr.vendorID == VROOOM_VENDOR_ID
                         && hdr.deviceID == VROOOM_DEVICE_ID
-                        && hdr.pipelineCacheUUID == VROOOM_PIPELINE_CACHE_UUID
+                        && hdr.pipelineCacheUUID == expected_uuid
                     {
-                        let cnt = u64::from_le_bytes(bytes[hdr_sz..hdr_sz + 8].try_into().unwrap());
-                        let max_cnt = ((bytes.len() - hdr_sz - 8) / 8) as u64;
-                        let n = cnt.min(max_cnt) as usize;
-                        let mut keys = cache.keys.lock().unpoisoned();
-                        for k in 0..n {
-                            let off = hdr_sz + 8 + k * 8;
-                            let h = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
-                            keys.insert(h);
+                        let env = &bytes[hdr_sz..min_sz];
+                        let magic = &env[0..8];
+                        let fmt_ver = u32::from_le_bytes(env[8..12].try_into().unwrap());
+                        let fp = &env[12..44];
+                        let _flags = u32::from_le_bytes(env[44..48].try_into().unwrap());
+                        let payload_len =
+                            u64::from_le_bytes(env[48..56].try_into().unwrap()) as usize;
+                        let expected_sha = &env[56..88];
+                        if magic == PIPELINE_CACHE_MAGIC
+                            && fmt_ver == vrooom_jit::CODE_CACHE_FORMAT_VERSION
+                            && fp == expected_fp
+                            && min_sz.checked_add(payload_len) == Some(bytes.len())
+                        {
+                            let payload = &bytes[min_sz..];
+                            let mut hasher = vrooom_jit::Sha256::new();
+                            hasher.update(payload);
+                            if hasher.finalize() == expected_sha && payload.len() >= 8 {
+                                let key_cnt =
+                                    u64::from_le_bytes(payload[0..8].try_into().unwrap()) as usize;
+                                let key_bytes_opt =
+                                    key_cnt.checked_mul(8).and_then(|b| b.checked_add(8));
+                                if key_cnt <= MAX_PIPELINE_CACHE_KEYS
+                                    && key_bytes_opt.is_some_and(|kb| kb <= payload.len())
+                                {
+                                    let mut pos = 8usize;
+                                    {
+                                        let mut keys = cache.keys.lock().unpoisoned();
+                                        for _ in 0..key_cnt {
+                                            let h = u64::from_le_bytes(
+                                                payload[pos..pos + 8].try_into().unwrap(),
+                                            );
+                                            keys.insert(h);
+                                            pos += 8;
+                                        }
+                                    }
+                                    // Under `--features hardened`, NEVER deserialize or load
+                                    // caller-supplied machine code from `pInitialData` (keys only).
+                                    #[cfg(not(feature = "hardened"))]
+                                    if pos + 4 <= payload.len() {
+                                        let stage_cnt = u32::from_le_bytes(
+                                            payload[pos..pos + 4].try_into().unwrap(),
+                                        )
+                                            as usize;
+                                        pos += 4;
+                                        let n_stages =
+                                            stage_cnt.min(crate::device::MAX_PIPELINE_CACHE_STAGES);
+                                        for _ in 0..n_stages {
+                                            if pos + 1 + 32 + 4 > payload.len() {
+                                                break;
+                                            }
+                                            let stag = payload[pos];
+                                            pos += 1;
+                                            let mut shash = [0u8; 32];
+                                            shash.copy_from_slice(&payload[pos..pos + 32]);
+                                            pos += 32;
+                                            let blen = u32::from_le_bytes(
+                                                payload[pos..pos + 4].try_into().unwrap(),
+                                            )
+                                                as usize;
+                                            pos += 4;
+                                            let Some(end) = pos.checked_add(blen) else {
+                                                break;
+                                            };
+                                            if end > payload.len() {
+                                                break;
+                                            }
+                                            if let Ok(decoded) =
+                                                vrooom_jit::decode_stage(&payload[pos..end])
+                                            {
+                                                if decoded.stage_tag() == stag
+                                                    && decoded.shader_hash == shash
+                                                {
+                                                    cache.insert_stage(Arc::new(decoded));
+                                                }
+                                            }
+                                            pos = end;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1720,7 +1802,7 @@ impl VrooomDriver {
             headerVersion: sys::VK_PIPELINE_CACHE_HEADER_VERSION_ONE,
             vendorID: VROOOM_VENDOR_ID,
             deviceID: VROOOM_DEVICE_ID,
-            pipelineCacheUUID: VROOOM_PIPELINE_CACHE_UUID,
+            pipelineCacheUUID: vrooom_pipeline_cache_uuid(),
         };
         let hdr_sz = core::mem::size_of::<sys::VkPipelineCacheHeaderVersionOne>();
         let dev = &*(device as *const VrooomDevice);
@@ -1740,10 +1822,54 @@ impl VrooomDriver {
             None
         };
         let mut sorted_keys: Vec<u64> = cache_arc
+            .as_ref()
             .map(|c| c.keys.lock().unpoisoned().iter().copied().collect())
             .unwrap_or_default();
         sorted_keys.sort_unstable();
-        let total_sz = hdr_sz + 8 + sorted_keys.len() * 8;
+        if sorted_keys.len() > MAX_PIPELINE_CACHE_KEYS {
+            sorted_keys.truncate(MAX_PIPELINE_CACHE_KEYS);
+        }
+
+        #[cfg(not(feature = "hardened"))]
+        let encoded_stages: Vec<(u8, [u8; 32], Vec<u8>)> = {
+            let mut entries: Vec<Arc<vrooom_jit::SerializedCompiledStage>> = cache_arc
+                .as_ref()
+                .map(|c| c.stages.lock().unpoisoned().values().cloned().collect())
+                .unwrap_or_default();
+            entries.sort_unstable_by(|a, b| {
+                a.stage_tag()
+                    .cmp(&b.stage_tag())
+                    .then_with(|| a.shader_hash.cmp(&b.shader_hash))
+            });
+            entries
+                .into_iter()
+                .map(|s| (s.stage_tag(), s.shader_hash, vrooom_jit::encode_stage(&s)))
+                .collect()
+        };
+        #[cfg(feature = "hardened")]
+        let encoded_stages: Vec<(u8, [u8; 32], Vec<u8>)> = Vec::new();
+
+        let mut payload = Vec::with_capacity(
+            8 + sorted_keys.len() * 8
+                + 4
+                + encoded_stages
+                    .iter()
+                    .map(|(_, _, b)| 1 + 32 + 4 + b.len())
+                    .sum::<usize>(),
+        );
+        payload.extend_from_slice(&(sorted_keys.len() as u64).to_le_bytes());
+        for &k in &sorted_keys {
+            payload.extend_from_slice(&k.to_le_bytes());
+        }
+        payload.extend_from_slice(&(encoded_stages.len() as u32).to_le_bytes());
+        for (stag, shash, blob) in &encoded_stages {
+            payload.push(*stag);
+            payload.extend_from_slice(shash);
+            payload.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+            payload.extend_from_slice(blob);
+        }
+
+        let total_sz = hdr_sz + PIPELINE_CACHE_ENVELOPE_BYTES + payload.len();
         if p_data.is_null() {
             *p_data_size = total_sz;
             return sys::VK_SUCCESS;
@@ -1761,24 +1887,33 @@ impl VrooomDriver {
             hdr_sz,
         );
         if *p_data_size < total_sz {
-            if *p_data_size >= hdr_sz + 8 {
-                let fit = (*p_data_size - hdr_sz - 8) / 8;
-                dst[hdr_sz..hdr_sz + 8].copy_from_slice(&(fit as u64).to_le_bytes());
-                for (k, &h) in sorted_keys.iter().take(fit).enumerate() {
-                    let off = hdr_sz + 8 + k * 8;
-                    dst[off..off + 8].copy_from_slice(&h.to_le_bytes());
-                }
-                *p_data_size = hdr_sz + 8 + fit * 8;
-            } else {
-                *p_data_size = hdr_sz;
-            }
+            *p_data_size = hdr_sz;
             return sys::VK_INCOMPLETE;
         }
-        dst[hdr_sz..hdr_sz + 8].copy_from_slice(&(sorted_keys.len() as u64).to_le_bytes());
-        for (k, &h) in sorted_keys.iter().enumerate() {
-            let off = hdr_sz + 8 + k * 8;
-            dst[off..off + 8].copy_from_slice(&h.to_le_bytes());
-        }
+        let fp = vrooom_jit::code_cache_fingerprint();
+        let flags = if encoded_stages.is_empty() {
+            0u32
+        } else {
+            PIPELINE_CACHE_FLAG_MACHINE_CODE
+        };
+        let mut hasher = vrooom_jit::Sha256::new();
+        hasher.update(&payload);
+        let sha = hasher.finalize();
+
+        let mut off = hdr_sz;
+        dst[off..off + 8].copy_from_slice(&PIPELINE_CACHE_MAGIC);
+        off += 8;
+        dst[off..off + 4].copy_from_slice(&vrooom_jit::CODE_CACHE_FORMAT_VERSION.to_le_bytes());
+        off += 4;
+        dst[off..off + 32].copy_from_slice(&fp);
+        off += 32;
+        dst[off..off + 4].copy_from_slice(&flags.to_le_bytes());
+        off += 4;
+        dst[off..off + 8].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        off += 8;
+        dst[off..off + 32].copy_from_slice(&sha);
+        off += 32;
+        dst[off..off + payload.len()].copy_from_slice(&payload);
         *p_data_size = total_sz;
         sys::VK_SUCCESS
     }
@@ -1820,6 +1955,14 @@ impl VrooomDriver {
             if let Some(src) = src {
                 let src_keys: Vec<u64> = src.keys.lock().unpoisoned().iter().copied().collect();
                 dst.keys.lock().unpoisoned().extend(src_keys);
+                #[cfg(not(feature = "hardened"))]
+                {
+                    let src_stages: Vec<Arc<vrooom_jit::SerializedCompiledStage>> =
+                        src.stages.lock().unpoisoned().values().cloned().collect();
+                    for st in src_stages {
+                        dst.insert_stage(st);
+                    }
+                }
             }
         }
         sys::VK_SUCCESS
@@ -2016,9 +2159,26 @@ impl VrooomDriver {
                     .and_then(|sm| sm.cs_cache.lock().unpoisoned().get(&cache_key).cloned())
             });
             let compiled = if let Some(c) = cached_cs {
+                if let Some(ref cache) = cache_arc {
+                    if let Some(ser) = c.serialized_stage() {
+                        cache.insert_stage(ser);
+                    }
+                }
                 c
             } else {
-                match vrooom_jit::compile_compute_shader_in_arena_with_db(
+                let cached_stage = cache_arc.as_ref().and_then(|cache| {
+                    let h = vrooom_jit::hash_shader_content_with_subgroup_size_and_db(
+                        0,
+                        &words,
+                        &entry_name,
+                        &spec_overrides,
+                        &binding_remap,
+                        subgroup_size,
+                        db_layout.as_deref(),
+                    );
+                    cache.lookup_stage(0, &h)
+                });
+                match vrooom_jit::compile_compute_shader_in_arena_with_cache(
                     &dev.cp_shared.jit_arena,
                     &words,
                     &entry_name,
@@ -2026,8 +2186,14 @@ impl VrooomDriver {
                     &binding_remap,
                     subgroup_size,
                     db_layout.as_deref(),
+                    cached_stage.as_ref(),
                 ) {
-                    Ok(arc) => {
+                    Ok((arc, _)) => {
+                        if let Some(ref cache) = cache_arc {
+                            if let Some(ser) = arc.serialized_stage() {
+                                cache.insert_stage(ser);
+                            }
+                        }
                         if let Some(sm_h) = sm_h_opt {
                             let sms = dev.pools.shader_modules.lock().unpoisoned();
                             if let Some(sm) = sms.get(sm_h.slot(), sm_h.generation()) {
@@ -2228,19 +2394,42 @@ impl VrooomDriver {
                             .and_then(|sm| sm.vs_cache.lock().unpoisoned().get(&cache_key).cloned())
                     });
                     if let Some(c) = cached {
+                        if let Some(ref cache) = cache_arc {
+                            if let Some(ser) = c.serialized_stage() {
+                                cache.insert_stage(ser);
+                            }
+                        }
                         part.vs = Some(c);
                     } else {
                         let spec_map: HashMap<u32, u64> =
                             raw.spec_overrides.iter().copied().collect();
-                        match vrooom_jit::compile_vertex_shader_in_arena_with_db(
+                        let cached_stage = cache_arc.as_ref().and_then(|cache| {
+                            let h = vrooom_jit::hash_shader_content_with_subgroup_size_and_db(
+                                1,
+                                &raw.words,
+                                &raw.entry_name,
+                                &spec_map,
+                                &part.binding_remap,
+                                4,
+                                part_db_opt.as_deref(),
+                            );
+                            cache.lookup_stage(1, &h)
+                        });
+                        match vrooom_jit::compile_vertex_shader_in_arena_with_cache(
                             &dev.cp_shared.jit_arena,
                             &raw.words,
                             &raw.entry_name,
                             &spec_map,
                             &part.binding_remap,
                             part_db_opt.as_deref(),
+                            cached_stage.as_ref(),
                         ) {
-                            Ok(arc) => {
+                            Ok((arc, _)) => {
+                                if let Some(ref cache) = cache_arc {
+                                    if let Some(ser) = arc.serialized_stage() {
+                                        cache.insert_stage(ser);
+                                    }
+                                }
                                 if let Some(sm_h) = stage_sm_handles[0] {
                                     let sms = dev.pools.shader_modules.lock().unpoisoned();
                                     if let Some(sm) = sms.get(sm_h.slot(), sm_h.generation()) {
@@ -2278,19 +2467,42 @@ impl VrooomDriver {
                             .and_then(|sm| sm.gs_cache.lock().unpoisoned().get(&cache_key).cloned())
                     });
                     if let Some(c) = cached {
+                        if let Some(ref cache) = cache_arc {
+                            if let Some(ser) = c.serialized_stage() {
+                                cache.insert_stage(ser);
+                            }
+                        }
                         part.gs = Some(c);
                     } else {
                         let spec_map: HashMap<u32, u64> =
                             raw.spec_overrides.iter().copied().collect();
-                        match vrooom_jit::compile_geometry_shader_in_arena_with_db(
+                        let cached_stage = cache_arc.as_ref().and_then(|cache| {
+                            let h = vrooom_jit::hash_shader_content_with_subgroup_size_and_db(
+                                2,
+                                &raw.words,
+                                &raw.entry_name,
+                                &spec_map,
+                                &part.binding_remap,
+                                4,
+                                part_db_opt.as_deref(),
+                            );
+                            cache.lookup_stage(2, &h)
+                        });
+                        match vrooom_jit::compile_geometry_shader_in_arena_with_cache(
                             &dev.cp_shared.jit_arena,
                             &raw.words,
                             &raw.entry_name,
                             &spec_map,
                             &part.binding_remap,
                             part_db_opt.as_deref(),
+                            cached_stage.as_ref(),
                         ) {
-                            Ok(arc) => {
+                            Ok((arc, _)) => {
+                                if let Some(ref cache) = cache_arc {
+                                    if let Some(ser) = arc.serialized_stage() {
+                                        cache.insert_stage(ser);
+                                    }
+                                }
                                 if let Some(sm_h) = stage_sm_handles[1] {
                                     let sms = dev.pools.shader_modules.lock().unpoisoned();
                                     if let Some(sm) = sms.get(sm_h.slot(), sm_h.generation()) {
@@ -2328,19 +2540,42 @@ impl VrooomDriver {
                             .and_then(|sm| sm.fs_cache.lock().unpoisoned().get(&cache_key).cloned())
                     });
                     if let Some(c) = cached {
+                        if let Some(ref cache) = cache_arc {
+                            if let Some(ser) = c.serialized_stage() {
+                                cache.insert_stage(ser);
+                            }
+                        }
                         part.fs = Some(c);
                     } else {
                         let spec_map: HashMap<u32, u64> =
                             raw.spec_overrides.iter().copied().collect();
-                        match vrooom_jit::compile_fragment_shader_in_arena_with_db(
+                        let cached_stage = cache_arc.as_ref().and_then(|cache| {
+                            let h = vrooom_jit::hash_shader_content_with_subgroup_size_and_db(
+                                3,
+                                &raw.words,
+                                &raw.entry_name,
+                                &spec_map,
+                                &part.binding_remap,
+                                4,
+                                part_db_opt.as_deref(),
+                            );
+                            cache.lookup_stage(3, &h)
+                        });
+                        match vrooom_jit::compile_fragment_shader_in_arena_with_cache(
                             &dev.cp_shared.jit_arena,
                             &raw.words,
                             &raw.entry_name,
                             &spec_map,
                             &part.binding_remap,
                             part_db_opt.as_deref(),
+                            cached_stage.as_ref(),
                         ) {
-                            Ok(arc) => {
+                            Ok((arc, _)) => {
+                                if let Some(ref cache) = cache_arc {
+                                    if let Some(ser) = arc.serialized_stage() {
+                                        cache.insert_stage(ser);
+                                    }
+                                }
                                 if let Some(sm_h) = stage_sm_handles[2] {
                                     let sms = dev.pools.shader_modules.lock().unpoisoned();
                                     if let Some(sm) = sms.get(sm_h.slot(), sm_h.generation()) {

@@ -98,7 +98,7 @@ pub(crate) fn fill_physical_device_properties(
             pd.wave_width.lanes()
         ),
     );
-    props.pipelineCacheUUID = VROOOM_PIPELINE_CACHE_UUID;
+    props.pipelineCacheUUID = vrooom_pipeline_cache_uuid();
 
     let l = &mut props.limits;
     l.maxImageDimension1D = 16384;

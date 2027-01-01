@@ -301,25 +301,13 @@ pub const VROOOM_DRIVER_VERSION: u32 = vk_make_api_version(
     VROOOM_DRIVER_VERSION_MINOR,
     VROOOM_DRIVER_VERSION_PATCH,
 );
-/// Pipeline cache UUID tied to driver version and pipeline binary format revision.
-pub const VROOOM_PIPELINE_CACHE_UUID: [u8; 16] = [
-    b'V',
-    b'R',
-    b'O',
-    b'O',
-    b'O',
-    b'M',
-    b'-',
-    b'P',
-    b'C',
-    b'-',
-    VROOOM_DRIVER_VERSION_MAJOR as u8,
-    VROOOM_DRIVER_VERSION_MINOR as u8,
-    VROOOM_DRIVER_VERSION_PATCH as u8,
-    b'B',
-    b'1',
-    b'2',
-];
+/// Dynamic pipeline cache UUID derived from `vrooom_jit::code_cache_fingerprint()`
+/// (binds `VkPipelineCache` blobs to exact driver version, ABI layout, runtime symbol table,
+/// CPU ISA flags, target arch/OS, and hardened/feature flags).
+#[inline]
+pub fn vrooom_pipeline_cache_uuid() -> [u8; 16] {
+    vrooom_jit::pipeline_cache_uuid()
+}
 /// Google PCI-SIG vendor ID (distinct from SwiftShader's 0xC0DE deviceID and Mesa's 0x10005,
 /// preventing Chromium from matching ancient Mesa `< 19.3.5` GPU driver bug workarounds against
 /// VROOOM's 0.1.0 driverVersion).

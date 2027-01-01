@@ -89,6 +89,13 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, FuncId, Linkage, Module, ModuleError, ModuleReloc};
 
+#[cfg(not(feature = "hardened"))]
+use crate::code_cache::{
+    relink_compute_shader, relink_fragment_shader, relink_geometry_shader, relink_vertex_shader,
+};
+use crate::code_cache::{
+    SerializedCompiledStage, SerializedFuncRole, SerializedStageMeta, StageCapture,
+};
 use crate::jit_arena::{
     cached_native_isa, compile_profile_enabled, dump_asm_enabled, dump_clif_enabled,
     hash_shader_content_with_subgroup_size_and_db, JitArenaPool, JitCodeLease, JitLeaseReceiver,
@@ -170,12 +177,46 @@ pub struct CompiledComputeShader {
     pub spill_frame_bytes: usize,
     pub sample_sites: Vec<SampleSiteDesc>,
     pub bound_samplers: Mutex<HashMap<SamplerCacheKey, Arc<CompiledSamplerHelper>>>,
+    serialized: Option<Arc<SerializedCompiledStage>>,
 }
 
 unsafe impl Send for CompiledComputeShader {}
 unsafe impl Sync for CompiledComputeShader {}
 
 impl CompiledComputeShader {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_relinked(
+        code: JitCodeLease,
+        entry_fn: ComputeWaveFn,
+        local_size: [u32; 3],
+        subgroup_size: u32,
+        has_control_barrier: bool,
+        has_cross_strip_subgroup_ops: bool,
+        has_mem_writes: bool,
+        workgroup_mem_bytes: u32,
+        spill_frame_bytes: usize,
+        sample_sites: Vec<SampleSiteDesc>,
+        serialized: Option<Arc<SerializedCompiledStage>>,
+    ) -> Self {
+        Self {
+            _code: code,
+            entry_fn,
+            local_size,
+            subgroup_size,
+            has_control_barrier,
+            has_cross_strip_subgroup_ops,
+            has_mem_writes,
+            workgroup_mem_bytes,
+            spill_frame_bytes,
+            sample_sites,
+            bound_samplers: Mutex::new(HashMap::new()),
+            serialized,
+        }
+    }
+
+    pub fn serialized_stage(&self) -> Option<Arc<SerializedCompiledStage>> {
+        self.serialized.clone()
+    }
     /// True when execution requires the cooperative coroutine phase stepper (either for
     /// workgroup-scoped `OpControlBarrier` or for `subgroup_size > 4` cross-strip subgroup ops).
     #[inline]
@@ -250,12 +291,52 @@ pub struct CompiledVertexShader {
     pub xfb: XfbLayout,
     pub sample_sites: Vec<SampleSiteDesc>,
     pub bound_samplers: Mutex<HashMap<SamplerCacheKey, Arc<CompiledSamplerHelper>>>,
+    serialized: Option<Arc<SerializedCompiledStage>>,
 }
 
 unsafe impl Send for CompiledVertexShader {}
 unsafe impl Sync for CompiledVertexShader {}
 
 impl CompiledVertexShader {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_relinked(
+        code: JitCodeLease,
+        entry_fn: VertexWaveFn,
+        output_varying_scalars: usize,
+        clip_distance_count: usize,
+        cull_distance_count: usize,
+        uses_instance_index: bool,
+        writes_viewport_index: bool,
+        writes_layer: bool,
+        has_mem_writes: bool,
+        input_loc_mask: u32,
+        input_int_loc_mask: u32,
+        xfb: XfbLayout,
+        sample_sites: Vec<SampleSiteDesc>,
+        serialized: Option<Arc<SerializedCompiledStage>>,
+    ) -> Self {
+        Self {
+            _code: code,
+            entry_fn,
+            output_varying_scalars,
+            clip_distance_count,
+            cull_distance_count,
+            uses_instance_index,
+            writes_viewport_index,
+            writes_layer,
+            has_mem_writes,
+            input_loc_mask,
+            input_int_loc_mask,
+            xfb,
+            sample_sites,
+            bound_samplers: Mutex::new(HashMap::new()),
+            serialized,
+        }
+    }
+
+    pub fn serialized_stage(&self) -> Option<Arc<SerializedCompiledStage>> {
+        self.serialized.clone()
+    }
     pub fn resolve_sampler_sites(
         &self,
         desc_table: &mut DescriptorTable,
@@ -286,12 +367,56 @@ pub struct CompiledGeometryShader {
     pub xfb: XfbLayout,
     pub sample_sites: Vec<SampleSiteDesc>,
     pub bound_samplers: Mutex<HashMap<SamplerCacheKey, Arc<CompiledSamplerHelper>>>,
+    serialized: Option<Arc<SerializedCompiledStage>>,
 }
 
 unsafe impl Send for CompiledGeometryShader {}
 unsafe impl Sync for CompiledGeometryShader {}
 
 impl CompiledGeometryShader {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_relinked(
+        code: JitCodeLease,
+        entry_fn: GeometryWaveFn,
+        input_topology: GeomInputTopology,
+        output_topology: GeomOutputTopology,
+        max_vertices: u32,
+        invocations: u32,
+        output_varying_scalars: usize,
+        clip_distance_count: usize,
+        cull_distance_count: usize,
+        writes_prim_id: bool,
+        writes_layer: bool,
+        writes_viewport_index: bool,
+        has_mem_writes: bool,
+        xfb: XfbLayout,
+        sample_sites: Vec<SampleSiteDesc>,
+        serialized: Option<Arc<SerializedCompiledStage>>,
+    ) -> Self {
+        Self {
+            _code: code,
+            entry_fn,
+            input_topology,
+            output_topology,
+            max_vertices,
+            invocations,
+            output_varying_scalars,
+            clip_distance_count,
+            cull_distance_count,
+            writes_prim_id,
+            writes_layer,
+            writes_viewport_index,
+            has_mem_writes,
+            xfb,
+            sample_sites,
+            bound_samplers: Mutex::new(HashMap::new()),
+            serialized,
+        }
+    }
+
+    pub fn serialized_stage(&self) -> Option<Arc<SerializedCompiledStage>> {
+        self.serialized.clone()
+    }
     pub fn resolve_sampler_sites(
         &self,
         desc_table: &mut DescriptorTable,
@@ -383,12 +508,82 @@ pub struct CompiledFragmentShader {
     pub full_dual_src_output: bool,
     pub sample_sites: Vec<SampleSiteDesc>,
     pub bound_samplers: Mutex<HashMap<SamplerCacheKey, Arc<CompiledSamplerHelper>>>,
+    serialized: Option<Arc<SerializedCompiledStage>>,
 }
 
 unsafe impl Send for CompiledFragmentShader {}
 unsafe impl Sync for CompiledFragmentShader {}
 
 impl CompiledFragmentShader {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_relinked(
+        code: JitCodeLease,
+        entry_fn: FragmentWaveFn,
+        fast_affine_nodepth_fn: Option<FragmentWaveFn>,
+        fast_persp_nodepth_fn: Option<FragmentWaveFn>,
+        fast_color_source: Option<FastColorSource>,
+        input_varying_scalars: usize,
+        uses_discard: bool,
+        writes_depth: bool,
+        uses_frag_coord: bool,
+        uses_sample_id: bool,
+        sample_id_only_for_subpass_load: bool,
+        uses_sample_pos: bool,
+        uses_sample_mask_in: bool,
+        writes_sample_mask: bool,
+        writes_stencil_ref: bool,
+        uses_sample_interp: bool,
+        uses_centroid_interp: bool,
+        uses_subgroup_ops: bool,
+        reads_helper_invocation: bool,
+        has_mem_writes: bool,
+        early_fragment_tests: bool,
+        flat_varying_mask: u128,
+        nopersp_varying_mask: u128,
+        color_output_mask: u8,
+        full_color_output_mask: u8,
+        writes_dual_src: bool,
+        full_dual_src_output: bool,
+        sample_sites: Vec<SampleSiteDesc>,
+        serialized: Option<Arc<SerializedCompiledStage>>,
+    ) -> Self {
+        Self {
+            _code: code,
+            entry_fn,
+            fast_affine_nodepth_fn,
+            fast_persp_nodepth_fn,
+            fast_color_source,
+            input_varying_scalars,
+            uses_discard,
+            writes_depth,
+            uses_frag_coord,
+            uses_sample_id,
+            sample_id_only_for_subpass_load,
+            uses_sample_pos,
+            uses_sample_mask_in,
+            writes_sample_mask,
+            writes_stencil_ref,
+            uses_sample_interp,
+            uses_centroid_interp,
+            uses_subgroup_ops,
+            reads_helper_invocation,
+            has_mem_writes,
+            early_fragment_tests,
+            flat_varying_mask,
+            nopersp_varying_mask,
+            color_output_mask,
+            full_color_output_mask,
+            writes_dual_src,
+            full_dual_src_output,
+            sample_sites,
+            bound_samplers: Mutex::new(HashMap::new()),
+            serialized,
+        }
+    }
+
+    pub fn serialized_stage(&self) -> Option<Arc<SerializedCompiledStage>> {
+        self.serialized.clone()
+    }
     /// True per Vulkan §27.6 when the fragment shader forces per-sample invocation rate
     /// (`gl_SampleID`, `gl_SamplePosition`, or any `sample`-qualified input varying).
     #[inline(always)]
@@ -514,6 +709,7 @@ struct StageCompileOut {
     fs_fast_color_source: Option<FastColorSource>,
     xfb: XfbLayout,
     sample_sites: Vec<SampleSiteDesc>,
+    capture: Option<StageCapture>,
 }
 
 fn emit_xfb_builtin(
@@ -954,6 +1150,7 @@ fn demote_loop_hoisted_vconsts(
     ctx: &mut cranelift_codegen::Context,
     ptr_ty: types::Type,
     uses_float_controls: bool,
+    capture: Option<&mut StageCapture>,
 ) -> Result<(), CompileError> {
     const MIN_HOISTED_VCONSTS: usize = 5;
 
@@ -1334,6 +1531,9 @@ fn demote_loop_hoisted_vconsts(
                 .map_err(|e| CompileError::Cranelift(format!("declare const pool failed: {e}")))?;
             let mut data_desc = DataDescription::new();
             data_desc.set_align(16);
+            if let Some(cap) = capture {
+                cap.record_ro_data(data_id, 16, &pool);
+            }
             data_desc.define(pool.into_boxed_slice());
             jit_module
                 .define_data(data_id, &data_desc)
@@ -1447,6 +1647,7 @@ fn build_native_isa(
     cached_native_isa(opt_level)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn define_optimized_function(
     jit_module: &mut JITModule,
     func_id: FuncId,
@@ -1454,10 +1655,19 @@ fn define_optimized_function(
     ptr_ty: types::Type,
     uses_float_controls: bool,
     label: &str,
+    role: SerializedFuncRole,
+    helper_id: u32,
+    mut capture: Option<&mut StageCapture>,
 ) -> Result<usize, CompileError> {
     let prof = compile_profile_enabled();
     let t_demote = prof.then(std::time::Instant::now);
-    demote_loop_hoisted_vconsts(jit_module, ctx, ptr_ty, uses_float_controls)?;
+    demote_loop_hoisted_vconsts(
+        jit_module,
+        ctx,
+        ptr_ty,
+        uses_float_controls,
+        capture.as_deref_mut(),
+    )?;
     if let Some(t0) = t_demote {
         eprintln!(
             "[vrooom-prof]   demote+opt total ({label}): {:.2} ms",
@@ -1499,6 +1709,17 @@ fn define_optimized_function(
         .iter()
         .map(|reloc| ModuleReloc::from_mach_reloc(reloc, &ctx.func, func_id))
         .collect();
+    if let Some(cap) = capture {
+        cap.record_func(
+            jit_module.declarations(),
+            func_id,
+            role,
+            helper_id,
+            align,
+            compiled.code_buffer(),
+            &relocs,
+        );
+    }
     jit_module
         .define_function_bytes(func_id, align, compiled.code_buffer(), &relocs)
         .map_err(|e| CompileError::Cranelift(format!("define_function({label}) failed: {e:?}")))?;
@@ -1680,6 +1901,7 @@ fn compile_stage_internal(
     ));
     let mut outlined_func_ids: HashMap<u32, cranelift_module::FuncId> =
         HashMap::with_capacity(outlined_plan.order.len());
+    let mut stage_capture = (!cfg!(feature = "hardened")).then(StageCapture::new);
     let mut perf_syms: Vec<(cranelift_module::FuncId, usize, String)> = Vec::new();
     let perf_tag = if crate::jit_arena::perf_map_enabled() {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -1800,6 +2022,9 @@ fn compile_stage_internal(
             ptr_ty,
             spv.uses_float_controls,
             &hname,
+            SerializedFuncRole::OutlinedHelper,
+            hfid,
+            stage_capture.as_mut(),
         ) {
             Ok(len) => len,
             Err(e @ CompileError::OutOfMemory(_)) => return Err(e),
@@ -1957,6 +2182,9 @@ fn compile_stage_internal(
         ptr_ty,
         spv.uses_float_controls,
         export_name,
+        SerializedFuncRole::Main,
+        0,
+        stage_capture.as_mut(),
     )?;
     if let Some(ref tag) = perf_tag {
         perf_syms.push((clif_func_id, main_code_len, tag.clone()));
@@ -2044,6 +2272,9 @@ fn compile_stage_internal(
             ptr_ty,
             spv.uses_float_controls,
             &fast_name,
+            SerializedFuncRole::Fast,
+            0,
+            stage_capture.as_mut(),
         )?;
         if let Some(ref tag) = perf_tag {
             let suffix = fast_name.strip_prefix(export_name).unwrap_or("_fast");
@@ -2137,6 +2368,9 @@ fn compile_stage_internal(
             ptr_ty,
             spv.uses_float_controls,
             &fast_name,
+            SerializedFuncRole::FastPersp,
+            0,
+            stage_capture.as_mut(),
         )?;
         if let Some(ref tag) = perf_tag {
             let suffix = fast_name.strip_prefix(export_name).unwrap_or("_fast");
@@ -2310,6 +2544,7 @@ fn compile_stage_internal(
         },
         xfb: xfb_layout,
         sample_sites,
+        capture: stage_capture,
     })
 }
 
@@ -2356,6 +2591,7 @@ pub fn compile_compute_shader_with_subgroup_size(
 ) -> Result<CompiledComputeShader, CompileError> {
     compile_compute_shader_uncached(
         JitArenaPool::default_global(),
+        [0u8; 32],
         spirv_words,
         entry_point_name,
         spec_overrides,
@@ -2367,6 +2603,7 @@ pub fn compile_compute_shader_with_subgroup_size(
 
 fn compile_compute_shader_uncached(
     arena: &Arc<JitArenaPool>,
+    shader_hash: [u8; 32],
     spirv_words: &[u32],
     entry_point_name: &str,
     spec_overrides: &HashMap<u32, u64>,
@@ -2387,6 +2624,24 @@ fn compile_compute_shader_uncached(
         db_layout,
     )?;
     let entry_fn: ComputeWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
+    let serialized = out.capture.and_then(|cap| {
+        let spill_u32 = u32::try_from(out.spill_frame_bytes).ok()?;
+        cap.finish(
+            shader_hash,
+            entry_point_name.to_string(),
+            SerializedStageMeta::Compute {
+                local_size: out.local_size,
+                subgroup_size,
+                has_control_barrier: out.has_control_barrier,
+                has_cross_strip_subgroup_ops: out.has_cross_strip_subgroup_ops,
+                has_mem_writes: out.has_mem_writes,
+                workgroup_mem_bytes: out.workgroup_mem_bytes,
+                spill_frame_bytes: spill_u32,
+                sample_sites: out.sample_sites.clone(),
+            },
+        )
+        .map(Arc::new)
+    });
     Ok(CompiledComputeShader {
         _code: out.code_lease,
         entry_fn,
@@ -2399,6 +2654,7 @@ fn compile_compute_shader_uncached(
         spill_frame_bytes: out.spill_frame_bytes,
         sample_sites: out.sample_sites,
         bound_samplers: Mutex::new(HashMap::new()),
+        serialized,
     })
 }
 
@@ -2433,6 +2689,32 @@ pub fn compile_compute_shader_in_arena_with_db(
     subgroup_size: u32,
     db_layout: Option<&DbPipelineLayoutDesc>,
 ) -> Result<Arc<CompiledComputeShader>, CompileError> {
+    compile_compute_shader_in_arena_with_cache(
+        arena,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        subgroup_size,
+        db_layout,
+        None,
+    )
+    .map(|(s, _)| s)
+}
+
+/// Compile, relink from persistent `VkPipelineCache` (`cached_stage`), or reuse an in-arena
+/// compute shader, returning both the compiled shader and its content hash.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_compute_shader_in_arena_with_cache(
+    arena: &Arc<JitArenaPool>,
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+    subgroup_size: u32,
+    db_layout: Option<&DbPipelineLayoutDesc>,
+    cached_stage: Option<&Arc<SerializedCompiledStage>>,
+) -> Result<(Arc<CompiledComputeShader>, [u8; 32]), CompileError> {
     let hash = hash_shader_content_with_subgroup_size_and_db(
         0,
         spirv_words,
@@ -2442,9 +2724,20 @@ pub fn compile_compute_shader_in_arena_with_db(
         subgroup_size,
         db_layout,
     );
-    arena.get_or_compile_compute(hash, || {
+    let compiled = arena.get_or_compile_compute(hash, || {
+        #[cfg(not(feature = "hardened"))]
+        if let Some(ser) = cached_stage {
+            if ser.shader_hash == hash {
+                if let Ok(relinked) = relink_compute_shader(arena, ser) {
+                    return Ok(relinked);
+                }
+            }
+        }
+        #[cfg(feature = "hardened")]
+        let _ = cached_stage;
         compile_compute_shader_uncached(
             arena,
+            hash,
             spirv_words,
             entry_point_name,
             spec_overrides,
@@ -2452,7 +2745,8 @@ pub fn compile_compute_shader_in_arena_with_db(
             subgroup_size,
             db_layout,
         )
-    })
+    })?;
+    Ok((compiled, hash))
 }
 
 /// Compile a SPIR-V vertex shader to native wide-wave SIMD machine code via Cranelift.
@@ -2481,6 +2775,7 @@ pub fn compile_vertex_shader_with_spec_and_remap(
 ) -> Result<CompiledVertexShader, CompileError> {
     compile_vertex_shader_uncached(
         JitArenaPool::default_global(),
+        [0u8; 32],
         spirv_words,
         entry_point_name,
         spec_overrides,
@@ -2491,6 +2786,7 @@ pub fn compile_vertex_shader_with_spec_and_remap(
 
 fn compile_vertex_shader_uncached(
     arena: &Arc<JitArenaPool>,
+    shader_hash: [u8; 32],
     spirv_words: &[u32],
     entry_point_name: &str,
     spec_overrides: &HashMap<u32, u64>,
@@ -2510,6 +2806,26 @@ fn compile_vertex_shader_uncached(
         db_layout,
     )?;
     let entry_fn: VertexWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
+    let serialized = out.capture.and_then(|cap| {
+        cap.finish(
+            shader_hash,
+            entry_point_name.to_string(),
+            SerializedStageMeta::Vertex {
+                output_varying_scalars: out.max_varying_scalars as u16,
+                clip_distance_count: out.clip_distance_count as u8,
+                cull_distance_count: out.cull_distance_count as u8,
+                uses_instance_index: out.vs_uses_instance_index,
+                writes_viewport_index: out.gs_writes_viewport_index,
+                writes_layer: out.gs_writes_layer,
+                has_mem_writes: out.has_mem_writes,
+                input_loc_mask: out.vs_input_loc_mask,
+                input_int_loc_mask: out.vs_input_int_loc_mask,
+                xfb: out.xfb.clone(),
+                sample_sites: out.sample_sites.clone(),
+            },
+        )
+        .map(Arc::new)
+    });
     Ok(CompiledVertexShader {
         _code: out.code_lease,
         entry_fn,
@@ -2525,6 +2841,7 @@ fn compile_vertex_shader_uncached(
         xfb: out.xfb,
         sample_sites: out.sample_sites,
         bound_samplers: Mutex::new(HashMap::new()),
+        serialized,
     })
 }
 
@@ -2554,6 +2871,27 @@ pub fn compile_vertex_shader_in_arena_with_db(
     binding_remap: &[(u32, u32, u32)],
     db_layout: Option<&DbPipelineLayoutDesc>,
 ) -> Result<Arc<CompiledVertexShader>, CompileError> {
+    compile_vertex_shader_in_arena_with_cache(
+        arena,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        db_layout,
+        None,
+    )
+    .map(|(s, _)| s)
+}
+
+pub fn compile_vertex_shader_in_arena_with_cache(
+    arena: &Arc<JitArenaPool>,
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+    db_layout: Option<&DbPipelineLayoutDesc>,
+    cached_stage: Option<&Arc<SerializedCompiledStage>>,
+) -> Result<(Arc<CompiledVertexShader>, [u8; 32]), CompileError> {
     let hash = hash_shader_content_with_subgroup_size_and_db(
         1,
         spirv_words,
@@ -2563,16 +2901,28 @@ pub fn compile_vertex_shader_in_arena_with_db(
         4,
         db_layout,
     );
-    arena.get_or_compile_vertex(hash, || {
+    let compiled = arena.get_or_compile_vertex(hash, || {
+        #[cfg(not(feature = "hardened"))]
+        if let Some(ser) = cached_stage {
+            if ser.shader_hash == hash {
+                if let Ok(relinked) = relink_vertex_shader(arena, ser) {
+                    return Ok(relinked);
+                }
+            }
+        }
+        #[cfg(feature = "hardened")]
+        let _ = cached_stage;
         compile_vertex_shader_uncached(
             arena,
+            hash,
             spirv_words,
             entry_point_name,
             spec_overrides,
             binding_remap,
             db_layout,
         )
-    })
+    })?;
+    Ok((compiled, hash))
 }
 
 /// Compile a SPIR-V geometry shader to native machine code via Cranelift.
@@ -2601,6 +2951,7 @@ pub fn compile_geometry_shader_with_spec_and_remap(
 ) -> Result<CompiledGeometryShader, CompileError> {
     compile_geometry_shader_uncached(
         JitArenaPool::default_global(),
+        [0u8; 32],
         spirv_words,
         entry_point_name,
         spec_overrides,
@@ -2611,6 +2962,7 @@ pub fn compile_geometry_shader_with_spec_and_remap(
 
 fn compile_geometry_shader_uncached(
     arena: &Arc<JitArenaPool>,
+    shader_hash: [u8; 32],
     spirv_words: &[u32],
     entry_point_name: &str,
     spec_overrides: &HashMap<u32, u64>,
@@ -2630,17 +2982,43 @@ fn compile_geometry_shader_uncached(
         db_layout,
     )?;
     let entry_fn: GeometryWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
+    let input_topology = out.geom_input.unwrap_or(GeomInputTopology::Triangles);
+    let output_topology = out.geom_output.unwrap_or(GeomOutputTopology::TriangleStrip);
+    let max_vertices = out
+        .geom_max_vertices
+        .min(vrooom_spirv::MAX_GEOMETRY_OUTPUT_VERTICES);
+    let invocations = out
+        .geom_invocations
+        .clamp(1, vrooom_spirv::MAX_GEOMETRY_INVOCATIONS);
+    let serialized = out.capture.and_then(|cap| {
+        cap.finish(
+            shader_hash,
+            entry_point_name.to_string(),
+            SerializedStageMeta::Geometry {
+                input_topology,
+                output_topology,
+                max_vertices,
+                invocations,
+                output_varying_scalars: out.max_varying_scalars as u16,
+                clip_distance_count: out.clip_distance_count as u8,
+                cull_distance_count: out.cull_distance_count as u8,
+                writes_prim_id: out.gs_writes_prim_id,
+                writes_layer: out.gs_writes_layer,
+                writes_viewport_index: out.gs_writes_viewport_index,
+                has_mem_writes: out.has_mem_writes,
+                xfb: out.xfb.clone(),
+                sample_sites: out.sample_sites.clone(),
+            },
+        )
+        .map(Arc::new)
+    });
     Ok(CompiledGeometryShader {
         _code: out.code_lease,
         entry_fn,
-        input_topology: out.geom_input.unwrap_or(GeomInputTopology::Triangles),
-        output_topology: out.geom_output.unwrap_or(GeomOutputTopology::TriangleStrip),
-        max_vertices: out
-            .geom_max_vertices
-            .min(vrooom_spirv::MAX_GEOMETRY_OUTPUT_VERTICES),
-        invocations: out
-            .geom_invocations
-            .clamp(1, vrooom_spirv::MAX_GEOMETRY_INVOCATIONS),
+        input_topology,
+        output_topology,
+        max_vertices,
+        invocations,
         output_varying_scalars: out.max_varying_scalars,
         clip_distance_count: out.clip_distance_count,
         cull_distance_count: out.cull_distance_count,
@@ -2651,6 +3029,7 @@ fn compile_geometry_shader_uncached(
         xfb: out.xfb,
         sample_sites: out.sample_sites,
         bound_samplers: Mutex::new(HashMap::new()),
+        serialized,
     })
 }
 
@@ -2680,6 +3059,27 @@ pub fn compile_geometry_shader_in_arena_with_db(
     binding_remap: &[(u32, u32, u32)],
     db_layout: Option<&DbPipelineLayoutDesc>,
 ) -> Result<Arc<CompiledGeometryShader>, CompileError> {
+    compile_geometry_shader_in_arena_with_cache(
+        arena,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        db_layout,
+        None,
+    )
+    .map(|(s, _)| s)
+}
+
+pub fn compile_geometry_shader_in_arena_with_cache(
+    arena: &Arc<JitArenaPool>,
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+    db_layout: Option<&DbPipelineLayoutDesc>,
+    cached_stage: Option<&Arc<SerializedCompiledStage>>,
+) -> Result<(Arc<CompiledGeometryShader>, [u8; 32]), CompileError> {
     let hash = hash_shader_content_with_subgroup_size_and_db(
         2,
         spirv_words,
@@ -2689,16 +3089,28 @@ pub fn compile_geometry_shader_in_arena_with_db(
         4,
         db_layout,
     );
-    arena.get_or_compile_geometry(hash, || {
+    let compiled = arena.get_or_compile_geometry(hash, || {
+        #[cfg(not(feature = "hardened"))]
+        if let Some(ser) = cached_stage {
+            if ser.shader_hash == hash {
+                if let Ok(relinked) = relink_geometry_shader(arena, ser) {
+                    return Ok(relinked);
+                }
+            }
+        }
+        #[cfg(feature = "hardened")]
+        let _ = cached_stage;
         compile_geometry_shader_uncached(
             arena,
+            hash,
             spirv_words,
             entry_point_name,
             spec_overrides,
             binding_remap,
             db_layout,
         )
-    })
+    })?;
+    Ok((compiled, hash))
 }
 
 /// Compile a SPIR-V pull-model fragment shader to native wide-wave SIMD machine code via Cranelift.
@@ -2727,6 +3139,7 @@ pub fn compile_fragment_shader_with_spec_and_remap(
 ) -> Result<CompiledFragmentShader, CompileError> {
     compile_fragment_shader_uncached(
         JitArenaPool::default_global(),
+        [0u8; 32],
         spirv_words,
         entry_point_name,
         spec_overrides,
@@ -2737,6 +3150,7 @@ pub fn compile_fragment_shader_with_spec_and_remap(
 
 fn compile_fragment_shader_uncached(
     arena: &Arc<JitArenaPool>,
+    shader_hash: [u8; 32],
     spirv_words: &[u32],
     entry_point_name: &str,
     spec_overrides: &HashMap<u32, u64>,
@@ -2762,6 +3176,39 @@ fn compile_fragment_shader_uncached(
     let fast_persp_nodepth_fn: Option<FragmentWaveFn> = out
         .fast_persp_code_ptr
         .map(|p| unsafe { core::mem::transmute(p) });
+    let serialized = out.capture.and_then(|cap| {
+        cap.finish(
+            shader_hash,
+            entry_point_name.to_string(),
+            SerializedStageMeta::Fragment {
+                fast_color_source: out.fs_fast_color_source,
+                input_varying_scalars: out.max_varying_scalars as u16,
+                uses_discard: out.uses_discard,
+                writes_depth: out.writes_depth,
+                uses_frag_coord: out.fs_uses_frag_coord,
+                uses_sample_id: out.fs_uses_sample_id,
+                sample_id_only_for_subpass_load: out.fs_sample_id_only_for_subpass_load,
+                uses_sample_pos: out.fs_uses_sample_pos,
+                uses_sample_mask_in: out.fs_uses_sample_mask_in,
+                writes_sample_mask: out.fs_writes_sample_mask,
+                writes_stencil_ref: out.fs_writes_stencil_ref,
+                uses_sample_interp: out.fs_uses_sample_interp,
+                uses_centroid_interp: out.fs_uses_centroid_interp,
+                uses_subgroup_ops: out.fs_uses_subgroup_ops,
+                reads_helper_invocation: out.fs_reads_helper_invocation,
+                has_mem_writes: out.has_mem_writes,
+                early_fragment_tests: out.fs_early_fragment_tests,
+                flat_varying_mask: out.fs_flat_varying_mask,
+                nopersp_varying_mask: out.fs_nopersp_varying_mask,
+                color_output_mask: out.color_output_mask,
+                full_color_output_mask: out.full_color_output_mask,
+                writes_dual_src: out.fs_writes_dual_src,
+                full_dual_src_output: out.fs_full_dual_src_output,
+                sample_sites: out.sample_sites.clone(),
+            },
+        )
+        .map(Arc::new)
+    });
     Ok(CompiledFragmentShader {
         _code: out.code_lease,
         entry_fn,
@@ -2792,6 +3239,7 @@ fn compile_fragment_shader_uncached(
         full_dual_src_output: out.fs_full_dual_src_output,
         sample_sites: out.sample_sites,
         bound_samplers: Mutex::new(HashMap::new()),
+        serialized,
     })
 }
 
@@ -2821,6 +3269,27 @@ pub fn compile_fragment_shader_in_arena_with_db(
     binding_remap: &[(u32, u32, u32)],
     db_layout: Option<&DbPipelineLayoutDesc>,
 ) -> Result<Arc<CompiledFragmentShader>, CompileError> {
+    compile_fragment_shader_in_arena_with_cache(
+        arena,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        db_layout,
+        None,
+    )
+    .map(|(s, _)| s)
+}
+
+pub fn compile_fragment_shader_in_arena_with_cache(
+    arena: &Arc<JitArenaPool>,
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+    db_layout: Option<&DbPipelineLayoutDesc>,
+    cached_stage: Option<&Arc<SerializedCompiledStage>>,
+) -> Result<(Arc<CompiledFragmentShader>, [u8; 32]), CompileError> {
     let hash = hash_shader_content_with_subgroup_size_and_db(
         3,
         spirv_words,
@@ -2830,14 +3299,26 @@ pub fn compile_fragment_shader_in_arena_with_db(
         4,
         db_layout,
     );
-    arena.get_or_compile_fragment(hash, || {
+    let compiled = arena.get_or_compile_fragment(hash, || {
+        #[cfg(not(feature = "hardened"))]
+        if let Some(ser) = cached_stage {
+            if ser.shader_hash == hash {
+                if let Ok(relinked) = relink_fragment_shader(arena, ser) {
+                    return Ok(relinked);
+                }
+            }
+        }
+        #[cfg(feature = "hardened")]
+        let _ = cached_stage;
         compile_fragment_shader_uncached(
             arena,
+            hash,
             spirv_words,
             entry_point_name,
             spec_overrides,
             binding_remap,
             db_layout,
         )
-    })
+    })?;
+    Ok((compiled, hash))
 }
