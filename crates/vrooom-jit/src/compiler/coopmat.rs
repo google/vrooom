@@ -1287,27 +1287,38 @@ impl<'a> WaveLowerer<'a> {
                 ci.strip_bytes,
             );
 
-            // 2. Yield #1: host swaps write/read scratchpads so `sg_scratch_read` holds full A,B,C.
-            self.emit_subgroup_yield();
-
-            // 3. Only strip 0 runs the wide SIMD 16×16×16 microkernel into `sg_scratch_write.coopmat_out`.
-            let lid0_r = self.fb.ins().extractlane(self.subgroup_local_id_v, 0);
-            let is_s0 = self.fb.ins().icmp_imm_u(IntCC::Equal, lid0_r, 0);
+            // 2. Last strip in the subgroup runs the wide-SIMD 16×16×16 microkernel immediately
+            //    from `sg_scratch_write.{coopmat_a,b,c}` into `sg_scratch_write.coopmat_out`
+            //    (every preceding strip 0..K-1 already populated its slice during this phase,
+            //    cutting wide-subgroup coroutine yields in half: 1 yield instead of 2!).
+            let ww = self.fb.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                self.ctx_ptr,
+                offset_of!(ComputeWaveContext, wave_width) as i32,
+            );
+            let sg_sz_c = self.fb.ins().iconst(types::I32, self.subgroup_size as i64);
+            let eff_sg_w = self.fb.ins().umin(ww, sg_sz_c);
+            let next_lid = self.fb.ins().iadd_imm_u(lid0, 4);
+            let is_last = self
+                .fb
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, next_lid, eff_sg_w);
             let run_blk = self.fb.create_block();
             let join_blk = self.fb.create_block();
-            self.fb.ins().brif(is_s0, run_blk, &[], join_blk, &[]);
+            self.fb.ins().brif(is_last, run_blk, &[], join_blk, &[]);
             self.fb.switch_to_block(run_blk);
             self.maybe_seal(run_blk);
             let sa = self.fb.ins().iadd_imm_u(
-                self.sg_scratch_read_ptr,
+                self.sg_scratch_write_ptr,
                 offset_of!(SubgroupScratch, coopmat_a) as i64,
             );
             let sb = self.fb.ins().iadd_imm_u(
-                self.sg_scratch_read_ptr,
+                self.sg_scratch_write_ptr,
                 offset_of!(SubgroupScratch, coopmat_b) as i64,
             );
             let sc = self.fb.ins().iadd_imm_u(
-                self.sg_scratch_read_ptr,
+                self.sg_scratch_write_ptr,
                 offset_of!(SubgroupScratch, coopmat_c) as i64,
             );
             let so = self.fb.ins().iadd_imm_u(
@@ -1319,10 +1330,10 @@ impl<'a> WaveLowerer<'a> {
             self.fb.switch_to_block(join_blk);
             self.maybe_seal(join_blk);
 
-            // 4. Yield #2: host swaps write/read so `sg_scratch_read.coopmat_out` is visible to all strips.
+            // 3. Single yield: host swaps write/read so `sg_scratch_read.coopmat_out` is visible to all strips.
             self.emit_subgroup_yield();
 
-            // 5. Each strip copies its contiguous slice from `sg_scratch_read.coopmat_out` into `out_back`.
+            // 4. Each strip copies its contiguous slice from `sg_scratch_read.coopmat_out` into `out_back`.
             let lid0_f = self.fb.ins().extractlane(self.subgroup_local_id_v, 0);
             let s_idx = self.fb.ins().ushr_imm_u(lid0_f, 2);
             let s_u64 = self.fb.ins().uextend(types::I64, s_idx);

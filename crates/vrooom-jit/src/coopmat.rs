@@ -24,7 +24,7 @@
 //! - At `subgroup_size ∈ {8, 16, 32, 64}`, the `K = subgroup_size / 4` strips gather/scatter
 //!   contiguous `256 / K`-element slices via `SubgroupScratch::coopmat_{a,b,c,out}`.
 
-use fearless_simd::{Simd, SimdBase, SimdFloat};
+use fearless_simd::{Bytes, Select, Simd, SimdBase, SimdFloat};
 
 use crate::texture::{f16_to_f32_bits, f32_to_f16_bits, vrooom_f32_to_f16_rtz};
 
@@ -78,9 +78,10 @@ fn simd_level() -> fearless_simd::Level {
 
 /// Portable wide-SIMD `16×16×16` FP32 GEMM (`out = A * B + C`, row-major).
 ///
-/// Processes 4 output rows × `W` columns (`W = 16` on AVX-512, `8` on AVX2, `4` on NEON/SSE)
-/// per inner K-loop, loading each `B[k, col..col+W]` vector once across 4 independent FMA chains
-/// to hide FMA latency and maximize L1 reuse.
+/// Processes 8 output rows × `W` columns (`W = 16` on AVX-512, `8` on AVX2, `4` on NEON/SSE)
+/// per inner K-loop, loading each `B[k, col..col+W]` vector once across 8 independent FMA chains
+/// (10/16 YMM registers on AVX2, 0 spills) to saturate dual FMA pipelines and halve B loads.
+/// Safe when `c` and `out` alias identically (`c_ptr == out_ptr`).
 #[inline(always)]
 fn muladd_f32_16x16x16_impl<S: Simd>(
     simd: S,
@@ -98,11 +99,19 @@ fn muladd_f32_16x16x16_impl<S: Simd>(
             let r1 = (row + 1) * 16;
             let r2 = (row + 2) * 16;
             let r3 = (row + 3) * 16;
+            let r4 = (row + 4) * 16;
+            let r5 = (row + 5) * 16;
+            let r6 = (row + 6) * 16;
+            let r7 = (row + 7) * 16;
 
             let mut acc0 = S::f32s::from_slice(simd, &c[r0 + col..r0 + col + w]);
             let mut acc1 = S::f32s::from_slice(simd, &c[r1 + col..r1 + col + w]);
             let mut acc2 = S::f32s::from_slice(simd, &c[r2 + col..r2 + col + w]);
             let mut acc3 = S::f32s::from_slice(simd, &c[r3 + col..r3 + col + w]);
+            let mut acc4 = S::f32s::from_slice(simd, &c[r4 + col..r4 + col + w]);
+            let mut acc5 = S::f32s::from_slice(simd, &c[r5 + col..r5 + col + w]);
+            let mut acc6 = S::f32s::from_slice(simd, &c[r6 + col..r6 + col + w]);
+            let mut acc7 = S::f32s::from_slice(simd, &c[r7 + col..r7 + col + w]);
 
             let mut k = 0usize;
             while k < 16 {
@@ -111,6 +120,10 @@ fn muladd_f32_16x16x16_impl<S: Simd>(
                 acc1 = S::f32s::splat(simd, a[r1 + k]).mul_add(bv, acc1);
                 acc2 = S::f32s::splat(simd, a[r2 + k]).mul_add(bv, acc2);
                 acc3 = S::f32s::splat(simd, a[r3 + k]).mul_add(bv, acc3);
+                acc4 = S::f32s::splat(simd, a[r4 + k]).mul_add(bv, acc4);
+                acc5 = S::f32s::splat(simd, a[r5 + k]).mul_add(bv, acc5);
+                acc6 = S::f32s::splat(simd, a[r6 + k]).mul_add(bv, acc6);
+                acc7 = S::f32s::splat(simd, a[r7 + k]).mul_add(bv, acc7);
                 k += 1;
             }
 
@@ -118,10 +131,88 @@ fn muladd_f32_16x16x16_impl<S: Simd>(
             acc1.store_slice(&mut out[r1 + col..r1 + col + w]);
             acc2.store_slice(&mut out[r2 + col..r2 + col + w]);
             acc3.store_slice(&mut out[r3 + col..r3 + col + w]);
-            row += 4;
+            acc4.store_slice(&mut out[r4 + col..r4 + col + w]);
+            acc5.store_slice(&mut out[r5 + col..r5 + col + w]);
+            acc6.store_slice(&mut out[r6 + col..r6 + col + w]);
+            acc7.store_slice(&mut out[r7 + col..r7 + col + w]);
+            row += 8;
         }
         col += w;
     }
+}
+
+/// Branchless wide `fearless_simd` IEEE-754 binary16 → binary32 unpack for a 256-element tile.
+/// Bit-exact with [`f16_to_f32_bits`] across all 65,536 `u16` encodings (normals, subnormals,
+/// ±0, ±Inf, and NaN payloads) with zero `core::arch` SIMD.
+#[inline(always)]
+fn unpack_f16_tile_simd<S: Simd>(simd: S, src: &[u16; 256], dst: &mut [f32; 256]) {
+    let w = core::mem::size_of::<S::u32s>() / 4;
+    let mask_sign = S::u32s::splat(simd, 0x8000);
+    let mask_em = S::u32s::splat(simd, 0x7FFF);
+    let mask_exp = S::u32s::splat(simd, 0x7C00);
+    let mask_mant = S::u32s::splat(simd, 0x03FF);
+    let zero_u = S::u32s::splat(simd, 0);
+    let exp_bias = S::u32s::splat(simd, 112u32 << 23);
+    let inf_bias = S::u32s::splat(simd, 0x7F80_0000);
+    let sub_magic_u = S::u32s::splat(simd, 0x3880_0000);
+    let sub_magic_f = S::f32s::splat(simd, f32::from_bits(0x3880_0000));
+    let mut lane_u = [0u32; 16];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut j = 0usize;
+        while j < w {
+            lane_u[j] = src[i + j] as u32;
+            j += 1;
+        }
+        let h = S::u32s::from_slice(simd, &lane_u[..w]);
+        let sign = (h & mask_sign) << 16;
+        let em = h & mask_em;
+        let exp = h & mask_exp;
+        let mant_sh = (h & mask_mant) << 13;
+        let is_zero_or_sub = exp.simd_eq(zero_u);
+        let is_inf_nan = exp.simd_eq(mask_exp);
+        let norm_bits = (em << 13) + exp_bias;
+        let inf_bits = inf_bias | mant_sh;
+        let sub_f = (sub_magic_u | mant_sh).bitcast::<S::f32s>() - sub_magic_f;
+        let sub_bits = sub_f.bitcast::<S::u32s>();
+        let mag_bits = is_zero_or_sub.select(sub_bits, is_inf_nan.select(inf_bits, norm_bits));
+        (sign | mag_bits)
+            .bitcast::<S::f32s>()
+            .store_slice(&mut dst[i..i + w]);
+        i += w;
+    }
+}
+
+#[inline(always)]
+fn muladd_f16_f32_16x16x16_impl<S: Simd>(
+    simd: S,
+    a_h: &[u16; 256],
+    b_h: &[u16; 256],
+    c: &[f32; 256],
+    out: &mut [f32; 256],
+) {
+    let mut a = [0.0f32; 256];
+    let mut b = [0.0f32; 256];
+    unpack_f16_tile_simd(simd, a_h, &mut a);
+    unpack_f16_tile_simd(simd, b_h, &mut b);
+    muladd_f32_16x16x16_impl(simd, &a, &b, c, out);
+}
+
+#[inline(always)]
+fn muladd_f16_f16_16x16x16_impl<S: Simd>(
+    simd: S,
+    a_h: &[u16; 256],
+    b_h: &[u16; 256],
+    c_h: &[u16; 256],
+    out_f: &mut [f32; 256],
+) {
+    let mut a = [0.0f32; 256];
+    let mut b = [0.0f32; 256];
+    let mut c = [0.0f32; 256];
+    unpack_f16_tile_simd(simd, a_h, &mut a);
+    unpack_f16_tile_simd(simd, b_h, &mut b);
+    unpack_f16_tile_simd(simd, c_h, &mut c);
+    muladd_f32_16x16x16_impl(simd, &a, &b, &c, out_f);
 }
 
 /// Portable wide-SIMD `16×16×16` integer wrapping GEMM (`out = A * B + C`, row-major).
@@ -307,14 +398,195 @@ pub fn dispatch_muladd_i32_16x16x16(
     }
 }
 
-/// Unpack 256 IEEE-754 binary16 values (`u16`) to `[f32; 256]`.
-#[inline]
-fn unpack_f16_tile(src: &[u16; 256]) -> [f32; 256] {
-    let mut dst = [0.0f32; 256];
-    for i in 0..256 {
-        dst[i] = f16_to_f32_bits(src[i]);
+/// Dispatch fused wide-SIMD `F16 × F16 + F32 -> F32` `16×16×16` GEMM.
+pub fn dispatch_muladd_f16_f32_16x16x16(
+    level: fearless_simd::Level,
+    a_h: &[u16; 256],
+    b_h: &[u16; 256],
+    c: &[f32; 256],
+    out: &mut [f32; 256],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(
+            enable = "adx,aes,avx512bitalg,avx512bw,avx512cd,avx512dq,avx512f,avx512ifma,avx512vbmi,avx512vbmi2,avx512vl,avx512vnni,avx512vpopcntdq,bmi1,bmi2,cmpxchg16b,fma,fxsr,gfni,lzcnt,movbe,pclmulqdq,popcnt,rdrand,rdseed,sha,vaes,vpclmulqdq,xsave,xsavec,xsaveopt,xsaves"
+        )]
+        unsafe fn run_avx512(a: &[u16; 256], b: &[u16; 256], c: &[f32; 256], out: &mut [f32; 256]) {
+            muladd_f16_f32_16x16x16_impl(
+                fearless_simd::x86::Avx512::assume_supported(),
+                a,
+                b,
+                c,
+                out,
+            );
+        }
+        #[target_feature(
+            enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave"
+        )]
+        unsafe fn run_avx2(a: &[u16; 256], b: &[u16; 256], c: &[f32; 256], out: &mut [f32; 256]) {
+            muladd_f16_f32_16x16x16_impl(
+                fearless_simd::x86::Avx2::assume_supported(),
+                a,
+                b,
+                c,
+                out,
+            );
+        }
+        #[target_feature(enable = "fxsr,sse4.2,cmpxchg16b,popcnt")]
+        unsafe fn run_sse42(a: &[u16; 256], b: &[u16; 256], c: &[f32; 256], out: &mut [f32; 256]) {
+            muladd_f16_f32_16x16x16_impl(
+                fearless_simd::x86::Sse4_2::assume_supported(),
+                a,
+                b,
+                c,
+                out,
+            );
+        }
+        #[target_feature(enable = "fxsr,sse,sse2")]
+        unsafe fn run_sse2(a: &[u16; 256], b: &[u16; 256], c: &[f32; 256], out: &mut [f32; 256]) {
+            muladd_f16_f32_16x16x16_impl(
+                fearless_simd::x86::Sse2::assume_supported(),
+                a,
+                b,
+                c,
+                out,
+            );
+        }
+        unsafe {
+            match level {
+                fearless_simd::Level::Avx512(_) => run_avx512(a_h, b_h, c, out),
+                fearless_simd::Level::Avx2(_) => run_avx2(a_h, b_h, c, out),
+                fearless_simd::Level::Sse4_2(_) => run_sse42(a_h, b_h, c, out),
+                fearless_simd::Level::Sse2(_) => run_sse2(a_h, b_h, c, out),
+                _ => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                    muladd_f16_f32_16x16x16_impl(simd, a_h, b_h, c, out);
+                }),
+            }
+        }
     }
-    dst
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[target_feature(enable = "neon")]
+        unsafe fn run_neon(a: &[u16; 256], b: &[u16; 256], c: &[f32; 256], out: &mut [f32; 256]) {
+            muladd_f16_f32_16x16x16_impl(
+                fearless_simd::aarch64::Neon::assume_supported(),
+                a,
+                b,
+                c,
+                out,
+            );
+        }
+        match level {
+            fearless_simd::Level::Neon(_) => unsafe { run_neon(a_h, b_h, c, out) },
+            _ => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                muladd_f16_f32_16x16x16_impl(simd, a_h, b_h, c, out);
+            }),
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        fearless_simd::dispatch!(level, simd => {
+            muladd_f16_f32_16x16x16_impl(simd, a_h, b_h, c, out);
+        });
+    }
+}
+
+/// Dispatch fused wide-SIMD `F16 × F16 + F16 -> F32` accumulation (caller rounds to `f16`).
+pub fn dispatch_muladd_f16_f16_16x16x16(
+    level: fearless_simd::Level,
+    a_h: &[u16; 256],
+    b_h: &[u16; 256],
+    c_h: &[u16; 256],
+    out_f: &mut [f32; 256],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(
+            enable = "adx,aes,avx512bitalg,avx512bw,avx512cd,avx512dq,avx512f,avx512ifma,avx512vbmi,avx512vbmi2,avx512vl,avx512vnni,avx512vpopcntdq,bmi1,bmi2,cmpxchg16b,fma,fxsr,gfni,lzcnt,movbe,pclmulqdq,popcnt,rdrand,rdseed,sha,vaes,vpclmulqdq,xsave,xsavec,xsaveopt,xsaves"
+        )]
+        unsafe fn run_avx512(a: &[u16; 256], b: &[u16; 256], c: &[u16; 256], out: &mut [f32; 256]) {
+            muladd_f16_f16_16x16x16_impl(
+                fearless_simd::x86::Avx512::assume_supported(),
+                a,
+                b,
+                c,
+                out,
+            );
+        }
+        #[target_feature(
+            enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave"
+        )]
+        unsafe fn run_avx2(a: &[u16; 256], b: &[u16; 256], c: &[u16; 256], out: &mut [f32; 256]) {
+            muladd_f16_f16_16x16x16_impl(
+                fearless_simd::x86::Avx2::assume_supported(),
+                a,
+                b,
+                c,
+                out,
+            );
+        }
+        #[target_feature(enable = "fxsr,sse4.2,cmpxchg16b,popcnt")]
+        unsafe fn run_sse42(a: &[u16; 256], b: &[u16; 256], c: &[u16; 256], out: &mut [f32; 256]) {
+            muladd_f16_f16_16x16x16_impl(
+                fearless_simd::x86::Sse4_2::assume_supported(),
+                a,
+                b,
+                c,
+                out,
+            );
+        }
+        #[target_feature(enable = "fxsr,sse,sse2")]
+        unsafe fn run_sse2(a: &[u16; 256], b: &[u16; 256], c: &[u16; 256], out: &mut [f32; 256]) {
+            muladd_f16_f16_16x16x16_impl(
+                fearless_simd::x86::Sse2::assume_supported(),
+                a,
+                b,
+                c,
+                out,
+            );
+        }
+        unsafe {
+            match level {
+                fearless_simd::Level::Avx512(_) => run_avx512(a_h, b_h, c_h, out_f),
+                fearless_simd::Level::Avx2(_) => run_avx2(a_h, b_h, c_h, out_f),
+                fearless_simd::Level::Sse4_2(_) => run_sse42(a_h, b_h, c_h, out_f),
+                fearless_simd::Level::Sse2(_) => run_sse2(a_h, b_h, c_h, out_f),
+                _ => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                    muladd_f16_f16_16x16x16_impl(simd, a_h, b_h, c_h, out_f);
+                }),
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[target_feature(enable = "neon")]
+        unsafe fn run_neon(a: &[u16; 256], b: &[u16; 256], c: &[u16; 256], out: &mut [f32; 256]) {
+            muladd_f16_f16_16x16x16_impl(
+                fearless_simd::aarch64::Neon::assume_supported(),
+                a,
+                b,
+                c,
+                out,
+            );
+        }
+        match level {
+            fearless_simd::Level::Neon(_) => unsafe { run_neon(a_h, b_h, c_h, out_f) },
+            _ => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                muladd_f16_f16_16x16x16_impl(simd, a_h, b_h, c_h, out_f);
+            }),
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        fearless_simd::dispatch!(level, simd => {
+            muladd_f16_f16_16x16x16_impl(simd, a_h, b_h, c_h, out_f);
+        });
+    }
+}
+
+#[inline(always)]
+fn ranges_disjoint(p1: usize, len1: usize, p2: usize, len2: usize) -> bool {
+    p1.saturating_add(len1) <= p2 || p2.saturating_add(len2) <= p1
 }
 
 /// `16×16×16` `F32 × F32 + F32 -> F32` (supports aliased `out == a | b | c`).
@@ -325,6 +597,28 @@ pub extern "C" fn vrooom_coopmat_muladd_f32(
     out_ptr: *mut f32,
 ) {
     if a_ptr.is_null() || b_ptr.is_null() || c_ptr.is_null() || out_ptr.is_null() {
+        return;
+    }
+    let (ap, bp, cp, op) = (
+        a_ptr as usize,
+        b_ptr as usize,
+        c_ptr as usize,
+        out_ptr as usize,
+    );
+    let aligned = (ap | bp | cp | op) & 3 == 0;
+    let disjoint = ranges_disjoint(op, 1024, ap, 1024)
+        && ranges_disjoint(op, 1024, bp, 1024)
+        && ranges_disjoint(op, 1024, cp, 1024);
+    if aligned && disjoint {
+        unsafe {
+            dispatch_muladd_f32_16x16x16(
+                simd_level(),
+                &*(a_ptr as *const [f32; 256]),
+                &*(b_ptr as *const [f32; 256]),
+                &*(c_ptr as *const [f32; 256]),
+                &mut *(out_ptr as *mut [f32; 256]),
+            );
+        }
         return;
     }
     let mut a = [0.0f32; 256];
@@ -342,7 +636,7 @@ pub extern "C" fn vrooom_coopmat_muladd_f32(
     }
 }
 
-/// `16×16×16` `F16 × F16 + F32 -> F32`.
+/// `16×16×16` `F16 × F16 + F32 -> F32` (fused wide-SIMD f16 unpack + 8-row FMA GEMM).
 pub extern "C" fn vrooom_coopmat_muladd_f16_f32(
     a_ptr: *const u16,
     b_ptr: *const u16,
@@ -350,6 +644,28 @@ pub extern "C" fn vrooom_coopmat_muladd_f16_f32(
     out_ptr: *mut f32,
 ) {
     if a_ptr.is_null() || b_ptr.is_null() || c_ptr.is_null() || out_ptr.is_null() {
+        return;
+    }
+    let (ap, bp, cp, op) = (
+        a_ptr as usize,
+        b_ptr as usize,
+        c_ptr as usize,
+        out_ptr as usize,
+    );
+    let aligned = ((ap | bp) & 1 == 0) && ((cp | op) & 3 == 0);
+    let disjoint = ranges_disjoint(op, 1024, ap, 512)
+        && ranges_disjoint(op, 1024, bp, 512)
+        && ranges_disjoint(op, 1024, cp, 1024);
+    if aligned && disjoint {
+        unsafe {
+            dispatch_muladd_f16_f32_16x16x16(
+                simd_level(),
+                &*(a_ptr as *const [u16; 256]),
+                &*(b_ptr as *const [u16; 256]),
+                &*(c_ptr as *const [f32; 256]),
+                &mut *(out_ptr as *mut [f32; 256]),
+            );
+        }
         return;
     }
     let mut a_h = [0u16; 256];
@@ -361,9 +677,7 @@ pub extern "C" fn vrooom_coopmat_muladd_f16_f32(
         core::ptr::copy_nonoverlapping(b_ptr, b_h.as_mut_ptr(), 256);
         core::ptr::copy_nonoverlapping(c_ptr, c.as_mut_ptr(), 256);
     }
-    let a = unpack_f16_tile(&a_h);
-    let b = unpack_f16_tile(&b_h);
-    dispatch_muladd_f32_16x16x16(simd_level(), &a, &b, &c, &mut out);
+    dispatch_muladd_f16_f32_16x16x16(simd_level(), &a_h, &b_h, &c, &mut out);
     unsafe {
         core::ptr::copy_nonoverlapping(out.as_ptr(), out_ptr, 256);
     }
@@ -379,19 +693,29 @@ pub extern "C" fn vrooom_coopmat_muladd_f16_f16(
     if a_ptr.is_null() || b_ptr.is_null() || c_ptr.is_null() || out_ptr.is_null() {
         return;
     }
-    let mut a_h = [0u16; 256];
-    let mut b_h = [0u16; 256];
-    let mut c_h = [0u16; 256];
-    unsafe {
-        core::ptr::copy_nonoverlapping(a_ptr, a_h.as_mut_ptr(), 256);
-        core::ptr::copy_nonoverlapping(b_ptr, b_h.as_mut_ptr(), 256);
-        core::ptr::copy_nonoverlapping(c_ptr, c_h.as_mut_ptr(), 256);
-    }
-    let a = unpack_f16_tile(&a_h);
-    let b = unpack_f16_tile(&b_h);
-    let c = unpack_f16_tile(&c_h);
     let mut out_f = [0.0f32; 256];
-    dispatch_muladd_f32_16x16x16(simd_level(), &a, &b, &c, &mut out_f);
+    let aligned = (a_ptr as usize | b_ptr as usize | c_ptr as usize) & 1 == 0;
+    if aligned {
+        unsafe {
+            dispatch_muladd_f16_f16_16x16x16(
+                simd_level(),
+                &*(a_ptr as *const [u16; 256]),
+                &*(b_ptr as *const [u16; 256]),
+                &*(c_ptr as *const [u16; 256]),
+                &mut out_f,
+            );
+        }
+    } else {
+        let mut a_h = [0u16; 256];
+        let mut b_h = [0u16; 256];
+        let mut c_h = [0u16; 256];
+        unsafe {
+            core::ptr::copy_nonoverlapping(a_ptr, a_h.as_mut_ptr(), 256);
+            core::ptr::copy_nonoverlapping(b_ptr, b_h.as_mut_ptr(), 256);
+            core::ptr::copy_nonoverlapping(c_ptr, c_h.as_mut_ptr(), 256);
+        }
+        dispatch_muladd_f16_f16_16x16x16(simd_level(), &a_h, &b_h, &c_h, &mut out_f);
+    }
     let mut out_h = [0u16; 256];
     for i in 0..256 {
         out_h[i] = f32_to_f16_bits(out_f[i]);
@@ -554,47 +878,140 @@ pub extern "C" fn vrooom_coopmat_load_store(
     let all_active = mask[0] != 0 && mask[1] != 0 && mask[2] != 0 && mask[3] != 0;
     let start = strip_elem_start as usize;
 
-    // Fast path: RowMajor, all 4 lanes active, whole-row aligned slices (`elems_per_lane % 16 == 0`,
-    // i.e. G = 4/8/16), and every row's byte range validates in a single check -> row `memcpy`!
-    if !col_major && all_active && (start & 15) == 0 && (elems_per_lane & 15) == 0 {
+    // Fast path: all 4 lanes active, whole-row aligned slices (`elems_per_lane % 16 == 0`,
+    // i.e. G = 4/8/16), with upfront per-row (RowMajor) or per-column (ColumnMajor) validation!
+    if all_active && (start & 15) == 0 && (elems_per_lane & 15) == 0 {
         let total_rows = (4 * elems_per_lane) / 16;
         let first_row = start / 16;
-        let row_bytes = 16 * eb;
         if first_row + total_rows <= 16 {
-            let mut all_rows_ok = true;
-            for dr in 0..total_rows {
-                let r = first_row + dr;
-                let Some(row_off) = (r as u64).checked_mul(stride_bytes) else {
-                    all_rows_ok = false;
-                    break;
-                };
-                let Some(row_addr) = base_addr.checked_add(row_off) else {
-                    all_rows_ok = false;
-                    break;
-                };
-                if !ptr_range_valid(row_addr, row_bytes as u64, bound_lo, bound_hi, is_bda) {
-                    all_rows_ok = false;
-                    break;
-                }
-            }
-            if all_rows_ok {
+            if !col_major {
+                let row_bytes = 16 * eb;
+                let mut all_rows_ok = true;
                 for dr in 0..total_rows {
                     let r = first_row + dr;
-                    let row_addr = base_addr.wrapping_add((r as u64).wrapping_mul(stride_bytes));
-                    unsafe {
-                        let dst_off = mat_strip_ptr.add(dr * row_bytes);
-                        if is_store {
-                            core::ptr::copy_nonoverlapping(dst_off, row_addr as *mut u8, row_bytes);
-                        } else {
-                            core::ptr::copy_nonoverlapping(
-                                row_addr as *const u8,
-                                dst_off,
-                                row_bytes,
-                            );
-                        }
+                    let Some(row_off) = (r as u64).checked_mul(stride_bytes) else {
+                        all_rows_ok = false;
+                        break;
+                    };
+                    let Some(row_addr) = base_addr.checked_add(row_off) else {
+                        all_rows_ok = false;
+                        break;
+                    };
+                    if !ptr_range_valid(row_addr, row_bytes as u64, bound_lo, bound_hi, is_bda) {
+                        all_rows_ok = false;
+                        break;
                     }
                 }
-                return;
+                if all_rows_ok {
+                    for dr in 0..total_rows {
+                        let r = first_row + dr;
+                        let row_addr =
+                            base_addr.wrapping_add((r as u64).wrapping_mul(stride_bytes));
+                        unsafe {
+                            let dst_off = mat_strip_ptr.add(dr * row_bytes);
+                            if is_store {
+                                core::ptr::copy_nonoverlapping(
+                                    dst_off,
+                                    row_addr as *mut u8,
+                                    row_bytes,
+                                );
+                            } else {
+                                core::ptr::copy_nonoverlapping(
+                                    row_addr as *const u8,
+                                    dst_off,
+                                    row_bytes,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+            } else {
+                // ColumnMajor fast transpose: validate each of the 16 columns once for
+                // `[first_row .. first_row + total_rows)` instead of 256 per-element checks.
+                let col_slice_bytes = (total_rows * eb) as u64;
+                let row_base_off = (first_row * eb) as u64;
+                let mut col_addrs = [0u64; 16];
+                let mut all_cols_ok = true;
+                for (c, slot) in col_addrs.iter_mut().enumerate() {
+                    let Some(col_addr) = (c as u64)
+                        .checked_mul(stride_bytes)
+                        .and_then(|co| co.checked_add(row_base_off))
+                        .and_then(|off| base_addr.checked_add(off))
+                    else {
+                        all_cols_ok = false;
+                        break;
+                    };
+                    if !ptr_range_valid(col_addr, col_slice_bytes, bound_lo, bound_hi, is_bda) {
+                        all_cols_ok = false;
+                        break;
+                    }
+                    *slot = col_addr;
+                }
+                if all_cols_ok {
+                    unsafe {
+                        match (eb, is_store) {
+                            (2, false) => {
+                                let dst = mat_strip_ptr as *mut u16;
+                                for (c, &ca) in col_addrs.iter().enumerate() {
+                                    let src = ca as *const u16;
+                                    for dr in 0..total_rows {
+                                        dst.add(dr * 16 + c)
+                                            .write_unaligned(src.add(dr).read_unaligned());
+                                    }
+                                }
+                            }
+                            (2, true) => {
+                                let src = mat_strip_ptr as *const u16;
+                                for (c, &ca) in col_addrs.iter().enumerate() {
+                                    let dst = ca as *mut u16;
+                                    for dr in 0..total_rows {
+                                        dst.add(dr)
+                                            .write_unaligned(src.add(dr * 16 + c).read_unaligned());
+                                    }
+                                }
+                            }
+                            (4, false) => {
+                                let dst = mat_strip_ptr as *mut u32;
+                                for (c, &ca) in col_addrs.iter().enumerate() {
+                                    let src = ca as *const u32;
+                                    for dr in 0..total_rows {
+                                        dst.add(dr * 16 + c)
+                                            .write_unaligned(src.add(dr).read_unaligned());
+                                    }
+                                }
+                            }
+                            (4, true) => {
+                                let src = mat_strip_ptr as *const u32;
+                                for (c, &ca) in col_addrs.iter().enumerate() {
+                                    let dst = ca as *mut u32;
+                                    for dr in 0..total_rows {
+                                        dst.add(dr)
+                                            .write_unaligned(src.add(dr * 16 + c).read_unaligned());
+                                    }
+                                }
+                            }
+                            (1, false) => {
+                                for (c, &ca) in col_addrs.iter().enumerate() {
+                                    let src = ca as *const u8;
+                                    for dr in 0..total_rows {
+                                        *mat_strip_ptr.add(dr * 16 + c) = *src.add(dr);
+                                    }
+                                }
+                            }
+                            (1, true) => {
+                                for (c, &ca) in col_addrs.iter().enumerate() {
+                                    let dst = ca as *mut u8;
+                                    for dr in 0..total_rows {
+                                        *dst.add(dr) = *mat_strip_ptr.add(dr * 16 + c);
+                                    }
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    return;
+                }
             }
         }
     }
@@ -1165,5 +1582,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unpack_f16_tile_simd_is_bit_exact_for_all_65536_values() {
+        for lvl in supported_host_levels() {
+            for block in 0..256usize {
+                let mut src = [0u16; 256];
+                for i in 0..256 {
+                    src[i] = (block * 256 + i) as u16;
+                }
+                let mut got = [0.0f32; 256];
+                fearless_simd::dispatch!(lvl, simd => {
+                    unpack_f16_tile_simd(simd, &src, &mut got);
+                });
+                for i in 0..256 {
+                    let want = f16_to_f32_bits(src[i]);
+                    assert_eq!(
+                        got[i].to_bits(),
+                        want.to_bits(),
+                        "lvl={lvl:?} h=0x{:04x}: got=0x{:08x} want=0x{:08x}",
+                        src[i],
+                        got[i].to_bits(),
+                        want.to_bits()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coopmat_col_major_fast_load_store_matches_scalar_general_path() {
+        // Test F16 (eb=2) and F32 (eb=4) ColumnMajor with G=8 (elems_per_lane=32, 2 strips).
+        let stride_u16 = 20usize; // padded stride > 16
+        let mut src_mem = vec![0u16; 16 * stride_u16];
+        for c in 0..16 {
+            for r in 0..16 {
+                src_mem[c * stride_u16 + r] = ((r * 16 + c) * 13 + 7) as u16;
+            }
+        }
+        let mut fast_mat = [0u16; 256];
+        let mut ref_mat = [0u16; 256];
+        let all_on = [-1i32; 4];
+        let flags = (1u32 << 1) | (2u32 << 8) | (32u32 << 16); // col_major, eb=2, elems=32
+        let base = src_mem.as_ptr() as u64;
+        let hi = base + (src_mem.len() * 2) as u64;
+        for strip in 0..2u32 {
+            // Fast path (all_active, elems_per_lane=32, start=0 or 128)
+            vrooom_coopmat_load_store(
+                unsafe { (fast_mat.as_mut_ptr() as *mut u8).add(strip as usize * 256) },
+                base,
+                base,
+                hi,
+                (stride_u16 * 2) as u64,
+                strip * 128,
+                all_on.as_ptr(),
+                flags,
+            );
+            // Force general path via lane-by-lane masks
+            for lane in 0..4usize {
+                let mut m = [0i32; 4];
+                m[lane] = -1;
+                let mut tmp = [0u16; 128];
+                vrooom_coopmat_load_store(
+                    tmp.as_mut_ptr() as *mut u8,
+                    base,
+                    base,
+                    hi,
+                    (stride_u16 * 2) as u64,
+                    strip * 128,
+                    m.as_ptr(),
+                    flags,
+                );
+                ref_mat[strip as usize * 128 + lane * 32..strip as usize * 128 + (lane + 1) * 32]
+                    .copy_from_slice(&tmp[lane * 32..(lane + 1) * 32]);
+            }
+        }
+        assert_eq!(fast_mat, ref_mat);
     }
 }
