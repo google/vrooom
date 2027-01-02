@@ -854,6 +854,10 @@ impl VrooomDriver {
             dev.pools.drain_hardened_host_readers();
             vrooom_jit::SharedCachePool::invalidate_textures_if_init();
             dev.cp_shared.graphics_arena.bump_track_epoch();
+            // Explicitly tear down the native WSI handle before returning so concurrent
+            // `pump_xpresent_swapchains()` callers cannot UAF `xcb_connection_t *` after
+            // `vkDestroySurfaceKHR` / `xcb_disconnect`.
+            sc.teardown_backend();
             drop(sc);
         }
     }

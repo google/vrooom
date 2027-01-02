@@ -313,6 +313,10 @@ enum SwapchainBackend {
     #[cfg(target_os = "android")]
     Android(AndroidWindowSwapchain),
     Headless(HeadlessSwapchain),
+    /// Explicitly torn down during `vkDestroySwapchainKHR` before returning to the app
+    /// so cloned `Arc<SwapchainState>` holders (e.g. `pump_xpresent_swapchains`) can
+    /// never touch freed native WSI handles (`xcb_connection_t *` / `wl_display *`).
+    Destroyed,
 }
 
 impl Drop for SwapchainBackend {
@@ -336,7 +340,7 @@ impl Drop for SwapchainBackend {
             }
             #[cfg(target_os = "android")]
             Self::Android(_) => {}
-            Self::Headless(_) => {}
+            Self::Headless(_) | Self::Destroyed => {}
         }
     }
 }
@@ -359,11 +363,10 @@ impl SwapchainTimingState {
             fence.signal();
             counter.fetch_sub(1, Ordering::AcqRel);
         }
-        while let Some((_, pid)) = self.pending_present_ids.pop_front() {
-            if pid > self.last_present_id {
-                self.last_present_id = pid;
-            }
-        }
+        // Drop uncompleted present IDs WITHOUT advancing `last_present_id`, so
+        // `vkWaitForPresentKHR` returns `OUT_OF_DATE` / `SURFACE_LOST` rather than
+        // falsely succeeding on an uncompleted present.
+        self.pending_present_ids.clear();
     }
 }
 
@@ -709,8 +712,8 @@ impl SwapchainState {
             let mut epoch = 0u64;
             let rc = {
                 let mut guard = self.backend.lock().unpoisoned();
-                if let SwapchainBackend::Xcb(raw) = &mut *guard {
-                    unsafe {
+                match &mut *guard {
+                    SwapchainBackend::Xcb(raw) => unsafe {
                         vrooom_xcb_swapchain_get_progress(
                             *raw,
                             &mut completed_sbc,
@@ -718,16 +721,16 @@ impl SwapchainState {
                             &mut fd,
                             &mut epoch,
                         )
-                    }
-                } else {
-                    0
+                    },
+                    SwapchainBackend::Destroyed => 2,
+                    _ => 0,
                 }
             };
             let mut t = self.timing.lock().unpoisoned();
             let err_or_dead = rc != 0 || t.destroyed;
             let mut notify_present = false;
             while let Some(&(ser, pid)) = t.pending_present_ids.front() {
-                if err_or_dead || Self::serial_reached(completed_sbc, ser) {
+                if Self::serial_reached(completed_sbc, ser) {
                     t.pending_present_ids.pop_front();
                     if pid > t.last_present_id {
                         t.last_present_id = pid;
@@ -736,6 +739,12 @@ impl SwapchainState {
                 } else {
                     break;
                 }
+            }
+            if err_or_dead && !t.pending_present_ids.is_empty() {
+                // Do not advance `last_present_id` on SURFACE_LOST / OUT_OF_DATE / destroy;
+                // wake waiters so they observe the error instead of returning false VK_SUCCESS.
+                t.pending_present_ids.clear();
+                notify_present = true;
             }
             if notify_present {
                 self.present_cv.notify_all();
@@ -764,6 +773,26 @@ impl SwapchainState {
         }
     }
 
+    /// Issue a synchronous X11 liveness probe (`xcb_get_geometry`) if the XPresent backend is live.
+    pub fn probe_xpresent_liveness(&self) -> i32 {
+        #[cfg(all(not(target_os = "android"), feature = "wsi"))]
+        {
+            if !self.using_present {
+                return 0;
+            }
+            let mut guard = self.backend.lock().unpoisoned();
+            match &mut *guard {
+                SwapchainBackend::Xcb(raw) => unsafe { vrooom_xcb_swapchain_probe_liveness(*raw) },
+                SwapchainBackend::Destroyed => 2,
+                _ => 0,
+            }
+        }
+        #[cfg(not(all(not(target_os = "android"), feature = "wsi")))]
+        {
+            0
+        }
+    }
+
     pub fn acquire_next_image(&self, timeout_ns: u64) -> Result<u32, sys::VkResult> {
         #[cfg(all(not(target_os = "android"), feature = "wsi"))]
         if self.using_present {
@@ -780,22 +809,21 @@ impl SwapchainState {
                 let mut fd = -1i32;
                 let mut presented = 0u32;
                 let mut epoch_before = 0u64;
-                let mut has_pending_seq = 0i32;
                 let rc = {
                     let mut guard = self.backend.lock().unpoisoned();
-                    let rc = if let SwapchainBackend::Xcb(raw) = &mut *guard {
-                        unsafe {
+                    let rc = match &mut *guard {
+                        SwapchainBackend::Xcb(raw) => unsafe {
                             vrooom_xcb_swapchain_try_acquire(
                                 *raw,
                                 &mut idx,
                                 &mut fd,
                                 &mut presented,
                                 &mut epoch_before,
-                                &mut has_pending_seq,
+                                core::ptr::null_mut(),
                             )
-                        }
-                    } else {
-                        -1
+                        },
+                        SwapchainBackend::Destroyed => 2,
+                        _ => -1,
                     };
                     if rc == 3 && presented == 0 {
                         if timeout_ns == 0 {
@@ -815,9 +843,11 @@ impl SwapchainState {
                                 .acquire_cv
                                 .wait_timeout(guard, dl.saturating_duration_since(now))
                                 .unpoisoned();
+                            last_progress = std::time::Instant::now();
                             continue;
                         } else {
                             drop(self.acquire_cv.wait(guard).unpoisoned());
+                            last_progress = std::time::Instant::now();
                             continue;
                         }
                     }
@@ -854,6 +884,22 @@ impl SwapchainState {
                             let rem_ms =
                                 (rem_ns / 1_000_000) + u64::from((rem_ns % 1_000_000) != 0);
                             wait_ms = rem_ms.clamp(1, 5) as i32;
+                        }
+                        // Run periodic liveness probe BEFORE `poll()` so frequent signals (`EINTR`)
+                        // can never starve detection of a destroyed/resized X11 window.
+                        if presented > 0
+                            && last_progress.elapsed() >= std::time::Duration::from_millis(50)
+                        {
+                            let probe_rc = self.probe_xpresent_liveness();
+                            if probe_rc != 0 {
+                                let _ = self.pump_xpresent_progress();
+                                return Err(if probe_rc == -2 {
+                                    sys::VK_ERROR_SURFACE_LOST_KHR
+                                } else {
+                                    sys::VK_ERROR_OUT_OF_DATE_KHR
+                                });
+                            }
+                            last_progress = std::time::Instant::now();
                         }
                         // Poll the XCB socket WITHOUT holding `self.backend` so concurrent
                         // `vkQueuePresentKHR` / `vkReleaseSwapchainImagesKHR` never deadlock.
@@ -892,25 +938,6 @@ impl SwapchainState {
                                 let sleep_ns = rem_ns.min(500_000);
                                 std::thread::sleep(std::time::Duration::from_nanos(sleep_ns));
                             }
-                        }
-                        if has_pending_seq != 0
-                            && last_progress.elapsed() >= std::time::Duration::from_millis(50)
-                        {
-                            let probe_rc = {
-                                let mut guard = self.backend.lock().unpoisoned();
-                                if let SwapchainBackend::Xcb(raw) = &mut *guard {
-                                    unsafe { vrooom_xcb_swapchain_probe_liveness(*raw) }
-                                } else {
-                                    0
-                                }
-                            };
-                            if probe_rc == -2 {
-                                return Err(sys::VK_ERROR_SURFACE_LOST_KHR);
-                            }
-                            if probe_rc == 2 {
-                                return Err(sys::VK_ERROR_OUT_OF_DATE_KHR);
-                            }
-                            last_progress = std::time::Instant::now();
                         }
                     }
                     _ => return Err(sys::VK_ERROR_OUT_OF_DATE_KHR),
@@ -961,6 +988,7 @@ impl SwapchainState {
                 hl.next_idx = (hl.next_idx + 1) % hl.count;
                 Ok(idx)
             }
+            SwapchainBackend::Destroyed => Err(sys::VK_ERROR_OUT_OF_DATE_KHR),
         }
     }
 
@@ -968,78 +996,78 @@ impl SwapchainState {
         if (image_index as usize) >= self.image_count {
             return (sys::VK_ERROR_OUT_OF_DATE_KHR, 0);
         }
-        let res = {
-            let mut guard = self.backend.lock().unpoisoned();
-            match &mut *guard {
-                #[cfg(all(not(target_os = "android"), feature = "wsi"))]
-                SwapchainBackend::Wayland(raw) => {
-                    let rc = unsafe { vrooom_wl_swapchain_present(*raw, image_index) };
-                    if rc == 0 {
-                        (sys::VK_SUCCESS, 0)
-                    } else {
-                        (sys::VK_ERROR_OUT_OF_DATE_KHR, 0)
-                    }
+        let mut guard = self.backend.lock().unpoisoned();
+        let res = match &mut *guard {
+            #[cfg(all(not(target_os = "android"), feature = "wsi"))]
+            SwapchainBackend::Wayland(raw) => {
+                let rc = unsafe { vrooom_wl_swapchain_present(*raw, image_index) };
+                if rc == 0 {
+                    (sys::VK_SUCCESS, 0)
+                } else {
+                    (sys::VK_ERROR_OUT_OF_DATE_KHR, 0)
                 }
-                #[cfg(all(not(target_os = "android"), feature = "wsi"))]
-                SwapchainBackend::Xcb(raw) => {
-                    let mut serial = 0u32;
-                    let rc =
-                        unsafe { vrooom_xcb_swapchain_present(*raw, image_index, &mut serial) };
-                    match rc {
-                        0 => (sys::VK_SUCCESS, serial),
-                        -2 => (sys::VK_ERROR_SURFACE_LOST_KHR, 0),
-                        _ => (sys::VK_ERROR_OUT_OF_DATE_KHR, 0),
-                    }
+            }
+            #[cfg(all(not(target_os = "android"), feature = "wsi"))]
+            SwapchainBackend::Xcb(raw) => {
+                let mut serial = 0u32;
+                let rc = unsafe { vrooom_xcb_swapchain_present(*raw, image_index, &mut serial) };
+                match rc {
+                    0 => (sys::VK_SUCCESS, serial),
+                    -2 => (sys::VK_ERROR_SURFACE_LOST_KHR, 0),
+                    _ => (sys::VK_ERROR_OUT_OF_DATE_KHR, 0),
                 }
-                #[cfg(target_os = "android")]
-                SwapchainBackend::Android(aw) => {
-                    let idx = image_index as usize;
-                    let src = aw.ptrs[idx];
-                    if !aw.window.is_null() && !src.is_null() {
-                        unsafe {
-                            let mut buf: crate::android::ANativeWindowBuffer = core::mem::zeroed();
-                            if crate::android::ANativeWindow_lock(
-                                aw.window,
-                                &mut buf,
-                                core::ptr::null_mut(),
-                            ) == 0
-                            {
-                                if !buf.bits.is_null() && buf.width > 0 && buf.height > 0 {
-                                    let copy_w = (aw.width as usize).min(buf.width as usize);
-                                    let copy_h = (aw.height as usize).min(buf.height as usize);
-                                    let bpp = aw.bpp.max(1);
-                                    let buf_vk_fmt =
-                                        crate::android::ahb_format_to_vk_format(buf.format as u32);
-                                    let buf_bpp = vrooom_vk::formats::format_info(buf_vk_fmt)
-                                        .map(|f| f.block_size as usize)
-                                        .unwrap_or(0);
-                                    if buf_bpp == bpp {
-                                        let dst_stride = (buf.stride.max(buf.width) as usize)
-                                            .saturating_mul(buf_bpp);
-                                        let src_stride = aw.stride as usize;
-                                        let row_bytes = (copy_w.saturating_mul(bpp))
-                                            .min(src_stride)
-                                            .min(dst_stride);
-                                        let dst_base = buf.bits as *mut u8;
-                                        for y in 0..copy_h {
-                                            core::ptr::copy_nonoverlapping(
-                                                src.add(y * src_stride),
-                                                dst_base.add(y * dst_stride),
-                                                row_bytes,
-                                            );
-                                        }
+            }
+            #[cfg(target_os = "android")]
+            SwapchainBackend::Android(aw) => {
+                let idx = image_index as usize;
+                let src = aw.ptrs[idx];
+                if !aw.window.is_null() && !src.is_null() {
+                    unsafe {
+                        let mut buf: crate::android::ANativeWindowBuffer = core::mem::zeroed();
+                        if crate::android::ANativeWindow_lock(
+                            aw.window,
+                            &mut buf,
+                            core::ptr::null_mut(),
+                        ) == 0
+                        {
+                            if !buf.bits.is_null() && buf.width > 0 && buf.height > 0 {
+                                let copy_w = (aw.width as usize).min(buf.width as usize);
+                                let copy_h = (aw.height as usize).min(buf.height as usize);
+                                let bpp = aw.bpp.max(1);
+                                let buf_vk_fmt =
+                                    crate::android::ahb_format_to_vk_format(buf.format as u32);
+                                let buf_bpp = vrooom_vk::formats::format_info(buf_vk_fmt)
+                                    .map(|f| f.block_size as usize)
+                                    .unwrap_or(0);
+                                if buf_bpp == bpp {
+                                    let dst_stride = (buf.stride.max(buf.width) as usize)
+                                        .saturating_mul(buf_bpp);
+                                    let src_stride = aw.stride as usize;
+                                    let row_bytes = (copy_w.saturating_mul(bpp))
+                                        .min(src_stride)
+                                        .min(dst_stride);
+                                    let dst_base = buf.bits as *mut u8;
+                                    for y in 0..copy_h {
+                                        core::ptr::copy_nonoverlapping(
+                                            src.add(y * src_stride),
+                                            dst_base.add(y * dst_stride),
+                                            row_bytes,
+                                        );
                                     }
                                 }
-                                let _ = crate::android::ANativeWindow_unlockAndPost(aw.window);
                             }
+                            let _ = crate::android::ANativeWindow_unlockAndPost(aw.window);
                         }
                     }
-                    (sys::VK_SUCCESS, 0)
                 }
-                SwapchainBackend::Headless(_) => (sys::VK_SUCCESS, 0),
+                (sys::VK_SUCCESS, 0)
             }
+            SwapchainBackend::Headless(_) => (sys::VK_SUCCESS, 0),
+            SwapchainBackend::Destroyed => (sys::VK_ERROR_OUT_OF_DATE_KHR, 0),
         };
+        // Notify while holding `self.backend` lock so `acquire_next_image` cannot miss a wakeup.
         self.acquire_cv.notify_all();
+        drop(guard);
         res
     }
 
@@ -1104,12 +1132,29 @@ impl SwapchainState {
     }
 
     pub fn mark_destroyed(&self) {
-        let mut g = self.timing.lock().unpoisoned();
-        g.destroyed = true;
-        g.signal_all_pending_fences();
-        self.present_cv.notify_all();
-        drop(g);
+        // Lock `backend` before `timing` (matching `acquire_next_image` lock order) and
+        // notify `acquire_cv` under `backend` so no concurrent waiter can miss destruction.
+        let bg = self.backend.lock().unpoisoned();
+        {
+            let mut g = self.timing.lock().unpoisoned();
+            g.destroyed = true;
+            g.signal_all_pending_fences();
+            self.present_cv.notify_all();
+        }
         self.acquire_cv.notify_all();
+        drop(bg);
+    }
+
+    /// Synchronously destroy the native WSI backend under `self.backend.lock()` before
+    /// `vkDestroySwapchainKHR` returns. Any concurrent thread that cloned `Arc<SwapchainState>`
+    /// (e.g. `pump_xpresent_swapchains` / `probe_xpresent_swapchains_liveness`) will observe
+    /// `SwapchainBackend::Destroyed` and can never dereference a freed `xcb_connection_t *`.
+    pub fn teardown_backend(&self) {
+        let mut bg = self.backend.lock().unpoisoned();
+        let prev = core::mem::replace(&mut *bg, SwapchainBackend::Destroyed);
+        self.acquire_cv.notify_all();
+        drop(prev);
+        drop(bg);
     }
 
     pub fn wait_for_present(&self, present_id: u64, timeout_ns: u64) -> sys::VkResult {
@@ -1125,6 +1170,7 @@ impl SwapchainState {
                 start.checked_add(std::time::Duration::from_nanos(timeout_ns))
             };
             let mut empty_spins = 0u32;
+            let mut last_progress = start;
             loop {
                 let (prc, fd, epoch_before) = self.pump_xpresent_progress();
                 {
@@ -1156,29 +1202,49 @@ impl SwapchainState {
                     let rem_ms = (rem_ns / 1_000_000) + u64::from((rem_ns % 1_000_000) != 0);
                     wait_ms = rem_ms.clamp(1, 5) as i32;
                 }
-                if fd >= 0 {
-                    let mut pfd = libc::pollfd {
-                        fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    let pr = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
-                    if pr > 0 && (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-                        return sys::VK_ERROR_SURFACE_LOST_KHR;
-                    }
-                    let (_, _, epoch_after) = self.pump_xpresent_progress();
-                    if epoch_after != epoch_before {
-                        empty_spins = 0;
-                    } else if pr > 0 {
-                        empty_spins = empty_spins.saturating_add(1);
-                        if empty_spins >= 2 {
-                            std::thread::sleep(std::time::Duration::from_nanos(
-                                rem_ns.min(500_000),
-                            ));
+                if last_progress.elapsed() >= std::time::Duration::from_millis(50) {
+                    let probe_rc = self.probe_xpresent_liveness();
+                    if probe_rc != 0 {
+                        let _ = self.pump_xpresent_progress();
+                        if self.timing.lock().unpoisoned().last_present_id >= present_id {
+                            return sys::VK_SUCCESS;
                         }
+                        return if probe_rc == -2 {
+                            sys::VK_ERROR_SURFACE_LOST_KHR
+                        } else {
+                            sys::VK_ERROR_OUT_OF_DATE_KHR
+                        };
                     }
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(wait_ms as u64));
+                    last_progress = std::time::Instant::now();
+                }
+                if fd < 0 {
+                    return sys::VK_ERROR_SURFACE_LOST_KHR;
+                }
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let pr = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                if pr < 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if err == libc::EINTR {
+                        continue;
+                    }
+                    return sys::VK_ERROR_SURFACE_LOST_KHR;
+                }
+                if pr > 0 && (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    return sys::VK_ERROR_SURFACE_LOST_KHR;
+                }
+                let (_, _, epoch_after) = self.pump_xpresent_progress();
+                if epoch_after != epoch_before {
+                    empty_spins = 0;
+                    last_progress = std::time::Instant::now();
+                } else if pr > 0 {
+                    empty_spins = empty_spins.saturating_add(1);
+                    if empty_spins >= 2 {
+                        std::thread::sleep(std::time::Duration::from_nanos(rem_ns.min(500_000)));
+                    }
                 }
             }
         }
@@ -1218,7 +1284,8 @@ impl SwapchainState {
 
     pub fn set_present_mode(&self, present_mode: sys::VkPresentModeKHR) {
         #[cfg(all(not(target_os = "android"), feature = "wsi"))]
-        if let Ok(mut guard) = self.backend.lock() {
+        {
+            let mut guard = self.backend.lock().unpoisoned();
             if let SwapchainBackend::Xcb(raw) = &mut *guard {
                 unsafe {
                     vrooom_xcb_swapchain_set_present_mode(*raw, present_mode as i32);
@@ -1231,24 +1298,23 @@ impl SwapchainState {
     pub fn release_images(&self, indices: &[u32]) {
         #[cfg(all(not(target_os = "android"), feature = "wsi"))]
         {
-            if let Ok(mut guard) = self.backend.lock() {
-                match &mut *guard {
-                    SwapchainBackend::Wayland(raw) => {
-                        for &idx in indices {
-                            unsafe {
-                                vrooom_wl_swapchain_release(*raw, idx);
-                            }
+            let mut guard = self.backend.lock().unpoisoned();
+            match &mut *guard {
+                SwapchainBackend::Wayland(raw) => {
+                    for &idx in indices {
+                        unsafe {
+                            vrooom_wl_swapchain_release(*raw, idx);
                         }
                     }
-                    SwapchainBackend::Xcb(raw) => {
-                        for &idx in indices {
-                            unsafe {
-                                vrooom_xcb_swapchain_release(*raw, idx);
-                            }
-                        }
-                    }
-                    SwapchainBackend::Headless(_) => {}
                 }
+                SwapchainBackend::Xcb(raw) => {
+                    for &idx in indices {
+                        unsafe {
+                            vrooom_xcb_swapchain_release(*raw, idx);
+                        }
+                    }
+                }
+                SwapchainBackend::Headless(_) | SwapchainBackend::Destroyed => {}
             }
             self.acquire_cv.notify_all();
         }

@@ -625,6 +625,7 @@ impl VrooomDriver {
             } else {
                 start.checked_add(std::time::Duration::from_nanos(timeout))
             };
+            let mut last_probe = start;
             loop {
                 dev.pools.pump_xpresent_swapchains();
                 let slice_ns = if let Some(dl) = deadline {
@@ -653,6 +654,10 @@ impl VrooomDriver {
                             .min(u64::MAX as u128) as u64,
                     };
                     break wait_once(rem);
+                }
+                if last_probe.elapsed() >= std::time::Duration::from_millis(50) {
+                    dev.pools.probe_xpresent_swapchains_liveness();
+                    last_probe = std::time::Instant::now();
                 }
             }
         };

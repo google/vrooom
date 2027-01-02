@@ -798,6 +798,7 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) rq_scratch_slot: Option<StackSlot>,
     /// `Function`/`Private` cooperative-matrix variables: `var_id -> (backing, mat_count, leaf_cm_ty, pointee_ty)`.
     pub(super) coopmat_vars: HashMap<u32, (CoopMatBacking, usize, u32, u32)>,
+    pub(super) has_coopmat_types: bool,
     pub(super) coopmat_storage_bytes: u32,
     /// Persistent per-strip coroutine spill bytes shared by `RayQuery` + `CoopMat` backings.
     pub(super) spill_resident_bytes: u32,
@@ -1361,6 +1362,10 @@ impl<'a> WaveLowerer<'a> {
             ray_query_storage_bytes: 0,
             rq_scratch_slot: None,
             coopmat_vars: HashMap::new(),
+            has_coopmat_types: spv
+                .types
+                .values()
+                .any(|t| matches!(t, SpirvType::CooperativeMatrixKHR { .. })),
             coopmat_storage_bytes: 0,
             spill_resident_bytes: 0,
             strip_var_opt: None,

@@ -525,23 +525,14 @@ pub(super) fn spirv_inst_input_ids(inst: &SpirvInst, out: &mut Vec<u32>) {
         if is_dref && ops.len() > 4 {
             out.push(ops[4]);
         }
+        // Per SPIR-V `spirv.core.grammar.json`, `ops[mask_idx]` is the literal ImageOperands
+        // bitmask and EVERY subsequent operand (`Lod`, `Grad`, `ConstOffset`, `Offset`,
+        // `ConstOffsets`, `Sample`, `MinLod`, `MakeTexelAvailable`/`Visible` Scope, `Offsets`)
+        // is an ID (`IdRef` or `IdScope`). Skipping only `mask_idx` preserves all IDs even when
+        // extended SPIR-V 1.4+ bits (`SignExtend`, `ZeroExtend`, `NonPrivateTexel`, etc.) are set.
         let mask_idx = if is_dref { 5 } else { 4 };
-        if ops.len() > mask_idx {
-            let mask = ops[mask_idx];
-            let mut c = mask_idx + 1;
-            for bit in [
-                0x0001u32, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040, 0x0080,
-            ] {
-                if (mask & bit) != 0 {
-                    let cnt = if bit == 0x0004 { 2 } else { 1 };
-                    for _ in 0..cnt {
-                        if c < ops.len() {
-                            out.push(ops[c]);
-                            c += 1;
-                        }
-                    }
-                }
-            }
+        if ops.len() > mask_idx + 1 {
+            out.extend_from_slice(&ops[mask_idx + 1..]);
         }
         return;
     }
@@ -607,6 +598,75 @@ pub(super) fn spirv_inst_input_ids(inst: &SpirvInst, out: &mut Vec<u32>) {
                 out.push(ops[4]);
             }
         }
+        Op::ImageFetch | Op::ImageRead | Op::ImageSparseFetch | Op::ImageSparseRead => {
+            if ops.len() > 2 {
+                out.push(ops[2]);
+            }
+            if ops.len() > 3 {
+                out.push(ops[3]);
+            }
+            // ops[4] is the literal ImageOperands bitmask; every subsequent operand is an ID.
+            if ops.len() > 5 {
+                out.extend_from_slice(&ops[5..]);
+            }
+        }
+        Op::ImageGather
+        | Op::ImageDrefGather
+        | Op::ImageSparseGather
+        | Op::ImageSparseDrefGather => {
+            if ops.len() > 2 {
+                out.push(ops[2]);
+            }
+            if ops.len() > 3 {
+                out.push(ops[3]);
+            }
+            if ops.len() > 4 {
+                out.push(ops[4]);
+            }
+            // ops[5] is the literal ImageOperands bitmask; every subsequent operand is an ID.
+            if ops.len() > 6 {
+                out.extend_from_slice(&ops[6..]);
+            }
+        }
+        Op::ImageWrite => {
+            for &op in ops.iter().take(3) {
+                out.push(op);
+            }
+            // ops[3] is the literal ImageOperands bitmask; every subsequent operand is an ID.
+            if ops.len() > 4 {
+                out.extend_from_slice(&ops[4..]);
+            }
+        }
+        Op::GroupNonUniformBallotBitCount
+        | Op::GroupNonUniformIAdd
+        | Op::GroupNonUniformFAdd
+        | Op::GroupNonUniformIMul
+        | Op::GroupNonUniformFMul
+        | Op::GroupNonUniformSMin
+        | Op::GroupNonUniformUMin
+        | Op::GroupNonUniformFMin
+        | Op::GroupNonUniformSMax
+        | Op::GroupNonUniformUMax
+        | Op::GroupNonUniformFMax
+        | Op::GroupNonUniformBitwiseAnd
+        | Op::GroupNonUniformBitwiseOr
+        | Op::GroupNonUniformBitwiseXor
+        | Op::GroupNonUniformLogicalAnd
+        | Op::GroupNonUniformLogicalOr
+        | Op::GroupNonUniformLogicalXor => {
+            // Operands: [ResultType, ResultId, Execution(ID), Operation(literal), Value(ID), optional ClusterSize(ID)]
+            if ops.len() > 2 {
+                out.push(ops[2]);
+            }
+            if ops.len() > 4 {
+                out.extend_from_slice(&ops[4..]);
+            }
+        }
+        Op::LifetimeStart | Op::LifetimeStop => {
+            if !ops.is_empty() {
+                out.push(ops[0]);
+            }
+        }
         Op::CooperativeMatrixLengthKHR => {}
         Op::CooperativeMatrixLoadKHR => {
             if ops.len() > 2 {
@@ -617,6 +677,22 @@ pub(super) fn spirv_inst_input_ids(inst: &SpirvInst, out: &mut Vec<u32>) {
             }
             if ops.len() > 4 {
                 out.push(ops[4]);
+            }
+            if ops.len() > 5 {
+                let mask = ops[5];
+                if (mask & !0x3F) == 0 {
+                    let mut cursor = 6;
+                    if (mask & 0x02) != 0 {
+                        cursor += 1;
+                    }
+                    if (mask & 0x08) != 0 && cursor < ops.len() {
+                        out.push(ops[cursor]);
+                        cursor += 1;
+                    }
+                    if (mask & 0x10) != 0 && cursor < ops.len() {
+                        out.push(ops[cursor]);
+                    }
+                }
             }
         }
         Op::CooperativeMatrixStoreKHR => {
@@ -631,6 +707,22 @@ pub(super) fn spirv_inst_input_ids(inst: &SpirvInst, out: &mut Vec<u32>) {
             }
             if ops.len() > 3 {
                 out.push(ops[3]);
+            }
+            if ops.len() > 4 {
+                let mask = ops[4];
+                if (mask & !0x3F) == 0 {
+                    let mut cursor = 5;
+                    if (mask & 0x02) != 0 {
+                        cursor += 1;
+                    }
+                    if (mask & 0x08) != 0 && cursor < ops.len() {
+                        out.push(ops[cursor]);
+                        cursor += 1;
+                    }
+                    if (mask & 0x10) != 0 && cursor < ops.len() {
+                        out.push(ops[cursor]);
+                    }
+                }
             }
         }
         Op::CooperativeMatrixMulAddKHR => {
@@ -829,7 +921,7 @@ pub(super) fn spirv_inst_id_operand_indices(inst: &SpirvInst, out: &mut Vec<usiz
             out.push(4);
         }
         Op::CooperativeMatrixLengthKHR => {
-            if ops.len() < 3 {
+            if ops.len() != 3 {
                 return false;
             }
         }
@@ -844,6 +936,10 @@ pub(super) fn spirv_inst_id_operand_indices(inst: &SpirvInst, out: &mut Vec<usiz
             }
             if ops.len() >= 6 {
                 let mask = ops[5];
+                // Reject unknown MemoryOperands bits conservatively.
+                if (mask & !0x3F) != 0 {
+                    return false;
+                }
                 let mut cursor = 6;
                 if (mask & 0x02) != 0 {
                     // Aligned literal
@@ -865,7 +961,7 @@ pub(super) fn spirv_inst_id_operand_indices(inst: &SpirvInst, out: &mut Vec<usiz
                     out.push(cursor);
                     cursor += 1;
                 }
-                if cursor > ops.len() {
+                if cursor != ops.len() {
                     return false;
                 }
             }
@@ -882,6 +978,10 @@ pub(super) fn spirv_inst_id_operand_indices(inst: &SpirvInst, out: &mut Vec<usiz
             }
             if ops.len() >= 5 {
                 let mask = ops[4];
+                // Reject unknown MemoryOperands bits conservatively.
+                if (mask & !0x3F) != 0 {
+                    return false;
+                }
                 let mut cursor = 5;
                 if (mask & 0x02) != 0 {
                     // Aligned literal
@@ -903,13 +1003,13 @@ pub(super) fn spirv_inst_id_operand_indices(inst: &SpirvInst, out: &mut Vec<usiz
                     out.push(cursor);
                     cursor += 1;
                 }
-                if cursor > ops.len() {
+                if cursor != ops.len() {
                     return false;
                 }
             }
         }
         Op::CooperativeMatrixMulAddKHR => {
-            if ops.len() < 5 {
+            if !(5..=6).contains(&ops.len()) {
                 return false;
             }
             out.push(2);

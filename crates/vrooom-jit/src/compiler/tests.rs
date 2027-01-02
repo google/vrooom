@@ -16868,3 +16868,247 @@ fn jit_p1_coopmat_loop_escaping_preserves_exited_strip_values() {
         );
     }
 }
+
+#[test]
+fn jit_p1_coopmat_with_extinst_literal_id_collision_compiles_and_runs() {
+    // P1 #2: CoopMat guard in `alu.rs` must check only actual SPIR-V ID operands via
+    // `spirv_inst_input_ids`, NEVER literal operands like `OpExtInst` opcode 31 (`Sqrt`) or 50
+    // (`Fma`) or `OpVectorShuffle` indices. Construct raw SPIR-V where CoopMat SSA IDs are
+    // literally `%31` and `%50`, then invoke `GlslStd450::Sqrt (31)` and `Fma (50)`!
+    use vrooom_spirv::{Decoration, ExecutionModel, Op, StorageClass};
+    let inst = |op: Op, ops: &[u32]| -> Vec<u32> {
+        let mut v = Vec::with_capacity(ops.len() + 1);
+        v.push((((ops.len() + 1) as u32) << 16) | (op as u32));
+        v.extend_from_slice(ops);
+        v
+    };
+    let glsl_str_words: [u32; 4] = [
+        u32::from_le_bytes(*b"GLSL"),
+        u32::from_le_bytes(*b".std"),
+        u32::from_le_bytes(*b".450"),
+        0,
+    ];
+    let mut w = vec![0x0723_0203, 0x0001_0300, 0, 80, 0];
+    w.extend(inst(Op::Capability, &[1])); // Shader
+    w.extend(inst(Op::Capability, &[6022])); // CooperativeMatrixKHR
+    w.extend(inst(
+        Op::ExtInstImport,
+        &[
+            1,
+            glsl_str_words[0],
+            glsl_str_words[1],
+            glsl_str_words[2],
+            glsl_str_words[3],
+        ],
+    ));
+    w.extend(inst(Op::MemoryModel, &[0, 1])); // Logical GLSL450
+    w.extend(inst(
+        Op::EntryPoint,
+        &[
+            ExecutionModel::GLCompute as u32,
+            10,
+            u32::from_le_bytes(*b"main"),
+            0,
+        ],
+    ));
+    w.extend(inst(Op::ExecutionMode, &[10, 17, 4, 1, 1])); // LocalSize 4 1 1
+    w.extend(inst(Op::Decorate, &[20, Decoration::ArrayStride as u32, 4]));
+    w.extend(inst(Op::Decorate, &[21, Decoration::Block as u32]));
+    w.extend(inst(
+        Op::MemberDecorate,
+        &[21, 0, Decoration::Offset as u32, 0],
+    ));
+    w.extend(inst(
+        Op::Decorate,
+        &[23, Decoration::DescriptorSet as u32, 0],
+    ));
+    w.extend(inst(Op::Decorate, &[23, Decoration::Binding as u32, 0]));
+
+    w.extend(inst(Op::TypeVoid, &[2]));
+    w.extend(inst(Op::TypeFunction, &[3, 2]));
+    w.extend(inst(Op::TypeInt, &[4, 32, 0])); // u32
+    w.extend(inst(Op::TypeFloat, &[5, 32])); // f32
+    w.extend(inst(Op::Constant, &[4, 6, 3])); // Subgroup scope = 3
+    w.extend(inst(Op::Constant, &[4, 7, 16])); // rows/cols = 16
+    w.extend(inst(Op::Constant, &[4, 8, 2])); // Use = Accumulator (2)
+    w.extend(inst(Op::Constant, &[4, 9, 0])); // 0u (RowMajor / index 0)
+    w.extend(inst(Op::Constant, &[5, 11, 9.0f32.to_bits()])); // 9.0f
+    w.extend(inst(Op::Constant, &[5, 12, 2.0f32.to_bits()])); // 2.0f
+    w.extend(inst(Op::Constant, &[5, 13, 1.0f32.to_bits()])); // 1.0f
+    w.extend(inst(Op::TypeCooperativeMatrixKHR, &[15, 5, 6, 7, 7, 8]));
+    w.extend(inst(Op::TypeRuntimeArray, &[20, 5]));
+    w.extend(inst(Op::TypeStruct, &[21, 20]));
+    w.extend(inst(
+        Op::TypePointer,
+        &[22, StorageClass::StorageBuffer as u32, 21],
+    ));
+    w.extend(inst(
+        Op::Variable,
+        &[22, 23, StorageClass::StorageBuffer as u32],
+    ));
+    w.extend(inst(
+        Op::TypePointer,
+        &[24, StorageClass::StorageBuffer as u32, 5],
+    ));
+
+    // Function main (%10)
+    w.extend(inst(Op::Function, &[2, 10, 0, 3]));
+    w.extend(inst(Op::Label, &[30]));
+    // Deliberately assign CoopMat SSA results to IDs %31 (== Sqrt opcode!) and %50 (== Fma opcode!)
+    w.extend(inst(Op::AccessChain, &[24, 25, 23, 9, 9]));
+    w.extend(inst(Op::CooperativeMatrixLoadKHR, &[15, 31, 25, 9, 7]));
+    w.extend(inst(Op::FAdd, &[15, 50, 31, 31]));
+    // Now invoke GlslStd450 Sqrt (31) and Fma (50) — literals 31 & 50 collide with CoopMat IDs!
+    w.extend(inst(Op::ExtInst, &[5, 60, 1, 31, 11])); // sqrt(9.0) = 3.0
+    w.extend(inst(Op::ExtInst, &[5, 61, 1, 50, 60, 12, 13])); // fma(3.0, 2.0, 1.0) = 7.0
+    w.extend(inst(Op::CompositeConstruct, &[15, 62, 61]));
+    w.extend(inst(Op::FAdd, &[15, 63, 50, 62]));
+    w.extend(inst(Op::CooperativeMatrixStoreKHR, &[25, 63, 9, 7]));
+    w.extend(inst(Op::Return, &[]));
+    w.extend(inst(Op::FunctionEnd, &[]));
+
+    let cs = compile_compute_shader_with_subgroup_size(&w, "main", &HashMap::new(), &[], 4)
+        .expect("P1 #2: CoopMat + OpExtInst(Sqrt=31, Fma=50) collision must compile cleanly");
+    let mut buf = [1.5f32; 256];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: buf.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&buf) as u64,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 4,
+        exec_mask: 0xF,
+        local_size: [4, 1, 1],
+        num_workgroups: [1, 1, 1],
+        descriptors: &*desc,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+    // (1.5 + 1.5) + fma(sqrt(9.0), 2.0, 1.0) = 3.0 + 7.0 = 10.0
+    for (i, &v) in buf.iter().enumerate() {
+        assert!((v - 10.0).abs() < 1e-4, "idx {i}: got {v} exp 10.0");
+    }
+}
+
+#[test]
+fn jit_p1_image_operands_extended_bits_and_non_semantic_coopmat_debug_info() {
+    use vrooom_spirv::{Decoration, ExecutionModel, Op, SpirvInst, StorageClass};
+
+    // P1: `spirv_inst_input_ids` must preserve ALL operand IDs after the literal `ImageOperands`
+    // bitmask even when SPIR-V 1.4+ extended bits (`ZeroExtend 0x2000`, `MakeTexelVisible 0x0200`,
+    // `NonPrivateTexel 0x0400`) are set.
+    let mut ids = Vec::new();
+    // OpImageFetch %rt %rid %img %coord (Lod | ZeroExtend = 0x2002) %lod_id
+    let fetch_inst = SpirvInst {
+        op: Op::ImageFetch,
+        result_type: Some(1),
+        result_id: Some(2),
+        operands: vec![1, 2, 10, 11, 0x2002, 12],
+    };
+    prepass::spirv_inst_input_ids(&fetch_inst, &mut ids);
+    assert_eq!(ids, vec![10, 11, 12]);
+
+    // OpImageRead %rt %rid %img %coord (Sample | MakeTexelVisible | NonPrivateTexel = 0x0640) %sample %scope
+    let read_inst = SpirvInst {
+        op: Op::ImageRead,
+        result_type: Some(1),
+        result_id: Some(2),
+        operands: vec![1, 2, 20, 21, 0x0640, 22, 23],
+    };
+    prepass::spirv_inst_input_ids(&read_inst, &mut ids);
+    assert_eq!(ids, vec![20, 21, 22, 23]);
+
+    // OpImageSampleExplicitLod %rt %rid %si %coord (Lod | MakeTexelVisible = 0x0202) %lod %scope
+    let sample_inst = SpirvInst {
+        op: Op::ImageSampleExplicitLod,
+        result_type: Some(1),
+        result_id: Some(2),
+        operands: vec![1, 2, 30, 31, 0x0202, 32, 33],
+    };
+    prepass::spirv_inst_input_ids(&sample_inst, &mut ids);
+    assert_eq!(ids, vec![30, 31, 32, 33]);
+
+    // P2: NonSemantic.* `OpExtInst` (e.g. `NonSemantic.Shader.DebugInfo.100` `DebugValue`)
+    // referencing a `CooperativeMatrixKHR` SSA ID must compile cleanly as a no-op.
+    let inst = |op: Op, ops: &[u32]| -> Vec<u32> {
+        let mut v = Vec::with_capacity(ops.len() + 1);
+        v.push((((ops.len() + 1) as u32) << 16) | (op as u32));
+        v.extend_from_slice(ops);
+        v
+    };
+    let str_words = |s: &str| -> Vec<u32> {
+        let mut b = s.as_bytes().to_vec();
+        b.push(0);
+        while !b.len().is_multiple_of(4) {
+            b.push(0);
+        }
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect()
+    };
+    let mut w = vec![0x0723_0203, 0x0001_0300, 0, 60, 0];
+    w.extend(inst(Op::Capability, &[1])); // Shader
+    w.extend(inst(Op::Capability, &[6022])); // CooperativeMatrixKHR
+    let mut dbg_ops = vec![1u32];
+    dbg_ops.extend(str_words("NonSemantic.Shader.DebugInfo.100"));
+    w.extend(inst(Op::ExtInstImport, &dbg_ops));
+    w.extend(inst(Op::MemoryModel, &[0, 1]));
+    w.extend(inst(
+        Op::EntryPoint,
+        &[
+            ExecutionModel::GLCompute as u32,
+            10,
+            u32::from_le_bytes(*b"main"),
+            0,
+        ],
+    ));
+    w.extend(inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+    w.extend(inst(Op::Decorate, &[20, Decoration::ArrayStride as u32, 4]));
+    w.extend(inst(Op::Decorate, &[21, Decoration::Block as u32]));
+    w.extend(inst(
+        Op::MemberDecorate,
+        &[21, 0, Decoration::Offset as u32, 0],
+    ));
+    w.extend(inst(
+        Op::Decorate,
+        &[23, Decoration::DescriptorSet as u32, 0],
+    ));
+    w.extend(inst(Op::Decorate, &[23, Decoration::Binding as u32, 0]));
+    w.extend(inst(Op::TypeVoid, &[2]));
+    w.extend(inst(Op::TypeFunction, &[3, 2]));
+    w.extend(inst(Op::TypeInt, &[4, 32, 0]));
+    w.extend(inst(Op::TypeFloat, &[5, 32]));
+    w.extend(inst(Op::Constant, &[4, 6, 3])); // Subgroup
+    w.extend(inst(Op::Constant, &[4, 7, 16])); // 16
+    w.extend(inst(Op::Constant, &[4, 8, 2])); // Accumulator
+    w.extend(inst(Op::Constant, &[4, 9, 0])); // 0
+    w.extend(inst(Op::TypeCooperativeMatrixKHR, &[15, 5, 6, 7, 7, 8]));
+    w.extend(inst(Op::TypeRuntimeArray, &[20, 5]));
+    w.extend(inst(Op::TypeStruct, &[21, 20]));
+    w.extend(inst(
+        Op::TypePointer,
+        &[22, StorageClass::StorageBuffer as u32, 21],
+    ));
+    w.extend(inst(
+        Op::Variable,
+        &[22, 23, StorageClass::StorageBuffer as u32],
+    ));
+    w.extend(inst(
+        Op::TypePointer,
+        &[24, StorageClass::StorageBuffer as u32, 5],
+    ));
+    w.extend(inst(Op::Function, &[2, 10, 0, 3]));
+    w.extend(inst(Op::Label, &[30]));
+    w.extend(inst(Op::AccessChain, &[24, 25, 23, 9, 9]));
+    w.extend(inst(Op::CooperativeMatrixLoadKHR, &[15, 31, 25, 9, 7]));
+    // NonSemantic.Shader.DebugInfo.100 DebugValue (opcode 29) referencing CoopMat SSA %31
+    w.extend(inst(Op::ExtInst, &[2, 32, 1, 29, 9, 31, 9]));
+    w.extend(inst(Op::CooperativeMatrixStoreKHR, &[25, 31, 9, 7]));
+    w.extend(inst(Op::Return, &[]));
+    w.extend(inst(Op::FunctionEnd, &[]));
+
+    compile_compute_shader_with_subgroup_size(&w, "main", &HashMap::new(), &[], 4)
+        .expect("NonSemantic DebugValue referencing CoopMat SSA must compile cleanly");
+}

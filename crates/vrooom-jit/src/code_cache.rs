@@ -388,21 +388,35 @@ fn compute_fingerprint_inner(
     }
 
     // Target triple + all Cranelift shared & CPU ISA flags (AVX2/AVX-512/FMA/NEON/BTI/etc.).
-    if let Ok(isa) = cached_native_isa("speed") {
-        let triple_str = isa.triple().to_string();
-        h.update_u32(triple_str.len() as u32);
-        h.update(triple_str.as_bytes());
-        for flag in isa.flags().iter() {
-            h.update(flag.name.as_bytes());
-            h.update_u8(b'=');
-            h.update(flag.value_string().as_bytes());
-            h.update_u8(0);
+    match cached_native_isa("speed") {
+        Ok(isa) => {
+            let triple_str = isa.triple().to_string();
+            h.update_u32(triple_str.len() as u32);
+            h.update(triple_str.as_bytes());
+            for flag in isa.flags().iter() {
+                h.update(flag.name.as_bytes());
+                h.update_u8(b'=');
+                h.update(flag.value_string().as_bytes());
+                h.update_u8(0);
+            }
+            for flag in isa.isa_flags() {
+                h.update(flag.name.as_bytes());
+                h.update_u8(b'=');
+                h.update(flag.value_string().as_bytes());
+                h.update_u8(0);
+            }
         }
-        for flag in isa.isa_flags() {
-            h.update(flag.name.as_bytes());
-            h.update_u8(b'=');
-            h.update(flag.value_string().as_bytes());
-            h.update_u8(0);
+        Err(_) => {
+            // Fail-closed: mix an ephemeral per-process nonce so an environment where native
+            // ISA detection failed can never match cached machine code from another CPU/ISA.
+            h.update(b"ISA_UNAVAILABLE:");
+            h.update_u32(std::process::id());
+            let now_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            h.update(&now_ns.to_le_bytes());
+            h.update(&(&h as *const Sha256 as usize as u64).to_le_bytes());
         }
     }
     if !extra_salt.is_empty() {
@@ -1726,7 +1740,9 @@ pub fn decode_stage(bytes: &[u8]) -> Result<SerializedCompiledStage, CodeCacheEr
                             0 => None,
                             1 => {
                                 let off = r.u32()?;
-                                if off > crate::runtime::MAX_PUSH_CONSTANT_BYTES as u32 {
+                                if off.checked_add(4).is_none_or(|end| {
+                                    end > crate::runtime::MAX_PUSH_CONSTANT_BYTES as u32
+                                }) {
                                     return Err(CodeCacheError::InvalidFormat(
                                         "invalid push constant offset",
                                     ));
@@ -2077,10 +2093,11 @@ fn relink_raw(
             ro_ptrs.push(ptr);
         }
 
-        // 2. Allocate and populate executable functions (with veneer + GOT tail space).
+        // 2. Allocate and populate executable functions (with 8B-aligned veneer + GOT tail space).
         struct AllocFunc {
             ptr: *mut u8,
             code_len: usize,
+            veneer_offset: usize,
             veneer_count: usize,
             got_count: usize,
             got_offset: usize,
@@ -2097,16 +2114,30 @@ fn relink_raw(
                     got_count += 1;
                 }
             }
-            let after_veneers = f
-                .code
-                .len()
-                .checked_add(
-                    veneer_count
-                        .checked_mul(VENEER_SIZE)
-                        .ok_or(CodeCacheError::LimitExceeded("veneer size overflow"))?,
-                )
-                .ok_or(CodeCacheError::LimitExceeded("func alloc size overflow"))?;
-            let got_offset = after_veneers.next_multiple_of(GOT_ENTRY_SIZE);
+            // Align AArch64 veneers to 8 bytes so `ldr x16, #8` at `veneer + 0` reads an
+            // 8-byte aligned 64-bit literal at `veneer + 8`.
+            let veneer_offset = if veneer_count > 0 {
+                f.code
+                    .len()
+                    .checked_next_multiple_of(8)
+                    .ok_or(CodeCacheError::LimitExceeded("veneer offset overflow"))?
+            } else {
+                f.code.len()
+            };
+            let after_veneers = if veneer_count > 0 {
+                veneer_offset
+                    .checked_add(
+                        veneer_count
+                            .checked_mul(VENEER_SIZE)
+                            .ok_or(CodeCacheError::LimitExceeded("veneer size overflow"))?,
+                    )
+                    .ok_or(CodeCacheError::LimitExceeded("func alloc size overflow"))?
+            } else {
+                f.code.len()
+            };
+            let got_offset = after_veneers
+                .checked_next_multiple_of(GOT_ENTRY_SIZE)
+                .ok_or(CodeCacheError::LimitExceeded("GOT offset overflow"))?;
             let alloc_size = if got_count > 0 {
                 got_offset
                     .checked_add(
@@ -2118,8 +2149,13 @@ fn relink_raw(
             } else {
                 after_veneers
             };
+            let func_align = (f.align as u64).max(if veneer_count > 0 || got_count > 0 {
+                8
+            } else {
+                1
+            });
             let ptr = provider
-                .allocate(alloc_size, f.align as u64, JITMemoryKind::Executable)
+                .allocate(alloc_size, func_align, JITMemoryKind::Executable)
                 .map_err(|e| CodeCacheError::AllocationFailed(e.to_string()))?;
             unsafe {
                 core::ptr::copy_nonoverlapping(f.code.as_ptr(), ptr, f.code.len());
@@ -2127,6 +2163,7 @@ fn relink_raw(
             alloc_funcs.push(AllocFunc {
                 ptr,
                 code_len: f.code.len(),
+                veneer_offset,
                 veneer_count,
                 got_count,
                 got_offset,
@@ -2193,7 +2230,7 @@ fn relink_raw(
                                 return Err(CodeCacheError::InvalidReloc("veneer count exhausted"));
                             }
                             let veneer =
-                                unsafe { af.ptr.add(af.code_len + next_veneer * VENEER_SIZE) };
+                                unsafe { af.ptr.add(af.veneer_offset + next_veneer * VENEER_SIZE) };
                             next_veneer += 1;
                             let target_addr = what
                                 .checked_add(4)
@@ -2276,7 +2313,7 @@ fn relink_raw(
                                 return Err(CodeCacheError::InvalidReloc("arm64 veneer exhausted"));
                             }
                             let veneer =
-                                unsafe { af.ptr.add(af.code_len + next_veneer * VENEER_SIZE) };
+                                unsafe { af.ptr.add(af.veneer_offset + next_veneer * VENEER_SIZE) };
                             next_veneer += 1;
                             let v_diff = (veneer as isize).wrapping_sub(at_addr as isize) >> 2;
                             if !((v_diff >> 25 == -1) || (v_diff >> 25 == 0)) {
@@ -2620,8 +2657,10 @@ mod tests {
         let bytes = std::fs::read(&spv_path).expect("read spv");
         let _ = std::fs::remove_file(&spv_path);
         bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect()
     }
 
@@ -3023,11 +3062,11 @@ mod tests {
         empty_cs.ro_data.clear();
         empty_cs.funcs.clear();
         let mut bogus = encode_stage(&empty_cs);
-        // Trailing bytes are `ro_data_len (u32 = 0)` + `funcs_len (u32 = 0)`. Replace with
-        // `ro_data_len = 64` and zero trailing bytes so `alloc_vec` catches count > rem.
-        let cut = bogus.len() - 8;
+        // Trailing bytes are `ro_data_len (u16 = 0)` + `funcs_len (u16 = 0)` (4 bytes total).
+        // Replace with `ro_data_len = 64` and zero trailing bytes so `alloc_vec` catches count > rem.
+        let cut = bogus.len() - 4;
         bogus.truncate(cut);
-        bogus.extend_from_slice(&64u32.to_le_bytes());
+        bogus.extend_from_slice(&64u16.to_le_bytes());
         assert_eq!(decode_stage(&bogus).unwrap_err(), CodeCacheError::Truncated);
     }
 }

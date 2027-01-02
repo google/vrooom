@@ -2485,16 +2485,19 @@ fn persistent_pipeline_cache_relinks_compute_code_and_hardened_ignores_machine_c
             "hardened build must NEVER relink/execute machine code from pInitialData"
         );
 
-        // Corrupting a single byte in the payload, Vulkan header, or VRMCAC02 envelope/flags
-        // must safely fall back to empty cache (zero panics).
+        // Corrupting a single byte in the Vulkan header (`vendorID` at 8), VRMCAC02 `flags`
+        // (at 32 + 44: both toggling the valid machine-code flag bit `^= 0x01`, which only
+        // SHA-256 catches, and setting an invalid flag bit `^= 0x02`), or payload must safely
+        // fall back to an empty cache (zero panics).
         let empty_sz = 32 + PIPELINE_CACHE_ENVELOPE_BYTES + 8 + 4;
-        for tamper_idx in [
-            16usize,        // vendorID/deviceID in VkPipelineCacheHeaderVersionOne
-            32 + 16,        // flags field in VRMCAC02 envelope
-            blob.len() - 1, // payload byte
+        for (tamper_idx, mask) in [
+            (8usize, 0x5Au8),         // vendorID in VkPipelineCacheHeaderVersionOne
+            (32 + 44, 0x01u8),        // flags (flip valid bit -> caught by SHA-256 over env[..56])
+            (32 + 44, 0x02u8), // flags (set unknown bit -> rejected by flags_valid + SHA-256)
+            (blob.len() - 1, 0x5Au8), // payload byte
         ] {
             let mut bad_blob = blob.clone();
-            bad_blob[tamper_idx] ^= 0x5A;
+            bad_blob[tamper_idx] ^= mask;
             let bad_ci = VkPipelineCacheCreateInfo {
                 sType: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
                 initialDataSize: bad_blob.len(),
@@ -2515,7 +2518,7 @@ fn persistent_pipeline_cache_relinks_compute_code_and_hardened_ignores_machine_c
             );
             assert_eq!(
                 bad_sz, empty_sz,
-                "tampering byte {tamper_idx} must invalidate VRMCAC02 cache"
+                "tampering byte {tamper_idx} (mask {mask:#x}) must invalidate VRMCAC02 cache"
             );
             VrooomDriver::destroy_pipeline_cache(d2, bad_cache, null);
         }

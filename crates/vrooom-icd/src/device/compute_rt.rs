@@ -1334,6 +1334,35 @@ impl DevicePools {
             let _ = sc.pump_xpresent_progress();
         }
     }
+
+    /// Issue a liveness probe across live XPresent swapchains while waiting on WSI fences
+    /// so a destroyed X11 window cannot hang `vkWaitForFences(UINT64_MAX)`.
+    pub fn probe_xpresent_swapchains_liveness(&self) {
+        if self.pending_wsi_fences.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut live: Vec<Arc<SwapchainState>> = Vec::new();
+        {
+            let scs = self.swapchains.lock().unpoisoned();
+            scs.for_each_live(|sc| {
+                if sc.using_present {
+                    live.push(Arc::clone(sc));
+                }
+            });
+        }
+        for sc in live {
+            if !sc
+                .timing
+                .lock()
+                .unpoisoned()
+                .pending_present_fences
+                .is_empty()
+            {
+                let _ = sc.probe_xpresent_liveness();
+                let _ = sc.pump_xpresent_progress();
+            }
+        }
+    }
 }
 
 #[cfg(test)]

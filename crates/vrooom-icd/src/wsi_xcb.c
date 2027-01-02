@@ -705,7 +705,7 @@ int vrooom_xcb_swapchain_try_acquire(
         if (sc->surface_lost || xcb_connection_has_error(sc->conn)) {
             return -2;
         }
-        if (sc->out_of_date && !sc->has_scaling) {
+        if (sc->out_of_date) {
             return 2;
         }
         for (uint32_t k = 0; k < sc->image_count; k++) {
@@ -768,7 +768,7 @@ int vrooom_xcb_swapchain_probe_liveness(VrooomXcbSwapchain *sc) {
     if (sc->surface_lost || xcb_connection_has_error(sc->conn)) {
         return -2;
     }
-    if (sc->out_of_date && !sc->has_scaling) {
+    if (sc->out_of_date) {
         return 2;
     }
 #endif
@@ -802,7 +802,7 @@ int vrooom_xcb_swapchain_get_progress(
         if (sc->surface_lost || xcb_connection_has_error(sc->conn)) {
             return -2;
         }
-        if (sc->out_of_date && !sc->has_scaling) {
+        if (sc->out_of_date) {
             return 2;
         }
     }
@@ -837,9 +837,8 @@ int vrooom_xcb_swapchain_acquire(
             int fd = -1;
             uint32_t presented = 0;
             uint64_t epoch_before = 0;
-            int has_pending = 0;
             int rc = vrooom_xcb_swapchain_try_acquire(
-                sc, out_index, &fd, &presented, &epoch_before, &has_pending);
+                sc, out_index, &fd, &presented, &epoch_before, NULL);
             if (rc != 3) {
                 return rc;
             }
@@ -863,6 +862,17 @@ int vrooom_xcb_swapchain_acquire(
                 if (wait_ms < 1) wait_ms = 1;
             }
 
+            if (presented > 0 && (xcb_mono_now_ns() - wait_start_ns) >= 50000000ULL) {
+                int prc = vrooom_xcb_swapchain_probe_liveness(sc);
+                if (prc != 0) {
+                    return prc;
+                }
+                wait_start_ns = xcb_mono_now_ns();
+            }
+
+            if (fd < 0) {
+                return -2;
+            }
             struct pollfd pfd;
             pfd.fd = fd;
             pfd.events = POLLIN;
@@ -895,13 +905,6 @@ int vrooom_xcb_swapchain_acquire(
                     nanosleep(&ts, NULL);
                 }
             }
-            if (has_pending && (xcb_mono_now_ns() - wait_start_ns) >= 50000000ULL) {
-                int prc = vrooom_xcb_swapchain_probe_liveness(sc);
-                if (prc != 0) {
-                    return prc;
-                }
-                wait_start_ns = xcb_mono_now_ns();
-            }
         }
     }
 #else
@@ -927,7 +930,7 @@ int vrooom_xcb_swapchain_present(
         if (sc->surface_lost || xcb_connection_has_error(sc->conn)) {
             return -2;
         }
-        if (sc->out_of_date && !sc->has_scaling) {
+        if (sc->out_of_date) {
             return 2;
         }
 
@@ -1005,7 +1008,7 @@ int vrooom_xcb_swapchain_present(
         if (sc->surface_lost || xcb_connection_has_error(sc->conn)) {
             return -2;
         }
-        if (sc->out_of_date && !sc->has_scaling) {
+        if (sc->out_of_date) {
             return 2;
         }
         return 0;

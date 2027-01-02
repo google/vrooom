@@ -2482,61 +2482,70 @@ impl<'a> WaveLowerer<'a> {
     pub(super) fn emit_inst(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
         let ops = &inst.operands;
         // Defense-in-depth fail-closed guard: reject any instruction outside the
-        // `SPV_KHR_cooperative_matrix` allowlist if its result or value operands are `CoopMat`.
-        if !matches!(
-            inst.op,
-            Op::Nop
-                | Op::Line
-                | Op::NoLine
-                | Op::Phi
-                | Op::Undef
-                | Op::Load
-                | Op::Store
-                | Op::CopyMemory
-                | Op::AccessChain
-                | Op::InBoundsAccessChain
-                | Op::CopyObject
-                | Op::Select
-                | Op::FunctionCall
-                | Op::CompositeConstruct
-                | Op::CompositeExtract
-                | Op::CompositeInsert
-                | Op::CooperativeMatrixLengthKHR
-                | Op::CooperativeMatrixLoadKHR
-                | Op::CooperativeMatrixStoreKHR
-                | Op::CooperativeMatrixMulAddKHR
-                | Op::FNegate
-                | Op::SNegate
-                | Op::FConvert
-                | Op::SConvert
-                | Op::UConvert
-                | Op::ConvertSToF
-                | Op::ConvertUToF
-                | Op::ConvertFToS
-                | Op::ConvertFToU
-                | Op::Bitcast
-                | Op::FAdd
-                | Op::FSub
-                | Op::FMul
-                | Op::FDiv
-                | Op::IAdd
-                | Op::ISub
-                | Op::IMul
-                | Op::SDiv
-                | Op::UDiv
-                | Op::MatrixTimesScalar
-        ) {
+        // `SPV_KHR_cooperative_matrix` allowlist if its result or actual ID operands are `CoopMat`.
+        if self.has_coopmat_types
+            && !matches!(
+                inst.op,
+                Op::Nop
+                    | Op::Line
+                    | Op::NoLine
+                    | Op::Phi
+                    | Op::Undef
+                    | Op::Load
+                    | Op::Store
+                    | Op::CopyMemory
+                    | Op::AccessChain
+                    | Op::InBoundsAccessChain
+                    | Op::CopyObject
+                    | Op::Select
+                    | Op::FunctionCall
+                    | Op::CompositeConstruct
+                    | Op::CompositeExtract
+                    | Op::CompositeInsert
+                    | Op::CooperativeMatrixLengthKHR
+                    | Op::CooperativeMatrixLoadKHR
+                    | Op::CooperativeMatrixStoreKHR
+                    | Op::CooperativeMatrixMulAddKHR
+                    | Op::FNegate
+                    | Op::SNegate
+                    | Op::FConvert
+                    | Op::SConvert
+                    | Op::UConvert
+                    | Op::ConvertSToF
+                    | Op::ConvertUToF
+                    | Op::ConvertFToS
+                    | Op::ConvertFToU
+                    | Op::Bitcast
+                    | Op::FAdd
+                    | Op::FSub
+                    | Op::FMul
+                    | Op::FDiv
+                    | Op::IAdd
+                    | Op::ISub
+                    | Op::IMul
+                    | Op::SDiv
+                    | Op::UDiv
+                    | Op::MatrixTimesScalar
+            )
+        {
             let rt_cm = inst.result_type.is_some_and(|rt| self.is_coopmat_type(rt));
-            let val_start = if inst.result_id.is_some() { 2 } else { 0 };
-            let op_cm = ops.get(val_start..).is_some_and(|slice| {
-                slice.iter().any(|id| {
+            let is_non_semantic_ext = inst.op == Op::ExtInst
+                && ops
+                    .get(2)
+                    .is_some_and(|s| self.spv.non_semantic_ext_ids.contains(s));
+            let op_cm = if is_non_semantic_ext {
+                false
+            } else {
+                let mut input_ids = Vec::new();
+                prepass::spirv_inst_input_ids(inst, &mut input_ids);
+                input_ids.iter().any(|id| {
                     matches!(self.ssa_vars.get(id), Some(SsaBinding::CoopMat { .. }))
                         || self
                             .ssa_types
                             .get(id)
                             .is_some_and(|&ty| self.is_coopmat_type(ty))
                 })
-            });
+            };
             if rt_cm || op_cm {
                 return Err(CompileError::Unsupported(format!(
                     "unsupported instruction {:?} on CooperativeMatrixKHR operand/result",

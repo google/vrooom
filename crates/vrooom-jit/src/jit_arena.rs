@@ -1546,6 +1546,12 @@ impl JitArenaProvider {
         let mut any_zero = [false; 3];
         for (idx, kind_runs) in self.runs.iter_mut().enumerate() {
             for run in kind_runs.drain(..) {
+                // Flip abandoned, untransferred page runs to `PROT_NONE` so partially-written
+                // RW code/data pages cannot be read, written, or executed if the backing slab
+                // stays alive for other shaders.
+                if !run.ptr.is_null() && run.len > 0 {
+                    let _ = mprotect_region(run.ptr, run.len, libc::PROT_NONE);
+                }
                 let prev = run.slab.live_allocs.fetch_sub(1, Ordering::AcqRel);
                 if prev == 1 {
                     any_zero[idx] = true;

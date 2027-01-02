@@ -18,11 +18,10 @@ use std::process::Command;
 
 fn env_for_target(base: &str, target: &str) -> Option<String> {
     let target_us = target.replace('-', "_");
-    env::var(format!("{base}_{target_us}"))
-        .ok()
-        .or_else(|| env::var(format!("{base}_{}", target_us.to_ascii_uppercase())).ok())
-        .or_else(|| env::var(base).ok())
-        .filter(|v| !v.trim().is_empty())
+    let non_empty = |k: String| env::var(k).ok().filter(|v| !v.trim().is_empty());
+    non_empty(format!("{base}_{target_us}"))
+        .or_else(|| non_empty(format!("{base}_{}", target_us.to_ascii_uppercase())))
+        .or_else(|| non_empty(base.to_string()))
 }
 
 fn find_wayland_protocols_dir() -> Option<PathBuf> {
@@ -64,12 +63,14 @@ fn probe_xcb_present(
 ) -> XcbPresentProbe {
     let mut cflags = Vec::new();
     let mut link_dirs = Vec::new();
+    let pkg_config = env_for_target("PKG_CONFIG", target).unwrap_or_else(|| "pkg-config".into());
     let native_or_pkg_cfg = target.is_empty()
         || target == host
-        || env::var_os("PKG_CONFIG_PATH").is_some()
+        || env_for_target("PKG_CONFIG", target).is_some()
+        || env::var_os("PKG_CONFIG_LIBDIR").is_some()
         || env::var_os("PKG_CONFIG_SYSROOT_DIR").is_some();
     if native_or_pkg_cfg {
-        if let Ok(out) = Command::new("pkg-config")
+        if let Ok(out) = Command::new(&pkg_config)
             .args(["--cflags", "xcb-present"])
             .output()
         {
@@ -81,13 +82,24 @@ fn probe_xcb_present(
                 );
             }
         }
-        if let Ok(out) = Command::new("pkg-config")
+        if let Ok(out) = Command::new(&pkg_config)
             .args(["--libs-only-L", "xcb-present"])
             .output()
         {
             if out.status.success() {
-                for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
-                    if let Some(dir) = tok.strip_prefix("-L") {
+                let mut iter = String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+                    .into_iter();
+                while let Some(tok) = iter.next() {
+                    if tok == "-L" {
+                        if let Some(dir) = iter.next() {
+                            if !dir.is_empty() {
+                                link_dirs.push(dir);
+                            }
+                        }
+                    } else if let Some(dir) = tok.strip_prefix("-L") {
                         if !dir.is_empty() {
                             link_dirs.push(dir.to_string());
                         }
@@ -132,7 +144,9 @@ fn main() {
         "CC",
         "AR",
         "CFLAGS",
+        "PKG_CONFIG",
         "PKG_CONFIG_PATH",
+        "PKG_CONFIG_LIBDIR",
         "PKG_CONFIG_SYSROOT_DIR",
         "WAYLAND_PROTOCOLS_DIR",
     ] {
@@ -154,7 +168,7 @@ fn main() {
     let target = env::var("TARGET").unwrap_or_default();
     let target_under = target.replace('-', "_");
     let target_under_upper = target_under.to_ascii_uppercase();
-    for var in ["CC", "AR", "CFLAGS"] {
+    for var in ["CC", "AR", "CFLAGS", "PKG_CONFIG"] {
         if !target.is_empty() {
             println!("cargo:rerun-if-env-changed={var}_{target_under}");
             println!("cargo:rerun-if-env-changed={var}_{target_under_upper}");
