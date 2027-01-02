@@ -1680,19 +1680,24 @@ impl VrooomDriver {
                         let magic = &env[0..8];
                         let fmt_ver = u32::from_le_bytes(env[8..12].try_into().unwrap());
                         let fp = &env[12..44];
-                        let _flags = u32::from_le_bytes(env[44..48].try_into().unwrap());
+                        let flags = u32::from_le_bytes(env[44..48].try_into().unwrap());
                         let payload_len =
                             usize::try_from(u64::from_le_bytes(env[48..56].try_into().unwrap()))
                                 .ok();
                         let expected_sha = &env[56..88];
+                        let flags_valid = (flags & !PIPELINE_CACHE_FLAG_MACHINE_CODE) == 0;
                         if magic == PIPELINE_CACHE_MAGIC
                             && fmt_ver == vrooom_jit::CODE_CACHE_FORMAT_VERSION
                             && fp == expected_fp
+                            && flags_valid
                             && payload_len.and_then(|pl| min_sz.checked_add(pl))
                                 == Some(bytes.len())
                         {
                             let payload = &bytes[min_sz..];
+                            // Hash header + envelope prefix (before the digest) + payload.
                             let mut hasher = vrooom_jit::Sha256::new();
+                            hasher.update(&bytes[..hdr_sz]);
+                            hasher.update(&env[..56]);
                             hasher.update(payload);
                             if hasher.finalize() == expected_sha && payload.len() >= 8 {
                                 let key_cnt_opt = usize::try_from(u64::from_le_bytes(
@@ -1720,7 +1725,9 @@ impl VrooomDriver {
                                         // Under `--features hardened`, NEVER deserialize or load
                                         // caller-supplied machine code from `pInitialData` (keys only).
                                         #[cfg(not(feature = "hardened"))]
-                                        if pos + 4 <= payload.len() {
+                                        if (flags & PIPELINE_CACHE_FLAG_MACHINE_CODE) != 0
+                                            && pos + 4 <= payload.len()
+                                        {
                                             let stage_cnt = u32::from_le_bytes(
                                                 payload[pos..pos + 4].try_into().unwrap(),
                                             )
@@ -1837,46 +1844,49 @@ impl VrooomDriver {
             sorted_keys.truncate(MAX_PIPELINE_CACHE_KEYS);
         }
 
+        // Enforce `MAX_PIPELINE_CACHE_BYTES` strictly so exported blobs can never self-invalidate
+        // on reload via `vkCreatePipelineCache`.
+        let max_payload = crate::device::MAX_PIPELINE_CACHE_BYTES
+            .saturating_sub(hdr_sz + PIPELINE_CACHE_ENVELOPE_BYTES);
+        let keys_base_bytes = 8usize + sorted_keys.len() * 8 + 4;
+        if keys_base_bytes > max_payload {
+            let max_keys = max_payload.saturating_sub(12) / 8;
+            sorted_keys.truncate(max_keys);
+        }
+        let base_payload_len = 8usize + sorted_keys.len() * 8 + 4;
+
         #[cfg(not(feature = "hardened"))]
-        let encoded_stages: Vec<(u8, [u8; 32], Vec<u8>)> = {
+        let (selected_stages, payload_len): (
+            Vec<Arc<vrooom_jit::SerializedCompiledStage>>,
+            usize,
+        ) = {
             let mut entries: Vec<Arc<vrooom_jit::SerializedCompiledStage>> = cache_arc
                 .as_ref()
-                .map(|c| c.stages.lock().unpoisoned().values().cloned().collect())
+                .map(|c| c.stages.lock().unpoisoned().map.values().cloned().collect())
                 .unwrap_or_default();
             entries.sort_unstable_by(|a, b| {
                 a.stage_tag()
                     .cmp(&b.stage_tag())
                     .then_with(|| a.shader_hash.cmp(&b.shader_hash))
             });
-            entries
-                .into_iter()
-                .map(|s| (s.stage_tag(), s.shader_hash, vrooom_jit::encode_stage(&s)))
-                .collect()
+            let mut kept = Vec::with_capacity(entries.len());
+            let mut cur_len = base_payload_len;
+            for s in entries {
+                let entry_bytes = (1 + 32 + 4usize).saturating_add(s.encoded_len());
+                if cur_len.saturating_add(entry_bytes) <= max_payload {
+                    cur_len += entry_bytes;
+                    kept.push(s);
+                }
+            }
+            (kept, cur_len)
         };
         #[cfg(feature = "hardened")]
-        let encoded_stages: Vec<(u8, [u8; 32], Vec<u8>)> = Vec::new();
+        let (selected_stages, payload_len): (
+            Vec<Arc<vrooom_jit::SerializedCompiledStage>>,
+            usize,
+        ) = (Vec::new(), base_payload_len);
 
-        let mut payload = Vec::with_capacity(
-            8 + sorted_keys.len() * 8
-                + 4
-                + encoded_stages
-                    .iter()
-                    .map(|(_, _, b)| 1 + 32 + 4 + b.len())
-                    .sum::<usize>(),
-        );
-        payload.extend_from_slice(&(sorted_keys.len() as u64).to_le_bytes());
-        for &k in &sorted_keys {
-            payload.extend_from_slice(&k.to_le_bytes());
-        }
-        payload.extend_from_slice(&(encoded_stages.len() as u32).to_le_bytes());
-        for (stag, shash, blob) in &encoded_stages {
-            payload.push(*stag);
-            payload.extend_from_slice(shash);
-            payload.extend_from_slice(&(blob.len() as u32).to_le_bytes());
-            payload.extend_from_slice(blob);
-        }
-
-        let total_sz = hdr_sz + PIPELINE_CACHE_ENVELOPE_BYTES + payload.len();
+        let total_sz = hdr_sz + PIPELINE_CACHE_ENVELOPE_BYTES + payload_len;
         if p_data.is_null() {
             *p_data_size = total_sz;
             return sys::VK_SUCCESS;
@@ -1897,15 +1907,29 @@ impl VrooomDriver {
             *p_data_size = hdr_sz;
             return sys::VK_INCOMPLETE;
         }
+
+        let mut payload = Vec::with_capacity(payload_len);
+        payload.extend_from_slice(&(sorted_keys.len() as u64).to_le_bytes());
+        for &k in &sorted_keys {
+            payload.extend_from_slice(&k.to_le_bytes());
+        }
+        payload.extend_from_slice(&(selected_stages.len() as u32).to_le_bytes());
+        #[cfg(not(feature = "hardened"))]
+        for s in &selected_stages {
+            let blob = vrooom_jit::encode_stage(s);
+            debug_assert_eq!(blob.len(), s.encoded_len());
+            payload.push(s.stage_tag());
+            payload.extend_from_slice(&s.shader_hash);
+            payload.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&blob);
+        }
+
         let fp = vrooom_jit::code_cache_fingerprint();
-        let flags = if encoded_stages.is_empty() {
+        let flags = if selected_stages.is_empty() {
             0u32
         } else {
             PIPELINE_CACHE_FLAG_MACHINE_CODE
         };
-        let mut hasher = vrooom_jit::Sha256::new();
-        hasher.update(&payload);
-        let sha = hasher.finalize();
 
         let mut off = hdr_sz;
         dst[off..off + 8].copy_from_slice(&PIPELINE_CACHE_MAGIC);
@@ -1918,10 +1942,15 @@ impl VrooomDriver {
         off += 4;
         dst[off..off + 8].copy_from_slice(&(payload.len() as u64).to_le_bytes());
         off += 8;
+        let mut hasher = vrooom_jit::Sha256::new();
+        hasher.update(&dst[..hdr_sz]);
+        hasher.update(&dst[hdr_sz..hdr_sz + 56]);
+        hasher.update(&payload);
+        let sha = hasher.finalize();
         dst[off..off + 32].copy_from_slice(&sha);
         off += 32;
         dst[off..off + payload.len()].copy_from_slice(&payload);
-        *p_data_size = total_sz;
+        *p_data_size = hdr_sz + PIPELINE_CACHE_ENVELOPE_BYTES + payload.len();
         sys::VK_SUCCESS
     }
 
@@ -1972,8 +2001,14 @@ impl VrooomDriver {
                 }
                 #[cfg(not(feature = "hardened"))]
                 {
-                    let src_stages: Vec<Arc<vrooom_jit::SerializedCompiledStage>> =
-                        src.stages.lock().unpoisoned().values().cloned().collect();
+                    let src_stages: Vec<Arc<vrooom_jit::SerializedCompiledStage>> = src
+                        .stages
+                        .lock()
+                        .unpoisoned()
+                        .map
+                        .values()
+                        .cloned()
+                        .collect();
                     for st in src_stages {
                         dst.insert_stage(st);
                     }
@@ -2470,6 +2505,12 @@ impl VrooomDriver {
                         }
                     }
                 }
+            } else if let Some(ref c) = part.vs {
+                if let Some(ref cache) = cache_arc {
+                    if let Some(ser) = c.serialized_stage() {
+                        cache.insert_stage(ser);
+                    }
+                }
             }
             if part.gs.is_none() {
                 if let Some(ref raw) = part.gs_raw {
@@ -2543,6 +2584,12 @@ impl VrooomDriver {
                         }
                     }
                 }
+            } else if let Some(ref c) = part.gs {
+                if let Some(ref cache) = cache_arc {
+                    if let Some(ser) = c.serialized_stage() {
+                        cache.insert_stage(ser);
+                    }
+                }
             }
             if part.fs.is_none() {
                 if let Some(ref raw) = part.fs_raw {
@@ -2614,6 +2661,12 @@ impl VrooomDriver {
                                 return sys::VK_ERROR_INITIALIZATION_FAILED;
                             }
                         }
+                    }
+                }
+            } else if let Some(ref c) = part.fs {
+                if let Some(ref cache) = cache_arc {
+                    if let Some(ser) = c.serialized_stage() {
+                        cache.insert_stage(ser);
                     }
                 }
             }

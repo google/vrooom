@@ -3000,13 +3000,13 @@ pub(crate) fn f32_to_f16_rte_simd<S: Simd>(simd: S, v: S::f32s) -> S::u32s {
 
 #[inline(always)]
 unsafe fn store_rgba32f_soa_chunk<S: Simd>(
-    dst_slice: &mut [f32],
+    dst_bytes: &mut [u8],
     r: S::f32s,
     g: S::f32s,
     b: S::f32s,
     a: S::f32s,
 ) {
-    let w = S::f32s::LEN;
+    let wb = S::f32s::LEN * 4;
     let (rg_lo, rg_hi) = r.interleave(g);
     let (ba_lo, ba_hi) = b.interleave(a);
     let (p0, p1) = rg_lo
@@ -3015,25 +3015,25 @@ unsafe fn store_rgba32f_soa_chunk<S: Simd>(
     let (p2, p3) = rg_hi
         .bitcast::<S::u64s>()
         .interleave(ba_hi.bitcast::<S::u64s>());
-    p0.bitcast::<S::f32s>().store_slice(&mut dst_slice[0..w]);
-    p1.bitcast::<S::f32s>()
-        .store_slice(&mut dst_slice[w..2 * w]);
-    p2.bitcast::<S::f32s>()
-        .store_slice(&mut dst_slice[2 * w..3 * w]);
-    p3.bitcast::<S::f32s>()
-        .store_slice(&mut dst_slice[3 * w..4 * w]);
+    p0.bitcast::<S::u8s>().store_slice(&mut dst_bytes[0..wb]);
+    p1.bitcast::<S::u8s>()
+        .store_slice(&mut dst_bytes[wb..2 * wb]);
+    p2.bitcast::<S::u8s>()
+        .store_slice(&mut dst_bytes[2 * wb..3 * wb]);
+    p3.bitcast::<S::u8s>()
+        .store_slice(&mut dst_bytes[3 * wb..4 * wb]);
 }
 
 #[inline(always)]
 unsafe fn load_rgba32f_soa_chunk<S: Simd>(
     simd: S,
-    src_slice: &[f32],
+    src_bytes: &[u8],
 ) -> (S::f32s, S::f32s, S::f32s, S::f32s) {
-    let w = S::f32s::LEN;
-    let p0 = S::f32s::from_slice(simd, &src_slice[0..w]).bitcast::<S::u64s>();
-    let p1 = S::f32s::from_slice(simd, &src_slice[w..2 * w]).bitcast::<S::u64s>();
-    let p2 = S::f32s::from_slice(simd, &src_slice[2 * w..3 * w]).bitcast::<S::u64s>();
-    let p3 = S::f32s::from_slice(simd, &src_slice[3 * w..4 * w]).bitcast::<S::u64s>();
+    let wb = S::f32s::LEN * 4;
+    let p0 = S::u8s::from_slice(simd, &src_bytes[0..wb]).bitcast::<S::u64s>();
+    let p1 = S::u8s::from_slice(simd, &src_bytes[wb..2 * wb]).bitcast::<S::u64s>();
+    let p2 = S::u8s::from_slice(simd, &src_bytes[2 * wb..3 * wb]).bitcast::<S::u64s>();
+    let p3 = S::u8s::from_slice(simd, &src_bytes[3 * wb..4 * wb]).bitcast::<S::u64s>();
     let (rg_lo, ba_lo) = p0.deinterleave(p1);
     let (rg_hi, ba_hi) = p2.deinterleave(p3);
     let (r, g) = rg_lo
@@ -3052,7 +3052,7 @@ unsafe fn rt_tile_rgba32f_simd<S: Simd, const MODE: u8, const FULL: bool>(
     surviving_mask: u64,
     soa: &[f32; 256],
 ) {
-    let dst = core::slice::from_raw_parts_mut(tile_ptr as *mut f32, 256);
+    let dst = core::slice::from_raw_parts_mut(tile_ptr, 64 * 16);
     let one = S::f32s::splat(simd, 1.0);
     let w = S::f32s::LEN;
     let chunk_bits = (1u64 << w) - 1;
@@ -3068,7 +3068,7 @@ unsafe fn rt_tile_rgba32f_simd<S: Simd, const MODE: u8, const FULL: bool>(
             let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]);
             let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]);
             let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]);
-            let dslice = &mut dst[lane * 4..lane * 4 + w * 4];
+            let dslice = &mut dst[lane * 16..lane * 16 + w * 16];
             if MODE == MODE_OPAQUE_FULL {
                 if FULL || mc == chunk_bits {
                     store_rgba32f_soa_chunk::<S>(dslice, sr, sg, sb, sa);
@@ -3131,10 +3131,11 @@ unsafe fn rt_tile_rgba16f_simd<S: Simd, const MODE: u8, const FULL: bool>(
     surviving_mask: u64,
     soa: &[f32; 256],
 ) {
-    let dst = core::slice::from_raw_parts_mut(tile_ptr as *mut u32, 128);
+    let dst = core::slice::from_raw_parts_mut(tile_ptr, 64 * 8);
     let one = S::f32s::splat(simd, 1.0);
     let m16 = S::u32s::splat(simd, 0xFFFF);
     let w = S::f32s::LEN;
+    let wb = w * 4;
     let chunk_bits = (1u64 << w) - 1;
     let mut lane = 0usize;
     while lane < 64 {
@@ -3148,26 +3149,26 @@ unsafe fn rt_tile_rgba16f_simd<S: Simd, const MODE: u8, const FULL: bool>(
             let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]);
             let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]);
             let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]);
-            let dslice = &mut dst[lane * 2..lane * 2 + w * 2];
+            let dslice = &mut dst[lane * 8..lane * 8 + w * 8];
             if MODE == MODE_OPAQUE_FULL {
                 let rg = f32_to_f16_rte_simd(simd, sr) | (f32_to_f16_rte_simd(simd, sg) << 16);
                 let ba = f32_to_f16_rte_simd(simd, sb) | (f32_to_f16_rte_simd(simd, sa) << 16);
                 if FULL || mc == chunk_bits {
                     let (lo, hi) = rg.interleave(ba);
-                    lo.store_slice(&mut dslice[0..w]);
-                    hi.store_slice(&mut dslice[w..2 * w]);
+                    lo.bitcast::<S::u8s>().store_slice(&mut dslice[0..wb]);
+                    hi.bitcast::<S::u8s>().store_slice(&mut dslice[wb..2 * wb]);
                 } else {
-                    let d_lo = S::u32s::from_slice(simd, &dslice[0..w]);
-                    let d_hi = S::u32s::from_slice(simd, &dslice[w..2 * w]);
+                    let d_lo = S::u8s::from_slice(simd, &dslice[0..wb]).bitcast::<S::u32s>();
+                    let d_hi = S::u8s::from_slice(simd, &dslice[wb..2 * wb]).bitcast::<S::u32s>();
                     let (old_rg, old_ba) = d_lo.deinterleave(d_hi);
                     let lm = S::mask32s::from_bitmask(simd, mc);
                     let (lo, hi) = lm.select(rg, old_rg).interleave(lm.select(ba, old_ba));
-                    lo.store_slice(&mut dslice[0..w]);
-                    hi.store_slice(&mut dslice[w..2 * w]);
+                    lo.bitcast::<S::u8s>().store_slice(&mut dslice[0..wb]);
+                    hi.bitcast::<S::u8s>().store_slice(&mut dslice[wb..2 * wb]);
                 }
             } else {
-                let d_lo = S::u32s::from_slice(simd, &dslice[0..w]);
-                let d_hi = S::u32s::from_slice(simd, &dslice[w..2 * w]);
+                let d_lo = S::u8s::from_slice(simd, &dslice[0..wb]).bitcast::<S::u32s>();
+                let d_hi = S::u8s::from_slice(simd, &dslice[wb..2 * wb]).bitcast::<S::u32s>();
                 let (old_rg, old_ba) = d_lo.deinterleave(d_hi);
                 let dr = f16_to_f32_simd(simd, old_rg & m16);
                 let dg = f16_to_f32_simd(simd, old_rg >> 16);
@@ -3202,8 +3203,8 @@ unsafe fn rt_tile_rgba16f_simd<S: Simd, const MODE: u8, const FULL: bool>(
                     let lm = S::mask32s::from_bitmask(simd, mc);
                     lm.select(rg, old_rg).interleave(lm.select(ba, old_ba))
                 };
-                lo.store_slice(&mut dslice[0..w]);
-                hi.store_slice(&mut dslice[w..2 * w]);
+                lo.bitcast::<S::u8s>().store_slice(&mut dslice[0..wb]);
+                hi.bitcast::<S::u8s>().store_slice(&mut dslice[wb..2 * wb]);
             }
         }
         lane += w;
@@ -4837,7 +4838,7 @@ mod tests {
         use super::super::formats::rt_fmt_bpp;
         use super::*;
 
-        // Build deterministic SOA color buffer with edge values + NaN + negative + >1.
+        // Build deterministic SOA color buffer with edge values + NaN + sNaN + Inf + negative + >1.
         let mut soa = [0.0f32; 256];
         for lane in 0..64usize {
             soa[lane] = (lane as f32) / 63.0;
@@ -4847,6 +4848,17 @@ mod tests {
         }
         soa[192 + 5] = 0.0;
         soa[192 + 11] = 1.0;
+        // Edge-case lanes: negative, >1.0, +/-Inf, qNaN, sNaN.
+        soa[2] = -0.5;
+        soa[64 + 2] = 1.75;
+        soa[128 + 2] = -0.0;
+        soa[192 + 2] = 1.5;
+        soa[3] = f32::INFINITY;
+        soa[64 + 3] = f32::NEG_INFINITY;
+        soa[128 + 3] = f32::NAN;
+        soa[192 + 3] = f32::from_bits(0x7F80_0001); // +sNaN
+        soa[4] = f32::from_bits(0xFF80_0001); // -sNaN
+        soa[192 + 4] = f32::NAN;
 
         let blends = [
             ColorBlendState::default(),
@@ -4898,23 +4910,44 @@ mod tests {
                     (u64::MAX, false, 5, 6),
                     (0xFFFF_00FF_AAAA_5555u64, false, 7, 3),
                 ] {
-                    let mut simd_buf = vec![0u8; 64 * bpp];
-                    let mut ref_buf = vec![0u8; 64 * bpp];
-                    // Seed with valid finite values (and an untouched sNaN on lane 63 for float).
+                    // Deliberately use a 1-byte misaligned buffer slice (`[1..]`) to prove zero
+                    // alignment UB on `*mut u8` tile pointers, and seed lane 63 with an untouched
+                    // sNaN payload for float formats when masked off.
+                    let mut simd_backing = vec![0u8; 64 * bpp + 1];
+                    let mut ref_backing = vec![0u8; 64 * bpp + 1];
+                    let simd_buf = &mut simd_backing[1..];
+                    let ref_buf = &mut ref_backing[1..];
                     for lane in 0..64usize {
-                        let c = [
-                            (lane as f32) * 0.01,
-                            0.25,
-                            0.75 - (lane as f32) * 0.005,
-                            0.5,
-                        ];
+                        let c = if lane == 63 {
+                            [
+                                f32::from_bits(0x7F80_0001),
+                                0.25,
+                                0.75,
+                                f32::from_bits(0xFF80_0001),
+                            ]
+                        } else {
+                            [
+                                (lane as f32) * 0.01,
+                                0.25,
+                                0.75 - (lane as f32) * 0.005,
+                                0.5,
+                            ]
+                        };
                         unsafe {
                             match fmt {
                                 sys::VK_FORMAT_R16G16B16A16_SFLOAT => {
-                                    write_rt_const::<{ sys::VK_FORMAT_R16G16B16A16_SFLOAT }>(
-                                        simd_buf.as_mut_ptr().add(lane * bpp),
-                                        c,
-                                    );
+                                    if lane == 63 {
+                                        let snan_h: [u16; 4] = [0x7C01, 0x3400, 0x3A00, 0xFC01];
+                                        for (ci, &h) in snan_h.iter().enumerate() {
+                                            simd_buf[lane * bpp + ci * 2..lane * bpp + ci * 2 + 2]
+                                                .copy_from_slice(&h.to_ne_bytes());
+                                        }
+                                    } else {
+                                        write_rt_const::<{ sys::VK_FORMAT_R16G16B16A16_SFLOAT }>(
+                                            simd_buf.as_mut_ptr().add(lane * bpp),
+                                            c,
+                                        );
+                                    }
                                 }
                                 sys::VK_FORMAT_R32G32B32A32_SFLOAT => {
                                     write_rt_const::<{ sys::VK_FORMAT_R32G32B32A32_SFLOAT }>(
@@ -4937,7 +4970,7 @@ mod tests {
                             }
                         }
                     }
-                    ref_buf.copy_from_slice(&simd_buf);
+                    ref_buf.copy_from_slice(simd_buf);
                     unsafe {
                         tile_fn(
                             simd_buf.as_mut_ptr(),
@@ -5037,10 +5070,83 @@ mod tests {
                             }
                         }
                     }
-                    assert_eq!(
-                        simd_buf, ref_buf,
-                        "tile ROP mismatch fmt={fmt} mode={mode} mask={mask:#x} interior={interior}"
-                    );
+                    match fmt {
+                        sys::VK_FORMAT_R32G32B32A32_SFLOAT => {
+                            for i in 0..(64 * 4) {
+                                let g = f32::from_ne_bytes(
+                                    simd_buf[i * 4..i * 4 + 4].try_into().unwrap(),
+                                );
+                                let r = f32::from_ne_bytes(
+                                    ref_buf[i * 4..i * 4 + 4].try_into().unwrap(),
+                                );
+                                if g.is_nan() && r.is_nan() {
+                                    // Inactive lane 63 must preserve the exact sNaN bit pattern.
+                                    let lane = i / 4;
+                                    let active = ((mask >> lane) & 1) != 0
+                                        && (interior
+                                            || ((Z_ORDER_QUAD_OFFSETS[lane >> 2].0 as u32
+                                                + ((lane & 1) as u32))
+                                                < w
+                                                && (Z_ORDER_QUAD_OFFSETS[lane >> 2].1 as u32
+                                                    + (((lane >> 1) & 1) as u32))
+                                                    < h));
+                                    if !active {
+                                        assert_eq!(
+                                            g.to_bits(),
+                                            r.to_bits(),
+                                            "inactive float lane sNaN clobbered fmt={fmt} mode={mode}"
+                                        );
+                                    }
+                                } else {
+                                    assert_eq!(
+                                        g.to_bits(),
+                                        r.to_bits(),
+                                        "RGBA32F tile ROP mismatch ch={i} mode={mode} mask={mask:#x}"
+                                    );
+                                }
+                            }
+                        }
+                        sys::VK_FORMAT_R16G16B16A16_SFLOAT => {
+                            for i in 0..(64 * 4) {
+                                let gh = u16::from_ne_bytes(
+                                    simd_buf[i * 2..i * 2 + 2].try_into().unwrap(),
+                                );
+                                let rh = u16::from_ne_bytes(
+                                    ref_buf[i * 2..i * 2 + 2].try_into().unwrap(),
+                                );
+                                let g_nan = (gh & 0x7FFF) > 0x7C00;
+                                let r_nan = (rh & 0x7FFF) > 0x7C00;
+                                if g_nan && r_nan {
+                                    let lane = i / 4;
+                                    let active = ((mask >> lane) & 1) != 0
+                                        && (interior
+                                            || ((Z_ORDER_QUAD_OFFSETS[lane >> 2].0 as u32
+                                                + ((lane & 1) as u32))
+                                                < w
+                                                && (Z_ORDER_QUAD_OFFSETS[lane >> 2].1 as u32
+                                                    + (((lane >> 1) & 1) as u32))
+                                                    < h));
+                                    if !active {
+                                        assert_eq!(
+                                            gh, rh,
+                                            "inactive f16 lane sNaN clobbered mode={mode}"
+                                        );
+                                    }
+                                } else {
+                                    assert_eq!(
+                                        gh, rh,
+                                        "RGBA16F tile ROP mismatch ch={i} mode={mode} mask={mask:#x}"
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            assert_eq!(
+                                simd_buf, ref_buf,
+                                "tile ROP mismatch fmt={fmt} mode={mode} mask={mask:#x} interior={interior}"
+                            );
+                        }
+                    }
                     let _ = rt_fmt_bpp::<{ sys::VK_FORMAT_R8_UNORM }>();
                 }
             }

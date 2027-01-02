@@ -769,6 +769,7 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) ssa_plan: Arc<FuncSsaPlan>,
     pub(super) func_ssa_plans: HashMap<u32, Arc<FuncSsaPlan>>,
     pub(super) func_unif: Arc<FuncUniformity>,
+    pub(super) cur_spv_block: u32,
     pub(super) shader_has_mem_writes: bool,
     pub(super) cur_func_has_barriers: bool,
     pub(super) live_cf_stack: Vec<u32>,
@@ -814,6 +815,7 @@ pub(super) struct WaveLowerer<'a> {
     /// Deferred zero-init variables for the outermost enclosing loop's `pre_init_blk` (so inner
     /// loops never wipe exited outer lanes on outer iteration 2+).
     pub(super) outer_loop_pre_init_vars: Option<Vec<(Variable, types::Type)>>,
+    pub(super) outer_loop_pre_init_coopmats: Option<Vec<(CoopMatBacking, u32)>>,
     /// Optional `VK_EXT_descriptor_buffer` pipeline layout for specialized descriptor-buffer
     /// lowering (`None` for traditional descriptor-set pipelines).
     pub(super) db_layout: Option<&'a DbPipelineLayoutDesc>,
@@ -1159,6 +1161,7 @@ impl<'a> WaveLowerer<'a> {
                 Uniformity::Wave
             },
             &[],
+            is_outlined_helper,
         ));
         let dummy = Value::from_u32(0);
         Self {
@@ -1329,6 +1332,7 @@ impl<'a> WaveLowerer<'a> {
             ssa_plan: Arc::new(FuncSsaPlan::default()),
             func_ssa_plans: HashMap::new(),
             func_unif,
+            cur_spv_block: func.blocks.first().map_or(0, |b| b.label_id),
             shader_has_mem_writes,
             cur_func_has_barriers: has_barrier_coroutine,
             live_cf_stack: Vec::new(),
@@ -1368,6 +1372,7 @@ impl<'a> WaveLowerer<'a> {
             emitted_blocks: 0,
             hdr_var_recording: Vec::new(),
             outer_loop_pre_init_vars: None,
+            outer_loop_pre_init_coopmats: None,
             db_layout,
         }
     }
@@ -2977,7 +2982,14 @@ impl<'a> WaveLowerer<'a> {
                     self.alloc_coopmat_storage(1, cm_ty),
                     self.coopmat_info(cm_ty),
                 ) {
-                    let _ = self.emit_coopmat_zero(dst_back, 1, cm_ty);
+                    // Zero the escaping loop-def backing ONCE in `pre_init_blk` before the loop
+                    // starts; zeroing inside the loop block would wipe lanes that exited on
+                    // earlier iterations.
+                    if let Some(cm_pre) = self.outer_loop_pre_init_coopmats.as_mut() {
+                        cm_pre.push((dst_back, cm_ty));
+                    } else {
+                        let _ = self.emit_coopmat_zero(dst_back, 1, cm_ty);
+                    }
                     let dst_ptr = self.emit_coopmat_base_ptr(dst_back);
                     let src_ptr = self.emit_coopmat_base_ptr(backing);
                     let em = self.fb.use_var(self.exec_mask_var);

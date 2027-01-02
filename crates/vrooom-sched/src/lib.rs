@@ -789,6 +789,14 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
         }
     }
 
+    pub fn for_each_live(&self, mut f: impl FnMut(&T)) {
+        for entry in &self.entries {
+            if entry.occupied {
+                f(unsafe { entry.value.assume_init_ref() });
+            }
+        }
+    }
+
     pub fn get_mut(&mut self, slot: u32, generation: u32) -> Option<&mut T> {
         let entry = self.entries.get_mut(slot as usize)?;
         if entry.occupied && entry.generation == generation {

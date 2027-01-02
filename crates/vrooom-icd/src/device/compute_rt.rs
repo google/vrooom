@@ -630,6 +630,9 @@ pub struct DevicePools {
     pub fences: Mutex<SlotPool<Arc<FenceState>, MAX_FENCES>>,
     pub semaphores: Mutex<SlotPool<Arc<SemaphoreState>, MAX_SEMAPHORES>>,
     pub swapchains: Mutex<SlotPool<Arc<SwapchainState>, MAX_SWAPCHAINS>>,
+    /// Number of unsignaled `VkSwapchainPresentFenceInfoKHR` fences currently awaiting XPresent
+    /// completion/idle notifications (checked lock-free before polling swapchains in fence waits).
+    pub pending_wsi_fences: Arc<std::sync::atomic::AtomicUsize>,
     pub memories: Mutex<SlotPool<DeviceMemoryState, MAX_MEMORIES>>,
     pub buffers: ConcurrentSlab<BufferState, 8, 512>,
     pub buffer_views: ConcurrentSlab<BufferViewState, 8, 512>,
@@ -1274,6 +1277,7 @@ impl DevicePools {
             fences: Mutex::new(SlotPool::new_boxed()),
             semaphores: Mutex::new(SlotPool::new_boxed()),
             swapchains: Mutex::new(SlotPool::new_boxed()),
+            pending_wsi_fences: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             memories: Mutex::new(SlotPool::new_boxed()),
             buffers: ConcurrentSlab::new_boxed(),
             buffer_views: ConcurrentSlab::new_boxed(),
@@ -1310,6 +1314,25 @@ impl DevicePools {
             #[cfg(feature = "hardened")]
             hardened_host_read_lock: std::sync::RwLock::new(()),
         })
+    }
+
+    /// Pump non-blocking XPresent progress across all live swapchains that use XPresent.
+    pub fn pump_xpresent_swapchains(&self) {
+        if self.pending_wsi_fences.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut live: Vec<Arc<SwapchainState>> = Vec::new();
+        {
+            let scs = self.swapchains.lock().unpoisoned();
+            scs.for_each_live(|sc| {
+                if sc.using_present {
+                    live.push(Arc::clone(sc));
+                }
+            });
+        }
+        for sc in live {
+            let _ = sc.pump_xpresent_progress();
+        }
     }
 }
 

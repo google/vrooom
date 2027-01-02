@@ -49,6 +49,7 @@ pub(super) struct CoopMatInfo {
     pub(super) lane_bytes: usize,
     pub(super) strip_bytes: usize,
     pub(super) elem_is_float: bool,
+    pub(super) mat_use: u32,
 }
 
 impl<'a> WaveLowerer<'a> {
@@ -61,12 +62,13 @@ impl<'a> WaveLowerer<'a> {
             scope,
             rows,
             cols,
+            mat_use,
             ..
         }) = self.spv.types.get(&ty_id)
         else {
             return None;
         };
-        if *scope != 3 || *rows != 16 || *cols != 16 {
+        if *scope != 3 || *rows != 16 || *cols != 16 || *mat_use > 2 {
             return None;
         }
         let sg = (self.subgroup_size as usize).clamp(4, 64);
@@ -100,6 +102,7 @@ impl<'a> WaveLowerer<'a> {
             lane_bytes,
             strip_bytes: lane_bytes * 4,
             elem_is_float,
+            mat_use: *mat_use,
         })
     }
 
@@ -266,7 +269,20 @@ impl<'a> WaveLowerer<'a> {
         let info = self.coopmat_info(coopmat_ty).ok_or_else(|| {
             CompileError::Unsupported(format!("unsupported cooperative matrix type %{coopmat_ty}"))
         })?;
-        if mat_count == 1 {
+        let init_is_direct_cm = self.spv.consts.get(&init_id).is_some_and(|c| {
+            let tid = match *c {
+                SpirvConst::Composite { ty_id, .. }
+                | SpirvConst::Null { ty_id }
+                | SpirvConst::Undef { ty_id }
+                | SpirvConst::Scalar { ty_id, .. } => ty_id,
+                SpirvConst::Bool(_) => return false,
+            };
+            matches!(
+                self.spv.types.get(&tid),
+                Some(SpirvType::CooperativeMatrixKHR { .. })
+            )
+        });
+        if mat_count == 1 && init_is_direct_cm {
             let v = self.eval_val(init_id)?;
             if let SimdVal::CoopMat {
                 backing: src_back, ..
@@ -279,10 +295,31 @@ impl<'a> WaveLowerer<'a> {
             }
             return self.emit_coopmat_zero(backing, 1, coopmat_ty);
         }
-        // Array of cooperative matrices: walk nested `SpirvConst::Composite` leaves into slots.
+        // Array of cooperative matrices (including `coopmat[1]`): walk nested
+        // `SpirvConst::Composite` leaves into slots, advancing by exact sub-array leaf counts
+        // for `Null` / `Undef` / `0` entries so later elements remain aligned.
         self.emit_coopmat_zero(backing, mat_count, coopmat_ty)?;
         let base_ptr = self.emit_coopmat_base_ptr(backing);
         let mut leaves: Vec<Option<u32>> = Vec::with_capacity(mat_count);
+        fn cm_leaf_count(spv: &SpirvModule, mut ty_id: u32) -> usize {
+            let mut count = 1usize;
+            for _ in 0..32 {
+                match spv.types.get(&ty_id) {
+                    Some(SpirvType::CooperativeMatrixKHR { .. }) => return count,
+                    Some(SpirvType::Array {
+                        elem_ty,
+                        len_const_id,
+                        ..
+                    }) => {
+                        let len = spv.const_as_u32(*len_const_id).unwrap_or(0) as usize;
+                        count = count.saturating_mul(len);
+                        ty_id = *elem_ty;
+                    }
+                    _ => return 0,
+                }
+            }
+            0
+        }
         fn collect_cm_const_leaves(
             spv: &SpirvModule,
             cid: u32,
@@ -304,12 +341,17 @@ impl<'a> WaveLowerer<'a> {
                     ) {
                         out.push(Some(cid));
                     } else {
+                        let elem_leaves = match spv.types.get(ty_id) {
+                            Some(SpirvType::Array { elem_ty, .. }) => cm_leaf_count(spv, *elem_ty),
+                            _ => 1,
+                        };
                         for &c in constituents {
                             if out.len() >= limit {
                                 break;
                             }
                             if c == 0 {
-                                out.push(None);
+                                let n = elem_leaves.min(limit - out.len());
+                                out.resize(out.len() + n, None);
                             } else {
                                 collect_cm_const_leaves(spv, c, out, limit, depth + 1);
                             }
@@ -317,12 +359,8 @@ impl<'a> WaveLowerer<'a> {
                     }
                 }
                 Some(SpirvConst::Null { ty_id } | SpirvConst::Undef { ty_id }) => {
-                    if matches!(
-                        spv.types.get(ty_id),
-                        Some(SpirvType::CooperativeMatrixKHR { .. })
-                    ) {
-                        out.push(None);
-                    }
+                    let n = cm_leaf_count(spv, *ty_id).min(limit - out.len());
+                    out.resize(out.len() + n, None);
                 }
                 _ => out.push(Some(cid)),
             }
@@ -910,14 +948,10 @@ impl<'a> WaveLowerer<'a> {
                 "OpCooperativeMatrixStoreKHR target pointer is read-only".into(),
             ));
         }
+        // Per SPV_KHR_cooperative_matrix, `Stride` is in units of elements of the type pointed to
+        // by `Pointer` (not `ArrayStride` on the `OpTypePointer`).
         let pointee_ty = Self::ptr_pointee_ty(&ptr);
-        let ptr_ty_stride = self
-            .value_type_id(ptr_id)
-            .and_then(|pty| self.spv.decorations.get(&pty))
-            .and_then(|d| d.array_stride)
-            .filter(|&s| s > 0);
-        let pointee_stride_bytes =
-            ptr_ty_stride.unwrap_or_else(|| self.spv.type_byte_size(pointee_ty).max(1)) as u64;
+        let pointee_stride_bytes = self.spv.type_byte_size(pointee_ty).max(1) as u64;
 
         let stride_lanes_opt: Option<[Value; 4]> = if let Some(sid) = stride_id_opt {
             let sv = self.eval_val(sid)?;
@@ -1190,7 +1224,39 @@ impl<'a> WaveLowerer<'a> {
             CompileError::Unsupported(format!("unsupported coopmat Result type %{rt}"))
         })?;
 
+        if ai.mat_use != 0 || bi.mat_use != 1 || ci.mat_use != 2 || ri.mat_use != 2 {
+            return Err(CompileError::Unsupported(format!(
+                "invalid OpCooperativeMatrixMulAddKHR matrix uses (A={}, B={}, C={}, R={})",
+                ai.mat_use, bi.mat_use, ci.mat_use, ri.mat_use
+            )));
+        }
+
         let cm_operands = ops.get(5).copied().unwrap_or(0);
+        if (cm_operands & !0x1F) != 0 {
+            return Err(CompileError::Unsupported(format!(
+                "unsupported OpCooperativeMatrixMulAddKHR operands mask {cm_operands:#x}"
+            )));
+        }
+        if (ri.elem_is_float && (cm_operands & 0x10) != 0)
+            || (ai.elem_is_float && (cm_operands & 0x01) != 0)
+            || (bi.elem_is_float && (cm_operands & 0x02) != 0)
+            || (ci.elem_is_float && (cm_operands & 0x04) != 0)
+            || (ri.elem_is_float && (cm_operands & 0x08) != 0)
+        {
+            return Err(CompileError::Unsupported(format!(
+                "invalid integer/saturating OpCooperativeMatrixMulAddKHR operands {cm_operands:#x} on floating-point matrix"
+            )));
+        }
+        let rtz_16 = match self
+            .spv
+            .decorations
+            .get(&rid)
+            .and_then(|d| d.fp_rounding_mode)
+        {
+            Some(1) => true,
+            Some(0) => false,
+            _ => self.rounding_mode_rtz_16,
+        };
         let emit_kernel_call = |s: &mut Self,
                                 ap: Value,
                                 bp: Value,
@@ -1207,8 +1273,9 @@ impl<'a> WaveLowerer<'a> {
                         .call(s.math.coopmat_muladd_f16_f32, &[ap, bp, cp, op]);
                 }
                 (COOPMAT_ELEM_F16, COOPMAT_ELEM_F16, COOPMAT_ELEM_F16, COOPMAT_ELEM_F16) => {
+                    let rtz_c = s.fb.ins().iconst(types::I32, i64::from(rtz_16));
                     s.fb.ins()
-                        .call(s.math.coopmat_muladd_f16_f16, &[ap, bp, cp, op]);
+                        .call(s.math.coopmat_muladd_f16_f16, &[ap, bp, cp, op, rtz_c]);
                 }
                 (
                     COOPMAT_ELEM_I8 | COOPMAT_ELEM_U8,
@@ -1399,7 +1466,15 @@ impl<'a> WaveLowerer<'a> {
             Op::ConvertUToF => COOPMAT_UNOP_UTOF,
             Op::ConvertFToS => COOPMAT_UNOP_FTOS,
             Op::ConvertFToU => COOPMAT_UNOP_FTOU,
-            Op::Bitcast => COOPMAT_UNOP_BITCAST,
+            Op::Bitcast => {
+                if si.elem_bytes != di.elem_bytes || si.mat_use != di.mat_use {
+                    return Err(CompileError::Unsupported(format!(
+                        "OpBitcast cooperative matrix element width/use mismatch (src={}B/use={}, dst={}B/use={})",
+                        si.elem_bytes, si.mat_use, di.elem_bytes, di.mat_use
+                    )));
+                }
+                COOPMAT_UNOP_BITCAST
+            }
             _ => {
                 return Err(CompileError::Unsupported(format!(
                     "unsupported cooperative matrix unary op {op:?}"

@@ -16290,3 +16290,581 @@ fn jit_coopmat_i8_saturating_vec4_stride0_and_oob() {
         }
     }
 }
+
+#[test]
+fn jit_p0_uniformity_private_callee_ptr_arg_and_strip_cf() {
+    // P0 #1: StorageClass::Private global written per-lane and read inside a non-inlined callee
+    // (multiple returns prevent single-exit inlining), plus Strip-uniform CF (`gl_SubgroupID`)
+    // calling a helper.
+    // P0 #2: Divergent `OpAccessChain` (`inout` array element / struct field) passed to a
+    // non-inlined callee must stay Divergent rather than inheriting stale Wave seeding.
+    let spv = compile_glsl(
+        "comp",
+        r#"#version 450
+        #extension GL_KHR_shader_subgroup_basic : enable
+        layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+        layout(std430, set = 0, binding = 0) buffer Out { float out_priv[]; };
+        layout(std430, set = 0, binding = 1) buffer OutPtr { float out_ptr[]; };
+        layout(std430, set = 0, binding = 2) buffer OutStrip { float out_strip[]; };
+
+        float g_priv;
+
+        float read_priv_multi_exit() {
+            if (g_priv > 1.5) {
+                return g_priv * 10.0 + 1.0;
+            }
+            return g_priv * 2.0 - 1.0;
+        }
+
+        float read_inout_multi_exit(inout float x) {
+            if (x > 2.5) {
+                x += 100.0;
+                return x;
+            }
+            x += 10.0;
+            return x;
+        }
+
+        float strip_helper(float v) {
+            if (v > 3.5) {
+                return v + 50.0;
+            }
+            return v + 5.0;
+        }
+
+        void main() {
+            uint id = gl_GlobalInvocationID.x;
+            // P0 #1a: Private global written divergently, read inside non-inlined callee.
+            g_priv = float(id);
+            out_priv[id] = read_priv_multi_exit();
+
+            // P0 #2: Divergent OpAccessChain (`inout` into local array) passed to non-inlined callee.
+            float arr[8];
+            for (int i = 0; i < 8; i++) {
+                arr[i] = float(i);
+            }
+            out_ptr[id] = read_inout_multi_exit(arr[id]);
+
+            // P0 #1b: Strip-uniform CF calling helper with per-strip Private global.
+            float sr = 0.0;
+            if (gl_SubgroupID == 1u) {
+                g_priv = 4.0;
+                sr = strip_helper(g_priv);
+            } else {
+                g_priv = 1.0;
+                sr = strip_helper(g_priv);
+            }
+            out_strip[id] = sr;
+        }"#,
+    );
+    let cs = compile_compute_shader_with_subgroup_size(&spv, "main", &HashMap::new(), &[], 4)
+        .expect("compile failed");
+
+    let mut out_priv = [0.0f32; 8];
+    let mut out_ptr = [0.0f32; 8];
+    let mut out_strip = [0.0f32; 8];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out_priv.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out_priv) as u64,
+    };
+    desc.buffers[0][1] = DescriptorBufferBinding {
+        ptr: out_ptr.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out_ptr) as u64,
+    };
+    desc.buffers[0][2] = DescriptorBufferBinding {
+        ptr: out_strip.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out_strip) as u64,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 8,
+        exec_mask: 0xFF,
+        local_size: [8, 1, 1],
+        num_workgroups: [1, 1, 1],
+        descriptors: &*desc,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+
+    for id in 0..8usize {
+        let f = id as f32;
+        let exp_priv = if f > 1.5 {
+            f * 10.0 + 1.0
+        } else {
+            f * 2.0 - 1.0
+        };
+        let exp_ptr = if f > 2.5 { f + 100.0 } else { f + 10.0 };
+        let exp_strip = if id >= 4 { 54.0 } else { 6.0 };
+        assert!(
+            (out_priv[id] - exp_priv).abs() < 1e-4,
+            "P0 #1 private global mismatch lane {id}: got {} exp {exp_priv}",
+            out_priv[id]
+        );
+        assert!(
+            (out_ptr[id] - exp_ptr).abs() < 1e-4,
+            "P0 #2 inout ptr arg mismatch lane {id}: got {} exp {exp_ptr}",
+            out_ptr[id]
+        );
+        assert!(
+            (out_strip[id] - exp_strip).abs() < 1e-4,
+            "P0 #1b strip CF callee mismatch lane {id}: got {} exp {exp_strip}",
+            out_strip[id]
+        );
+    }
+}
+
+#[test]
+fn jit_p0_wave_hoist_tracks_access_chain_local_stores() {
+    // P0 #3: `plan_wave_uniform_hoist` must include `OpStore` dependencies to Function locals
+    // when read back via `OpAccessChain` (both whole-var store and partial field stores),
+    // rather than computing `sin(0.0)` in the wave prologue.
+    let spv = compile_glsl(
+        "frag",
+        r#"#version 450
+        layout(std140, set = 0, binding = 0) uniform Ubo { vec4 p; };
+        layout(location = 0) out vec4 outCol;
+        void main() {
+            vec2 v = p.xy;
+            float r1 = sin(v.x) + cos(v.y);
+            vec2 w;
+            w.x = p.z;
+            w.y = p.w;
+            float r2 = sin(w.x) + cos(w.y);
+            outCol = vec4(r1, r2, v.x + w.y, 1.0);
+        }"#,
+    );
+    let fs = compile_fragment_shader(&spv, "main").expect("compile frag failed");
+    let ubo = [0.7f32, 1.2, 0.4, 0.9];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: ubo.as_ptr() as *mut u8,
+        size: core::mem::size_of_val(&ubo) as u64,
+    };
+    let tri = vrooom_rast::TriangleSetup::default();
+    let mut out_color = vec![0.0f32; 4 * 64];
+    let mut out_depth = [0.0f32; 64];
+    let mut fctx = FragmentWaveContext {
+        wave_width: 4,
+        quad_base: 0,
+        tile_px_x: 0,
+        tile_px_y: 0,
+        exec_mask: 0xF,
+        live_mask: 0xF,
+        tri: &tri,
+        z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
+        out_color: out_color.as_mut_ptr(),
+        out_depth: out_depth.as_mut_ptr(),
+        descriptors: &*desc,
+        ..Default::default()
+    };
+    unsafe { (fs.entry_fn)(&mut fctx) };
+
+    let exp_r1 = ubo[0].sin() + ubo[1].cos();
+    let exp_r2 = ubo[2].sin() + ubo[3].cos();
+    let exp_sum = ubo[0] + ubo[3];
+    for lane in 0..4usize {
+        assert!(
+            (out_color[lane] - exp_r1).abs() < 1e-4,
+            "lane {lane} r1: got {} exp {exp_r1}",
+            out_color[lane]
+        );
+        assert!(
+            (out_color[64 + lane] - exp_r2).abs() < 1e-4,
+            "lane {lane} r2: got {} exp {exp_r2}",
+            out_color[64 + lane]
+        );
+        assert!(
+            (out_color[128 + lane] - exp_sum).abs() < 1e-4,
+            "lane {lane} sum: got {} exp {exp_sum}",
+            out_color[128 + lane]
+        );
+    }
+}
+
+#[test]
+fn jit_p0_selection_header_direct_loop_break_taints_post_blocks() {
+    // P0 #4: Construct raw SPIR-V where an `OpSelectionMerge` header branches directly to the
+    // enclosing loop merge (`sr.blocks` is empty). `post_blocks` (`%sel_merge`) MUST have
+    // `block_cf == Divergent`, and runtime execution must skip `%sel_merge` for the breaking lane.
+    use vrooom_spirv::{Decoration, ExecutionModel, Op, StorageClass};
+    let inst = |op: Op, ops: &[u32]| -> Vec<u32> {
+        let mut v = Vec::with_capacity(ops.len() + 1);
+        v.push((((ops.len() + 1) as u32) << 16) | (op as u32));
+        v.extend_from_slice(ops);
+        v
+    };
+    let mut w = vec![0x0723_0203, 0x0001_0300, 0, 60, 0];
+    w.extend(inst(Op::Capability, &[1])); // Shader
+    w.extend(inst(Op::MemoryModel, &[0, 1])); // Logical GLSL450
+    w.extend(inst(
+        Op::EntryPoint,
+        &[
+            ExecutionModel::GLCompute as u32,
+            10,
+            u32::from_le_bytes(*b"main"),
+            0,
+            21,
+        ],
+    ));
+    w.extend(inst(Op::ExecutionMode, &[10, 17, 4, 1, 1])); // LocalSize 4 1 1
+    w.extend(inst(Op::Decorate, &[21, Decoration::BuiltIn as u32, 28])); // GlobalInvocationId
+    w.extend(inst(Op::Decorate, &[23, Decoration::ArrayStride as u32, 4]));
+    w.extend(inst(Op::Decorate, &[24, Decoration::Block as u32]));
+    w.extend(inst(
+        Op::MemberDecorate,
+        &[24, 0, Decoration::Offset as u32, 0],
+    ));
+    w.extend(inst(
+        Op::Decorate,
+        &[26, Decoration::DescriptorSet as u32, 0],
+    ));
+    w.extend(inst(Op::Decorate, &[26, Decoration::Binding as u32, 0]));
+
+    w.extend(inst(Op::TypeVoid, &[1]));
+    w.extend(inst(Op::TypeFunction, &[2, 1]));
+    w.extend(inst(Op::TypeBool, &[3]));
+    w.extend(inst(Op::TypeInt, &[4, 32, 0])); // u32
+    w.extend(inst(Op::TypeVector, &[5, 4, 3])); // uvec3
+    w.extend(inst(Op::Constant, &[4, 6, 0])); // 0u
+    w.extend(inst(Op::Constant, &[4, 7, 1])); // 1u
+    w.extend(inst(Op::Constant, &[4, 8, 99])); // 99u
+    w.extend(inst(Op::TypePointer, &[20, StorageClass::Input as u32, 5]));
+    w.extend(inst(Op::Variable, &[20, 21, StorageClass::Input as u32]));
+    w.extend(inst(Op::TypeRuntimeArray, &[23, 4]));
+    w.extend(inst(Op::TypeStruct, &[24, 23]));
+    w.extend(inst(
+        Op::TypePointer,
+        &[25, StorageClass::StorageBuffer as u32, 24],
+    ));
+    w.extend(inst(
+        Op::Variable,
+        &[25, 26, StorageClass::StorageBuffer as u32],
+    ));
+    w.extend(inst(
+        Op::TypePointer,
+        &[27, StorageClass::StorageBuffer as u32, 4],
+    ));
+
+    // Function main (%10)
+    w.extend(inst(Op::Function, &[1, 10, 0, 2]));
+    w.extend(inst(Op::Label, &[30])); // entry
+    w.extend(inst(Op::Load, &[5, 31, 21]));
+    w.extend(inst(Op::CompositeExtract, &[4, 32, 31, 0])); // lid = gid.x
+    w.extend(inst(Op::IEqual, &[3, 33, 32, 6])); // div_cond = (lid == 0)
+    w.extend(inst(Op::Branch, &[34]));
+
+    // Loop header %34 (one-shot loop: continue %38 branches back once or exits)
+    w.extend(inst(Op::Label, &[34]));
+    w.extend(inst(Op::LoopMerge, &[39, 38, 0]));
+    w.extend(inst(Op::Branch, &[35]));
+
+    // Selection header %35 branching DIRECTLY to %39 (loop_merge) vs %36 (sel_merge)!
+    w.extend(inst(Op::Label, &[35]));
+    w.extend(inst(Op::SelectionMerge, &[36, 0]));
+    w.extend(inst(Op::BranchConditional, &[33, 39, 36]));
+
+    // Post-selection %36: MUST have block_cf == Divergent! Writes 99u to out[lid].
+    w.extend(inst(Op::Label, &[36]));
+    w.extend(inst(Op::AccessChain, &[27, 37, 26, 6, 32]));
+    w.extend(inst(Op::Store, &[37, 8]));
+    w.extend(inst(Op::Branch, &[39])); // break after 1 iteration
+
+    // Continue %38 (unreachable backedge target required by LoopMerge)
+    w.extend(inst(Op::Label, &[38]));
+    w.extend(inst(Op::Branch, &[34]));
+
+    // Loop merge %39
+    w.extend(inst(Op::Label, &[39]));
+    w.extend(inst(Op::Return, &[]));
+    w.extend(inst(Op::FunctionEnd, &[]));
+
+    let spv = vrooom_spirv::SpirvModule::from_words(&w).expect("parse SPIR-V");
+    let main_fn = spv.functions.get(&10).expect("main fn");
+    let unif = prepass::analyze_func_uniformity(
+        &spv,
+        main_fn,
+        CompileStage::Compute,
+        [4, 1, 1],
+        4,
+        true,
+        false,
+        &prepass::OutlinedHelperPlan::default(),
+        prepass::Uniformity::Wave,
+        &[],
+        false,
+    );
+    assert_eq!(
+        unif.block_cf.get(&36).copied(),
+        Some(prepass::Uniformity::Divergent),
+        "P0 #4: post-selection block %36 after direct header->loop_merge jump must be Divergent"
+    );
+
+    let cs = compile_compute_shader(&w, "main").expect("compile failed");
+    let mut out = [7u32; 4];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out) as u64,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 4,
+        exec_mask: 0xF,
+        local_size: [4, 1, 1],
+        num_workgroups: [1, 1, 1],
+        descriptors: &*desc,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+    assert_eq!(
+        out,
+        [7, 99, 99, 99],
+        "lane 0 broke out and must not write out[0]"
+    );
+}
+
+#[test]
+fn jit_p1_coherent_ssbo_multidim_sampler_array_and_diamond_struct_memo() {
+    // P1 #5: `coherent` readonly SSBO must NOT be placed in `ro_ssbo_ptrs` / `wave_unif_ro_ptrs`.
+    let coh_spv_words = compile_glsl(
+        "comp",
+        r#"#version 450
+        layout(local_size_x = 4) in;
+        layout(std430, set = 0, binding = 0) coherent readonly buffer CohIn { uint c_in[]; };
+        layout(std430, set = 0, binding = 1) readonly buffer PlainIn { uint p_in[]; };
+        layout(std430, set = 0, binding = 2) writeonly buffer Out { uint out_v[]; };
+        void main() {
+            uint id = gl_GlobalInvocationID.x;
+            out_v[id] = c_in[0] + p_in[0];
+        }"#,
+    );
+    let coh_spv = vrooom_spirv::SpirvModule::from_words(&coh_spv_words).unwrap();
+    let entry_id = coh_spv.entry_points[0].func_id;
+    let unif = prepass::analyze_func_uniformity(
+        &coh_spv,
+        coh_spv.functions.get(&entry_id).unwrap(),
+        CompileStage::Compute,
+        [4, 1, 1],
+        4,
+        false,
+        false,
+        &prepass::OutlinedHelperPlan::default(),
+        prepass::Uniformity::Wave,
+        &[],
+        false,
+    );
+    let coh_var = coh_spv
+        .global_vars
+        .values()
+        .find(|gv| gv.decorations.binding == Some(0))
+        .unwrap()
+        .id;
+    let plain_var = coh_spv
+        .global_vars
+        .values()
+        .find(|gv| gv.decorations.binding == Some(1))
+        .unwrap()
+        .id;
+    assert!(
+        !unif.ro_ssbo_ptrs.contains(&coh_var),
+        "P1 #5: coherent SSBO must not be marked LICM-safe"
+    );
+    assert!(
+        unif.ro_ssbo_ptrs.contains(&plain_var),
+        "plain readonly SSBO should still be marked LICM-safe"
+    );
+
+    // P1 #6: Multi-dimensional UniformConstant array `sampler2D tex[2][3]`:
+    // `tex[1][0]` must resolve to flat array element 3, and `tex[1][2]` to 5 (not 1!).
+    let md_spv_words = compile_glsl(
+        "frag",
+        r#"#version 450
+        layout(set = 0, binding = 0) uniform sampler2D tex[2][3];
+        layout(location = 0) out vec4 outCol;
+        void main() {
+            vec4 a = texture(tex[1][0], vec2(0.5, 0.5));
+            vec4 b = texture(tex[1][2], vec2(0.5, 0.5));
+            outCol = a + b;
+        }"#,
+    );
+    let md_spv = vrooom_spirv::SpirvModule::from_words(&md_spv_words).unwrap();
+    let md_entry = md_spv.entry_points[0].func_id;
+    let md_fn = md_spv.functions.get(&md_entry).unwrap();
+    let rplan = prepass::plan_wave_resolved_samplers(&md_spv, md_fn, &HashSet::new(), None);
+    let mut bindings: Vec<u32> = rplan.keys.iter().map(|s| s.img_binding).collect();
+    bindings.sort_unstable();
+    assert_eq!(
+        bindings,
+        vec![3, 5],
+        "P1 #6 (classic descriptors): tex[1][0] and tex[1][2] must map to bindings [3, 5], got {bindings:?}"
+    );
+    let mut db_layout = crate::DbPipelineLayoutDesc::default();
+    db_layout.sets[0] = Some(crate::DbSetLayoutDesc {
+        is_push_descriptor: false,
+        is_embedded_samplers: false,
+        bindings: Vec::new(),
+    });
+    let rplan_db =
+        prepass::plan_wave_resolved_samplers(&md_spv, md_fn, &HashSet::new(), Some(&db_layout));
+    let mut elems: Vec<u32> = rplan_db.keys.iter().map(|s| s.img_arr_elem).collect();
+    elems.sort_unstable();
+    assert_eq!(
+        elems,
+        vec![3, 5],
+        "P1 #6 (descriptor buffer): tex[1][0] and tex[1][2] must map to arr_elems [3, 5], got {elems:?}"
+    );
+
+    // P1 #7: Deeply nested diamond struct S_30 behind Pointer<Function, S_30> param must complete
+    // instantaneously via memoization instead of 2^30 recursion.
+    use vrooom_spirv::{ExecutionModel, Op, StorageClass};
+    let inst = |op: Op, ops: &[u32]| -> Vec<u32> {
+        let mut v = Vec::with_capacity(ops.len() + 1);
+        v.push((((ops.len() + 1) as u32) << 16) | (op as u32));
+        v.extend_from_slice(ops);
+        v
+    };
+    let mut w = vec![0x0723_0203, 0x0001_0000, 0, 80, 0];
+    w.extend(inst(Op::Capability, &[1]));
+    w.extend(inst(Op::MemoryModel, &[0, 1]));
+    w.extend(inst(
+        Op::EntryPoint,
+        &[
+            ExecutionModel::GLCompute as u32,
+            60,
+            u32::from_le_bytes(*b"main"),
+            0,
+        ],
+    ));
+    w.extend(inst(Op::ExecutionMode, &[60, 17, 1, 1, 1]));
+    w.extend(inst(Op::TypeVoid, &[1]));
+    w.extend(inst(Op::TypeFloat, &[2, 32]));
+    // S_0 = id 10, S_k = id 10+k = struct { S_{k-1}, S_{k-1} } for k=1..=30
+    w.extend(inst(Op::TypeStruct, &[10, 2, 2]));
+    for k in 1..=30u32 {
+        w.extend(inst(Op::TypeStruct, &[10 + k, 10 + k - 1, 10 + k - 1]));
+    }
+    let s30_id = 40u32;
+    w.extend(inst(
+        Op::TypePointer,
+        &[50, StorageClass::Function as u32, s30_id],
+    ));
+    w.extend(inst(Op::TypeFunction, &[51, 1]));
+    w.extend(inst(Op::TypeFunction, &[52, 1, 50]));
+    // Callee taking Pointer<Function, S_30>
+    w.extend(inst(Op::Function, &[1, 55, 0, 52]));
+    w.extend(inst(Op::FunctionParameter, &[50, 56]));
+    w.extend(inst(Op::Label, &[57]));
+    w.extend(inst(Op::Return, &[]));
+    w.extend(inst(Op::FunctionEnd, &[]));
+    // Main
+    w.extend(inst(Op::Function, &[1, 60, 0, 51]));
+    w.extend(inst(Op::Label, &[61]));
+    w.extend(inst(Op::Return, &[]));
+    w.extend(inst(Op::FunctionEnd, &[]));
+
+    let dm_spv = vrooom_spirv::SpirvModule::from_words(&w).expect("parse diamond module");
+    let callee_fn = dm_spv.functions.get(&55).unwrap();
+    let _ = prepass::analyze_func_uniformity(
+        &dm_spv,
+        callee_fn,
+        CompileStage::Compute,
+        [1, 1, 1],
+        4,
+        false,
+        false,
+        &prepass::OutlinedHelperPlan::default(),
+        prepass::Uniformity::Wave,
+        &[prepass::Uniformity::Wave],
+        true,
+    );
+}
+
+#[test]
+fn jit_p1_coopmat_loop_escaping_preserves_exited_strip_values() {
+    // P1 #9: Loop-escaping SsaBinding::CoopMat must only zero its backing once in `pre_init_blk`,
+    // NOT inside the loop body on iteration 2+ (which would wipe strips that exited on iteration 0).
+    use crate::runtime::{SubgroupScratch, SG_PHASE_BIT};
+    let spv = compile_glsl(
+        "comp",
+        r#"#version 450
+        #extension GL_KHR_memory_scope_semantics : enable
+        #extension GL_KHR_cooperative_matrix : enable
+        #extension GL_KHR_shader_subgroup_basic : enable
+        layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+        layout(set = 0, binding = 0) writeonly buffer Out0 { float out0[]; };
+        layout(set = 0, binding = 1) writeonly buffer Out1 { float out1[]; };
+
+        void main() {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> res;
+            uint sg_id = gl_SubgroupID;
+            for (int iter = 0; iter < 3; iter++) {
+                res = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(float(iter + 1) * 10.0);
+                if (sg_id == 0u && iter == 0) {
+                    break;
+                }
+                if (sg_id == 1u && iter == 2) {
+                    break;
+                }
+            }
+            if (sg_id == 0u) {
+                coopMatStore(res, out0, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+            } else {
+                coopMatStore(res, out1, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }"#,
+    );
+    let cs = compile_compute_shader_with_subgroup_size(&spv, "main", &HashMap::new(), &[], 4)
+        .expect("compile coopmat loop-escape failed");
+
+    let mut out0 = [0.0f32; 256];
+    let mut out1 = [0.0f32; 256];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out0.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out0) as u64,
+    };
+    desc.buffers[0][1] = DescriptorBufferBinding {
+        ptr: out1.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out1) as u64,
+    };
+    let mut spill = vec![0u8; 2 * cs.spill_frame_bytes.max(16)];
+    let mut scratch = [
+        SubgroupScratch::new_zeroed_box(),
+        SubgroupScratch::new_zeroed_box(),
+    ];
+    let scratch_ptrs = scratch
+        .each_mut()
+        .map(|s| s.as_mut() as *mut SubgroupScratch);
+    let (mut phase, mut flip) = (0u32, 0usize);
+    loop {
+        let mut ctx = ComputeWaveContext {
+            wave_width: 8,
+            exec_mask: 0xFF,
+            local_size: [8, 1, 1],
+            num_workgroups: [1, 1, 1],
+            descriptors: &*desc,
+            resume_phase: phase,
+            spill_stride: cs.spill_frame_bytes as u32,
+            spill_ptr: spill.as_mut_ptr(),
+            sg_scratch_write: scratch_ptrs[flip],
+            sg_scratch_read: scratch_ptrs[flip ^ 1],
+            ..unsafe { core::mem::zeroed() }
+        };
+        phase = unsafe { (cs.entry_fn)(&mut ctx) };
+        if phase == 0 {
+            break;
+        }
+        flip ^= usize::from((phase & SG_PHASE_BIT) != 0);
+    }
+    for i in 0..256 {
+        assert_eq!(
+            out0[i], 10.0,
+            "strip 0 exited at iter=0 and must retain 10.0 at idx {i}, got {}",
+            out0[i]
+        );
+        assert_eq!(
+            out1[i], 30.0,
+            "strip 1 exited at iter=2 and must retain 30.0 at idx {i}, got {}",
+            out1[i]
+        );
+    }
+}

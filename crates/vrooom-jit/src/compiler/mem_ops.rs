@@ -28,11 +28,14 @@ impl<'a> WaveLowerer<'a> {
     pub(super) fn emit_load(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
         let (res_ty, res_id) = self.inst_result_pair(inst)?;
         let ptr_id = inst.operands[2];
+        let mem_ops = inst.operands.get(3).copied().unwrap_or(0);
         // Vulkan Memory Model (`VK_KHR_vulkan_memory_model`): `MakePointerVisible` (0x10)
         // requires a memory fence before reading so device/workgroup writes become visible.
-        if inst.operands.get(3).is_some_and(|&m| (m & 0x10) != 0) {
+        if (mem_ops & 0x10) != 0 {
             self.fb.ins().fence();
         }
+        // Never mark Volatile (0x1) or MakePointerVisible (0x10) loads `readonly + can_move`.
+        let allow_licm = (mem_ops & 0x11) == 0;
         let ptr = self.resolve_ptr(ptr_id)?;
 
         // SPV_KHR_variable_pointers: loading a logical pointer (`StorageBuffer`/`Workgroup`/
@@ -207,7 +210,7 @@ impl<'a> WaveLowerer<'a> {
         }
 
         let loaded_from_non_local = !matches!(ptr, PtrVal::Local { .. });
-        let val = self.load_from_ptr_with_id(Some(ptr_id), ptr, res_ty)?;
+        let val = self.load_from_ptr_with_id(Some(ptr_id), ptr, res_ty, allow_licm)?;
         if loaded_from_non_local && self.float_scalar_width(res_ty) == Some(16) {
             self.exact_f16_ssa.insert(res_id);
         }
@@ -220,7 +223,7 @@ impl<'a> WaveLowerer<'a> {
         ptr: PtrVal,
         res_ty: u32,
     ) -> Result<SimdVal, CompileError> {
-        self.load_from_ptr_with_id(None, ptr, res_ty)
+        self.load_from_ptr_with_id(None, ptr, res_ty, false)
     }
 
     pub(super) fn load_from_ptr_with_id(
@@ -228,6 +231,7 @@ impl<'a> WaveLowerer<'a> {
         ptr_id: Option<u32>,
         ptr: PtrVal,
         res_ty: u32,
+        allow_licm: bool,
     ) -> Result<SimdVal, CompileError> {
         let val = match ptr {
             PtrVal::CoopMatLocal {
@@ -1623,11 +1627,10 @@ impl<'a> WaveLowerer<'a> {
                         "OpLoad from descriptor array is not permitted".into(),
                     ));
                 }
-                let readonly_ssbo = ptr_id
-                    .is_some_and(|pid| self.func_unif.ro_ssbo_ptrs.contains(&pid))
-                    || (!self.shader_has_mem_writes && !self.has_barrier_coroutine);
-                let is_wave_unif_ro =
-                    ptr_id.is_some_and(|pid| self.func_unif.wave_unif_ro_ptrs.contains(&pid));
+                let readonly_ssbo = allow_licm
+                    && ptr_id.is_some_and(|pid| self.func_unif.ro_ssbo_ptrs.contains(&pid));
+                let is_wave_unif_ro = allow_licm
+                    && ptr_id.is_some_and(|pid| self.func_unif.wave_unif_ro_ptrs.contains(&pid));
                 if let Some(dv) = dyn_binding {
                     // Validate layout arithmetic, then take the fast single-lookup vectorized
                     // path whenever all 4 lanes reference the same descriptor index (Cranelift
@@ -1653,7 +1656,7 @@ impl<'a> WaveLowerer<'a> {
                     let (base_ptr, size_u64) =
                         self.load_buffer_base_and_size_for_binding_idx(set, binding, b0);
                     let uni_val = if let Some(base_off) = const_offset {
-                        if is_readonly_ubo {
+                        if is_readonly_ubo && allow_licm {
                             if let Some(val) = self.try_emit_uniform_ro_load(
                                 base_ptr,
                                 size_u64,
@@ -1674,16 +1677,28 @@ impl<'a> WaveLowerer<'a> {
                                     row_major,
                                 )
                             }
-                        } else if let Some(val) = self.try_emit_uniform_ssbo_load(
-                            base_ptr,
-                            size_u64,
-                            base_off,
-                            res_ty,
-                            matrix_stride,
-                            row_major,
-                            readonly_ssbo,
-                        ) {
-                            val
+                        } else if allow_licm {
+                            if let Some(val) = self.try_emit_uniform_ssbo_load(
+                                base_ptr,
+                                size_u64,
+                                base_off,
+                                res_ty,
+                                matrix_stride,
+                                row_major,
+                                readonly_ssbo,
+                            ) {
+                                val
+                            } else {
+                                let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
+                                self.emit_load_from_mem(
+                                    base_ptr,
+                                    size_u64,
+                                    bo,
+                                    res_ty,
+                                    matrix_stride,
+                                    row_major,
+                                )
+                            }
                         } else {
                             let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
                             self.emit_load_from_mem(
@@ -1695,7 +1710,8 @@ impl<'a> WaveLowerer<'a> {
                                 row_major,
                             )
                         }
-                    } else if (is_readonly_ubo || readonly_ssbo) && is_wave_unif_ro {
+                    } else if ((is_readonly_ubo && allow_licm) || readonly_ssbo) && is_wave_unif_ro
+                    {
                         let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
                         if let Some(val) = self.try_emit_wave_uniform_dyn_ro_load(
                             base_ptr,
@@ -1771,7 +1787,7 @@ impl<'a> WaveLowerer<'a> {
                 let (base_ptr, size_u64) =
                     self.load_buffer_base_and_size_elem(set, binding, arr_elem, None);
                 if let Some(base_off) = const_offset {
-                    if is_readonly_ubo {
+                    if is_readonly_ubo && allow_licm {
                         if let Some(val) = self.try_emit_uniform_ro_load(
                             base_ptr,
                             size_u64,
@@ -1782,18 +1798,20 @@ impl<'a> WaveLowerer<'a> {
                         ) {
                             return Ok(val);
                         }
-                    } else if let Some(val) = self.try_emit_uniform_ssbo_load(
-                        base_ptr,
-                        size_u64,
-                        base_off,
-                        res_ty,
-                        matrix_stride,
-                        row_major,
-                        readonly_ssbo,
-                    ) {
-                        return Ok(val);
+                    } else if allow_licm {
+                        if let Some(val) = self.try_emit_uniform_ssbo_load(
+                            base_ptr,
+                            size_u64,
+                            base_off,
+                            res_ty,
+                            matrix_stride,
+                            row_major,
+                            readonly_ssbo,
+                        ) {
+                            return Ok(val);
+                        }
                     }
-                } else if (is_readonly_ubo || readonly_ssbo) && is_wave_unif_ro {
+                } else if ((is_readonly_ubo && allow_licm) || readonly_ssbo) && is_wave_unif_ro {
                     let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
                     if let Some(val) = self.try_emit_wave_uniform_dyn_ro_load(
                         base_ptr,
@@ -1823,18 +1841,20 @@ impl<'a> WaveLowerer<'a> {
                     .icmp_imm_u(IntCC::NotEqual, self.push_const_ptr, 0);
                 let zero_64 = self.fb.ins().iconst(types::I64, 0);
                 let size_u64 = self.fb.ins().select(pc_nz, raw_size_u64, zero_64);
-                let is_wave_unif_ro =
-                    ptr_id.is_some_and(|pid| self.func_unif.wave_unif_ro_ptrs.contains(&pid));
+                let is_wave_unif_ro = allow_licm
+                    && ptr_id.is_some_and(|pid| self.func_unif.wave_unif_ro_ptrs.contains(&pid));
                 if let Some(base_off) = const_offset {
-                    if let Some(val) = self.try_emit_uniform_ro_load(
-                        self.push_const_ptr,
-                        size_u64,
-                        base_off,
-                        res_ty,
-                        matrix_stride,
-                        row_major,
-                    ) {
-                        return Ok(val);
+                    if allow_licm {
+                        if let Some(val) = self.try_emit_uniform_ro_load(
+                            self.push_const_ptr,
+                            size_u64,
+                            base_off,
+                            res_ty,
+                            matrix_stride,
+                            row_major,
+                        ) {
+                            return Ok(val);
+                        }
                     }
                 } else if is_wave_unif_ro {
                     let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
@@ -2457,7 +2477,6 @@ impl<'a> WaveLowerer<'a> {
         size_u64: Value,
         zero_page_ptr: Value,
         bo0_u64: Value,
-        non_neg: Value,
         rel_off: u64,
         kind: MemElemKind,
         esz: u32,
@@ -2472,11 +2491,10 @@ impl<'a> WaveLowerer<'a> {
             .fb
             .ins()
             .iadd_imm_u(bo0_u64, (rel_off + esz as u64) as i64);
-        let in_rng = self
+        let ok = self
             .fb
             .ins()
             .icmp(IntCC::UnsignedLessThanOrEqual, end_off_64, size_u64);
-        let ok = self.fb.ins().band(non_neg, in_rng);
         let elem_off_p = if self.ptr_ty == types::I64 {
             elem_off_64
         } else {
@@ -2509,7 +2527,6 @@ impl<'a> WaveLowerer<'a> {
         size_u64: Value,
         zero_page_ptr: Value,
         bo0_u64: Value,
-        non_neg: Value,
         rel_off: u64,
         ty_id: u32,
         matrix_stride: u32,
@@ -2541,7 +2558,6 @@ impl<'a> WaveLowerer<'a> {
                         size_u64,
                         zero_page_ptr,
                         bo0_u64,
-                        non_neg,
                         rel_off + moff,
                         mty,
                         ms,
@@ -2576,7 +2592,6 @@ impl<'a> WaveLowerer<'a> {
                             size_u64,
                             zero_page_ptr,
                             bo0_u64,
-                            non_neg,
                             rel_off + elem_delta as u64,
                             kind,
                             esz,
@@ -2602,7 +2617,6 @@ impl<'a> WaveLowerer<'a> {
                         size_u64,
                         zero_page_ptr,
                         bo0_u64,
-                        non_neg,
                         rel_off + (i as u64) * actual_stride,
                         elem_ty,
                         matrix_stride,
@@ -2624,7 +2638,6 @@ impl<'a> WaveLowerer<'a> {
                         size_u64,
                         zero_page_ptr,
                         bo0_u64,
-                        non_neg,
                         rel_off + i * step,
                         kind,
                         esz,
@@ -2639,7 +2652,6 @@ impl<'a> WaveLowerer<'a> {
                     size_u64,
                     zero_page_ptr,
                     bo0_u64,
-                    non_neg,
                     rel_off,
                     kind,
                     esz,
@@ -2663,10 +2675,6 @@ impl<'a> WaveLowerer<'a> {
             return None;
         }
         let bo0_i32 = self.fb.ins().extractlane(bo_v, 0);
-        let non_neg = self
-            .fb
-            .ins()
-            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, bo0_i32, 0);
         let bo0_u64 = self.fb.ins().uextend(types::I64, bo0_i32);
         let zero_page_ptr = self
             .fb
@@ -2678,7 +2686,6 @@ impl<'a> WaveLowerer<'a> {
             size_u64,
             zero_page_ptr,
             bo0_u64,
-            non_neg,
             0,
             res_ty,
             matrix_stride,

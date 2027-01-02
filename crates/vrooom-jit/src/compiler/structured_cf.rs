@@ -1047,6 +1047,7 @@ impl<'a> WaveLowerer<'a> {
                 )));
             }
             entered.push(cur_label);
+            self.cur_spv_block = cur_label;
             let &blk = self
                 .blocks_by_label
                 .get(&cur_label)
@@ -2080,6 +2081,7 @@ impl<'a> WaveLowerer<'a> {
                     };
                     if is_outermost_loop {
                         self.outer_loop_pre_init_vars = Some(clock_reads);
+                        self.outer_loop_pre_init_coopmats = Some(Vec::new());
                     } else if let Some(outer_vars) = self.outer_loop_pre_init_vars.as_mut() {
                         outer_vars.extend(clock_reads);
                     }
@@ -2275,11 +2277,16 @@ impl<'a> WaveLowerer<'a> {
                             if is_outermost_loop {
                                 let pre_init_vars =
                                     self.outer_loop_pre_init_vars.take().unwrap_or_default();
+                                let pre_init_coopmats =
+                                    self.outer_loop_pre_init_coopmats.take().unwrap_or_default();
                                 self.fb.switch_to_block(pre_init_blk);
                                 for (var, vty) in pre_init_vars {
                                     let zv = self.zero_vec(vty);
                                     self.fb.def_var(var, zv);
                                     self.record_var_def(var);
+                                }
+                                for (cm_back, cm_ty) in pre_init_coopmats {
+                                    self.emit_coopmat_zero(cm_back, 1, cm_ty)?;
                                 }
                                 self.fb.ins().jump(pre_guard_blk, &[]);
                                 self.maybe_seal(pre_guard_blk);
@@ -2665,11 +2672,16 @@ impl<'a> WaveLowerer<'a> {
                     if is_outermost_loop {
                         let pre_init_vars =
                             self.outer_loop_pre_init_vars.take().unwrap_or_default();
+                        let pre_init_coopmats =
+                            self.outer_loop_pre_init_coopmats.take().unwrap_or_default();
                         self.fb.switch_to_block(pre_init_blk);
                         for (var, vty) in pre_init_vars {
                             let zv = self.zero_vec(vty);
                             self.fb.def_var(var, zv);
                             self.record_var_def(var);
+                        }
+                        for (cm_back, cm_ty) in pre_init_coopmats {
+                            self.emit_coopmat_zero(cm_back, 1, cm_ty)?;
                         }
                         self.fb.ins().jump(pre_guard_blk, &[]);
                         self.maybe_seal(pre_guard_blk);
@@ -3490,12 +3502,30 @@ impl<'a> WaveLowerer<'a> {
                     && func_has_cross_strip_subgroup_ops(self.spv, callee, 0)));
         let callee_plan = self.get_or_build_ssa_plan(callee);
         let saved_ssa_plan = core::mem::replace(&mut self.ssa_plan, callee_plan);
-        let callee_param_unifs: Vec<Uniformity> =
-            arg_ids.iter().map(|&aid| self.func_unif.get(aid)).collect();
-        let callee_init_cf = if self.is_uncond_local_lane() {
-            Uniformity::Wave
-        } else {
+        let callee_param_unifs: Vec<Uniformity> = callee
+            .params
+            .iter()
+            .zip(arg_ids.iter())
+            .map(|(&(pty, _), &aid)| {
+                if matches!(self.spv.types.get(&pty), Some(SpirvType::Pointer { .. })) {
+                    self.func_unif
+                        .ptr_arg_unif
+                        .get(&aid)
+                        .copied()
+                        .unwrap_or(Uniformity::Divergent)
+                } else {
+                    self.func_unif.get(aid)
+                }
+            })
+            .collect();
+        let callee_init_cf = if !self.is_uncond_local_lane() {
             Uniformity::Divergent
+        } else {
+            self.func_unif
+                .block_cf
+                .get(&self.cur_spv_block)
+                .copied()
+                .unwrap_or(Uniformity::Divergent)
         };
         let callee_unif = Arc::new(analyze_func_uniformity(
             self.spv,
@@ -3508,8 +3538,10 @@ impl<'a> WaveLowerer<'a> {
             &self.outlined_plan,
             callee_init_cf,
             &callee_param_unifs,
+            true,
         ));
         let saved_func_unif = core::mem::replace(&mut self.func_unif, callee_unif);
+        let saved_cur_spv_block = self.cur_spv_block;
         let saved_cur_func_bar =
             core::mem::replace(&mut self.cur_func_has_barriers, callee_has_barriers);
         let saved_done = self.cur_arm_done_blk.take();
@@ -3736,6 +3768,7 @@ impl<'a> WaveLowerer<'a> {
         let saved_callee_early_ret = self.callee_early_returned;
         let saved_hdr_rec = core::mem::take(&mut self.hdr_var_recording);
         let saved_outer_loop_pre_init = self.outer_loop_pre_init_vars.take();
+        let saved_outer_loop_pre_init_cm = self.outer_loop_pre_init_coopmats.take();
         let saved_early_events = self.early_exit_events;
         self.call_depth += 1;
         let emit_res = if let Some(first_blk) = callee.blocks.first() {
@@ -3747,10 +3780,12 @@ impl<'a> WaveLowerer<'a> {
         self.pop_cf_arm();
         self.ssa_plan = saved_ssa_plan;
         self.func_unif = saved_func_unif;
+        self.cur_spv_block = saved_cur_spv_block;
         self.cur_func_has_barriers = saved_cur_func_bar;
         self.cur_arm_done_blk = saved_done;
         self.loop_exit_events = saved_loop_exit_events;
         self.outer_loop_pre_init_vars = saved_outer_loop_pre_init;
+        self.outer_loop_pre_init_coopmats = saved_outer_loop_pre_init_cm;
         self.hdr_var_recording = saved_hdr_rec;
         self.callee_early_returned = saved_callee_early_ret;
         self.fn_early_exit_stack.pop();

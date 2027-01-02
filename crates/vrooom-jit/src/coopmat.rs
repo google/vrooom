@@ -626,13 +626,13 @@ pub extern "C" fn vrooom_coopmat_muladd_f32(
     let mut c = [0.0f32; 256];
     let mut out = [0.0f32; 256];
     unsafe {
-        core::ptr::copy_nonoverlapping(a_ptr, a.as_mut_ptr(), 256);
-        core::ptr::copy_nonoverlapping(b_ptr, b.as_mut_ptr(), 256);
-        core::ptr::copy_nonoverlapping(c_ptr, c.as_mut_ptr(), 256);
+        core::ptr::copy_nonoverlapping(a_ptr as *const u8, a.as_mut_ptr() as *mut u8, 256 * 4);
+        core::ptr::copy_nonoverlapping(b_ptr as *const u8, b.as_mut_ptr() as *mut u8, 256 * 4);
+        core::ptr::copy_nonoverlapping(c_ptr as *const u8, c.as_mut_ptr() as *mut u8, 256 * 4);
     }
     dispatch_muladd_f32_16x16x16(simd_level(), &a, &b, &c, &mut out);
     unsafe {
-        core::ptr::copy_nonoverlapping(out.as_ptr(), out_ptr, 256);
+        core::ptr::copy_nonoverlapping(out.as_ptr() as *const u8, out_ptr as *mut u8, 256 * 4);
     }
 }
 
@@ -673,22 +673,23 @@ pub extern "C" fn vrooom_coopmat_muladd_f16_f32(
     let mut c = [0.0f32; 256];
     let mut out = [0.0f32; 256];
     unsafe {
-        core::ptr::copy_nonoverlapping(a_ptr, a_h.as_mut_ptr(), 256);
-        core::ptr::copy_nonoverlapping(b_ptr, b_h.as_mut_ptr(), 256);
-        core::ptr::copy_nonoverlapping(c_ptr, c.as_mut_ptr(), 256);
+        core::ptr::copy_nonoverlapping(a_ptr as *const u8, a_h.as_mut_ptr() as *mut u8, 256 * 2);
+        core::ptr::copy_nonoverlapping(b_ptr as *const u8, b_h.as_mut_ptr() as *mut u8, 256 * 2);
+        core::ptr::copy_nonoverlapping(c_ptr as *const u8, c.as_mut_ptr() as *mut u8, 256 * 4);
     }
     dispatch_muladd_f16_f32_16x16x16(simd_level(), &a_h, &b_h, &c, &mut out);
     unsafe {
-        core::ptr::copy_nonoverlapping(out.as_ptr(), out_ptr, 256);
+        core::ptr::copy_nonoverlapping(out.as_ptr() as *const u8, out_ptr as *mut u8, 256 * 4);
     }
 }
 
-/// `16×16×16` `F16 × F16 + F16 -> F16` (internal F32 FMA accumulation, IEEE RNE round to F16).
+/// `16×16×16` `F16 × F16 + F16 -> F16` (internal F32 FMA accumulation, RNE or RTZ round to F16).
 pub extern "C" fn vrooom_coopmat_muladd_f16_f16(
     a_ptr: *const u16,
     b_ptr: *const u16,
     c_ptr: *const u16,
     out_ptr: *mut u16,
+    rtz: u32,
 ) {
     if a_ptr.is_null() || b_ptr.is_null() || c_ptr.is_null() || out_ptr.is_null() {
         return;
@@ -710,18 +711,36 @@ pub extern "C" fn vrooom_coopmat_muladd_f16_f16(
         let mut b_h = [0u16; 256];
         let mut c_h = [0u16; 256];
         unsafe {
-            core::ptr::copy_nonoverlapping(a_ptr, a_h.as_mut_ptr(), 256);
-            core::ptr::copy_nonoverlapping(b_ptr, b_h.as_mut_ptr(), 256);
-            core::ptr::copy_nonoverlapping(c_ptr, c_h.as_mut_ptr(), 256);
+            core::ptr::copy_nonoverlapping(
+                a_ptr as *const u8,
+                a_h.as_mut_ptr() as *mut u8,
+                256 * 2,
+            );
+            core::ptr::copy_nonoverlapping(
+                b_ptr as *const u8,
+                b_h.as_mut_ptr() as *mut u8,
+                256 * 2,
+            );
+            core::ptr::copy_nonoverlapping(
+                c_ptr as *const u8,
+                c_h.as_mut_ptr() as *mut u8,
+                256 * 2,
+            );
         }
         dispatch_muladd_f16_f16_16x16x16(simd_level(), &a_h, &b_h, &c_h, &mut out_f);
     }
     let mut out_h = [0u16; 256];
-    for i in 0..256 {
-        out_h[i] = f32_to_f16_bits(out_f[i]);
+    if rtz != 0 {
+        for i in 0..256 {
+            out_h[i] = vrooom_f32_to_f16_rtz(out_f[i]) as u16;
+        }
+    } else {
+        for i in 0..256 {
+            out_h[i] = f32_to_f16_bits(out_f[i]);
+        }
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(out_h.as_ptr(), out_ptr, 256);
+        core::ptr::copy_nonoverlapping(out_h.as_ptr() as *const u8, out_ptr as *mut u8, 256 * 2);
     }
 }
 
@@ -743,7 +762,7 @@ pub extern "C" fn vrooom_coopmat_muladd_i8_i32(
     unsafe {
         core::ptr::copy_nonoverlapping(a_ptr, a_raw.as_mut_ptr(), 256);
         core::ptr::copy_nonoverlapping(b_ptr, b_raw.as_mut_ptr(), 256);
-        core::ptr::copy_nonoverlapping(c_ptr, c_raw.as_mut_ptr(), 256);
+        core::ptr::copy_nonoverlapping(c_ptr as *const u8, c_raw.as_mut_ptr() as *mut u8, 256 * 4);
     }
     let a_signed = (flags & COOPMAT_OP_A_SIGNED) != 0;
     let b_signed = (flags & COOPMAT_OP_B_SIGNED) != 0;
@@ -774,7 +793,11 @@ pub extern "C" fn vrooom_coopmat_muladd_i8_i32(
         let mut out_i = [0i32; 256];
         dispatch_muladd_i32_16x16x16(simd_level(), &a_i, &b_i, &c_i, &mut out_i);
         unsafe {
-            core::ptr::copy_nonoverlapping(out_i.as_ptr() as *const u32, out_ptr, 256);
+            core::ptr::copy_nonoverlapping(
+                out_i.as_ptr() as *const u8,
+                out_ptr as *mut u8,
+                256 * 4,
+            );
         }
     } else {
         // Exact i64 accumulation: max |sum_{k=0..16} a_ik * b_kj| <= 16 * 255 * 255 = 1,040,400,
@@ -799,7 +822,11 @@ pub extern "C" fn vrooom_coopmat_muladd_i8_i32(
             }
         }
         unsafe {
-            core::ptr::copy_nonoverlapping(out_u.as_ptr(), out_ptr, 256);
+            core::ptr::copy_nonoverlapping(
+                out_u.as_ptr() as *const u8,
+                out_ptr as *mut u8,
+                256 * 4,
+            );
         }
     }
 }
@@ -1511,6 +1538,7 @@ mod tests {
             b_h.as_ptr(),
             c_h.as_ptr(),
             out_f16.as_mut_ptr(),
+            0,
         );
         for i in 0..256 {
             assert!((f16_to_f32_bits(out_f16[i]) - ref_out[i]).abs() <= 0.125);
@@ -1659,5 +1687,121 @@ mod tests {
             }
         }
         assert_eq!(fast_mat, ref_mat);
+    }
+
+    #[test]
+    fn coopmat_muladd_unaligned_pointers_and_f16_rtz_rounding() {
+        // P1 #10: All 4 muladd helpers must accept 1B-misaligned pointers without typed-pointer
+        // alignment UB or debug assertions, matching aligned reference outputs bit-for-bit.
+        let mut a_f32 = [0.0f32; 256];
+        let mut b_f32 = [0.0f32; 256];
+        let mut c_f32 = [0.0f32; 256];
+        for i in 0..256 {
+            a_f32[i] = ((i % 13) as f32 - 6.0) * 0.25;
+            b_f32[i] = ((i % 11) as f32 - 5.0) * 0.5;
+            c_f32[i] = (i as f32) * 0.125;
+        }
+        let mut ref_f32 = [0.0f32; 256];
+        vrooom_coopmat_muladd_f32(
+            a_f32.as_ptr(),
+            b_f32.as_ptr(),
+            c_f32.as_ptr(),
+            ref_f32.as_mut_ptr(),
+        );
+        let copy_unaligned = |src: &[u8]| -> Vec<u8> {
+            let mut v = vec![0xAAu8; src.len() + 2];
+            v[1..1 + src.len()].copy_from_slice(src);
+            v
+        };
+        let ua_f32 = copy_unaligned(unsafe {
+            core::slice::from_raw_parts(a_f32.as_ptr() as *const u8, 256 * 4)
+        });
+        let ub_f32 = copy_unaligned(unsafe {
+            core::slice::from_raw_parts(b_f32.as_ptr() as *const u8, 256 * 4)
+        });
+        let uc_f32 = copy_unaligned(unsafe {
+            core::slice::from_raw_parts(c_f32.as_ptr() as *const u8, 256 * 4)
+        });
+        let mut ud_f32 = vec![0u8; 256 * 4 + 2];
+        vrooom_coopmat_muladd_f32(
+            unsafe { ua_f32.as_ptr().add(1) as *const f32 },
+            unsafe { ub_f32.as_ptr().add(1) as *const f32 },
+            unsafe { uc_f32.as_ptr().add(1) as *const f32 },
+            unsafe { ud_f32.as_mut_ptr().add(1) as *mut f32 },
+        );
+        let ref_f32_bytes =
+            unsafe { core::slice::from_raw_parts(ref_f32.as_ptr() as *const u8, 256 * 4) };
+        assert_eq!(&ud_f32[1..1 + 256 * 4], ref_f32_bytes);
+
+        // F16 x F16 + F16: test both unaligned pointers AND RTE (rtz=0) vs RTZ (rtz=1).
+        // 1.0 (0x3C00) + 0.000732421875 (1.5 * 2^-11 = 0x1200):
+        // exact sum = 1.0 + 0.75 * 2^-10 -> RTE rounds up to 0x3C01, RTZ truncates to 0x3C00!
+        let mut a_f16 = [0u16; 256];
+        let mut b_f16 = [0u16; 256];
+        let mut c_f16 = [0u16; 256];
+        a_f16[0] = 0x3C00; // 1.0
+        b_f16[0] = 0x1200; // 0.000732421875
+        c_f16[0] = 0x3C00; // 1.0
+        let ua_f16 = copy_unaligned(unsafe {
+            core::slice::from_raw_parts(a_f16.as_ptr() as *const u8, 256 * 2)
+        });
+        let ub_f16 = copy_unaligned(unsafe {
+            core::slice::from_raw_parts(b_f16.as_ptr() as *const u8, 256 * 2)
+        });
+        let uc_f16 = copy_unaligned(unsafe {
+            core::slice::from_raw_parts(c_f16.as_ptr() as *const u8, 256 * 2)
+        });
+        let mut ud_rte = vec![0u8; 256 * 2 + 2];
+        let mut ud_rtz = vec![0u8; 256 * 2 + 2];
+        vrooom_coopmat_muladd_f16_f16(
+            unsafe { ua_f16.as_ptr().add(1) as *const u16 },
+            unsafe { ub_f16.as_ptr().add(1) as *const u16 },
+            unsafe { uc_f16.as_ptr().add(1) as *const u16 },
+            unsafe { ud_rte.as_mut_ptr().add(1) as *mut u16 },
+            0,
+        );
+        vrooom_coopmat_muladd_f16_f16(
+            unsafe { ua_f16.as_ptr().add(1) as *const u16 },
+            unsafe { ub_f16.as_ptr().add(1) as *const u16 },
+            unsafe { uc_f16.as_ptr().add(1) as *const u16 },
+            unsafe { ud_rtz.as_mut_ptr().add(1) as *mut u16 },
+            1,
+        );
+        let rte0 = u16::from_ne_bytes([ud_rte[1], ud_rte[2]]);
+        let rtz0 = u16::from_ne_bytes([ud_rtz[1], ud_rtz[2]]);
+        assert_eq!(rte0, 0x3C01, "F16 RTE should round 1.0 + 0.75 ULP up");
+        assert_eq!(
+            rtz0, 0x3C00,
+            "F16 RTZ should truncate 1.0 + 0.75 ULP toward zero"
+        );
+
+        // F16 x F16 + F32 unaligned
+        let mut ud_f16_f32 = vec![0u8; 256 * 4 + 2];
+        vrooom_coopmat_muladd_f16_f32(
+            unsafe { ua_f16.as_ptr().add(1) as *const u16 },
+            unsafe { ub_f16.as_ptr().add(1) as *const u16 },
+            unsafe { uc_f32.as_ptr().add(1) as *const f32 },
+            unsafe { ud_f16_f32.as_mut_ptr().add(1) as *mut f32 },
+        );
+        let got_f16_f32 = f32::from_ne_bytes(ud_f16_f32[1..5].try_into().unwrap());
+        assert!((got_f16_f32 - 0.000_732_421_9).abs() < 1e-6);
+
+        // I8 x I8 + I32 unaligned
+        let a_i8 = [3u8; 256];
+        let b_i8 = [4u8; 256];
+        let c_i32 = [10u32; 256];
+        let uc_i32 = copy_unaligned(unsafe {
+            core::slice::from_raw_parts(c_i32.as_ptr() as *const u8, 256 * 4)
+        });
+        let mut ud_i32 = vec![0u8; 256 * 4 + 2];
+        vrooom_coopmat_muladd_i8_i32(
+            a_i8.as_ptr(),
+            b_i8.as_ptr(),
+            unsafe { uc_i32.as_ptr().add(1) as *const u32 },
+            unsafe { ud_i32.as_mut_ptr().add(1) as *mut u32 },
+            0x0F,
+        );
+        let got_i32 = u32::from_ne_bytes(ud_i32[1..5].try_into().unwrap());
+        assert_eq!(got_i32, 10 + 16 * 3 * 4);
     }
 }

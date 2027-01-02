@@ -806,17 +806,21 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
             &cm_4ptr_sig,
         )
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut cm_4ptr_i32_sig = cm_4ptr_sig.clone();
+    cm_4ptr_i32_sig.params.push(AbiParam::new(types::I32));
     let coopmat_muladd_f16_f16 = module
         .declare_function(
             "vrooom_coopmat_muladd_f16_f16",
             Linkage::Import,
-            &cm_4ptr_sig,
+            &cm_4ptr_i32_sig,
         )
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
-    let mut cm_i8_sig = cm_4ptr_sig.clone();
-    cm_i8_sig.params.push(AbiParam::new(types::I32));
     let coopmat_muladd_i8_i32 = module
-        .declare_function("vrooom_coopmat_muladd_i8_i32", Linkage::Import, &cm_i8_sig)
+        .declare_function(
+            "vrooom_coopmat_muladd_i8_i32",
+            Linkage::Import,
+            &cm_4ptr_i32_sig,
+        )
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
     let mut cm_ls_sig = Signature::new(cc);
     cm_ls_sig.params.push(AbiParam::new(ptr_ty));

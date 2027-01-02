@@ -4156,6 +4156,37 @@ mod tests {
             }
         }
 
+        // Vulkan §11.2.9: VkImportMemoryHostPointerInfoEXT with handleType == 0 MUST be ignored
+        // and treated as a normal host allocation (both normal and hardened builds).
+        {
+            let ignored_import = sys::VkImportMemoryHostPointerInfoEXT {
+                sType: sys::VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+                handleType: 0,
+                pHostPointer: core::ptr::null_mut(),
+                ..Default::default()
+            };
+            let normal_mai = sys::VkMemoryAllocateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                pNext: (&ignored_import as *const sys::VkImportMemoryHostPointerInfoEXT).cast(),
+                allocationSize: 4096,
+                memoryTypeIndex: 0,
+            };
+            let mut normal_mem: sys::VkDeviceMemory = core::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    VrooomDriver::allocate_memory(
+                        dev,
+                        &normal_mai,
+                        core::ptr::null(),
+                        &mut normal_mem,
+                    )
+                },
+                sys::VK_SUCCESS,
+                "handleType == 0 must be ignored per Vulkan §11.2.9"
+            );
+            unsafe { VrooomDriver::free_memory(dev, normal_mem, core::ptr::null()) };
+        }
+
         unsafe {
             libc::munmap(host_raw, alloc_bytes);
             VrooomDriver::destroy_device(dev, core::ptr::null());

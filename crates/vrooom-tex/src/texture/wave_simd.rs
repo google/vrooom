@@ -773,6 +773,18 @@ fn bilerp_a2b10_lowreg<S: Simd>(
     let inv2 = S::f32s::splat(simd, 1.0 / 3.0);
 
     #[inline(always)]
+    fn ex_ch10<S: Simd, const SHIFT: u32>(p: S::u32s, m10: S::u32s) -> S::f32s {
+        let b = if SHIFT == 0 {
+            p & m10
+        } else if SHIFT == 30 {
+            p >> 30
+        } else {
+            (p >> SHIFT) & m10
+        };
+        S::f32s::float_from(b.bitcast::<S::i32s>())
+    }
+
+    #[inline(always)]
     fn ch10<S: Simd, const SHIFT: u32>(
         p00: S::u32s,
         p10: S::u32s,
@@ -783,17 +795,14 @@ fn bilerp_a2b10_lowreg<S: Simd>(
         fy: S::f32s,
         inv: S::f32s,
     ) -> S::f32s {
-        let ex = |p: S::u32s| -> S::f32s {
-            let b = if SHIFT == 0 {
-                p & m10
-            } else if SHIFT == 30 {
-                p >> 30
-            } else {
-                (p >> SHIFT) & m10
-            };
-            S::f32s::float_from(b.bitcast::<S::i32s>())
-        };
-        bilerp_f32::<S>(ex(p00), ex(p10), ex(p01), ex(p11), fx, fy) * inv
+        bilerp_f32::<S>(
+            ex_ch10::<S, SHIFT>(p00, m10),
+            ex_ch10::<S, SHIFT>(p10, m10),
+            ex_ch10::<S, SHIFT>(p01, m10),
+            ex_ch10::<S, SHIFT>(p11, m10),
+            fx,
+            fy,
+        ) * inv
     }
 
     let r = ch10::<S, 0>(p00, p10, p01, p11, m10, fx, fy, inv10);
@@ -2949,7 +2958,7 @@ unsafe fn resolve_implicit_wave_lod_simd<S: Simd>(
                 let lo = S::i32s::truncate_from(fl).min(max_mip_iv);
                 let hi = (lo + one_i).min(max_mip_iv);
                 let fr = lod - fl;
-                let no_blend = fr.simd_le(S::f32s::splat(simd, 1e-6)) | lo.simd_eq(hi);
+                let no_blend = fr.simd_le(S::f32s::splat(simd, 1e-5)) | lo.simd_eq(hi);
                 let eff_hi = no_blend.select(lo, hi);
                 let eff_fr = no_blend.select(zero_v, fr);
                 lo.store_slice(&mut m0_buf[q_base..q_base + w]);

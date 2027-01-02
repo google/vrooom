@@ -2270,10 +2270,6 @@ fn previous_pipeline_revision_is_not_reused() {
         payload.extend_from_slice(&1u64.to_le_bytes());
         payload.extend_from_slice(&42u64.to_le_bytes());
         payload.extend_from_slice(&0u32.to_le_bytes());
-        let mut hasher = vrooom_jit::Sha256::new();
-        hasher.update(&payload);
-        let sha = hasher.finalize();
-
         let header = [32, 1, VROOOM_VENDOR_ID, VROOOM_DEVICE_ID];
         let mut blob: Vec<u8> = header.iter().flat_map(|w: &u32| w.to_le_bytes()).collect();
         blob.extend_from_slice(&uuid);
@@ -2282,6 +2278,10 @@ fn previous_pipeline_revision_is_not_reused() {
         blob.extend_from_slice(&vrooom_jit::code_cache_fingerprint());
         blob.extend_from_slice(&0u32.to_le_bytes());
         blob.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        let mut hasher = vrooom_jit::Sha256::new();
+        hasher.update(&blob);
+        hasher.update(&payload);
+        let sha = hasher.finalize();
         blob.extend_from_slice(&sha);
         blob.extend_from_slice(&payload);
 
@@ -2485,26 +2485,41 @@ fn persistent_pipeline_cache_relinks_compute_code_and_hardened_ignores_machine_c
             "hardened build must NEVER relink/execute machine code from pInitialData"
         );
 
-        // Corrupting a single byte in the blob must safely fall back to empty cache (zero panics).
-        let mut bad_blob = blob.clone();
-        let last = bad_blob.len() - 1;
-        bad_blob[last] ^= 0x5A;
-        let bad_ci = VkPipelineCacheCreateInfo {
-            sType: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
-            initialDataSize: bad_blob.len(),
-            pInitialData: bad_blob.as_ptr().cast(),
-            ..Default::default()
-        };
-        let mut bad_cache = core::ptr::null_mut();
-        assert_eq!(
-            VrooomDriver::create_pipeline_cache(d2, &bad_ci, null, &mut bad_cache),
-            VK_SUCCESS
-        );
-        let mut bad_sz = 0usize;
-        VrooomDriver::get_pipeline_cache_data(d2, bad_cache, &mut bad_sz, core::ptr::null_mut());
-        assert_eq!(bad_sz, 32 + PIPELINE_CACHE_ENVELOPE_BYTES + 8 + 4);
+        // Corrupting a single byte in the payload, Vulkan header, or VRMCAC02 envelope/flags
+        // must safely fall back to empty cache (zero panics).
+        let empty_sz = 32 + PIPELINE_CACHE_ENVELOPE_BYTES + 8 + 4;
+        for tamper_idx in [
+            16usize,        // vendorID/deviceID in VkPipelineCacheHeaderVersionOne
+            32 + 16,        // flags field in VRMCAC02 envelope
+            blob.len() - 1, // payload byte
+        ] {
+            let mut bad_blob = blob.clone();
+            bad_blob[tamper_idx] ^= 0x5A;
+            let bad_ci = VkPipelineCacheCreateInfo {
+                sType: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                initialDataSize: bad_blob.len(),
+                pInitialData: bad_blob.as_ptr().cast(),
+                ..Default::default()
+            };
+            let mut bad_cache = core::ptr::null_mut();
+            assert_eq!(
+                VrooomDriver::create_pipeline_cache(d2, &bad_ci, null, &mut bad_cache),
+                VK_SUCCESS
+            );
+            let mut bad_sz = 0usize;
+            VrooomDriver::get_pipeline_cache_data(
+                d2,
+                bad_cache,
+                &mut bad_sz,
+                core::ptr::null_mut(),
+            );
+            assert_eq!(
+                bad_sz, empty_sz,
+                "tampering byte {tamper_idx} must invalidate VRMCAC02 cache"
+            );
+            VrooomDriver::destroy_pipeline_cache(d2, bad_cache, null);
+        }
 
-        VrooomDriver::destroy_pipeline_cache(d2, bad_cache, null);
         VrooomDriver::destroy_pipeline(d2, pipe2, null);
         VrooomDriver::destroy_pipeline_cache(d2, cache_merged, null);
         VrooomDriver::destroy_pipeline_cache(d2, cache2, null);

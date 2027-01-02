@@ -605,14 +605,13 @@ pub(crate) fn record_perf_map_symbol(addr: *const u8, size: usize, name: &str) {
         if !perf_map_enabled() || addr.is_null() || size == 0 {
             return;
         }
-        static PERF_MAP_FILE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
-        let lock = PERF_MAP_FILE.get_or_init(|| {
+        fn open_perf_map_file(pid: u32) -> Option<std::fs::File> {
             #[cfg(target_os = "android")]
             let dir = "/data/local/tmp";
             #[cfg(not(target_os = "android"))]
             let dir = "/tmp";
-            let path = format!("{dir}/perf-{}.map", std::process::id());
-            let file = std::fs::OpenOptions::new()
+            let path = format!("{dir}/perf-{pid}.map");
+            std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -630,13 +629,18 @@ pub(crate) fn record_perf_map_symbol(addr: *const u8, size: usize, name: &str) {
                     } else {
                         None
                     }
-                });
-            Mutex::new(file)
-        });
+                })
+        }
+        static PERF_MAP_FILE: OnceLock<Mutex<(u32, Option<std::fs::File>)>> = OnceLock::new();
+        let lock = PERF_MAP_FILE.get_or_init(|| Mutex::new((0, None)));
         let Ok(mut guard) = lock.lock() else {
             return;
         };
-        let Some(ref mut file) = *guard else {
+        let pid = std::process::id();
+        if guard.0 != pid {
+            *guard = (pid, open_perf_map_file(pid));
+        }
+        let Some(ref mut file) = guard.1 else {
             return;
         };
         let line = format_perf_map_line(addr as usize, size, name);

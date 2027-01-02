@@ -1011,7 +1011,10 @@ impl<'a> WaveLowerer<'a> {
         match a {
             SimdVal::Scalar(v) => SimdVal::Scalar(f(self, *v)),
             SimdVal::Vector(vs) => SimdVal::Vector(vs.iter().map(|&v| f(self, v)).collect()),
-            SimdVal::CoopMat { .. } => a.clone(),
+            SimdVal::CoopMat { .. } => {
+                debug_assert!(false, "SimdVal::CoopMat reached map_unary");
+                a.clone()
+            }
         }
     }
 
@@ -1035,7 +1038,10 @@ impl<'a> WaveLowerer<'a> {
             (SimdVal::Scalar(x), SimdVal::Vector(ys)) => {
                 SimdVal::Vector(ys.iter().map(|&y| f(self, *x, y)).collect())
             }
-            (SimdVal::CoopMat { .. }, _) | (_, SimdVal::CoopMat { .. }) => a.clone(),
+            (SimdVal::CoopMat { .. }, _) | (_, SimdVal::CoopMat { .. }) => {
+                debug_assert!(false, "SimdVal::CoopMat reached map_binary");
+                a.clone()
+            }
         }
     }
 
@@ -2475,6 +2481,69 @@ impl<'a> WaveLowerer<'a> {
 
     pub(super) fn emit_inst(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
         let ops = &inst.operands;
+        // Defense-in-depth fail-closed guard: reject any instruction outside the
+        // `SPV_KHR_cooperative_matrix` allowlist if its result or value operands are `CoopMat`.
+        if !matches!(
+            inst.op,
+            Op::Nop
+                | Op::Line
+                | Op::NoLine
+                | Op::Phi
+                | Op::Undef
+                | Op::Load
+                | Op::Store
+                | Op::CopyMemory
+                | Op::AccessChain
+                | Op::InBoundsAccessChain
+                | Op::CopyObject
+                | Op::Select
+                | Op::FunctionCall
+                | Op::CompositeConstruct
+                | Op::CompositeExtract
+                | Op::CompositeInsert
+                | Op::CooperativeMatrixLengthKHR
+                | Op::CooperativeMatrixLoadKHR
+                | Op::CooperativeMatrixStoreKHR
+                | Op::CooperativeMatrixMulAddKHR
+                | Op::FNegate
+                | Op::SNegate
+                | Op::FConvert
+                | Op::SConvert
+                | Op::UConvert
+                | Op::ConvertSToF
+                | Op::ConvertUToF
+                | Op::ConvertFToS
+                | Op::ConvertFToU
+                | Op::Bitcast
+                | Op::FAdd
+                | Op::FSub
+                | Op::FMul
+                | Op::FDiv
+                | Op::IAdd
+                | Op::ISub
+                | Op::IMul
+                | Op::SDiv
+                | Op::UDiv
+                | Op::MatrixTimesScalar
+        ) {
+            let rt_cm = inst.result_type.is_some_and(|rt| self.is_coopmat_type(rt));
+            let val_start = if inst.result_id.is_some() { 2 } else { 0 };
+            let op_cm = ops.get(val_start..).is_some_and(|slice| {
+                slice.iter().any(|id| {
+                    matches!(self.ssa_vars.get(id), Some(SsaBinding::CoopMat { .. }))
+                        || self
+                            .ssa_types
+                            .get(id)
+                            .is_some_and(|&ty| self.is_coopmat_type(ty))
+                })
+            });
+            if rt_cm || op_cm {
+                return Err(CompileError::Unsupported(format!(
+                    "unsupported instruction {:?} on CooperativeMatrixKHR operand/result",
+                    inst.op
+                )));
+            }
+        }
         match inst.op {
             Op::Nop | Op::Line | Op::NoLine => Ok(()),
             Op::FunctionCall => self.emit_function_call(inst),

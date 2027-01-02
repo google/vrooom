@@ -717,7 +717,10 @@ impl VrooomDriver {
             }
             sys::VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT => {
                 let imp = &*(node as *const sys::VkImportMemoryHostPointerInfoEXT);
-                import_host_ptr = Some((imp.handleType, imp.pHostPointer));
+                // Vulkan §11.2.9: if `handleType` is 0, ignore this structure.
+                if imp.handleType != 0 {
+                    import_host_ptr = Some((imp.handleType, imp.pHostPointer));
+                }
             }
             #[cfg(target_os = "android")]
             sys::VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID => {

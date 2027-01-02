@@ -35,6 +35,7 @@
 #include <unistd.h>
 #include <xcb/shm.h>
 #include <xcb/xcb.h>
+#include <xcb/xcbext.h>
 #ifdef VROOOM_HAVE_XCB_PRESENT
 #include <xcb/present.h>
 #ifndef XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR
@@ -107,6 +108,12 @@ typedef struct {
     xcb_pixmap_t pixmap;
     int is_shm;
     uint8_t state;
+#ifdef VROOOM_HAVE_XCB_PRESENT
+    unsigned int present_seq;
+    int has_present_seq;
+    uint32_t last_present_serial;
+    uint32_t last_idle_serial;
+#endif
 } VrooomXcbImage;
 
 typedef struct {
@@ -137,7 +144,9 @@ typedef struct {
     xcb_special_event_t *special_event;
     uint32_t present_caps;
     uint32_t send_sbc;
+    uint32_t completed_sbc;
     uint32_t presented_count;
+    uint64_t event_epoch;
     uint64_t last_present_msc;
     uint64_t next_target_msc;
     int has_last_msc;
@@ -196,7 +205,8 @@ static int xcb_query_present(
     if (!ext || !ext->present) {
         return 0;
     }
-    xcb_present_query_version_cookie_t vc = xcb_present_query_version(conn, 1, 2);
+    // Request Present 1.4 so servers supporting `ASYNC_MAY_TEAR` advertise it.
+    xcb_present_query_version_cookie_t vc = xcb_present_query_version(conn, 1, 4);
     xcb_present_query_version_reply_t *vr =
         xcb_present_query_version_reply(conn, vc, NULL);
     if (!vr) {
@@ -218,9 +228,26 @@ static int xcb_query_present(
     return 1;
 }
 
+int vrooom_xcb_query_present_supported(
+    xcb_connection_t *conn, xcb_window_t window, int force_no_present) {
+    if (force_no_present || !conn || !window || xcb_connection_has_error(conn)) {
+        return 0;
+    }
+    int shared_pixmaps = 0;
+    if (!xcb_query_shm(conn, &shared_pixmaps) || !shared_pixmaps) {
+        return 0;
+    }
+    return xcb_query_present(conn, window, NULL);
+}
+
+static inline int xcb_serial_newer(uint32_t candidate, uint32_t current) {
+    return candidate != 0 && (current == 0 || (int32_t)(candidate - current) > 0);
+}
+
 static void handle_present_event(
     VrooomXcbSwapchain *sc, const xcb_generic_event_t *raw_ev) {
     if (!raw_ev) return;
+    sc->event_epoch++;
     const xcb_present_generic_event_t *ev = (const xcb_present_generic_event_t *)raw_ev;
     switch (ev->evtype) {
     case XCB_PRESENT_EVENT_CONFIGURE_NOTIFY: {
@@ -240,6 +267,15 @@ static void handle_present_event(
         for (uint32_t i = 0; i < sc->image_count; i++) {
             VrooomXcbImage *img = &sc->images[i];
             if (img->pixmap == idle->pixmap) {
+                if (img->has_present_seq) {
+                    xcb_discard_reply(sc->conn, img->present_seq);
+                    img->has_present_seq = 0;
+                }
+                if (xcb_serial_newer(idle->serial, img->last_idle_serial)) {
+                    img->last_idle_serial = idle->serial;
+                } else if (xcb_serial_newer(img->last_present_serial, img->last_idle_serial)) {
+                    img->last_idle_serial = img->last_present_serial;
+                }
                 if (img->state == VROOOM_XCB_IMG_PRESENTED) {
                     img->state = VROOOM_XCB_IMG_IDLE;
                     if (sc->presented_count > 0) {
@@ -255,6 +291,9 @@ static void handle_present_event(
         const xcb_present_complete_notify_event_t *comp =
             (const xcb_present_complete_notify_event_t *)raw_ev;
         if (comp->kind == XCB_PRESENT_COMPLETE_KIND_PIXMAP) {
+            if (xcb_serial_newer(comp->serial, sc->completed_sbc)) {
+                sc->completed_sbc = comp->serial;
+            }
             sc->last_present_msc = comp->msc;
             sc->has_last_msc = 1;
             if (sc->next_target_msc <= comp->msc) {
@@ -268,6 +307,38 @@ static void handle_present_event(
     }
 }
 
+static void check_pending_present_replies(VrooomXcbSwapchain *sc) {
+    if (!sc->conn || xcb_connection_has_error(sc->conn)) {
+        return;
+    }
+    for (uint32_t i = 0; i < sc->image_count; i++) {
+        VrooomXcbImage *img = &sc->images[i];
+        if (!img->has_present_seq) continue;
+        void *rep = NULL;
+        xcb_generic_error_t *err = NULL;
+        if (xcb_poll_for_reply(sc->conn, img->present_seq, &rep, &err)) {
+            free(rep);
+            img->has_present_seq = 0;
+            sc->event_epoch++;
+            if (err) {
+                uint8_t code = err->error_code;
+                free(err);
+                if (code == XCB_WINDOW || code == XCB_DRAWABLE) {
+                    sc->surface_lost = 1;
+                } else {
+                    sc->out_of_date = 1;
+                }
+                if (img->state == VROOOM_XCB_IMG_PRESENTED) {
+                    img->state = VROOOM_XCB_IMG_IDLE;
+                    if (sc->presented_count > 0) {
+                        sc->presented_count--;
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void pump_present_events_nonblock(VrooomXcbSwapchain *sc) {
     if (!sc->special_event || xcb_connection_has_error(sc->conn)) {
         return;
@@ -277,19 +348,33 @@ static void pump_present_events_nonblock(VrooomXcbSwapchain *sc) {
         handle_present_event(sc, ev);
         free(ev);
     }
+    check_pending_present_replies(sc);
 }
 
 static void teardown_present_state(VrooomXcbSwapchain *sc) {
+    // Unsubscribe from XPresent events AND sync via `xcb_request_check` BEFORE unregistering
+    // the private special event queue so in-flight Present XGE events cannot leak into the
+    // application's queue and `BadWindow` on destroyed windows never hits Xlib's XErrorHandler.
+    if (sc->event_id && sc->conn && !xcb_connection_has_error(sc->conn)) {
+        xcb_void_cookie_t c = xcb_present_select_input_checked(
+            sc->conn, sc->event_id, sc->window, XCB_PRESENT_EVENT_MASK_NO_EVENT);
+        xcb_generic_error_t *err = xcb_request_check(sc->conn, c);
+        free(err);
+        sc->event_id = 0;
+    }
     if (sc->special_event && sc->conn) {
+        xcb_generic_event_t *ev;
+        while ((ev = xcb_poll_for_special_event(sc->conn, sc->special_event)) != NULL) {
+            free(ev);
+        }
         xcb_unregister_for_special_event(sc->conn, sc->special_event);
         sc->special_event = NULL;
     }
-    if (sc->event_id && sc->conn && !xcb_connection_has_error(sc->conn)) {
-        xcb_present_select_input(
-            sc->conn, sc->event_id, sc->window, XCB_PRESENT_EVENT_MASK_NO_EVENT);
-        sc->event_id = 0;
-    }
     for (uint32_t i = 0; i < sc->image_count; i++) {
+        if (sc->images[i].has_present_seq && sc->conn) {
+            xcb_discard_reply(sc->conn, sc->images[i].present_seq);
+            sc->images[i].has_present_seq = 0;
+        }
         if (sc->images[i].pixmap && sc->conn && !xcb_connection_has_error(sc->conn)) {
             xcb_free_pixmap(sc->conn, sc->images[i].pixmap);
         }
@@ -298,6 +383,14 @@ static void teardown_present_state(VrooomXcbSwapchain *sc) {
     }
     sc->using_present = 0;
     sc->presented_count = 0;
+}
+#else
+int vrooom_xcb_query_present_supported(
+    xcb_connection_t *conn, xcb_window_t window, int force_no_present) {
+    (void)conn;
+    (void)window;
+    (void)force_no_present;
+    return 0;
 }
 #endif
 
@@ -325,15 +418,7 @@ static void destroy_xcb_image(xcb_connection_t *conn, VrooomXcbImage *img) {
 void vrooom_xcb_swapchain_destroy(VrooomXcbSwapchain *sc) {
     if (!sc) return;
 #ifdef VROOOM_HAVE_XCB_PRESENT
-    if (sc->special_event && sc->conn) {
-        xcb_unregister_for_special_event(sc->conn, sc->special_event);
-        sc->special_event = NULL;
-    }
-    if (sc->event_id && sc->conn && !xcb_connection_has_error(sc->conn)) {
-        xcb_present_select_input(
-            sc->conn, sc->event_id, sc->window, XCB_PRESENT_EVENT_MASK_NO_EVENT);
-        sc->event_id = 0;
-    }
+    teardown_present_state(sc);
 #endif
     for (uint32_t i = 0; i < sc->image_count; i++) {
         destroy_xcb_image(sc->conn, &sc->images[i]);
@@ -366,19 +451,13 @@ VrooomXcbSwapchain *vrooom_xcb_swapchain_create(
 
     xcb_get_geometry_cookie_t gc_cookie = xcb_get_geometry(conn, window);
     xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(conn, gc_cookie, NULL);
-    uint8_t depth = 24;
-    uint32_t init_win_w = width;
-    uint32_t init_win_h = height;
-    if (geom) {
-        if (geom->depth > 0) {
-            depth = geom->depth;
-        }
-        if (geom->width > 0 && geom->height > 0) {
-            init_win_w = geom->width;
-            init_win_h = geom->height;
-        }
-        free(geom);
+    if (!geom) {
+        return NULL;
     }
+    uint8_t depth = geom->depth > 0 ? geom->depth : 24;
+    uint32_t init_win_w = geom->width > 0 ? geom->width : width;
+    uint32_t init_win_h = geom->height > 0 ? geom->height : height;
+    free(geom);
 
     int is_fp16 = (vk_format == VK_FORMAT_R16G16B16A16_SFLOAT);
     int is_a2b10g10r10 = (vk_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
@@ -440,7 +519,11 @@ VrooomXcbSwapchain *vrooom_xcb_swapchain_create(
 
     int try_present = 0;
 #ifdef VROOOM_HAVE_XCB_PRESENT
-    if (!force_no_present && try_shm && shm_shared_pixmaps) {
+    // When `has_scaling` is active and stride > width * 4, an XPresent shared pixmap would be
+    // wider than `sc->width` and could blit right-edge padding onto a larger window; fall back
+    // to `xcb_shm_put_image` (which explicitly clips to `src_w = sc->width`) in that case.
+    int pixmap_clip_safe = (!sc->has_scaling) || (sc->stride == sc->width * 4u);
+    if (!force_no_present && try_shm && shm_shared_pixmaps && pixmap_clip_safe) {
         try_present = xcb_query_present(conn, window, &sc->present_caps);
     }
 #else
@@ -538,6 +621,7 @@ VrooomXcbSwapchain *vrooom_xcb_swapchain_create(
                 sc->using_present = 1;
             } else {
                 free(serr);
+                sc->event_id = 0;
                 teardown_present_state(sc);
             }
         } else {
@@ -600,6 +684,134 @@ void vrooom_xcb_swapchain_release(VrooomXcbSwapchain *sc, uint32_t index) {
     }
 }
 
+int vrooom_xcb_swapchain_try_acquire(
+    VrooomXcbSwapchain *sc,
+    uint32_t *out_index,
+    int *out_fd,
+    uint32_t *out_presented_count,
+    uint64_t *out_event_epoch,
+    int *out_has_pending_seq) {
+    if (out_fd) *out_fd = -1;
+    if (out_presented_count) *out_presented_count = 0;
+    if (out_event_epoch) *out_event_epoch = 0;
+    if (out_has_pending_seq) *out_has_pending_seq = 0;
+    if (!sc || !out_index || xcb_connection_has_error(sc->conn)) {
+        return -2;
+    }
+
+#ifdef VROOOM_HAVE_XCB_PRESENT
+    if (sc->using_present) {
+        pump_present_events_nonblock(sc);
+        if (sc->surface_lost || xcb_connection_has_error(sc->conn)) {
+            return -2;
+        }
+        if (sc->out_of_date && !sc->has_scaling) {
+            return 2;
+        }
+        for (uint32_t k = 0; k < sc->image_count; k++) {
+            uint32_t idx = (sc->next_idx + k) % sc->image_count;
+            if (sc->images[idx].state == VROOOM_XCB_IMG_IDLE) {
+                sc->images[idx].state = VROOOM_XCB_IMG_ACQUIRED;
+                sc->next_idx = (idx + 1u) % sc->image_count;
+                *out_index = idx;
+                return 0;
+            }
+        }
+        xcb_flush(sc->conn);
+        if (out_fd) *out_fd = xcb_get_file_descriptor(sc->conn);
+        if (out_presented_count) *out_presented_count = sc->presented_count;
+        if (out_event_epoch) *out_event_epoch = sc->event_epoch;
+        if (out_has_pending_seq) {
+            int pending = 0;
+            for (uint32_t i = 0; i < sc->image_count; i++) {
+                if (sc->images[i].has_present_seq) {
+                    pending = 1;
+                    break;
+                }
+            }
+            *out_has_pending_seq = pending;
+        }
+        return 3; // VK_NOT_READY
+    }
+#endif
+
+    *out_index = sc->next_idx;
+    sc->next_idx = (sc->next_idx + 1u) % sc->image_count;
+    return 0;
+}
+
+int vrooom_xcb_swapchain_probe_liveness(VrooomXcbSwapchain *sc) {
+    if (!sc || !sc->conn || xcb_connection_has_error(sc->conn)) {
+        return -2;
+    }
+#ifdef VROOOM_HAVE_XCB_PRESENT
+    if (!sc->using_present) {
+        return 0;
+    }
+    // Round-trip `xcb_get_geometry` advances XCB's processed sequence past any pending
+    // `xcb_present_pixmap_checked` so BadWindow/BadMatch errors surface immediately via
+    // `xcb_poll_for_reply` and destroyed windows are detected without hanging forever.
+    xcb_get_geometry_cookie_t gc = xcb_get_geometry(sc->conn, sc->window);
+    xcb_generic_error_t *gerr = NULL;
+    xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(sc->conn, gc, &gerr);
+    if (!geom) {
+        free(gerr);
+        sc->surface_lost = 1;
+    } else {
+        if (!sc->has_scaling &&
+            (geom->width != sc->init_win_w || geom->height != sc->init_win_h)) {
+            sc->out_of_date = 1;
+        }
+        free(geom);
+    }
+    pump_present_events_nonblock(sc);
+    if (sc->surface_lost || xcb_connection_has_error(sc->conn)) {
+        return -2;
+    }
+    if (sc->out_of_date && !sc->has_scaling) {
+        return 2;
+    }
+#endif
+    return 0;
+}
+
+int vrooom_xcb_swapchain_get_progress(
+    VrooomXcbSwapchain *sc,
+    uint32_t *out_completed_sbc,
+    uint32_t *out_idle_serials,
+    int *out_fd,
+    uint64_t *out_event_epoch) {
+    if (out_completed_sbc) *out_completed_sbc = 0;
+    if (out_fd) *out_fd = -1;
+    if (out_event_epoch) *out_event_epoch = 0;
+    if (!sc || !sc->conn || xcb_connection_has_error(sc->conn)) {
+        return -2;
+    }
+#ifdef VROOOM_HAVE_XCB_PRESENT
+    if (sc->using_present) {
+        pump_present_events_nonblock(sc);
+        if (out_completed_sbc) *out_completed_sbc = sc->completed_sbc;
+        if (out_idle_serials) {
+            for (uint32_t i = 0; i < VROOOM_MAX_WSI_IMAGES; i++) {
+                out_idle_serials[i] =
+                    (i < sc->image_count) ? sc->images[i].last_idle_serial : 0;
+            }
+        }
+        if (out_fd) *out_fd = xcb_get_file_descriptor(sc->conn);
+        if (out_event_epoch) *out_event_epoch = sc->event_epoch;
+        if (sc->surface_lost || xcb_connection_has_error(sc->conn)) {
+            return -2;
+        }
+        if (sc->out_of_date && !sc->has_scaling) {
+            return 2;
+        }
+    }
+#else
+    (void)out_idle_serials;
+#endif
+    return 0;
+}
+
 int vrooom_xcb_swapchain_acquire(
     VrooomXcbSwapchain *sc,
     uint64_t timeout_ns,
@@ -619,60 +831,40 @@ int vrooom_xcb_swapchain_acquire(
                 (UINT64_MAX - now > timeout_ns) ? (now + timeout_ns) : (UINT64_MAX - 1ULL);
         }
 
+        int empty_spins = 0;
+        uint64_t wait_start_ns = xcb_mono_now_ns();
         for (;;) {
-            pump_present_events_nonblock(sc);
-            if (sc->surface_lost || xcb_connection_has_error(sc->conn)) {
-                return -2;
+            int fd = -1;
+            uint32_t presented = 0;
+            uint64_t epoch_before = 0;
+            int has_pending = 0;
+            int rc = vrooom_xcb_swapchain_try_acquire(
+                sc, out_index, &fd, &presented, &epoch_before, &has_pending);
+            if (rc != 3) {
+                return rc;
             }
-            if (sc->out_of_date && !sc->has_scaling) {
-                return 2;
-            }
-
-            for (uint32_t k = 0; k < sc->image_count; k++) {
-                uint32_t idx = (sc->next_idx + k) % sc->image_count;
-                if (sc->images[idx].state == VROOOM_XCB_IMG_IDLE) {
-                    sc->images[idx].state = VROOOM_XCB_IMG_ACQUIRED;
-                    sc->next_idx = (idx + 1u) % sc->image_count;
-                    *out_index = idx;
-                    return 0;
-                }
-            }
-
             if (deadline_ns == 0) {
                 return 3; // VK_NOT_READY
             }
-            if (sc->presented_count == 0) {
-                // Every swapchain image is currently acquired by the application; no XPresent
-                // IDLE_NOTIFY can arrive until one is presented or released.
+            if (presented == 0) {
                 return 1; // VK_TIMEOUT
             }
 
-            xcb_flush(sc->conn);
-
-            if (deadline_ns == UINT64_MAX) {
-                xcb_generic_event_t *ev =
-                    xcb_wait_for_special_event(sc->conn, sc->special_event);
-                if (!ev) {
-                    return -2;
+            int wait_ms = 5;
+            uint64_t rem_ns = UINT64_MAX;
+            if (deadline_ns != UINT64_MAX) {
+                uint64_t now = xcb_mono_now_ns();
+                if (now >= deadline_ns) {
+                    return 1; // VK_TIMEOUT
                 }
-                handle_present_event(sc, ev);
-                free(ev);
-                continue;
+                rem_ns = deadline_ns - now;
+                uint64_t rem_ms = (rem_ns / 1000000ULL) + ((rem_ns % 1000000ULL) != 0 ? 1ULL : 0ULL);
+                wait_ms = (rem_ms > 5ULL) ? 5 : (int)rem_ms;
+                if (wait_ms < 1) wait_ms = 1;
             }
 
-            uint64_t now = xcb_mono_now_ns();
-            if (now >= deadline_ns) {
-                return 1; // VK_TIMEOUT
-            }
-            uint64_t rem_ns = deadline_ns - now;
-            uint64_t rem_ms = (rem_ns + 999999ULL) / 1000000ULL;
-            if (rem_ms < 1ULL) rem_ms = 1ULL;
-            // Cap each poll slice to 5 ms so even if another thread concurrently drains the
-            // shared xcb_connection_t socket into XCB's internal special-event queue, we
-            // wake promptly and poll_for_special_event picks it up.
-            int wait_ms = (rem_ms > 5ULL) ? 5 : (int)rem_ms;
             struct pollfd pfd;
-            pfd.fd = xcb_get_file_descriptor(sc->conn);
+            pfd.fd = fd;
             pfd.events = POLLIN;
             pfd.revents = 0;
             int pr = poll(&pfd, 1, wait_ms);
@@ -680,12 +872,35 @@ int vrooom_xcb_swapchain_acquire(
                 if (errno == EINTR) continue;
                 return -2;
             }
-            if (pr > 0 && ((pfd.revents & (POLLERR | POLLNVAL)) ||
-                           ((pfd.revents & POLLHUP) && !(pfd.revents & POLLIN)))) {
+            if (pr > 0 && (pfd.revents & (POLLERR | POLLNVAL))) {
+                return -2;
+            }
+            if (pr > 0 && (pfd.revents & POLLHUP) && !(pfd.revents & POLLIN)) {
                 pump_present_events_nonblock(sc);
                 if (sc->surface_lost || xcb_connection_has_error(sc->conn)) {
                     return -2;
                 }
+            }
+            pump_present_events_nonblock(sc);
+            if (sc->event_epoch != epoch_before) {
+                empty_spins = 0;
+                wait_start_ns = xcb_mono_now_ns();
+            } else if (pr > 0) {
+                // Avoid 100% CPU busy-spin if another thread currently holds XCB's reader lock.
+                if (++empty_spins >= 2) {
+                    uint64_t sleep_ns = rem_ns < 500000ULL ? rem_ns : 500000ULL;
+                    struct timespec ts;
+                    ts.tv_sec = 0;
+                    ts.tv_nsec = (long)sleep_ns;
+                    nanosleep(&ts, NULL);
+                }
+            }
+            if (has_pending && (xcb_mono_now_ns() - wait_start_ns) >= 50000000ULL) {
+                int prc = vrooom_xcb_swapchain_probe_liveness(sc);
+                if (prc != 0) {
+                    return prc;
+                }
+                wait_start_ns = xcb_mono_now_ns();
             }
         }
     }
@@ -698,7 +913,9 @@ int vrooom_xcb_swapchain_acquire(
     return 0;
 }
 
-int vrooom_xcb_swapchain_present(VrooomXcbSwapchain *sc, uint32_t index) {
+int vrooom_xcb_swapchain_present(
+    VrooomXcbSwapchain *sc, uint32_t index, uint32_t *out_serial) {
+    if (out_serial) *out_serial = 0;
     if (!sc || index >= sc->image_count || xcb_connection_has_error(sc->conn)) {
         return -2;
     }
@@ -725,7 +942,13 @@ int vrooom_xcb_swapchain_present(VrooomXcbSwapchain *sc, uint32_t index) {
                 options |= XCB_PRESENT_OPTION_ASYNC_MAY_TEAR;
             }
         } else if (sc->present_mode == VROOOM_PRESENT_MODE_MAILBOX) {
-            options |= XCB_PRESENT_OPTION_ASYNC;
+            // Vulkan §34.8 forbids tearing in MAILBOX: omit `ASYNC` and target `msc = 0` so
+            // any pending unpresented pixmap is replaced cleanly for the next vblank.
+            options = XCB_PRESENT_OPTION_NONE;
+            target_msc = 0;
+        } else if (sc->present_mode == VROOOM_PRESENT_MODE_FIFO_LATEST_READY) {
+            options = XCB_PRESENT_OPTION_NONE;
+            target_msc = sc->has_last_msc ? (sc->last_present_msc + 1ULL) : 0ULL;
         } else {
             if (sc->present_mode == VROOOM_PRESENT_MODE_FIFO_RELAXED) {
                 options |= XCB_PRESENT_OPTION_ASYNC;
@@ -742,13 +965,21 @@ int vrooom_xcb_swapchain_present(VrooomXcbSwapchain *sc, uint32_t index) {
             }
         }
 
+        if (img->has_present_seq) {
+            xcb_discard_reply(sc->conn, img->present_seq);
+            img->has_present_seq = 0;
+        }
         if (img->state != VROOOM_XCB_IMG_PRESENTED) {
             img->state = VROOOM_XCB_IMG_PRESENTED;
             sc->presented_count++;
         }
 
         uint32_t serial = ++sc->send_sbc;
-        xcb_void_cookie_t pc = xcb_present_pixmap(
+        if (serial == 0) serial = ++sc->send_sbc;
+        img->last_present_serial = serial;
+        if (out_serial) *out_serial = serial;
+
+        xcb_void_cookie_t pc = xcb_present_pixmap_checked(
             sc->conn,
             sc->window,
             img->pixmap,
@@ -766,7 +997,8 @@ int vrooom_xcb_swapchain_present(VrooomXcbSwapchain *sc, uint32_t index) {
             remainder,
             0,
             NULL);
-        xcb_discard_reply(sc->conn, pc.sequence);
+        img->present_seq = pc.sequence;
+        img->has_present_seq = 1;
         xcb_flush(sc->conn);
 
         pump_present_events_nonblock(sc);

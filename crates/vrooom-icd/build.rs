@@ -50,25 +50,59 @@ fn find_wayland_protocols_dir() -> Option<PathBuf> {
     fallback.is_dir().then_some(fallback)
 }
 
-fn has_xcb_present(cc: &str, extra_cflags: &[String], target: &str, host: &str) -> bool {
+struct XcbPresentProbe {
+    available: bool,
+    cflags: Vec<String>,
+    link_dirs: Vec<String>,
+}
+
+fn probe_xcb_present(
+    cc: &str,
+    extra_cflags: &[String],
+    target: &str,
+    host: &str,
+) -> XcbPresentProbe {
+    let mut cflags = Vec::new();
+    let mut link_dirs = Vec::new();
     let native_or_pkg_cfg = target.is_empty()
         || target == host
         || env::var_os("PKG_CONFIG_PATH").is_some()
         || env::var_os("PKG_CONFIG_SYSROOT_DIR").is_some();
     if native_or_pkg_cfg {
-        if let Ok(st) = Command::new("pkg-config")
-            .args(["--exists", "xcb-present"])
-            .status()
+        if let Ok(out) = Command::new("pkg-config")
+            .args(["--cflags", "xcb-present"])
+            .output()
         {
-            if st.success() {
-                return true;
+            if out.status.success() {
+                cflags.extend(
+                    String::from_utf8_lossy(&out.stdout)
+                        .split_whitespace()
+                        .map(str::to_string),
+                );
+            }
+        }
+        if let Ok(out) = Command::new("pkg-config")
+            .args(["--libs-only-L", "xcb-present"])
+            .output()
+        {
+            if out.status.success() {
+                for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                    if let Some(dir) = tok.strip_prefix("-L") {
+                        if !dir.is_empty() {
+                            link_dirs.push(dir.to_string());
+                        }
+                    }
+                }
             }
         }
     }
-    // Fallback header check via the configured C compiler (handles cross-sysroots without
-    // pkg-config metadata or minimal environments with libxcb-present headers installed).
+    // Always verify that the configured target C compiler can actually preprocess
+    // `<xcb/present.h>` (with both `CFLAGS` and any `pkg-config --cflags` forwarded), so
+    // cross-compiles never mistakenly enable XPresent from host-only pkg-config metadata.
+    let mut available = false;
     if let Ok(mut child) = Command::new(cc)
         .args(extra_cflags)
+        .args(&cflags)
         .args(["-E", "-x", "c", "-"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -80,10 +114,14 @@ fn has_xcb_present(cc: &str, extra_cflags: &[String], target: &str, host: &str) 
             let _ = stdin.write_all(b"#include <xcb/present.h>\n");
         }
         if let Ok(st) = child.wait() {
-            return st.success();
+            available = st.success();
         }
     }
-    false
+    XcbPresentProbe {
+        available,
+        cflags,
+        link_dirs,
+    }
 }
 
 fn main() {
@@ -210,12 +248,14 @@ fn main() {
         .expect("failed to compile src/wsi_wayland.c");
     assert!(st.success(), "{cc} failed on src/wsi_wayland.c");
 
-    let xcb_present = has_xcb_present(&cc, &extra_cflags, &target, &host);
+    let xcb_present = probe_xcb_present(&cc, &extra_cflags, &target, &host);
 
     let mut xcb_cmd = Command::new(&cc);
     xcb_cmd.args(base_flags).args(&extra_cflags);
-    if xcb_present {
-        xcb_cmd.arg("-DVROOOM_HAVE_XCB_PRESENT=1");
+    if xcb_present.available {
+        xcb_cmd
+            .args(&xcb_present.cflags)
+            .arg("-DVROOOM_HAVE_XCB_PRESENT=1");
     }
     let st = xcb_cmd
         .args(["-c", "src/wsi_xcb.c", "-o"])
@@ -239,7 +279,10 @@ fn main() {
     println!("cargo:rustc-link-lib=wayland-client");
     println!("cargo:rustc-link-lib=xcb");
     println!("cargo:rustc-link-lib=xcb-shm");
-    if xcb_present {
+    if xcb_present.available {
+        for dir in &xcb_present.link_dirs {
+            println!("cargo:rustc-link-search=native={dir}");
+        }
         println!("cargo:rustc-link-lib=xcb-present");
     }
 }

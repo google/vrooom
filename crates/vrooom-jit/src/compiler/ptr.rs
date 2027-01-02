@@ -3534,13 +3534,17 @@ impl<'a> WaveLowerer<'a> {
                     self.fb.ins().iadd_imm_u(o0_u64, elem_delta as i64)
                 };
                 let end16 = self.fb.ins().iadd_imm_u(o0_eff, 16);
-                let cap_4g = self.fb.ins().iconst(types::I64, 0x1_0000_0000i64);
-                let cap = self.fb.ins().umin(buf_size_u64, cap_4g);
+                let no_wrap = self.fb.ins().icmp_imm_u(
+                    IntCC::UnsignedLessThanOrEqual,
+                    o0_u64,
+                    (u32::MAX - 12) as i64,
+                );
                 let in_b = self
                     .fb
                     .ins()
-                    .icmp(IntCC::UnsignedLessThanOrEqual, end16, cap);
-                let fast_ok = self.fb.ins().band(pat_ok, in_b);
+                    .icmp(IntCC::UnsignedLessThanOrEqual, end16, buf_size_u64);
+                let pat_no_wrap = self.fb.ins().band(pat_ok, no_wrap);
+                let fast_ok = self.fb.ins().band(pat_no_wrap, in_b);
 
                 let fast_blk = self.fb.create_block();
                 let slow_blk = self.fb.create_block();
@@ -3570,10 +3574,10 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.switch_to_block(unif_blk);
                 self.maybe_seal(unif_blk);
                 let end_u = self.fb.ins().iadd_imm_u(o0_eff, byte_width as i64);
-                let u_in_b = self
-                    .fb
-                    .ins()
-                    .icmp(IntCC::UnsignedLessThanOrEqual, end_u, cap);
+                let u_in_b =
+                    self.fb
+                        .ins()
+                        .icmp(IntCC::UnsignedLessThanOrEqual, end_u, buf_size_u64);
                 let zero_page_ptr = self
                     .fb
                     .ins()
@@ -3626,13 +3630,17 @@ impl<'a> WaveLowerer<'a> {
                     self.fb.ins().iadd_imm_u(o0_u64, elem_delta as i64)
                 };
                 let end16 = self.fb.ins().iadd_imm_u(o0_eff, 16);
-                let cap_4g = self.fb.ins().iconst(types::I64, 0x1_0000_0000i64);
-                let cap = self.fb.ins().umin(buf_size_u64, cap_4g);
+                let no_wrap = self.fb.ins().icmp_imm_u(
+                    IntCC::UnsignedLessThanOrEqual,
+                    o0_u64,
+                    (u32::MAX - 12) as i64,
+                );
                 let in_b = self
                     .fb
                     .ins()
-                    .icmp(IntCC::UnsignedLessThanOrEqual, end16, cap);
-                let fast_ok = self.fb.ins().band(pat_ok, in_b);
+                    .icmp(IntCC::UnsignedLessThanOrEqual, end16, buf_size_u64);
+                let pat_no_wrap = self.fb.ins().band(pat_ok, no_wrap);
+                let fast_ok = self.fb.ins().band(pat_no_wrap, in_b);
 
                 let fast_blk = self.fb.create_block();
                 let slow_blk = self.fb.create_block();
@@ -3672,10 +3680,10 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.switch_to_block(unif_blk);
                 self.maybe_seal(unif_blk);
                 let end_u = self.fb.ins().iadd_imm_u(o0_eff, byte_width as i64);
-                let u_in_b = self
-                    .fb
-                    .ins()
-                    .icmp(IntCC::UnsignedLessThanOrEqual, end_u, cap);
+                let u_in_b =
+                    self.fb
+                        .ins()
+                        .icmp(IntCC::UnsignedLessThanOrEqual, end_u, buf_size_u64);
                 let zero_page_ptr = self
                     .fb
                     .ins()
@@ -3749,13 +3757,17 @@ impl<'a> WaveLowerer<'a> {
                 let c_any = self.fb.ins().vany_true(c_diff);
                 let c_pat = self.fb.ins().icmp_imm_u(IntCC::Equal, c_any, 0);
                 let end8 = self.fb.ins().iadd_imm_u(o0_eff, 8);
-                let cap_4g = self.fb.ins().iconst(types::I64, 0x1_0000_0000i64);
-                let cap = self.fb.ins().umin(buf_size_u64, cap_4g);
+                let no_wrap = self.fb.ins().icmp_imm_u(
+                    IntCC::UnsignedLessThanOrEqual,
+                    o0_u64,
+                    (u32::MAX - 6) as i64,
+                );
                 let c_in_b = self
                     .fb
                     .ins()
-                    .icmp(IntCC::UnsignedLessThanOrEqual, end8, cap);
-                let c_ok = self.fb.ins().band(c_pat, c_in_b);
+                    .icmp(IntCC::UnsignedLessThanOrEqual, end8, buf_size_u64);
+                let c_pat_no_wrap = self.fb.ins().band(c_pat, no_wrap);
+                let c_ok = self.fb.ins().band(c_pat_no_wrap, c_in_b);
                 let contig_blk = self.fb.create_block();
                 let gather_blk = self.fb.create_block();
                 self.fb.set_cold_block(gather_blk);

@@ -236,7 +236,9 @@ fn blit_scaled_linear_row_unorm8_simd<S: Simd, const SWAP_RB: bool>(
     let inv_dx_v = S::f32s::splat(simd, inv_dx);
     let half_f = S::f32s::splat(simd, 0.5);
     let zero_f = S::f32s::splat(simd, 0.0);
+    let neg_one_f = S::f32s::splat(simd, -1.0);
     let one_f = S::f32s::splat(simd, 1.0);
+    let max_sx_f = S::f32s::splat(simd, (max_sx as f32).min(2_147_483_520.0));
     let c256_f = S::f32s::splat(simd, 256.0);
     let zero_i = S::i32s::splat(simd, 0);
     let one_i = S::i32s::splat(simd, 1);
@@ -254,9 +256,22 @@ fn blit_scaled_linear_row_unorm8_simd<S: Simd, const SWAP_RB: bool>(
         let dx_v = S::f32s::splat(simd, (d_min_x + x as i32) as f32) + ramp;
         let u_v = sx0_v + ((dx_v + half_f) - dx0_v) * inv_dx_v - half_f;
         let fl_v = u_v.floor();
-        let fx_f = (u_v - fl_v).max(zero_f).min(one_f);
+        let diff = u_v - fl_v;
+        // Canonicalize NaN -> 0.0 and clamp with `max_precise`/`min_precise` (AGENTS.md Rule 1)
+        // and clamp `fl_v` into `[-1, min(max_sx, 2^31-128)]` BEFORE `f32 -> i32` truncation
+        // so x86 `cvttps2dq` never yields `i32::MIN` and AArch64 `fcvtzs + 1` never wraps.
+        let fx_f = diff
+            .simd_eq(diff)
+            .select(diff, zero_f)
+            .max_precise(zero_f)
+            .min_precise(one_f);
         let fx_v = S::i32s::truncate_from(fx_f * c256_f + half_f).bitcast::<S::u32s>();
-        let x0_i = S::i32s::truncate_from(fl_v);
+        let fl_safe = fl_v
+            .simd_eq(fl_v)
+            .select(fl_v, zero_f)
+            .max_precise(neg_one_f)
+            .min_precise(max_sx_f);
+        let x0_i = S::i32s::truncate_from(fl_safe);
         let x0_c = x0_i.max(zero_i).min(max_sx_v);
         let x1_c = (x0_i + one_i).max(zero_i).min(max_sx_v);
         let adj = (x0_c + one_i).simd_eq(x1_c).all_true();
@@ -465,6 +480,8 @@ fn blit_scaled_nearest_row_unorm8_simd<S: Simd, const SWAP_RB: bool>(
     let dx0_v = S::f32s::splat(simd, dx0);
     let inv_dx_v = S::f32s::splat(simd, inv_dx);
     let half_f = S::f32s::splat(simd, 0.5);
+    let zero_f = S::f32s::splat(simd, 0.0);
+    let max_sx_f = S::f32s::splat(simd, (max_sx as f32).min(2_147_483_520.0));
     let zero_i = S::i32s::splat(simd, 0);
     let max_sx_v = S::i32s::splat(simd, max_sx);
 
@@ -474,9 +491,13 @@ fn blit_scaled_nearest_row_unorm8_simd<S: Simd, const SWAP_RB: bool>(
     while x + lanes <= count {
         let dx_v = S::f32s::splat(simd, (d_min_x + x as i32) as f32) + ramp;
         let sx_f = sx0_v + ((dx_v + half_f) - dx0_v) * inv_dx_v;
-        let sx_i = S::i32s::truncate_from(sx_f.floor())
-            .max(zero_i)
-            .min(max_sx_v);
+        let fl_v = sx_f.floor();
+        let fl_safe = fl_v
+            .simd_eq(fl_v)
+            .select(fl_v, zero_f)
+            .max_precise(zero_f)
+            .min_precise(max_sx_f);
+        let sx_i = S::i32s::truncate_from(fl_safe).max(zero_i).min(max_sx_v);
         sx_i.store_slice(&mut sx_a[..lanes]);
         for k in 0..lanes {
             let sx = (sx_a[k] as usize) * 4;
@@ -745,6 +766,84 @@ mod tests {
                         "mismatch swap_rb={swap_rb} count={count} x={x}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn blit_scaled_unorm8_extreme_overflow_nan_inf_clamps_without_wrap() {
+        // P1 #18: Extreme coordinates (`>= 2^31`, `<= -2^31`, `±Inf`, `NaN`) must saturate cleanly
+        // to the expected edge pixel without x86 `cvttps2dq` -> `i32::MIN` flip or AArch64
+        // `i32::MAX + 1` wraparound.
+        let sw = 8usize;
+        let mut r0 = [0u8; 8 * 4];
+        let mut r1 = [0u8; 8 * 4];
+        for i in 0..8usize {
+            let px0 = [
+                (i * 30 + 1) as u8,
+                (i * 20 + 2) as u8,
+                (i * 15 + 3) as u8,
+                255,
+            ];
+            let px1 = [
+                (i * 30 + 5) as u8,
+                (i * 20 + 6) as u8,
+                (i * 15 + 7) as u8,
+                255,
+            ];
+            r0[i * 4..i * 4 + 4].copy_from_slice(&px0);
+            r1[i * 4..i * 4 + 4].copy_from_slice(&px1);
+        }
+        let left_px = &r0[0..4];
+        let right_px = &r0[7 * 4..8 * 4];
+        let count = 17usize;
+
+        for (label, sx0, inv_dx, expected_px) in [
+            ("huge_pos", 3.0e9f32, 1.0f32, right_px),
+            ("pos_inf", f32::INFINITY, 0.0f32, right_px),
+            ("huge_neg", -3.0e9f32, 1.0f32, left_px),
+            ("neg_inf", f32::NEG_INFINITY, 0.0f32, left_px),
+            ("nan", f32::NAN, 1.0f32, left_px),
+        ] {
+            let mut dst_lin = vec![0u8; count * 4];
+            let mut dst_near = vec![0u8; count * 4];
+            unsafe {
+                blit_scaled_linear_row_unorm8(
+                    r0.as_ptr(),
+                    r1.as_ptr(),
+                    sw,
+                    dst_lin.as_mut_ptr(),
+                    0,
+                    count,
+                    0.0,
+                    sx0,
+                    inv_dx,
+                    0, // fy = 0 -> row0 only
+                    false,
+                );
+                blit_scaled_nearest_row_unorm8(
+                    r0.as_ptr(),
+                    sw,
+                    dst_near.as_mut_ptr(),
+                    0,
+                    count,
+                    0.0,
+                    sx0,
+                    inv_dx,
+                    false,
+                );
+            }
+            for x in 0..count {
+                assert_eq!(
+                    &dst_lin[x * 4..x * 4 + 4],
+                    expected_px,
+                    "linear extreme case {label} x={x}"
+                );
+                assert_eq!(
+                    &dst_near[x * 4..x * 4 + 4],
+                    expected_px,
+                    "nearest extreme case {label} x={x}"
+                );
             }
         }
     }

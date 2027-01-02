@@ -2086,10 +2086,18 @@ impl Default for PrivateDataSlotState {
 pub const MAX_PIPELINE_CACHE_STAGES: usize = 4096;
 pub const MAX_PIPELINE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
+#[cfg(not(feature = "hardened"))]
+#[derive(Default)]
+pub struct PipelineCacheStages {
+    pub map: HashMap<(u8, [u8; 32]), Arc<vrooom_jit::SerializedCompiledStage>>,
+    /// Exact running sum of wire bytes (`1 + 32 + 4 + stage.encoded_len()`) across `map`.
+    pub total_wire_bytes: usize,
+}
+
 pub struct PipelineCacheState {
     pub keys: Mutex<HashSet<u64>>,
     #[cfg(not(feature = "hardened"))]
-    pub stages: Mutex<HashMap<(u8, [u8; 32]), Arc<vrooom_jit::SerializedCompiledStage>>>,
+    pub stages: Mutex<PipelineCacheStages>,
 }
 
 impl Default for PipelineCacheState {
@@ -2097,7 +2105,7 @@ impl Default for PipelineCacheState {
         Self {
             keys: Mutex::new(HashSet::new()),
             #[cfg(not(feature = "hardened"))]
-            stages: Mutex::new(HashMap::new()),
+            stages: Mutex::new(PipelineCacheStages::default()),
         }
     }
 }
@@ -2118,6 +2126,7 @@ impl PipelineCacheState {
             self.stages
                 .lock()
                 .unpoisoned()
+                .map
                 .get(&(stage_tag, *shader_hash))
                 .cloned()
         }
@@ -2132,15 +2141,18 @@ impl PipelineCacheState {
         {
             let mut g = self.stages.lock().unpoisoned();
             let key = (stage.stage_tag(), stage.shader_hash);
-            if g.contains_key(&key) || g.len() >= MAX_PIPELINE_CACHE_STAGES {
+            if g.map.contains_key(&key) || g.map.len() >= MAX_PIPELINE_CACHE_STAGES {
                 return;
             }
-            let cur_bytes: usize = g.values().map(|s| s.approx_bytes()).sum();
+            // Exact per-stage wire size in `VRMCAC02` (`1B stage_tag + 32B hash + 4B len + blob`).
+            let entry_wire_bytes = (1 + 32 + 4usize).saturating_add(stage.encoded_len());
             // Reserve 4 MiB headroom below MAX_PIPELINE_CACHE_BYTES for keys + envelope/headers
-            // so `vkGetPipelineCacheData` output always stays within `vkCreatePipelineCache`'s cap.
+            // so `vkGetPipelineCacheData` output stays within `vkCreatePipelineCache`'s cap.
             const MAX_STAGE_BYTES: usize = MAX_PIPELINE_CACHE_BYTES - 4 * 1024 * 1024;
-            if cur_bytes.saturating_add(stage.approx_bytes()) <= MAX_STAGE_BYTES {
-                g.insert(key, stage);
+            let next_total = g.total_wire_bytes.saturating_add(entry_wire_bytes);
+            if next_total <= MAX_STAGE_BYTES {
+                g.map.insert(key, stage);
+                g.total_wire_bytes = next_total;
             }
         }
     }

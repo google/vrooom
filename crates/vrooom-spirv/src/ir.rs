@@ -3174,6 +3174,7 @@ impl SpirvModule {
             state.insert(tid, DfsTypeState::Done(max_h, has_cm));
             Ok((max_h, has_cm))
         }
+        let mut first_coopmat_tid: Option<u32> = None;
         for (&tid, ty) in &self.types {
             // S6: Validate scalar bit widths up front so width==0 or unsupported widths
             // can never trigger division-by-zero or shift overflow in layout/JIT lowering.
@@ -3184,9 +3185,23 @@ impl SpirvModule {
                 SpirvType::Float { width } if !matches!(*width, 16 | 32) => {
                     return Err(SpirvValidationError::InvalidScalarWidth(tid, *width));
                 }
+                SpirvType::CooperativeMatrixKHR { .. } => {
+                    first_coopmat_tid.get_or_insert(tid);
+                }
                 _ => {}
             }
             dfs_type(&self.types, tid, 0, &mut ty_state)?;
+        }
+        // `VK_KHR_cooperative_matrix` is advertised for `VK_SHADER_STAGE_COMPUTE_BIT` only.
+        if let Some(cm_tid) = first_coopmat_tid {
+            if !self.entry_points.is_empty()
+                && self
+                    .entry_points
+                    .iter()
+                    .any(|ep| ep.model != ExecutionModel::GLCompute)
+            {
+                return Err(SpirvValidationError::InvalidType(cm_tid));
+            }
         }
 
         // 3. Acyclic constant composite graph & exact bounded subtree height.
@@ -3588,14 +3603,24 @@ impl SpirvModule {
                     let (k, rows) = scalar_kind(types, *col_ty)?;
                     Some((k, rows.saturating_mul(*col_count)))
                 }
+                _ => None,
+            }
+        }
+        fn coopmat_kind(
+            types: &HashMap<u32, SpirvType>,
+            ty_id: u32,
+        ) -> Option<(ScalarKind, u32, u32, u32, u32)> {
+            match types.get(&ty_id)? {
                 SpirvType::CooperativeMatrixKHR {
                     elem_ty,
+                    scope,
                     rows,
                     cols,
+                    mat_use,
                     ..
                 } => {
                     let (k, _) = scalar_kind(types, *elem_ty)?;
-                    Some((k, rows.saturating_mul(*cols)))
+                    Some((k, *scope, *rows, *cols, *mat_use))
                 }
                 _ => None,
             }
@@ -4012,6 +4037,12 @@ impl SpirvModule {
                             scalar_kind(&self.types, ty)
                         };
                         let rt_kind = scalar_kind(&self.types, rt);
+                        let rt_cm = coopmat_kind(&self.types, rt);
+                        let op_cm = |idx: usize| -> Option<(ScalarKind, u32, u32, u32, u32)> {
+                            let id = *ops.get(idx)?;
+                            let ty = *val_types.get(&id)?;
+                            coopmat_kind(&self.types, ty)
+                        };
                         match inst.op {
                             Op::FunctionCall => {
                                 let Some(&callee_id) = ops.get(2) else {
@@ -4032,8 +4063,21 @@ impl SpirvModule {
                                     }
                                 }
                             }
-                            Op::FNegate
-                            | Op::DPdx
+                            Op::FNegate => {
+                                if let Some((ScalarKind::Float(w), sc, r, c, u)) = rt_cm {
+                                    if op_cm(2) != Some((ScalarKind::Float(w), sc, r, c, u)) {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Float(w), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if op_kind(2) != Some((ScalarKind::Float(w), lanes)) {
+                                        return mismatch();
+                                    }
+                                }
+                            }
+                            Op::DPdx
                             | Op::DPdxCoarse
                             | Op::DPdxFine
                             | Op::DPdy
@@ -4049,7 +4093,24 @@ impl SpirvModule {
                                     return mismatch();
                                 }
                             }
-                            Op::FAdd | Op::FSub | Op::FMul | Op::FDiv | Op::FRem | Op::FMod => {
+                            Op::FAdd | Op::FSub | Op::FMul | Op::FDiv => {
+                                if let Some((ScalarKind::Float(w), sc, r, c, u)) = rt_cm {
+                                    let exp = Some((ScalarKind::Float(w), sc, r, c, u));
+                                    if op_cm(2) != exp || op_cm(3) != exp {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Float(w), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if op_kind(2) != Some((ScalarKind::Float(w), lanes))
+                                        || op_kind(3) != Some((ScalarKind::Float(w), lanes))
+                                    {
+                                        return mismatch();
+                                    }
+                                }
+                            }
+                            Op::FRem | Op::FMod => {
                                 let Some((ScalarKind::Float(w), lanes)) = rt_kind else {
                                     return mismatch();
                                 };
@@ -4075,19 +4136,24 @@ impl SpirvModule {
                                 }
                             }
                             Op::VectorTimesScalar | Op::MatrixTimesScalar => {
-                                let is_cm = inst.op == Op::MatrixTimesScalar
-                                    && matches!(
-                                        self.types.get(&rt),
-                                        Some(SpirvType::CooperativeMatrixKHR { .. })
-                                    );
-                                let Some((k, lanes)) = rt_kind else {
+                                if inst.op == Op::MatrixTimesScalar {
+                                    if let Some((k, sc, r, c, u)) = rt_cm {
+                                        let kind_ok =
+                                            matches!(k, ScalarKind::Float(_) | ScalarKind::Int(_));
+                                        if !kind_ok
+                                            || op_cm(2) != Some((k, sc, r, c, u))
+                                            || op_kind(3) != Some((k, 1))
+                                        {
+                                            return mismatch();
+                                        }
+                                        continue;
+                                    }
+                                }
+                                let Some((ScalarKind::Float(w), lanes)) = rt_kind else {
                                     return mismatch();
                                 };
-                                let kind_ok = matches!(k, ScalarKind::Float(_))
-                                    || (is_cm && matches!(k, ScalarKind::Int(_)));
-                                if !kind_ok
-                                    || op_kind(2) != Some((k, lanes))
-                                    || op_kind(3) != Some((k, 1))
+                                if op_kind(2) != Some((ScalarKind::Float(w), lanes))
+                                    || op_kind(3) != Some((ScalarKind::Float(w), 1))
                                 {
                                     return mismatch();
                                 }
@@ -4149,42 +4215,113 @@ impl SpirvModule {
                                 }
                             }
                             Op::ConvertFToS | Op::ConvertFToU => {
-                                let Some((ScalarKind::Int(_), lanes)) = rt_kind else {
-                                    return mismatch();
-                                };
-                                if !matches!(op_kind(2), Some((ScalarKind::Float(_), la)) if la == lanes)
-                                {
-                                    return mismatch();
+                                if let Some((ScalarKind::Int(_), sc, r, c, u)) = rt_cm {
+                                    if !matches!(
+                                        op_cm(2),
+                                        Some((ScalarKind::Float(_), sc2, r2, c2, u2))
+                                            if (sc2, r2, c2, u2) == (sc, r, c, u)
+                                    ) {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Int(_), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if !matches!(op_kind(2), Some((ScalarKind::Float(_), la)) if la == lanes)
+                                    {
+                                        return mismatch();
+                                    }
                                 }
                             }
                             Op::ConvertSToF | Op::ConvertUToF => {
-                                let Some((ScalarKind::Float(_), lanes)) = rt_kind else {
-                                    return mismatch();
-                                };
-                                if !matches!(op_kind(2), Some((ScalarKind::Int(_), la)) if la == lanes)
-                                {
-                                    return mismatch();
+                                if let Some((ScalarKind::Float(_), sc, r, c, u)) = rt_cm {
+                                    if !matches!(
+                                        op_cm(2),
+                                        Some((ScalarKind::Int(_), sc2, r2, c2, u2))
+                                            if (sc2, r2, c2, u2) == (sc, r, c, u)
+                                    ) {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Float(_), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if !matches!(op_kind(2), Some((ScalarKind::Int(_), la)) if la == lanes)
+                                    {
+                                        return mismatch();
+                                    }
                                 }
                             }
                             Op::FConvert => {
-                                let Some((ScalarKind::Float(_), lanes)) = rt_kind else {
-                                    return mismatch();
-                                };
-                                if !matches!(op_kind(2), Some((ScalarKind::Float(_), la)) if la == lanes)
-                                {
-                                    return mismatch();
+                                if let Some((ScalarKind::Float(_), sc, r, c, u)) = rt_cm {
+                                    if !matches!(
+                                        op_cm(2),
+                                        Some((ScalarKind::Float(_), sc2, r2, c2, u2))
+                                            if (sc2, r2, c2, u2) == (sc, r, c, u)
+                                    ) {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Float(_), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if !matches!(op_kind(2), Some((ScalarKind::Float(_), la)) if la == lanes)
+                                    {
+                                        return mismatch();
+                                    }
                                 }
                             }
                             Op::SConvert | Op::UConvert => {
-                                let Some((ScalarKind::Int(_), lanes)) = rt_kind else {
-                                    return mismatch();
-                                };
-                                if !matches!(op_kind(2), Some((ScalarKind::Int(_), la)) if la == lanes)
-                                {
-                                    return mismatch();
+                                if let Some((ScalarKind::Int(_), sc, r, c, u)) = rt_cm {
+                                    if !matches!(
+                                        op_cm(2),
+                                        Some((ScalarKind::Int(_), sc2, r2, c2, u2))
+                                            if (sc2, r2, c2, u2) == (sc, r, c, u)
+                                    ) {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Int(_), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if !matches!(op_kind(2), Some((ScalarKind::Int(_), la)) if la == lanes)
+                                    {
+                                        return mismatch();
+                                    }
                                 }
                             }
-                            Op::SNegate | Op::Not | Op::BitReverse => {
+                            Op::Bitcast => {
+                                if rt_cm.is_some() || op_cm(2).is_some() {
+                                    let elem_bits = |k: ScalarKind| match k {
+                                        ScalarKind::Int(w) | ScalarKind::Float(w) => w,
+                                        ScalarKind::Bool => 0,
+                                    };
+                                    match (rt_cm, op_cm(2)) {
+                                        (
+                                            Some((dk, dsc, dr, dc, du)),
+                                            Some((sk, ssc, sr, sc_, su)),
+                                        ) if (dsc, dr, dc, du) == (ssc, sr, sc_, su)
+                                            && elem_bits(dk) != 0
+                                            && elem_bits(dk) == elem_bits(sk) => {}
+                                        _ => return mismatch(),
+                                    }
+                                }
+                            }
+                            Op::SNegate => {
+                                if let Some((ScalarKind::Int(w), sc, r, c, u)) = rt_cm {
+                                    if op_cm(2) != Some((ScalarKind::Int(w), sc, r, c, u)) {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Int(w), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if op_kind(2) != Some((ScalarKind::Int(w), lanes)) {
+                                        return mismatch();
+                                    }
+                                }
+                            }
+                            Op::Not | Op::BitReverse => {
                                 let Some((ScalarKind::Int(w), lanes)) = rt_kind else {
                                     return mismatch();
                                 };
@@ -4201,12 +4338,24 @@ impl SpirvModule {
                                     return mismatch();
                                 }
                             }
-                            Op::IAdd
-                            | Op::ISub
-                            | Op::IMul
-                            | Op::SDiv
-                            | Op::UDiv
-                            | Op::SRem
+                            Op::IAdd | Op::ISub | Op::IMul | Op::SDiv | Op::UDiv => {
+                                if let Some((ScalarKind::Int(w), sc, r, c, u)) = rt_cm {
+                                    let exp = Some((ScalarKind::Int(w), sc, r, c, u));
+                                    if op_cm(2) != exp || op_cm(3) != exp {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Int(w), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if op_kind(2) != Some((ScalarKind::Int(w), lanes))
+                                        || op_kind(3) != Some((ScalarKind::Int(w), lanes))
+                                    {
+                                        return mismatch();
+                                    }
+                                }
+                            }
+                            Op::SRem
                             | Op::UMod
                             | Op::SMod
                             | Op::BitwiseOr
@@ -5427,10 +5576,7 @@ impl SpirvModule {
                                 }
                             }
                             Op::CooperativeMatrixLoadKHR => {
-                                let rt_ok = matches!(
-                                    self.types.get(&rt),
-                                    Some(SpirvType::CooperativeMatrixKHR { .. })
-                                );
+                                let rt_ok = rt_cm.is_some();
                                 let ptr_ok = ops
                                     .get(2)
                                     .and_then(|id| val_types.get(id))
@@ -5439,13 +5585,12 @@ impl SpirvModule {
                                         matches!(
                                             t,
                                             SpirvType::Pointer { storage_class, .. }
-                                                if !matches!(
+                                                if matches!(
                                                     storage_class,
-                                                    StorageClass::Function
-                                                        | StorageClass::Private
-                                                        | StorageClass::Input
-                                                        | StorageClass::Output
-                                                        | StorageClass::UniformConstant
+                                                    StorageClass::StorageBuffer
+                                                        | StorageClass::Workgroup
+                                                        | StorageClass::PhysicalStorageBuffer
+                                                        | StorageClass::Uniform
                                                 )
                                         )
                                     });
@@ -5461,23 +5606,29 @@ impl SpirvModule {
                                 }
                             }
                             Op::CooperativeMatrixMulAddKHR => {
-                                let is_cm_ty = |tid: u32| {
-                                    matches!(
-                                        self.types.get(&tid),
-                                        Some(SpirvType::CooperativeMatrixKHR { .. })
-                                    )
+                                let (Some((rk, rsc, rr, rc, ru)), Some((ak, asc, ar, ac, au)), Some((bk, bsc, br, bc, bu)), Some((ck, csc, cr, cc, cu))) =
+                                    (rt_cm, op_cm(2), op_cm(3), op_cm(4))
+                                else {
+                                    return mismatch();
                                 };
-                                let is_cm_val = |idx: usize| {
-                                    ops.get(idx)
-                                        .and_then(|id| val_types.get(id))
-                                        .is_some_and(|&tid| is_cm_ty(tid))
-                                };
-                                if ops.len() < 5
-                                    || !is_cm_ty(rt)
-                                    || !is_cm_val(2)
-                                    || !is_cm_val(3)
-                                    || !is_cm_val(4)
-                                {
+                                let uses_ok = au == 0 && bu == 1 && cu == 2 && ru == 2;
+                                let shapes_ok = asc == rsc
+                                    && bsc == rsc
+                                    && csc == rsc
+                                    && ar == rr
+                                    && cr == rr
+                                    && bc == rc
+                                    && cc == rc
+                                    && ac == br;
+                                let cm_ops = ops.get(5).copied().unwrap_or(0);
+                                let is_float = |k: ScalarKind| matches!(k, ScalarKind::Float(_));
+                                let cm_ops_ok = (cm_ops & !0x1F) == 0
+                                    && !(is_float(rk) && (cm_ops & 0x10) != 0)
+                                    && !(is_float(ak) && (cm_ops & 0x01) != 0)
+                                    && !(is_float(bk) && (cm_ops & 0x02) != 0)
+                                    && !(is_float(ck) && (cm_ops & 0x04) != 0)
+                                    && !(is_float(rk) && (cm_ops & 0x08) != 0);
+                                if ops.len() < 5 || !uses_ok || !shapes_ok || !cm_ops_ok {
                                     return mismatch();
                                 }
                             }
@@ -5589,13 +5740,12 @@ impl SpirvModule {
                                         matches!(
                                             t,
                                             SpirvType::Pointer { storage_class, .. }
-                                                if !matches!(
+                                                if matches!(
                                                     storage_class,
-                                                    StorageClass::Function
-                                                        | StorageClass::Private
-                                                        | StorageClass::Input
-                                                        | StorageClass::Output
-                                                        | StorageClass::UniformConstant
+                                                    StorageClass::StorageBuffer
+                                                        | StorageClass::Workgroup
+                                                        | StorageClass::PhysicalStorageBuffer
+                                                        | StorageClass::Uniform
                                                 )
                                         )
                                     });
@@ -8224,6 +8374,147 @@ mod tests {
                     id: 14,
                 })
             );
+        }
+
+        // 5. P1 #11: Bitwise/UMod/GLSL.std.450 ops on CooperativeMatrixKHR must be rejected.
+        {
+            let mut w = mk_base(30);
+            w.extend(mk_inst(Op::TypeCooperativeMatrixKHR, &[9, 3, 5, 6, 6, 7])); // u32 coopmat
+            w.extend(mk_inst(Op::ConstantNull, &[9, 10]));
+            w.extend(mk_inst(Op::Function, &[1, 12, 0, 2]));
+            w.extend(mk_inst(Op::Label, &[13]));
+            w.extend(mk_inst(Op::BitwiseAnd, &[9, 14, 10, 10]));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::TypeMismatch {
+                    op: Op::BitwiseAnd,
+                    id: 14,
+                })
+            );
+        }
+        {
+            let mut w = mk_base(30);
+            w.extend(mk_inst(Op::TypeCooperativeMatrixKHR, &[9, 3, 5, 6, 6, 7])); // u32 coopmat
+            w.extend(mk_inst(Op::ConstantNull, &[9, 10]));
+            w.extend(mk_inst(Op::Function, &[1, 12, 0, 2]));
+            w.extend(mk_inst(Op::Label, &[13]));
+            w.extend(mk_inst(Op::UMod, &[9, 14, 10, 10]));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::TypeMismatch {
+                    op: Op::UMod,
+                    id: 14,
+                })
+            );
+        }
+
+        // 6. P2: MulAddKHR must reject wrong mat_use (MatrixA passed as B) and SaturatingAccumulation on floats.
+        {
+            let mut w = mk_base(35);
+            w.extend(mk_inst(Op::Constant, &[3, 15, 1])); // MatrixB
+            w.extend(mk_inst(Op::Constant, &[3, 16, 2])); // MatrixAccumulator
+            w.extend(mk_inst(Op::TypeCooperativeMatrixKHR, &[17, 4, 5, 6, 6, 15]));
+            w.extend(mk_inst(Op::TypeCooperativeMatrixKHR, &[18, 4, 5, 6, 6, 16]));
+            w.extend(mk_inst(Op::ConstantNull, &[8, 20])); // A
+            w.extend(mk_inst(Op::ConstantNull, &[18, 22])); // C
+            w.extend(mk_inst(Op::Function, &[1, 25, 0, 2]));
+            w.extend(inst_label(26));
+            // Passing %20 (MatrixA) for B operand -> invalid mat_use!
+            w.extend(mk_inst(
+                Op::CooperativeMatrixMulAddKHR,
+                &[18, 27, 20, 20, 22],
+            ));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::TypeMismatch {
+                    op: Op::CooperativeMatrixMulAddKHR,
+                    id: 27,
+                })
+            );
+        }
+        {
+            let mut w = mk_base(35);
+            w.extend(mk_inst(Op::Constant, &[3, 15, 1])); // MatrixB
+            w.extend(mk_inst(Op::Constant, &[3, 16, 2])); // MatrixAccumulator
+            w.extend(mk_inst(Op::TypeCooperativeMatrixKHR, &[17, 4, 5, 6, 6, 15]));
+            w.extend(mk_inst(Op::TypeCooperativeMatrixKHR, &[18, 4, 5, 6, 6, 16]));
+            w.extend(mk_inst(Op::ConstantNull, &[8, 20])); // A
+            w.extend(mk_inst(Op::ConstantNull, &[17, 21])); // B
+            w.extend(mk_inst(Op::ConstantNull, &[18, 22])); // C
+            w.extend(mk_inst(Op::Function, &[1, 25, 0, 2]));
+            w.extend(inst_label(26));
+            // SaturatingAccumulationKHR (0x10) on float MulAdd -> invalid!
+            w.extend(mk_inst(
+                Op::CooperativeMatrixMulAddKHR,
+                &[18, 27, 20, 21, 22, 0x10],
+            ));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::TypeMismatch {
+                    op: Op::CooperativeMatrixMulAddKHR,
+                    id: 27,
+                })
+            );
+        }
+
+        // 7. P2: OpBitcast between CooperativeMatrixKHR of differing element widths must be rejected.
+        {
+            let mut w = mk_base(30);
+            w.extend(mk_inst(Op::TypeFloat, &[9, 16])); // valid f16
+            w.extend(mk_inst(Op::TypeCooperativeMatrixKHR, &[10, 9, 5, 6, 6, 7])); // valid f16 coopmat
+            w.extend(mk_inst(Op::ConstantNull, &[8, 11])); // valid f32 coopmat
+            w.extend(mk_inst(Op::Function, &[1, 12, 0, 2]));
+            w.extend(mk_inst(Op::Label, &[13]));
+            w.extend(mk_inst(Op::Bitcast, &[10, 14, 11]));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::TypeMismatch {
+                    op: Op::Bitcast,
+                    id: 14,
+                })
+            );
+        }
+
+        // 8. P2: Non-GLCompute entry point in a module using CooperativeMatrixKHR must be rejected.
+        {
+            let mut w = mk_base(25);
+            w.extend(mk_inst(
+                Op::EntryPoint,
+                &[
+                    ExecutionModel::Fragment as u32,
+                    12,
+                    u32::from_le_bytes(*b"main"),
+                    0,
+                ],
+            ));
+            w.extend(mk_inst(Op::Function, &[1, 12, 0, 2]));
+            w.extend(mk_inst(Op::Label, &[13]));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::InvalidType(8))
+            );
+        }
+
+        fn inst_label(id: u32) -> Vec<u32> {
+            vec![(2 << 16) | (Op::Label as u32), id]
         }
     }
 }

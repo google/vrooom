@@ -3603,6 +3603,8 @@ impl<'a> WaveLowerer<'a> {
             }
         }
 
+        let saved_cur_spv_block = self.cur_spv_block;
+        self.cur_spv_block = entry_blk.label_id;
         let mut emit_err = Ok(());
         for &inst_idx in &plan.slice_insts {
             if let Err(e) = self.emit_inst(&entry_blk.instructions[inst_idx]) {
@@ -3610,6 +3612,7 @@ impl<'a> WaveLowerer<'a> {
                 break;
             }
         }
+        self.cur_spv_block = saved_cur_spv_block;
         if emit_err.is_ok() {
             let slot_ptr = self.fb.ins().stack_addr(self.ptr_ty, slot, 0);
             let mf = MemFlagsData::trusted();
